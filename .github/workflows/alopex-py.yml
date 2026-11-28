@@ -239,6 +239,10 @@ jobs:
               traceback.print_exc()
           PY
           exit 0
+      # Both pytest runs create on-disk databases on the Windows runner.
+      - name: Release passing database fixtures after each Windows test
+        if: runner.os == 'Windows' && matrix.numpy_runtime == 'with-numpy'
+        run: echo "PYTEST_ADDOPTS=-o tmp_path_retention_policy=failed" >> "$GITHUB_ENV"
       - name: Maturin develop
         if: ${{ !env.ACT || (matrix.os == 'ubuntu-latest' && matrix.python == '3.11') }}
         run: maturin develop -m crates/alopex-py/Cargo.toml
