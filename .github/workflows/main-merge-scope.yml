@@ -1,0 +1,52 @@
+name: Main Merge Scope
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]
+
+# The checker comes from main. PR content is fetched only as git objects; no PR
+# checkout, script, config, source, or secret runs. Rule: RELEASING.md.
+permissions:
+  contents: read
+
+concurrency:
+  group: main-merge-scope-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  main-merge-scope:
+    name: Main Merge Scope
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out trusted base policy
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reject unreleased product changes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MAINTAINER_EXCEPTION: ${{ contains(github.event.pull_request.labels.*.name, 'main-product-change-exception') }}
+        run: |
+          set -euo pipefail
+          [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]
+          [[ "${PR_BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          [[ "${PR_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          # The repository is public, so this read needs no stored credential.
+          git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          [[ "$(git rev-parse FETCH_HEAD)" == "${PR_HEAD_SHA}" ]]
+          published="${RUNNER_TEMP}/published-releases.txt"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' > "${published}"
+          args=()
+          if [[ "${MAINTAINER_EXCEPTION}" == 'true' ]]; then
+            args+=(--maintainer-exception)
+          fi
+          python3 scripts/release/check_main_merge_scope.py \
+            --base "${PR_BASE_SHA}" --head "${PR_HEAD_SHA}" \
+            --published-releases "${published}" "${args[@]}"

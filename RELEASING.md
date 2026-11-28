@@ -36,11 +36,62 @@ version = "X.Y.Z"  # 唯一の release version 入力
 alopex-core → alopex-sql → alopex-dataframe → alopex-cluster → alopex-embedded → alopex-server → alopex-cli
 ```
 
+## main へのマージの原則
+
+**公開していない開発途中の変更を main にマージしない。**
+main の製品コードは、公開済みの版の内容に、下の例外を加えたものに保つ。
+改修の PR は `integration/vX.Y.Z-candidate` に向け、公開後にまとめて main へ統合する。
+main への変更は PR で行い、直接 push しない。
+
+製品コードは、`crates/` と `vendor/` のうち出荷物の元になるファイルを指す
+（crates.io に公開しない `crates/alopex-tools` は含めない）。
+次の変更は、公開前でも main に向けてよい。
+
+| 例外 | 範囲 |
+|------|------|
+| 文書 | `README.md`、各 `*.md`、`docs/`、`docs-internal/` |
+| テスト・例 | crate の `tests/`、`benches/`、`examples/`、`fuzz/` など |
+| CI とリリース用の道具 | `.github/`、`scripts/`、`formal/` |
+| 依存の修正 | `Cargo.toml`、`Cargo.lock`、`deny.toml`、`pyproject.toml` |
+| 取り消し | 誤ってマージした変更を、直近の公開版の内容へ戻す |
+
+次の2つは製品コードを含むため、扱いを分ける。
+
+- **公開後の統合**: 公開済みの版を main へ統合する（手順 6）。
+- **管理者が認める例外**: 依存の修正に伴う製品コードの追従など。管理者が判断し、
+  理由を PR に書いて `main-product-change-exception` ラベルを付ける。
+  エージェントは、利用者の明示の承認なしにこのラベルを付けない。
+
+版番号の更新は依存の修正ではない。候補ブランチで行う。
+
+### 機械検査（Main Merge Scope）
+
+main 向けの PR では `.github/workflows/main-merge-scope.yml` が
+`scripts/release/check_main_merge_scope.py` を実行し、マージ後に製品コードが
+公開版と食い違う PR を失敗にする。検査の本体は main 側のものを使い、PR の内容は
+git のデータとして読むだけで実行しない。
+
+検査が通っても、原則を満たすとは限らない。次は検査できないため、レビューで確認する。
+
+- 例外の置き場所（テスト、CI、`Cargo.toml` など）の中身。版番号や feature の変更も通る。
+- `src/` 内に書いたテストだけの変更は製品コードと判定するため、ラベルが必要になる。
+- 公開後の統合で競合を手で解決したファイルは失敗になる。内容を確認してラベルを付ける。
+- 管理者権限での強制マージと直接 push は止められない。
+- ラベルは後から push した変更にも効く。内容が変わったら付け直して判断する。
+
 ## 現行リリース契約
 
 対象版は `Cargo.toml` の `[workspace.package].version` からのみ取得する。
-main にレビュー済みの同一コミットを取り込み、そのコミットを annotated
-tag `v${version}` で公開する。RC は `rc/v${version}` を使用し、
+リリースの同一性は、ブランチへの所属ではなくコミット SHA で決める
+（[release-pipeline-responsibilities](docs/release-pipeline-responsibilities.md)）。
+順序は次のとおり。
+
+1. `integration/vX.Y.Z-candidate` で改修を集め、公開する SHA を固定する
+2. その SHA に RC タグ `vX.Y.Z-rc.N` を打ち、配布物を作って認定する
+3. 同じ SHA に正式タグ `vX.Y.Z` を打ち、認定済みの同じバイト列を公開する
+4. 公開後の確認をする
+5. 公開した内容を main へ統合する
+
 未公開のローカル生成物や合成コミットを公開入力にしてはならない。
 個別の workflow や script に対象版を直書きしない。
 
@@ -69,11 +120,14 @@ tag `v${version}` で公開する。RC は `rc/v${version}` を使用し、
 
 ### 公開順序と失敗時の扱い
 
-1. clean な peeled tag から core crate と parser 資産を一度だけ生成する。
-2. core crate を依存順に公開し、公開済みの同じ parser envelope を検証する。
+1. RC で、固定した SHA から crate、parser 資産、Python 配布物を作って認定する。
+2. 正式公開では作り直さず、認定済みの core crate を依存順に公開する。
 3. core の公開成功を確認してから Python wheel/sdist を公開する。
-4. 途中失敗時は既存のタグ・版・バイト列を削除・再作成せず、同じ識別子を
-   使った修復を行う。
+4. 公開物が何も出ていない段階の失敗・中止は、実行中の workflow を止め、公開物が
+   ないことを確認して未公開のリリースタグを削除し、修正した候補でタグ付けから
+   やり直す。
+5. 公開物が一つでも出た後は、タグ・版・バイト列を削除・再作成せず、同じ識別子を
+   使った修復を行う。失敗した RC タグは動かさず、次の RC 番号を使う。
 
 ゲートが不合格なら公開を開始しない。生成物、Cargo target、Nimble cache、
 hook 用 target は invocation 所有範囲を記録し、完了後にその範囲だけを削除する。
@@ -88,11 +142,9 @@ Umbrella 全体と各 target/cache の合計は常に 50 GiB 以下であるこ�
 |-------------|---------|-----|
 | alopex | `v{major}.{minor}.{patch}` | `vX.Y.Z` |
 
-### v0.7.0 リリース契約
+### v0.7.0 の製品契約（当時の記録。現行の手順ではない）
 
-v0.7.0 は single-node compatible cluster-aware release として扱う。タグは
-すべての実装タスク、release notes、v0.7 release gate が完了した後、release
-branch から `main` へマージされた commit にだけ作成する。
+v0.7.0 は single-node compatible cluster-aware release として扱う。
 
 安定仕様:
 
@@ -123,228 +175,118 @@ Out of scope for v0.7.0:
 - distributed transactions
 - alopex-py Client / Transaction / ConnectionPool API
 
-### v0.7.0 Taggable Readiness
-
-以下を満たすまで `v0.7.0` tag を作成しない。
-
-```bash
-bash scripts/release/v07_gate.sh
-```
-
-`scripts/release/v07_gate.sh` は以下を集約する。
-
-- v0.6 baseline release gate
-- workspace fmt / clippy
-- `alopex-cluster` cluster metadata / router / simulated harness tests
-- Embedded and Server v0.6 compatibility regressions
-- Server routing and cluster status cross-surface tests
-- CLI cluster status fixture projection
-- DataFrame P3 tests
-- alopex-py Rust tests and Python pytest surface checks
-- release workflow contract checks
-- release CLI binary smoke build
-
-ローカルで workflow wiring だけを確認する場合:
-
-```bash
-bash scripts/release/v07_gate.sh --workflow-contract-only
-```
-
-### v0.7.0 Release Completion
-
-Taggable Readiness を満たした後、以下を完了した時点で v0.7.0 release を完了と
-する。
-
-1. release branch から `main` への PR が merge 済みである。
-2. `main` の merged commit に annotated tag `v0.7.0` を作成し push 済みである。
-3. GitHub Actions の release workflow が成功している。
-4. GitHub Release に以下の CLI artifacts が存在する。
-   - `alopex-linux-x86_64`
-   - `alopex-macos-x86_64`
-   - `alopex-macos-aarch64`
-   - `alopex-windows-x86_64.exe`
-5. release 後の branch cleanup を実行した、または保持理由を `CHANGELOG.md`、
-   release PR、または release note に記録した。
-
-Branch cleanup record の最小記録項目:
-
-- release branch 名
-- 削除したか、保持したか
-- 保持した場合の理由と owner
-- hotfix branch が残る場合は branch 名と終了条件
-
 ### 自動化される処理
 
-タグをプッシュすると、GitHub Actions が以下を自動実行します：
+`v*` タグの push で `.github/workflows/release.yml` が起動する。どちらのタグも
+annotated tag であること、および対象 SHA で `ci.yml` が成功していることを確認してから進む。
 
-1. **Approved source evidence**: tag の peeled SHA と、同一 SHA の成功済み main CI を照合
-2. **Build Release**: マルチプラットフォームバイナリのビルド
-3. **Create Release**: GitHub Release の作成
-4. **Publish Crate**: crates.io への公開（依存順）
-5. **Publish Python**: 同一 peeled SHA の Python tag を作成し、PyPI へ公開
-6. **Public verification**: crates.io / PyPI の対象版だけでデモを実行
-7. **Docs join**: 成功レポートが `alopex-db/docs@main` に同一バイトで反映されたことを確認
+RC タグ（`vX.Y.Z-rc.N`）:
+
+1. CLI と parser 資産のビルド
+2. GitHub の prerelease の作成
+3. crate アーカイブの作成と Python 配布物の認定
+4. 認定した資産の `candidate-manifest.json` への記録
+
+正式タグ（`vX.Y.Z`、ビルドし直さない）:
+
+1. 同じ SHA の RC と manifest の照合
+2. crates.io への公開（依存順）
+3. GitHub Release の作成
+4. Python タグ `alopex-py-vX.Y.Z` の作成と PyPI への公開
+5. 公開物の確認と、レポートの `alopex-db/docs@main` への反映
 
 ## リリース手順
 
-### 0. RCブランチの作成（必須）
+### 1. 候補ブランチを作る
 
-リリース作業は **必ずRCブランチと専用 worktree から開始**する。
-project root は `main` のまま固定し、`Cargo.toml` の版から branch/worktree 名を導出する。
-
-RCブランチの命名規則:
-
-- 基本: `rc/<version>`（例: `rc/v0.5.0`）
-- 追加RCが必要な場合: `rc/<version>-rcN`（例: `rc/v0.5.0-rc2`）
-- プレフィックスは必ず `rc/` とし、`release/` などは使用しない
+main から `integration/vX.Y.Z-candidate` を専用の worktree で作り、
+`Cargo.toml` の `[workspace.package].version` と workspace 内の依存版を更新する。
+project root は `main` のまま固定する。
 
 ```bash
-VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-git pull --ff-only origin main
-git worktree add ".wt/rc-v${VERSION}" -b "rc/v${VERSION}" main
-git -C ".wt/rc-v${VERSION}" push -u origin "rc/v${VERSION}"
+VERSION=X.Y.Z
+git fetch origin
+git worktree add ".wt/v${VERSION}-candidate" -b "integration/v${VERSION}-candidate" origin/main
 ```
 
-以後のリリース準備はこの RC ブランチで実施する。
+改修の PR はこの候補ブランチへマージする。main へはマージしない。
 
-### 1. 事前確認
+### 2. 公開する SHA を固定する
+
+候補の受入を終え、次を同じ SHA で確認する。
+
+- `ci.yml`（`integration/**` への push で起動）などの必須検査が成功している
+- 版ごとの受入条件を満たし、`CHANGELOG.md` とリリースノートがそろっている
+
+以後の工程は、この 40 桁の SHA を対象にする。候補に変更が入ったら SHA を固定し直す。
+
+### 3. RC を認定する
+
+タグ作成と push は公開の操作であり、利用者の承認を得てから行う。
+`safe-tag.sh` はタグが未使用であることと対象 commit を確認するだけで、タグは作らない。
 
 ```bash
-# ビルド確認
-cargo check --workspace
-
-# テスト実行
-cargo test --workspace
-
-# clippy チェック
-cargo clippy --all-targets --all-features -- -D warnings
-
-# dry-run で公開可能か確認
-cargo publish --dry-run -p alopex-core
+SHA=<固定した 40 桁の SHA>
+./scripts/release/safe-tag.sh "v${VERSION}-rc.1" "${SHA}"
+git tag -a "v${VERSION}-rc.1" "${SHA}" -m "Release candidate v${VERSION}-rc.1"
+git push origin "v${VERSION}-rc.1"
 ```
 
-### 2. バージョン更新
+release workflow の成功と、prerelease の資産と manifest を確認する。
 
-`Cargo.toml` の workspace バージョンを更新：
+### 4. 正式公開する
+
+RC を認定した**同じ SHA** に正式タグを打つ。main へのマージは要らない。
 
 ```bash
-# 例: 0.3.0 → 0.4.0
-vim Cargo.toml
+./scripts/release/safe-tag.sh "v${VERSION}" "${SHA}"
+git tag -a "v${VERSION}" "${SHA}" -m "Release v${VERSION}"
+git push origin "v${VERSION}"
 ```
 
-```toml
-[workspace.package]
-version = "0.4.0"  # 新しいバージョン
+### 5. 公開を確認する
 
-[workspace.dependencies]
-alopex-core = { version = "0.4.0", path = "crates/alopex-core" }
-```
+- [ ] release workflow と Python の公開が成功
+- [ ] GitHub Release に認定済みの資産がある
+- [ ] crates.io と PyPI に対象版がある
+- [ ] 公開物の確認レポートが `alopex-db/docs@main` にある
 
-### 3. コミット
+### 6. main へ統合する
+
+手順 5 を終えてから、公開した内容を main への PR にする。
+
+- タグの SHA が main の祖先になるよう、**merge commit** でマージする
+  （squash と rebase は使わない）。
+- main が候補より進んでいて PR を最新化する必要があるときは、公開した SHA から
+  統合用のブランチを作り、そこへ main をマージする。タグは動かさない。
+  追加の製品変更は入れない。
+- main の必須検査を通してマージする。
 
 ```bash
-git add Cargo.toml
-git commit -m "chore: bump version to 0.4.0"
+git fetch origin --tags
+git merge-base --is-ancestor "v${VERSION}" origin/main
 ```
 
-### 4. プッシュ & CI 確認
-
-```bash
-git push origin rc/v0.5.0
-```
-
-GitHub Actions の CI が成功することを確認してください。
-
-### 5. RCブランチから main へのマージ（必須）
-
-**RCブランチからのマージを必須**とし、直接 `main` でリリース作業を行わない。
-
-- RC ブランチ（例: `rc/v0.5.0`）から `main` への PR を作成
-- すべての必須チェックが通ったらマージ
-
-### 6. タグ作成 & プッシュ
-
-```bash
-# タグ作成
-git tag -a v0.4.0 -m "Release v0.4.0"
-
-# タグをプッシュ（リリースワークフロー発火）
-git push origin v0.4.0
-```
-
-### 7. リリース確認
-
-- [ ] GitHub Actions の Release ワークフローが成功
-- [ ] GitHub Releases にバイナリがアップロードされている
-- [ ] crates.io に各クレートが公開されている
-  - https://crates.io/crates/alopex-core
-  - https://crates.io/crates/alopex-sql
-  - https://crates.io/crates/alopex-embedded
-
-## 手動リリース（緊急時）
-
-自動リリースが失敗した場合の手動手順：
-
-```bash
-# 1. alopex-core を公開
-cargo publish -p alopex-core
-
-# 2. crates.io index 更新待ち（約30秒）
-sleep 30
-
-# 3. alopex-sql を公開
-cargo publish -p alopex-sql
-
-# 4. 待機
-sleep 30
-
-# 5. alopex-embedded を公開
-cargo publish -p alopex-embedded
-
-# 6. 残りのクレートを公開（依存関係がある場合は待機を挟む）
-cargo publish -p alopex-server
-cargo publish -p alopex-cli
-```
+マージ後の main の CI と上の祖先関係を確認する。候補ブランチは削除するか、
+保持する理由と owner、終了条件を `CHANGELOG.md`、統合 PR、またはリリースノートに残す。
 
 ## トラブルシューティング
 
-### "no matching package named `alopex-core` found"
-
-原因: `alopex-core` がまだ crates.io にない状態で依存クレートを公開しようとした
-
-対処:
-1. `alopex-core` を先に公開
-2. 30秒待機（crates.io index 更新）
-3. 依存クレートを公開
+公開の途中で失敗した場合は「公開順序と失敗時の扱い」に従う。手元で
+`cargo publish` を実行しない（認定した crate と別のバイト列になる）。
 
 ### "crate version already exists"
 
 原因: 同じバージョンが既に公開済み
 
-対処: バージョン番号を上げて再リリース
+対処: 公開済みのバイト列が認定した資産と一致するかを確認する。一致すれば同じ版の
+修復を続け、一致しなければ新しいパッチ版にする。
 
-### CI Gate 失敗
+### CI 失敗
 
-原因: fmt, clippy, test のいずれかが失敗
-
-対処:
-```bash
-# ローカルで修正
-cargo fmt --all
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --workspace
-
-# 修正をコミット & プッシュ
-git add -A
-git commit -m "fix: resolve CI issues"
-git push origin main
-
-# 既存タグを削除して再作成（必要な場合）
-git tag -d v0.4.0
-git push origin :refs/tags/v0.4.0
-git tag -a v0.4.0 -m "Release v0.4.0"
-git push origin v0.4.0
-```
+修正は PR で候補ブランチへマージし、新しい SHA で手順 2 からやり直す。
+RC タグを打った後なら、次の RC 番号を使う。main への直接 push やタグの打ち直しで
+直さない。
 
 ## 関連ドキュメント
 
@@ -358,3 +300,4 @@ git push origin v0.4.0
 | 日付 | バージョン | 変更内容 |
 |------|-----------|---------|
 | 2024-12-17 | v0.3.0 | 初回 crates.io リリース準備 |
+| 2026-11-29 | - | 候補ブランチで公開してから main へ統合する現行の順序へ改訂し、main へのマージの原則と検査を追加 |
