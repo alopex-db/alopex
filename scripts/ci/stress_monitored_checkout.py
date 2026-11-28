@@ -23,7 +23,7 @@ RAW_BASE = "https://raw.githubusercontent.com/alopex-db/alopex"
 SOURCE = re.compile(r"[0-9a-f]{40}\Z")
 HELPERS = {
     "scripts/compatibility/storage.py":
-        "b4337923f069f388c838bb554f54ad26b479cd27a1e888b75040d6c36783d5b6",
+        "c139e9bc642885ef7ce6a97702e87cdce83cf166b43ddf43b94411c095628d0f",
     "scripts/release/release_storage.py":
         "14b10712125f26c195cbb286323ce91f26ba76ed8e35e20e0f1ffcd1eb4e50af",
 }

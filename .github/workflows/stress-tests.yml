@@ -55,7 +55,7 @@ jobs:
               assert resolved.scheme == "https" and resolved.hostname == "raw.githubusercontent.com"
               body = response.read(100_001)
           assert 0 < len(body) <= 100_000
-          assert hashlib.sha256(body).hexdigest() == "903f2ca95f3bbcd5f1eae9805a43b65216ef877baa9714144ca0529a87842c2d"
+          assert hashlib.sha256(body).hexdigest() == "39f304fa6e0c7c10499faa533694935d4340c67a0276cadb88c813b89c4dfe98"
           destination = Path(os.environ["RUNNER_TEMP"]) / "stress-monitored-checkout.py"
           with destination.open("xb") as stream:
               stream.write(body)
@@ -75,7 +75,7 @@ jobs:
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
         run: python3 scripts/ci/stress_guarded_command.py --case stress --phase parser -- bash scripts/build-nim-parser.sh --backend docker
-      - name: Run stress tests (short)
+      - name: Run stress suites
         id: stress_case
         env:
           STRESS_EVIDENCE_MODE: public
@@ -85,7 +85,8 @@ jobs:
           STRESS_STORAGE_MODE: both
           STRESS_REPORT_DIR: target/stress-reports
           LD_LIBRARY_PATH: ${{ github.workspace }}/${{ env.NIM_SQL_PARSER_DIR }}:${{ env.LD_LIBRARY_PATH }}
-        run: python3 scripts/ci/stress_guarded_command.py --case stress --phase test -- cargo test --locked --features test-hooks,lane_ci,lane_smoke --test 'stress_*' -- --test-threads=1
+          RUN_NIGHTLY_STRESS: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '0 2 * * *' }}
+        run: python3 scripts/ci/stress_guarded_command.py --case stress --phase test -- bash scripts/ci/run_stress_suites.sh
 
       - name: Assemble stress public evidence
         id: stress_evidence
