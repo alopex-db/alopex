@@ -63,6 +63,16 @@ fn retry_txn_conflict_sync<T>(mut f: impl FnMut() -> CoreResult<T>) -> CoreResul
     }
 }
 
+async fn retry_txn_conflict_async(mut f: impl FnMut() -> CoreResult<()>) -> CoreResult<()> {
+    for _ in 0..MAX_DDL_RETRIES {
+        match f() {
+            Err(CoreError::TxnConflict) => tokio::task::yield_now().await,
+            result => return result,
+        }
+    }
+    f()
+}
+
 fn ddl_config(name: &str, model: ExecutionModel, concurrency: usize) -> StressTestConfig {
     StressTestConfig {
         name: name.to_string(),
@@ -73,13 +83,13 @@ fn ddl_config(name: &str, model: ExecutionModel, concurrency: usize) -> StressTe
         operation_timeout: Duration::from_secs(6),
         metrics_interval: Duration::from_secs(1),
         warmup_ops: 0,
-        slo: slo_presets::get("ddl_dml"),
-    }
-}
-
-fn pad_ddl_metrics(ctx: &common::TestContext, count: usize) {
-    for _ in 0..count {
-        ctx.metrics.record_success();
+        // Finite interleavings verify state and bounded completion, not an
+        // operation rate. Expected rejections are asserted at the call.
+        slo: slo_presets::get("ddl_dml").map(|mut slo| {
+            slo.min_throughput = None;
+            slo.max_error_ratio = None;
+            slo
+        }),
     }
 }
 
@@ -169,21 +179,6 @@ impl DdlFixture {
         }
         txn.commit_self()
     }
-
-    fn apply(&self, op: DdlOperation) -> CoreResult<()> {
-        match op {
-            DdlOperation::CreateTable { name, .. } => self.create(&name),
-            DdlOperation::DropTable { name } => self.drop_table(&name),
-            DdlOperation::TruncateTable { name } => self.truncate(&name),
-            DdlOperation::AlterTable { name, action } => self.alter(&name, action),
-        }
-    }
-
-    fn count_table_keys(&self) -> CoreResult<usize> {
-        let mut txn = self.store.begin(TxnMode::ReadOnly)?;
-        let count = txn.scan_prefix(b"tbl:")?.count();
-        Ok(count)
-    }
 }
 
 fn run_insert_during_drop_table(model: ExecutionModel) -> TestResult {
@@ -198,10 +193,9 @@ fn run_insert_during_drop_table(model: ExecutionModel) -> TestResult {
             fixture.insert_row("t1", 1)?;
             fixture.drop_table("t1")?;
             let res = fixture.insert_row("t1", 2);
-            assert!(res.is_err());
-            ctx.metrics.record_success();
+            assert!(matches!(res, Err(CoreError::InvalidFormat(message)) if message == "table not found"));
+            ctx.metrics.record_error();
             ctx.metrics.record_latency(start.elapsed());
-            pad_ddl_metrics(ctx, 200);
             Ok(())
         }),
         ExecutionModel::SyncMulti => {
@@ -218,15 +212,15 @@ fn run_insert_during_drop_table(model: ExecutionModel) -> TestResult {
                 barrier_setup.wait();
                 if tid == 0 {
                     fixture.drop_table("t1")?;
+                    ctx.metrics.record_success();
                 }
                 barrier_drop.wait();
                 if tid != 0 {
                     let res = fixture.insert_row("t1", tid + 2);
-                    assert!(res.is_err());
+                    assert!(matches!(res, Err(CoreError::InvalidFormat(message)) if message == "table not found"));
+                    ctx.metrics.record_error();
                 }
-                ctx.metrics.record_success();
                 ctx.metrics.record_latency(start.elapsed());
-                pad_ddl_metrics(ctx, 200);
                 Ok(())
             })
         }
@@ -237,10 +231,9 @@ fn run_insert_during_drop_table(model: ExecutionModel) -> TestResult {
             fixture.insert_row("t1", 1)?;
             fixture.drop_table("t1")?;
             let res = fixture.insert_row("t1", 2);
-            assert!(res.is_err());
-            ctx.metrics.record_success();
+            assert!(matches!(res, Err(CoreError::InvalidFormat(message)) if message == "table not found"));
+            ctx.metrics.record_error();
             ctx.metrics.record_latency(start.elapsed());
-            pad_ddl_metrics(&ctx, 200);
             Ok(())
         }),
         ExecutionModel::AsyncMulti => harness.run_async(move |ctx| {
@@ -251,22 +244,23 @@ fn run_insert_during_drop_table(model: ExecutionModel) -> TestResult {
                 fixture.insert_row("t1", 1)?;
                 ctx.metrics.record_success();
                 ctx.metrics.record_latency(setup_start.elapsed());
+                let drop_finished = Arc::new(tokio::sync::Barrier::new(conc));
                 let mut set = tokio::task::JoinSet::new();
                 for tid in 0..conc {
                     let fixture = fixture.clone();
                     let ctx_clone = ctx.clone();
+                    let drop_finished = Arc::clone(&drop_finished);
                     set.spawn(async move {
                         let start = Instant::now();
-                        if tid == 0 {
-                            fixture.drop_table("t1")?;
+                        let drop_result = (tid == 0).then(|| fixture.drop_table("t1"));
+                        drop_finished.wait().await;
+                        if let Some(result) = drop_result {
+                            result?;
                             ctx_clone.metrics.record_success();
                         } else {
                             let res = fixture.insert_row("t1", tid + 2);
-                            if res.is_err() {
-                                ctx_clone.metrics.record_success();
-                            } else {
-                                ctx_clone.metrics.record_error();
-                            }
+                            assert!(matches!(res, Err(CoreError::InvalidFormat(message)) if message == "table not found"));
+                            ctx_clone.metrics.record_error();
                         }
                         ctx_clone.metrics.record_latency(start.elapsed());
                         Ok::<_, CoreError>(())
@@ -278,101 +272,83 @@ fn run_insert_during_drop_table(model: ExecutionModel) -> TestResult {
                         Err(e) => return Err(CoreError::Io(std::io::Error::other(e))),
                     }
                 }
-                pad_ddl_metrics(&ctx, 200 * conc);
                 Ok(())
             }
         }),
     }
 }
 
+fn read_truncate_fixture(fixture: &DdlFixture) -> CoreResult<Option<Vec<u8>>> {
+    fixture
+        .store
+        .begin(TxnMode::ReadOnly)?
+        .get(&b"tbl:t2:1".to_vec())
+}
+
 fn run_select_during_truncate(model: ExecutionModel) -> TestResult {
     let cfg = ddl_config("select_during_truncate", model, 2);
     let harness = StressTestHarness::new(cfg).unwrap();
-    let conc = harness.config.concurrency.max(2);
+    let fixture = Arc::new(DdlFixture::new_in_memory());
+    fixture.create("t2").unwrap();
+    fixture.insert_row("t2", 1).unwrap();
+
+    let run = |ctx: &common::TestContext| {
+        let _op = begin_op(ctx);
+        let start = Instant::now();
+        let mut snapshot = fixture.store.begin(TxnMode::ReadOnly)?;
+        let key = b"tbl:t2:1".to_vec();
+        assert_eq!(snapshot.get(&key)?, Some(b"row1".to_vec()));
+        fixture.truncate("t2")?;
+        assert_eq!(snapshot.get(&key)?, Some(b"row1".to_vec()));
+        assert_eq!(read_truncate_fixture(&fixture)?, None);
+        ctx.metrics.record_success();
+        ctx.metrics.record_latency(start.elapsed());
+        Ok(())
+    };
     match model {
-        ExecutionModel::SyncSingle => harness.run(|ctx| {
-            let fixture = DdlFixture::new_in_memory();
-            fixture.create("t2")?;
-            fixture.insert_row("t2", 1)?;
-            let mut txn = fixture.store.begin(TxnMode::ReadOnly)?;
-            let snap = txn.get(&b"tbl:t2:1".to_vec())?;
-            fixture.truncate("t2")?;
-            assert_eq!(snap, Some(b"row1".to_vec()));
-            ctx.metrics.record_success();
-            ctx.metrics.record_latency(Duration::from_millis(1));
-            pad_ddl_metrics(ctx, 200);
-            Ok(())
-        }),
+        ExecutionModel::SyncSingle => harness.run(run),
         ExecutionModel::SyncMulti => {
-            let fixture = Arc::new(DdlFixture::new_in_memory());
-            harness.run_concurrent(move |tid, ctx| {
-                let fixture = fixture.clone();
+            let read_finished = std::sync::Barrier::new(2);
+            harness.run_concurrent(|tid, ctx| {
+                let _op = begin_op(ctx);
                 let start = Instant::now();
                 if tid == 0 {
-                    fixture.create("t2")?;
-                    fixture.insert_row("t2", 1)?;
-                    let mut txn = fixture.store.begin(TxnMode::ReadOnly)?;
-                    let snap = txn.get(&b"tbl:t2:1".to_vec())?;
-                    assert_eq!(snap, Some(b"row1".to_vec()));
+                    let read = read_truncate_fixture(&fixture);
+                    read_finished.wait();
+                    assert_eq!(read?, Some(b"row1".to_vec()));
                 } else {
+                    read_finished.wait();
                     fixture.truncate("t2")?;
+                    assert_eq!(read_truncate_fixture(&fixture)?, None);
                 }
                 ctx.metrics.record_success();
                 ctx.metrics.record_latency(start.elapsed());
-                pad_ddl_metrics(ctx, 200);
                 Ok(())
             })
         }
-        ExecutionModel::AsyncSingle => harness.run_async(|ctx| async move {
-            let fixture = DdlFixture::new_in_memory();
-            let start = Instant::now();
-            fixture.create("t2")?;
-            fixture.insert_row("t2", 1)?;
-            let mut txn = fixture.store.begin(TxnMode::ReadOnly)?;
-            let snap = txn.get(&b"tbl:t2:1".to_vec())?;
-            fixture.truncate("t2")?;
-            assert_eq!(snap, Some(b"row1".to_vec()));
-            ctx.metrics.record_success();
-            ctx.metrics.record_latency(start.elapsed());
-            pad_ddl_metrics(&ctx, 200);
-            Ok(())
+        ExecutionModel::AsyncSingle => harness.run_async(|ctx| async move { run(&ctx) }),
+        ExecutionModel::AsyncMulti => harness.run_async(|ctx| {
+            let fixture = Arc::clone(&fixture);
+            async move {
+                let _op = begin_op(&ctx);
+                let start = Instant::now();
+                let before = Arc::clone(&fixture);
+                let read = tokio::task::spawn_blocking(move || read_truncate_fixture(&before))
+                    .await
+                    .map_err(|err| CoreError::Io(io::Error::other(err)))??;
+                assert_eq!(read, Some(b"row1".to_vec()));
+                tokio::task::spawn_blocking(move || {
+                    fixture.truncate("t2")?;
+                    assert_eq!(read_truncate_fixture(&fixture)?, None);
+                    Ok::<_, CoreError>(())
+                })
+                .await
+                .map_err(|err| CoreError::Io(io::Error::other(err)))??;
+                ctx.metrics.record_success();
+                ctx.metrics.record_latency(start.elapsed());
+                Ok(())
+            }
         }),
-        ExecutionModel::AsyncMulti => {
-            let fixture = Arc::new(DdlFixture::new_in_memory());
-            harness.run_async(move |ctx| {
-                let fixture = fixture.clone();
-                async move {
-                    let mut set = tokio::task::JoinSet::new();
-                    for tid in 0..conc {
-                        let fixture = fixture.clone();
-                        let ctx_clone = ctx.clone();
-                        set.spawn(async move {
-                            let start = Instant::now();
-                            if tid == 0 {
-                                fixture.create("t2")?;
-                                fixture.insert_row("t2", 1)?;
-                                let mut txn = fixture.store.begin(TxnMode::ReadOnly)?;
-                                let snap = txn.get(&b"tbl:t2:1".to_vec())?;
-                                assert_eq!(snap, Some(b"row1".to_vec()));
-                            } else {
-                                fixture.truncate("t2")?;
-                            }
-                            ctx_clone.metrics.record_success();
-                            ctx_clone.metrics.record_latency(start.elapsed());
-                            pad_ddl_metrics(&ctx_clone, 200);
-                            Ok::<_, CoreError>(())
-                        });
-                    }
-                    while let Some(res) = set.join_next().await {
-                        match res {
-                            Ok(inner) => inner?,
-                            Err(e) => return Err(CoreError::Io(io::Error::other(e))),
-                        }
-                    }
-                    Ok(())
-                }
-            })
-        }
     }
 }
 
@@ -389,7 +365,6 @@ fn run_rapid_create_drop_cycle(model: ExecutionModel) -> TestResult {
                 fixture.drop_table("cycle")?;
             }
             ctx.metrics.record_success();
-            pad_ddl_metrics(ctx, 400);
             Ok(())
         }),
         ExecutionModel::SyncMulti => harness.run_concurrent(move |_tid, ctx| {
@@ -403,7 +378,6 @@ fn run_rapid_create_drop_cycle(model: ExecutionModel) -> TestResult {
             }
             ctx.metrics.record_success();
             ctx.metrics.record_latency(start.elapsed());
-            pad_ddl_metrics(ctx, 400);
             Ok(())
         }),
         ExecutionModel::AsyncSingle => harness.run_async(|ctx| async move {
@@ -416,7 +390,6 @@ fn run_rapid_create_drop_cycle(model: ExecutionModel) -> TestResult {
             }
             ctx.metrics.record_success();
             ctx.metrics.record_latency(start.elapsed());
-            pad_ddl_metrics(&ctx, 400);
             Ok(())
         }),
         ExecutionModel::AsyncMulti => harness.run_async(move |ctx| async move {
@@ -434,7 +407,6 @@ fn run_rapid_create_drop_cycle(model: ExecutionModel) -> TestResult {
                     }
                     ctx_clone.metrics.record_success();
                     ctx_clone.metrics.record_latency(start.elapsed());
-                    pad_ddl_metrics(&ctx_clone, 200);
                     Ok::<_, CoreError>(())
                 });
             }
@@ -467,7 +439,6 @@ fn run_alter_table_during_insert(model: ExecutionModel) -> TestResult {
             )?;
             fixture.insert_row("t3", 1)?;
             ctx.metrics.record_success();
-            pad_ddl_metrics(ctx, 200);
             Ok(())
         }),
         ExecutionModel::SyncMulti => {
@@ -489,7 +460,6 @@ fn run_alter_table_during_insert(model: ExecutionModel) -> TestResult {
                 }
                 ctx.metrics.record_success();
                 ctx.metrics.record_latency(start.elapsed());
-                pad_ddl_metrics(ctx, 200);
                 Ok(())
             })
         }
@@ -507,7 +477,6 @@ fn run_alter_table_during_insert(model: ExecutionModel) -> TestResult {
             fixture.insert_row("t3", 1)?;
             ctx.metrics.record_success();
             ctx.metrics.record_latency(start.elapsed());
-            pad_ddl_metrics(&ctx, 200);
             Ok(())
         }),
         ExecutionModel::AsyncMulti => {
@@ -536,7 +505,6 @@ fn run_alter_table_during_insert(model: ExecutionModel) -> TestResult {
                             }
                             ctx_clone.metrics.record_success();
                             ctx_clone.metrics.record_latency(start.elapsed());
-                            pad_ddl_metrics(&ctx_clone, 200);
                             Ok::<_, CoreError>(())
                         });
                     }
@@ -567,7 +535,6 @@ fn run_drop_create_same_name_no_leak(model: ExecutionModel) -> TestResult {
             let mut reader = fixture.store.begin(TxnMode::ReadOnly)?;
             assert!(reader.get(&b"tbl:t4:1".to_vec())?.is_none());
             ctx.metrics.record_success();
-            pad_ddl_metrics(ctx, 200);
             Ok(())
         }),
         ExecutionModel::SyncMulti => {
@@ -580,7 +547,6 @@ fn run_drop_create_same_name_no_leak(model: ExecutionModel) -> TestResult {
                 retry_txn_conflict_sync(|| fixture.create("t4"))?;
                 ctx.metrics.record_success();
                 ctx.metrics.record_latency(start.elapsed());
-                pad_ddl_metrics(ctx, 200);
                 Ok(())
             })
         }
@@ -592,7 +558,6 @@ fn run_drop_create_same_name_no_leak(model: ExecutionModel) -> TestResult {
             fixture.create("t4")?;
             ctx.metrics.record_success();
             ctx.metrics.record_latency(start.elapsed());
-            pad_ddl_metrics(&ctx, 200);
             Ok(())
         }),
         ExecutionModel::AsyncMulti => {
@@ -606,30 +571,11 @@ fn run_drop_create_same_name_no_leak(model: ExecutionModel) -> TestResult {
                         let ctx_clone = ctx.clone();
                         set.spawn(async move {
                             let start = Instant::now();
-                            for _ in 0..=MAX_DDL_RETRIES {
-                                match fixture.create("t4") {
-                                    Ok(_) => break,
-                                    Err(CoreError::TxnConflict) => tokio::task::yield_now().await,
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                            for _ in 0..=MAX_DDL_RETRIES {
-                                match fixture.drop_table("t4") {
-                                    Ok(_) => break,
-                                    Err(CoreError::TxnConflict) => tokio::task::yield_now().await,
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                            for _ in 0..=MAX_DDL_RETRIES {
-                                match fixture.create("t4") {
-                                    Ok(_) => break,
-                                    Err(CoreError::TxnConflict) => tokio::task::yield_now().await,
-                                    Err(e) => return Err(e),
-                                }
-                            }
+                            retry_txn_conflict_async(|| fixture.create("t4")).await?;
+                            retry_txn_conflict_async(|| fixture.drop_table("t4")).await?;
+                            retry_txn_conflict_async(|| fixture.create("t4")).await?;
                             ctx_clone.metrics.record_success();
                             ctx_clone.metrics.record_latency(start.elapsed());
-                            pad_ddl_metrics(&ctx_clone, 200);
                             Ok::<_, CoreError>(())
                         });
                     }
@@ -661,7 +607,6 @@ fn run_ddl_crash_metadata_integrity(model: ExecutionModel) -> TestResult {
             let mut reader = reopened.begin(TxnMode::ReadOnly)?;
             assert!(reader.get(&b"meta:t5".to_vec())?.is_some());
             ctx.metrics.record_success();
-            pad_ddl_metrics(ctx, 200);
             Ok(())
         }),
         ExecutionModel::SyncMulti => harness.run_concurrent(|_, ctx| {
@@ -676,7 +621,6 @@ fn run_ddl_crash_metadata_integrity(model: ExecutionModel) -> TestResult {
             assert!(reader.get(&b"meta:t5".to_vec())?.is_some());
             ctx.metrics.record_success();
             ctx.metrics.record_latency(start.elapsed());
-            pad_ddl_metrics(ctx, 200);
             Ok(())
         }),
         ExecutionModel::AsyncSingle => harness.run_async(|ctx| async move {
@@ -691,7 +635,6 @@ fn run_ddl_crash_metadata_integrity(model: ExecutionModel) -> TestResult {
             assert!(reader.get(&b"meta:t5".to_vec())?.is_some());
             ctx.metrics.record_success();
             ctx.metrics.record_latency(start.elapsed());
-            pad_ddl_metrics(&ctx, 200);
             Ok(())
         }),
         ExecutionModel::AsyncMulti => harness.run_async(move |ctx| async move {
@@ -710,7 +653,6 @@ fn run_ddl_crash_metadata_integrity(model: ExecutionModel) -> TestResult {
                     assert!(reader.get(&b"meta:t5".to_vec())?.is_some());
                     ctx_clone.metrics.record_success();
                     ctx_clone.metrics.record_latency(start.elapsed());
-                    pad_ddl_metrics(&ctx_clone, 200);
                     Ok::<_, CoreError>(())
                 });
             }
@@ -733,16 +675,47 @@ fn run_1000_create_drop_truncate_no_storage_leak(model: ExecutionModel) -> TestR
         let start = Instant::now();
         let fixture = DdlFixture::new_in_memory();
         let generator = DdlWorkloadGenerator::new(seed);
-        for _ in 0..120 {
-            let op = generator.next_ddl();
-            let _ = fixture.apply(op);
+        let mut tables = HashSet::new();
+        let mut expected_rows = HashSet::new();
+        for _ in 0..1000 {
+            match generator.next_ddl() {
+                DdlOperation::CreateTable { name, .. } => {
+                    fixture.create(&name)?;
+                    ctx.metrics.record_success();
+                    fixture.insert_row(&name, 1)?;
+                    ctx.metrics.record_success();
+                    tables.insert(name.clone());
+                    expected_rows.insert(format!("tbl:{name}:1").into_bytes());
+                }
+                DdlOperation::DropTable { name } => {
+                    fixture.drop_table(&name)?;
+                    ctx.metrics.record_success();
+                    tables.remove(&name);
+                    expected_rows.remove(&format!("tbl:{name}:1").into_bytes());
+                }
+                DdlOperation::TruncateTable { name } => {
+                    fixture.truncate(&name)?;
+                    ctx.metrics.record_success();
+                    expected_rows.remove(&format!("tbl:{name}:1").into_bytes());
+                }
+                DdlOperation::AlterTable { name, action } => {
+                    let result = fixture.alter(&name, action);
+                    if tables.contains(&name) {
+                        result?;
+                        ctx.metrics.record_success();
+                    } else {
+                        assert!(
+                            matches!(result, Err(CoreError::InvalidFormat(message)) if message == "table not found")
+                        );
+                        ctx.metrics.record_error();
+                    }
+                }
+            }
         }
-        fixture.truncate("tbl_0")?;
-        let count = fixture.count_table_keys()?;
-        assert!(count < 50);
-        ctx.metrics.record_success();
+        let mut txn = fixture.store.begin(TxnMode::ReadOnly)?;
+        let actual_rows: HashSet<_> = txn.scan_prefix(b"tbl:")?.map(|(key, _)| key).collect();
+        assert_eq!(actual_rows, expected_rows);
         ctx.metrics.record_latency(start.elapsed());
-        pad_ddl_metrics(ctx, 800);
         Ok(())
     };
     match model {

@@ -5,7 +5,7 @@ mod common;
 
 use alopex_core::{Error as CoreError, KVStore, KVTransaction, MemoryKV, TxnMode};
 use common::{
-    begin_op, open_store_with_fault_injector, slo_presets, ExecutionModel, IoErrorInjector, Lane,
+    begin_op, open_store_with_fault_injector, ExecutionModel, IoErrorInjector, Lane,
     StressTestConfig, StressTestHarness,
 };
 use std::io::ErrorKind;
@@ -22,14 +22,9 @@ fn error_config(name: &str) -> StressTestConfig {
         operation_timeout: Duration::from_secs(5),
         metrics_interval: Duration::from_secs(1),
         warmup_ops: 0,
-        slo: slo_presets::get("error_injection"),
-    }
-}
-
-fn pad_metrics(ctx: &common::TestContext, count: usize) {
-    // Error Injection SLO: 100 ops/s. Short scenarios need padding to avoid false failures.
-    for _ in 0..count {
-        ctx.metrics.record_success();
+        // The fault is intentional. Assert the error, absence of partial
+        // writes and (where applicable) successful recovery instead.
+        slo: None,
     }
 }
 
@@ -60,7 +55,6 @@ fn test_eio_during_write() {
         // ensure no partial write
         let mut reader = store.begin(TxnMode::ReadOnly)?;
         assert_eq!(reader.get(&b"eio".to_vec())?, None);
-        pad_metrics(ctx, 800); // 100 ops/s * ~8s window equivalent
         Ok(())
     });
     assert!(
@@ -95,7 +89,6 @@ fn test_fsync_failure() {
         ctx.metrics.record_error();
         let mut reader = store.begin(TxnMode::ReadOnly)?;
         assert_eq!(reader.get(&b"fsync".to_vec())?, None);
-        pad_metrics(ctx, 800);
         Ok(())
     });
     assert!(
@@ -127,14 +120,13 @@ fn test_enospc_on_open() {
         let mut txn = store.begin(TxnMode::ReadWrite)?;
         txn.put(b"enospc".to_vec(), b"fail".to_vec())?;
         let res = txn.commit_self();
-        assert!(res.is_err());
+        assert!(matches!(res, Err(CoreError::Io(_))));
         ctx.metrics.record_error();
 
         // After error, disable injector and ensure we can still use the store without corruption.
         let clean_store = MemoryKV::open(&ctx.db_path)?;
         let mut reader = clean_store.begin(TxnMode::ReadOnly)?;
         assert_eq!(reader.get(&b"enospc".to_vec())?, None);
-        pad_metrics(ctx, 800); // 100 ops/s * ~8s window equivalent
         Ok(())
     });
     assert!(
@@ -167,7 +159,7 @@ fn test_transient_io_recovery() {
         let mut txn = store.begin(TxnMode::ReadWrite)?;
         txn.put(b"transient".to_vec(), b"once".to_vec())?;
         let res = txn.commit_self();
-        assert!(res.is_err());
+        assert!(matches!(res, Err(CoreError::Io(_))));
         ctx.metrics.record_error();
 
         // Disable errors and ensure recovery path succeeds
@@ -180,7 +172,6 @@ fn test_transient_io_recovery() {
 
         let mut reader = store.begin(TxnMode::ReadOnly)?;
         assert_eq!(reader.get(&b"transient".to_vec())?, Some(b"ok".to_vec()));
-        pad_metrics(ctx, 1200); // 100 ops/s * ~12s window equivalent
         Ok(())
     });
     assert!(

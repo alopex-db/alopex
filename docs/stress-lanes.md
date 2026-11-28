@@ -115,16 +115,26 @@ Sanitizer レーン:
 
 起動トリガー:
 
-- `pull_request`: 短時間の `stress-tests` のみ
 - `workflow_dispatch`: sanitizer/fuzz/perf を含むすべての対象レーン
 - `schedule`: cron の定期実行（毎日 + 毎週）
 
 ジョブ対応:
 
-- `stress-tests`（短時間）: PR / schedule / dispatch で実行
+- `stress-tests`: 定期実行と手動実行で `lane_ci` を実行。毎日 02:00 UTC と手動実行では、同じジョブで以下の `lane_nightly` の4ターゲットも実行する。日曜 03:00 UTC の定期実行では重複実行を避ける。
 - `sanitizer-lane`: schedule / dispatch のみ
 - `fuzz-lane`: schedule / dispatch のみ（各ターゲット 24h）
 - `perf-lane`: schedule / dispatch のみ（ベースライン比較）
+
+### Nightly の合格条件
+
+| ターゲット | 確認する結果 |
+|---|---|
+| `stress_recovery` | WAL・SST の破損や中断後に、想定した回復結果、読み出し内容、整合性が得られる。 |
+| `stress_error_injection` | 注入した I/O エラーを返し、部分書き込みが残らない。再試行のケースでは障害解除後に書ける。 |
+| `stress_invalid_ops` | 実際の SQL または KV 操作が想定したエラーを返し、検証対象のデータが保持される。 |
+| `stress_ddl_dml` | 各実行モデルで期待した読み書き・拒否が起き、メタデータと行の状態が一致する。 |
+
+有限の操作列、意図的な失敗、復旧のためのセットアップを含むため、これらのシナリオには最低スループットを設定しない。エラー注入と意図的な拒否は、エラーの型と操作後のデータで確認する。性能の基準は `perf-lane` で検証する。
 
 手動実行:
 

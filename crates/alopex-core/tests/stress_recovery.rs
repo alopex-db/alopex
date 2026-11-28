@@ -48,15 +48,13 @@ fn recovery_config(
         slo: if mode == StressStorageMode::Disk {
             None
         } else {
-            slo_presets::get("recovery")
+            // Corruption fixtures and consistency checks have a fixed operation
+            // count. Recovery correctness is asserted by each scenario.
+            slo_presets::get("recovery").map(|mut slo| {
+                slo.min_throughput = None;
+                slo
+            })
         },
-    }
-}
-
-// Pad successes so tiny corruption scenarios still satisfy RECOVERY_SLO throughput targets.
-fn pad_metrics(ctx: &common::TestContext, count: usize) {
-    for _ in 0..count {
-        ctx.metrics.record_success();
     }
 }
 
@@ -325,12 +323,11 @@ fn run_wal_crc_corruption(model: ExecutionModel, mode: StressStorageMode) {
     ))
     .unwrap();
     let result = match model {
-        ExecutionModel::SyncSingle => harness.run(|ctx| wal_corruption_body(ctx, mode, false)),
+        ExecutionModel::SyncSingle => harness.run(|ctx| wal_corruption_body(ctx, mode)),
         ExecutionModel::SyncMulti => harness.run_concurrent(|tid, ctx| {
             if tid == 0 {
-                wal_corruption_body(ctx, mode, true)
+                wal_corruption_body(ctx, mode)
             } else {
-                ctx.metrics.record_success();
                 Ok(())
             }
         }),
@@ -344,11 +341,7 @@ fn run_wal_crc_corruption(model: ExecutionModel, mode: StressStorageMode) {
     );
 }
 
-fn wal_corruption_body(
-    ctx: &common::TestContext,
-    mode: StressStorageMode,
-    multi: bool,
-) -> CoreResult<()> {
+fn wal_corruption_body(ctx: &common::TestContext, mode: StressStorageMode) -> CoreResult<()> {
     let store = open_store_for_mode(&ctx.db_path, mode)?;
     let mut txn = store.begin(TxnMode::ReadWrite)?;
     for i in 0..5u32 {
@@ -388,10 +381,6 @@ fn wal_corruption_body(
             }
         }
     }
-    // pad metrics for SLO even in multi-thread
-    // RECOVERY_SLO 500 ops/s → pad successes due to tiny workload duration
-    let pad = if multi { 1200 } else { 800 };
-    pad_metrics(ctx, pad);
     Ok(())
 }
 
@@ -405,7 +394,6 @@ fn run_wal_empty_file(model: ExecutionModel, mode: StressStorageMode) {
     if mode == StressStorageMode::Disk {
         let result = match model {
             ExecutionModel::SyncSingle => harness.run(|ctx| {
-                ctx.metrics.record_success();
                 run_full_consistency_checks(ctx, std::slice::from_ref(&mode))?;
                 Ok(())
             }),
@@ -416,10 +404,7 @@ fn run_wal_empty_file(model: ExecutionModel, mode: StressStorageMode) {
             // corruption test for the same rationale.
             ExecutionModel::SyncMulti => harness.run_concurrent(|tid, ctx| {
                 if tid == 0 {
-                    ctx.metrics.record_success();
                     run_full_consistency_checks(ctx, std::slice::from_ref(&mode))?;
-                } else {
-                    pad_metrics(ctx, 400);
                 }
                 Ok(())
             }),
@@ -449,7 +434,6 @@ fn run_wal_empty_file(model: ExecutionModel, mode: StressStorageMode) {
             let mut reader = store.begin(TxnMode::ReadOnly)?;
             assert_eq!(reader.get(&b"none".to_vec())?, None);
             run_full_consistency_checks(ctx, std::slice::from_ref(&mode))?;
-            pad_metrics(ctx, 800); // RECOVERY_SLO padding
             Ok(())
         }),
         ExecutionModel::SyncMulti => harness.run_concurrent(|tid, ctx| {
@@ -468,7 +452,6 @@ fn run_wal_empty_file(model: ExecutionModel, mode: StressStorageMode) {
                 assert_eq!(reader.get(&b"none".to_vec())?, None);
                 run_full_consistency_checks(ctx, std::slice::from_ref(&mode))?;
             }
-            pad_metrics(ctx, 600); // RECOVERY_SLO padding
             Ok(())
         }),
         _ => panic!("recovery tests are sync-only"),
@@ -489,7 +472,6 @@ fn run_wal_partial_record(model: ExecutionModel, mode: StressStorageMode) {
             if tid == 0 {
                 wal_partial_body(ctx, mode)
             } else {
-                pad_metrics(ctx, 400); // RECOVERY_SLO padding
                 Ok(())
             }
         }),
@@ -537,7 +519,6 @@ fn wal_partial_body(ctx: &common::TestContext, mode: StressStorageMode) -> CoreR
             }
         },
     }
-    pad_metrics(ctx, 800); // RECOVERY_SLO padding
     Ok(())
 }
 
@@ -560,7 +541,6 @@ fn run_sst_corruption(
             if tid == 0 {
                 sst_corruption_body(ctx, mode, name, &corrupt)
             } else {
-                pad_metrics(ctx, 400); // RECOVERY_SLO padding
                 Ok(())
             }
         }),
@@ -650,8 +630,6 @@ fn sst_corruption_body(
         &context_with_isolated_metrics(ctx),
         std::slice::from_ref(&mode),
     )?;
-    // RECOVERY_SLO throughput padding for short scenario
-    pad_metrics(ctx, 1000);
     Ok(())
 }
 
@@ -708,10 +686,6 @@ fn test_wal_mid_crash_recovery() {
         ctx.metrics.record_success();
         run_full_consistency_checks(ctx, std::slice::from_ref(&StressStorageMode::Memory))?;
 
-        // pad metrics to satisfy throughput SLO
-        for _ in 0..600 {
-            ctx.metrics.record_success();
-        }
         Ok(())
     });
     assert!(
@@ -797,9 +771,6 @@ fn test_wal_multi_segment_recovery() {
         ctx.metrics.record_success();
         run_full_consistency_checks(ctx, std::slice::from_ref(&StressStorageMode::Memory))?;
 
-        for _ in 0..600 {
-            ctx.metrics.record_success();
-        }
         Ok(())
     });
     assert!(
@@ -866,9 +837,6 @@ fn test_compaction_crash_recovery() {
             std::slice::from_ref(&StressStorageMode::Memory),
         )?;
 
-        for _ in 0..1200 {
-            ctx.metrics.record_success();
-        }
         Ok(())
     });
     assert!(
@@ -1028,7 +996,6 @@ fn test_wal_truncation_sweep() {
                 ctx.watchdog.report_progress();
             }
 
-            pad_metrics(ctx, 800);
             Ok(())
         });
         assert!(
@@ -1086,7 +1053,6 @@ fn test_wal_tombstone_recovery() {
         assert_eq!(reader.get(&b"1".to_vec())?, Some(b"v20".to_vec()));
         assert_eq!(reader.get(&b"2".to_vec())?, None);
         ctx.metrics.record_success();
-        pad_metrics(ctx, 800);
         Ok(())
     });
     assert!(
