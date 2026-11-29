@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -31,11 +32,12 @@ class BootstrapTests(unittest.TestCase):
             helper=helper, workspace=workspace, runner_temp=runner_temp,
             home=home, log=runner_temp / "storage.private.jsonl")
         self.assertEqual(command[:3], [sys.executable, str(helper), "--docker"])
+        self.assertNotIn("/tmp", command)
         self.assertIn("--additional-bytes", command)
         self.assertEqual(command[command.index("--additional-bytes") + 1],
                          "20000000000")
         for root in (workspace, runner_temp, home / ".cargo", home / ".cache",
-                     home / ".local", home / ".rustup", Path("/tmp")):
+                     home / ".local", home / ".rustup"):
             self.assertIn(str(root), command)
         self.assertIn("--depth=1", command[-1])
         self.assertIn('"$GITHUB_SHA"', command[-1])
@@ -50,6 +52,28 @@ class BootstrapTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     bootstrap.fetch_helper("a" * 40, "scripts/release/release_storage.py",
                                            hashlib.sha256(b"expected").hexdigest(), root)
+
+    def test_bootstrap_scratch_lifetime(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                workspace = root / "checkout"
+                workspace.mkdir()
+                foreign = root / "unrelated"
+                foreign.write_text("keep")
+                def exercise(source, workspace, runner_temp, bootstrap_dir, original):
+                    (bootstrap_dir / "partial").write_bytes(b"partial download")
+                    if fail:
+                        raise ValueError("download failed")
+                env = dict(GITHUB_SHA="a" * 40, GITHUB_WORKSPACE=str(workspace),
+                           RUNNER_TEMP=str(root), RUNNER_ENVIRONMENT="github-hosted")
+                with patch.dict(os.environ, env), patch.object(bootstrap, "checkout", exercise):
+                    if fail:
+                        with self.assertRaisesRegex(ValueError, "download failed"):
+                            bootstrap.main()
+                    else:
+                        bootstrap.main()
+                self.assertEqual(set(root.iterdir()), {workspace, foreign})
 
     def test_invalid_source_prints_fixed_error(self):
         result = subprocess.run([sys.executable, str(Path(bootstrap.__file__))],

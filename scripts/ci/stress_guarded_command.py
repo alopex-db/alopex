@@ -53,7 +53,7 @@ def guarded_command(*, private: Path, case_id: str, phase: str,
     home = Path.home()
     storage_log = private / f"{case_id}-{phase}.storage.private.jsonl"
     roots = [WORKSPACE, runner_temp, home / ".cargo", home / ".cache",
-             home / ".local", home / ".rustup", Path("/tmp")]
+             home / ".local", home / ".rustup"]
     args = [sys.executable, str(WORKSPACE / "scripts/release/release_storage.py"),
             "--docker", "--log", str(storage_log)]
     for root in roots:

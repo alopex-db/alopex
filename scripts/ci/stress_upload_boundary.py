@@ -227,7 +227,7 @@ def measure(*, workspace: Path, runner_temp: Path, private: Path,
             case_id: str, stage: str) -> int:
     home = Path.home()
     roots = [workspace, runner_temp, home / ".cargo", home / ".cache",
-             home / ".local", home / ".rustup", Path("/tmp"),
+             home / ".local", home / ".rustup",
              *release_storage.tool_roots()]
     local = storage.inventory(roots)
     external = release_storage.docker_inventory()
