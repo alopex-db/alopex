@@ -6,6 +6,7 @@ and after its single-file streaming upload. Detailed inventory stays private.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -92,7 +93,7 @@ def fetch_zip(artifact_id: int, token: str) -> bytes:
             raise ValueError("RECEIPT")
     except HTTPError as redirect:
         if redirect.code != 302:
-            raise ValueError("RECEIPT") from None
+            raise
         location = redirect.headers.get("Location", "")
     parsed = urlparse(location)
     if (parsed.scheme != "https" or not parsed.hostname
@@ -133,19 +134,42 @@ def workflow_path_matches(run: dict) -> bool:
                          f"{expected}@refs/heads/{branch}"})
 
 
+@contextmanager
+def private_receipt_trace(private, case_id):
+    path = private / f"{case_id}-receipt-stages.private"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as trace:
+        def mark(stage):
+            print(stage, file=trace, flush=True)
+
+        try:
+            yield mark
+        except HTTPError as error:
+            mark(f"http_{error.code}" if error.code in range(100, 600) else "http_error")
+            raise
+        except (URLError, TimeoutError):
+            mark("transport_error")
+            raise
+
+
 def verify_receipt(*, workspace: Path, private: Path, case_id: str,
                    source: str, run_id: int, run_attempt: int,
-                   artifact_id: int, artifact_digest: str, token: str) -> Path:
+                   artifact_id: int, artifact_digest: str, token: str, mark=lambda stage: None) -> Path:
+    mark("local_output")
     output = verify_output(workspace=workspace, case_id=case_id, source=source)
     original = public_bytes(output)
+    mark("input")
     if (run_id <= 0 or run_attempt <= 0 or artifact_id <= 0
             or not SHA256.fullmatch(artifact_digest)):
         raise ValueError("RECEIPT")
+    mark("run_metadata")
     run = fetch_metadata(f"{API}/actions/runs/{run_id}", token)
+    mark("artifact_metadata")
     artifact = fetch_metadata(f"{API}/actions/artifacts/{artifact_id}", token)
     repository = run.get("repository")
     head_repository = run.get("head_repository")
     identity = artifact.get("workflow_run")
+    mark("identity")
     if (run.get("id") != run_id or run.get("run_attempt") != run_attempt
             or not workflow_path_matches(run)
             or run.get("head_sha") != source
@@ -153,25 +177,38 @@ def verify_receipt(*, workspace: Path, private: Path, case_id: str,
             or repository.get("id") != REPOSITORY_ID
             or repository.get("full_name") != REPOSITORY
             or not isinstance(head_repository, dict)
-            or head_repository.get("id") != REPOSITORY_ID
-            or artifact.get("id") != artifact_id
+            or head_repository.get("id") != REPOSITORY_ID):
+        raise ValueError("RECEIPT")
+    mark("artifact_identity")
+    if (artifact.get("id") != artifact_id
             or artifact.get("name") != f"{case_id}-public"
-            or artifact.get("expired") is not False
-            or artifact.get("digest") != artifact_digest
-            or type(artifact.get("size_in_bytes")) is not int
-            or not 0 < artifact["size_in_bytes"] <= MAX_ZIP_BYTES
-            or artifact.get("archive_download_url") !=
-            f"{API}/actions/artifacts/{artifact_id}/zip"
-            or not isinstance(identity, dict)
+            or artifact.get("expired") is not False):
+        raise ValueError("RECEIPT")
+    mark("artifact_digest")
+    if (artifact.get("digest") != artifact_digest):
+        raise ValueError("RECEIPT")
+    mark("artifact_size")
+    if (type(artifact.get("size_in_bytes")) is not int
+            or not 0 < artifact["size_in_bytes"] <= MAX_ZIP_BYTES):
+        raise ValueError("RECEIPT")
+    mark("archive_url")
+    if (artifact.get("archive_download_url") !=
+            f"{API}/actions/artifacts/{artifact_id}/zip"):
+        raise ValueError("RECEIPT")
+    mark("artifact_run")
+    if (not isinstance(identity, dict)
             or identity.get("id") != run_id
             or identity.get("head_sha") != source
             or identity.get("repository_id") != REPOSITORY_ID
             or identity.get("head_repository_id") != REPOSITORY_ID):
         raise ValueError("RECEIPT")
+    mark("download")
     archive_bytes = fetch_zip(artifact_id, token)
+    mark("zip_digest")
     if (len(archive_bytes) != artifact["size_in_bytes"]
             or "sha256:" + hashlib.sha256(archive_bytes).hexdigest() != artifact_digest):
         raise ValueError("RECEIPT")
+    mark("zip_contents")
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
         members = archive.infolist()
         if len(members) != 1 or members[0].filename != f"{case_id}.json":
@@ -184,8 +221,10 @@ def verify_receipt(*, workspace: Path, private: Path, case_id: str,
         with archive.open(member) as stream:
             if stream.read(len(original) + 1) != original:
                 raise ValueError("RECEIPT")
+    mark("local_recheck")
     if public_bytes(output) != original:
         raise ValueError("RECEIPT")
+    mark("receipt_write")
     receipt = private / f"{case_id}-public-upload.receipt.private.json"
     descriptor = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                          os.O_NOFOLLOW, 0o600)
@@ -197,6 +236,7 @@ def verify_receipt(*, workspace: Path, private: Path, case_id: str,
                    "zip_sha256": hashlib.sha256(archive_bytes).hexdigest()},
                   stream, sort_keys=True, separators=(",", ":"))
         stream.write("\n")
+    mark("receipt_complete")
     return receipt
 
 
@@ -252,6 +292,8 @@ def main() -> None:
             or args[3] not in {"before", "after", "receipt"}):
         raise ValueError("ARGUMENT")
     case_id, stage = args[1], args[3]
+    if case_id not in CASES:
+        raise ValueError("ARGUMENT")
     source = os.environ.get("GITHUB_SHA", "")
     if (not SHA40.fullmatch(source)
             or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"
@@ -272,13 +314,14 @@ def main() -> None:
     if stage == "receipt":
         if os.environ.get("GITHUB_REPOSITORY") != REPOSITORY:
             raise ValueError("STATE")
-        verify_receipt(
-            workspace=WORKSPACE, private=private, case_id=case_id, source=source,
-            run_id=int(os.environ["GITHUB_RUN_ID"]),
-            run_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
-            artifact_id=int(os.environ["STRESS_ARTIFACT_ID"]),
-            artifact_digest=os.environ["STRESS_ARTIFACT_DIGEST"],
-            token=os.environ["GITHUB_TOKEN"])
+        with private_receipt_trace(private, case_id) as mark:
+            verify_receipt(
+                workspace=WORKSPACE, private=private, case_id=case_id, source=source,
+                run_id=int(os.environ["GITHUB_RUN_ID"]),
+                run_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                artifact_id=int(os.environ["STRESS_ARTIFACT_ID"]),
+                artifact_digest=os.environ["STRESS_ARTIFACT_DIGEST"],
+                token=os.environ["GITHUB_TOKEN"], mark=mark)
     else:
         verify_output(workspace=WORKSPACE, case_id=case_id, source=source)
         measure(workspace=WORKSPACE, runner_temp=runner_temp, private=private,

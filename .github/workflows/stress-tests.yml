@@ -97,6 +97,7 @@ jobs:
           STRESS_STORAGE_MODE: both
           STRESS_REPORT_DIR: target/stress-reports
           LD_LIBRARY_PATH: ${{ github.workspace }}/${{ env.NIM_SQL_PARSER_DIR }}:${{ env.LD_LIBRARY_PATH }}
+          STRESS_SUITE_MARKERS: ${{ runner.temp }}/stress-private/suite-stages.private
           RUN_NIGHTLY_STRESS: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '0 2 * * *' }}
         run: python3 scripts/ci/stress_guarded_command.py --case stress --phase test -- bash scripts/ci/run_stress_suites.sh
 
@@ -112,6 +113,23 @@ jobs:
         uses: ./.github/actions/stress-upload
         with:
           case_id: stress
+
+      - name: Seal private failure stages
+        id: private_diagnostic
+        if: failure() && steps.bootstrap.outcome == 'success'
+        env:
+          DIAGNOSTIC_CASES: stress
+        run: python3 -B scripts/ci/stress_private_diagnostic.py ${DIAGNOSTIC_CASES}
+
+      - name: Retain sealed stress diagnostic
+        if: failure() && steps.private_diagnostic.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stress-diagnostic-${{ github.job }}-${{ strategy.job-index || 0 }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stress-diagnostic-export/evidence.cms
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
 
       - name: Remove owned output and inventory host
         if: ${{ always() && steps.bootstrap.outcome == 'success' }}
@@ -196,6 +214,23 @@ jobs:
         with:
           case_id: ${{ matrix.sanitizer }}
 
+      - name: Seal private failure stages
+        id: private_diagnostic
+        if: failure() && steps.bootstrap.outcome == 'success'
+        env:
+          DIAGNOSTIC_CASES: ${{ matrix.sanitizer }}
+        run: python3 -B scripts/ci/stress_private_diagnostic.py ${DIAGNOSTIC_CASES}
+
+      - name: Retain sealed stress diagnostic
+        if: failure() && steps.private_diagnostic.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stress-diagnostic-${{ github.job }}-${{ strategy.job-index || 0 }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stress-diagnostic-export/evidence.cms
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
       - name: Remove owned output and inventory host
         if: ${{ always() && steps.bootstrap.outcome == 'success' }}
         env:
@@ -274,6 +309,23 @@ jobs:
         with:
           case_id: dataframe_conversion
 
+      - name: Seal private failure stages
+        id: private_diagnostic
+        if: failure() && steps.bootstrap.outcome == 'success'
+        env:
+          DIAGNOSTIC_CASES: sql_parser dataframe_conversion
+        run: python3 -B scripts/ci/stress_private_diagnostic.py ${DIAGNOSTIC_CASES}
+
+      - name: Retain sealed stress diagnostic
+        if: failure() && steps.private_diagnostic.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stress-diagnostic-${{ github.job }}-${{ strategy.job-index || 0 }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stress-diagnostic-export/evidence.cms
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
       - name: Remove owned output and inventory host
         if: ${{ always() && steps.bootstrap.outcome == 'success' }}
         env:
@@ -334,6 +386,23 @@ jobs:
         uses: ./.github/actions/stress-upload
         with:
           case_id: perf
+
+      - name: Seal private failure stages
+        id: private_diagnostic
+        if: failure() && steps.bootstrap.outcome == 'success'
+        env:
+          DIAGNOSTIC_CASES: perf
+        run: python3 -B scripts/ci/stress_private_diagnostic.py ${DIAGNOSTIC_CASES}
+
+      - name: Retain sealed stress diagnostic
+        if: failure() && steps.private_diagnostic.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stress-diagnostic-${{ github.job }}-${{ strategy.job-index || 0 }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stress-diagnostic-export/evidence.cms
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
 
       - name: Remove owned output and inventory host
         if: ${{ always() && steps.bootstrap.outcome == 'success' }}
