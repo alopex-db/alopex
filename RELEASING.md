@@ -70,6 +70,9 @@ main 向けの PR では `.github/workflows/main-merge-scope.yml` が
 `scripts/release/check_main_merge_scope.py` を実行し、マージ後に製品コードが
 公開版と食い違う PR を失敗にする。検査の本体は main 側のものを使い、PR の内容は
 git のデータとして読むだけで実行しない。
+公開後の統合を許可するには、正式 GitHub Release に加えて、同じ版・タグ・SHA の
+成功した公開検証レポートが `alopex-db/docs@main` に必要となる。
+統合される製品ファイルは同じ公開版を基準に照合する。
 
 検査が通っても、原則を満たすとは限らない。次は検査できないため、レビューで確認する。
 
@@ -226,7 +229,7 @@ git worktree add ".wt/v${VERSION}-candidate" -b "integration/v${VERSION}-candida
 `safe-tag.sh` はタグが未使用であることと対象 commit を確認するだけで、タグは作らない。
 
 ```bash
-SHA=<固定した 40 桁の SHA>
+SHA="ここを手順 2 で固定した 40 桁の SHA に置き換える"
 ./scripts/release/safe-tag.sh "v${VERSION}-rc.1" "${SHA}"
 git tag -a "v${VERSION}-rc.1" "${SHA}" -m "Release candidate v${VERSION}-rc.1"
 git push origin "v${VERSION}-rc.1"

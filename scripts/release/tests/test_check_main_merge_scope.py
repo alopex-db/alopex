@@ -92,6 +92,13 @@ class MainMergeScopeTests(unittest.TestCase):
         head = self.commit({OTHER: "not released\n"})
         self.assertEqual(self.check(self.base, head, ["v0.1.0", "v0.2.0"]), [OTHER])
 
+    def test_integration_cannot_mix_in_a_rollback_to_the_old_release(self) -> None:
+        main = self.commit({OTHER: "main fix\n"})
+        self.branch("candidate", main, {LIB: "two\n"})
+        self.git("tag", "-a", "v0.2.0", "-m", "v0.2.0")
+        head = self.commit({OTHER: "one\n"})
+        self.assertEqual(self.check(main, head, ["v0.1.0", "v0.2.0"]), [OTHER])
+
     def test_revert_to_published_state_is_accepted(self) -> None:
         accidental = self.commit({LIB: "two\n", "crates/alopex-core/src/new.rs": "x\n"})
         self.git("checkout", "-q", "-b", "revert")

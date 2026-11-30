@@ -6,10 +6,10 @@ The rule and its exceptions are documented in RELEASING.md
 ("main へのマージの原則").
 
 A changed product path is accepted when the merge would leave it
+  * as the merge of base with a verified release newly contained in head
+    (post-release integration), or otherwise
   * as it is in the newest published release already contained in base
-    (restoring published state, e.g. reverting an accidental merge), or
-  * as the merge of base with a published release contained in head
-    (post-release integration).
+    (restoring published state, e.g. reverting an accidental merge).
 Anything else needs the maintainer's explicit exception.
 """
 
@@ -92,12 +92,9 @@ def unreleased_product_paths(
     if not changed:
         return []
 
-    allowed = []
     contained = next(
         (t for t in releases if is_ancestor(repo, f"refs/tags/{t}", base)), None
     )
-    if contained:
-        allowed.append(entries(repo, f"refs/tags/{contained}"))
     incoming = next(
         (
             t
@@ -108,13 +105,13 @@ def unreleased_product_paths(
         None,
     )
     if incoming:
-        allowed.append(entries(repo, merged_tree(repo, base, f"refs/tags/{incoming}")))
+        expected = entries(repo, merged_tree(repo, base, f"refs/tags/{incoming}"))
+    elif contained:
+        expected = entries(repo, f"refs/tags/{contained}")
+    else:
+        return changed
 
-    return [
-        path
-        for path in changed
-        if not any(result.get(path) == tree.get(path) for tree in allowed)
-    ]
+    return [path for path in changed if result.get(path) != expected.get(path)]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -126,7 +123,7 @@ def main(argv: list[str] | None = None) -> int:
         "--published-releases",
         type=Path,
         required=True,
-        help="file with one published (non-draft, non-prerelease) tag per line",
+        help="stable tags already in base or verified for incoming integration",
     )
     parser.add_argument(
         "--maintainer-exception",
