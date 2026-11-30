@@ -1,6 +1,4 @@
 """Exercise the parser and watchdog processes with a disposable inventory."""
-import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
@@ -11,11 +9,10 @@ import unittest
 from unittest.mock import patch
 
 import stress_guarded_command as guard
-import stress_private_diagnostic as diagnostic
 
 
 class ParserDiagnosticTest(unittest.TestCase):
-    def test_real_parser_failure_and_guard_rejection_survive_sealing(self):
+    def test_real_parser_failure_and_guard_rejection_stay_local(self):
         root = guard.WORKSPACE
         sha = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
         with tempfile.TemporaryDirectory() as directory:
@@ -25,10 +22,6 @@ class ParserDiagnosticTest(unittest.TestCase):
             watchdog.parent.mkdir(parents=True)
             shutil.copyfile(root / "scripts/compatibility/storage.py", watchdog)
             subprocess.run(["git", "init", "-q", repo], check=True)
-            cert, key = temp / "cert", temp / "key"
-            subprocess.run(["openssl", "req", "-new", "-x509", "-nodes", "-days", "3",
-                            "-newkey", "rsa:2048", "-subj", "/CN=offline",
-                            "-keyout", key, "-out", cert], check=True, capture_output=True)
             for budget in (100000000, 0):
                 with self.subTest(budget=budget):
                     runner = temp / str(budget)
@@ -48,12 +41,11 @@ class ParserDiagnosticTest(unittest.TestCase):
                     with patch.dict(os.environ, env), patch.object(sys, "argv", argv), patch.object(
                             guard, "guarded_command", local_command), self.assertRaisesRegex(ValueError, "COMMAND"):
                         guard.main()
-                    diagnostic.seal(private, ["lsan"], sha, "1", cert,
-                                    hashlib.sha256(cert.read_bytes()).hexdigest())
-                    result = subprocess.check_output(["openssl", "cms", "-decrypt", "-binary",
-                        "-inform", "DER", "-in", runner / "stress-diagnostic-export/evidence.cms",
-                        "-recip", cert, "-inkey", key])
-                    self.assertEqual(json.loads(result)["stages"], {
-                        "lsan": [], "parser_build": ["setup", "validate_output"] if budget else [],
-                        "parser_guard": ["guard_passed" if budget else "guard_failed"],
-                        "parser_result": ["build_failed"] if budget else []})
+                    def stages(name):
+                        path = private / f"lsan-parser-{name}.private"
+                        return path.read_text().splitlines() if path.exists() else []
+
+                    self.assertEqual(stages("build"), ["setup", "validate_output"] if budget else [])
+                    self.assertEqual(stages("guard"), ["guard_passed" if budget else "guard_failed"])
+                    self.assertEqual(stages("result"), ["build_failed"] if budget else [])
+                    self.assertFalse((runner / "stress-diagnostic-export").exists())
