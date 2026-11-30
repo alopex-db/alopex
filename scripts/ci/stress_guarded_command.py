@@ -53,7 +53,7 @@ def guarded_command(*, private: Path, case_id: str, phase: str,
     home = Path.home()
     storage_log = private / f"{case_id}-{phase}.storage.private.jsonl"
     roots = [WORKSPACE, runner_temp, home / ".cargo", home / ".cache",
-             home / ".local", home / ".rustup", Path("/tmp")]
+             home / ".local", home / ".rustup"]
     args = [sys.executable, str(WORKSPACE / "scripts/release/release_storage.py"),
             "--docker", "--log", str(storage_log)]
     for root in roots:
@@ -108,6 +108,20 @@ def fuzz_execution_count(output_path: Path) -> int | None:
     return count if 0 < count <= 2**64 - 1 else None
 
 
+def parser_child(private: Path, command: list[str]) -> int:
+    # Let the watchdog finish its final inventory even when the build fails.
+    # Only this adapter normalizes the exit status. The parent requires both
+    # the watchdog verdict and a successful child marker to accept the build.
+    stage = private / "lsan-parser-build.private"
+    with stage.open("xb"):
+        pass
+    result = subprocess.run(command, env={**os.environ, "ALOPEX_PARSER_STAGE": str(stage)})
+    outcome = "build_passed" if result.returncode == 0 else "build_failed"
+    with (private / "lsan-parser-result.private").open("x") as stream:
+        stream.write(outcome + "\n")
+    return 0
+
+
 def main() -> None:
     os.umask(0o077)
     case_id, phase, command = parse(sys.argv[1:])
@@ -126,6 +140,9 @@ def main() -> None:
     if head != source:
         raise ValueError("SOURCE")
     private = private_directory()
+    diagnose = case_id == "lsan" and phase == "parser"
+    if diagnose:
+        command = [sys.executable, __file__, "--parser-child", *command]
     args, output_path = guarded_command(private=private, case_id=case_id,
                                         phase=phase, command=command)
     descriptor = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
@@ -135,7 +152,13 @@ def main() -> None:
         result = subprocess.run(args, stdout=output, stderr=subprocess.STDOUT,
                                 check=False)
         duration_ms = (time.monotonic_ns() - started) // 1_000_000
-    if phase == "test":
+    if diagnose:
+        verdict = "guard_failed" if result.returncode else "guard_passed"
+        with (private / "lsan-parser-guard.private").open("x") as stream:
+            stream.write(verdict + "\n")
+        if result.returncode or (private / "lsan-parser-result.private").read_text() != "build_passed\n":
+            raise ValueError("COMMAND")
+    elif phase == "test":
         if os.environ.get("STRESS_EVIDENCE_MODE") != "public":
             raise ValueError("EVIDENCE")
         executions = (fuzz_execution_count(output_path)
@@ -153,6 +176,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     try:
+        if sys.argv[1:2] == ["--parser-child"]:
+            sys.exit(parser_child(private_directory(), sys.argv[2:]))
         main()
     except (OSError, ValueError, subprocess.CalledProcessError,
             subprocess.TimeoutExpired):

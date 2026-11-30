@@ -93,7 +93,7 @@ def inventory(*, workspace: Path, runner_temp: Path, private: Path,
               source: str, run_id: str, cases: str, deleted: bool) -> int:
     home = Path.home()
     roots = [workspace, runner_temp, home / ".cargo", home / ".cache",
-             home / ".local", home / ".rustup", Path("/tmp"),
+             home / ".local", home / ".rustup",
              *release_storage.tool_roots()]
     local = storage.inventory(roots)
     external = release_storage.docker_inventory()
@@ -154,6 +154,11 @@ def main() -> None:
     if stage == "prepare":
         prepare(workspace=WORKSPACE, private=private, source=source,
                 run_id=run_id)
+        # Keep child process scratch files inside the target we own and reclaim.
+        scratch = WORKSPACE / "target" / "tmp"
+        scratch.mkdir(mode=0o700)
+        with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
+            stream.write(f"TMPDIR={scratch}\n")
     else:
         cleanup(workspace=WORKSPACE, runner_temp=runner_temp, private=private,
                 source=source, run_id=run_id, cases=cases)

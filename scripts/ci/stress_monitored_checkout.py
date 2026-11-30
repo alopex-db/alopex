@@ -58,7 +58,7 @@ def guarded_checkout_command(*, helper: Path, workspace: Path,
                              runner_temp: Path, home: Path,
                              log: Path) -> list[str]:
     roots = [workspace, runner_temp, home / ".cargo", home / ".cache",
-             home / ".local", home / ".rustup", Path("/tmp")]
+             home / ".local", home / ".rustup"]
     command = [sys.executable, str(helper), "--docker", "--log", str(log)]
     for root in roots:
         command.extend(("--root", str(root)))
@@ -102,7 +102,7 @@ def failed_checkout_cleanup(*, workspace: Path, runner_temp: Path,
     command = [sys.executable, str(helper), "--docker", "--log", str(log)]
     for root in (workspace, runner_temp, Path.home() / ".cargo",
                  Path.home() / ".cache", Path.home() / ".local",
-                 Path.home() / ".rustup", Path("/tmp")):
+                 Path.home() / ".rustup"):
         command.extend(("--root", str(root)))
     descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
                          os.O_NOFOLLOW, 0o600)
@@ -138,6 +138,13 @@ def main() -> None:
         raise ValueError("STATE")
     bootstrap_dir = runner_temp / "stress-bootstrap"
     bootstrap_dir.mkdir(mode=0o700, exist_ok=False)
+    try:
+        checkout(source, workspace, runner_temp, bootstrap_dir, original)
+    finally:
+        shutil.rmtree(bootstrap_dir)
+
+
+def checkout(source, workspace, runner_temp, bootstrap_dir, original):
     helpers = {name: fetch_helper(source, name, digest, bootstrap_dir)
                for name, digest in HELPERS.items()}
     log = bootstrap_dir / "storage.private.jsonl"
