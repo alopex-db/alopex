@@ -45,6 +45,13 @@ def seal(private, cases, source, run, cert, pin):
     records = {}
     for case in cases:
         records[case] = markers(private / f"{case}-receipt-stages.private", RECEIPT, http=True)
+    if cases == ["lsan"]:
+        for field, allowed in {
+            "build": set("setup validate_output validate_target prepare_outputs docker_launch dependencies shared_library static_library verify_outputs identity".split()),
+            "result": {"build_passed", "build_failed"},
+            "guard": {"guard_passed", "guard_failed"},
+        }.items():
+            records["parser_" + field] = markers(private / f"lsan-parser-{field}.private", allowed)
     if cases == ["stress"]:
         records["suite"] = markers(private / "suite-stages.private", SUITE)
     payload = json.dumps(dict(source=source, run=run, stages=records), sort_keys=True).encode()
