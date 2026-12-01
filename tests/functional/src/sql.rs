@@ -120,24 +120,73 @@ pub fn foreign_key() -> Result<bool> {
     Ok(rejected && db.rows_equal("SELECT parent_id FROM child", &[])?)
 }
 
-fn invalid_sql_rejected() -> bool {
-    matches!(
-        Parser::parse_sql(&AlopexDialect, "SELECT )"),
-        Err(ParserError::UnexpectedToken { .. } | ParserError::ExpectedToken { .. })
-    )
-}
-
 pub fn syntax_recovery() -> Result<bool> {
-    Ok(invalid_sql_rejected()
-        && Database::new().rows_equal("SELECT 1", &[vec![SqlValue::Integer(1)]])?)
+    let mut db = Database::new();
+    db.execute("CREATE TABLE items (id INT PRIMARY KEY)")?;
+    db.execute("INSERT INTO items VALUES (1)")?;
+    let error = db.execute("SELECT )").err();
+    let rejected = matches!(
+        error
+            .as_deref()
+            .and_then(|e| e.downcast_ref::<ParserError>()),
+        Some(ParserError::UnexpectedToken { .. } | ParserError::ExpectedToken { .. })
+    );
+    if !rejected || !db.rows_equal("SELECT id FROM items", &[vec![SqlValue::Integer(1)]])? {
+        return Ok(false);
+    }
+    db.execute("INSERT INTO items VALUES (2)")?;
+    db.rows_equal(
+        "SELECT id FROM items ORDER BY id",
+        &[vec![SqlValue::Integer(1)], vec![SqlValue::Integer(2)]],
+    )
 }
 
 pub fn mixed_error_crud() -> Result<bool> {
     let mut db = Database::new();
-    db.execute("CREATE TABLE items (id INT PRIMARY KEY)")?;
-    db.execute("INSERT INTO items VALUES (1)")?;
-    Ok(invalid_sql_rejected()
-        && db.rows_equal("SELECT id FROM items", &[vec![SqlValue::Integer(1)]])?)
+    db.execute("CREATE TABLE items (id INT PRIMARY KEY, value INT)")?;
+    db.execute("INSERT INTO items VALUES (1, 10), (2, 20)")?;
+    let error = db.execute("INSERT INTO items VALUES (1, 99)").err();
+    let rejected = matches!(
+        error
+            .as_deref()
+            .and_then(|e| e.downcast_ref::<ExecutorError>()),
+        Some(ExecutorError::ConstraintViolation(
+            ConstraintViolation::PrimaryKey { .. }
+        ))
+    );
+    if !rejected
+        || !db.rows_equal(
+            "SELECT id, value FROM items ORDER BY id",
+            &[
+                vec![SqlValue::Integer(1), SqlValue::Integer(10)],
+                vec![SqlValue::Integer(2), SqlValue::Integer(20)],
+            ],
+        )?
+    {
+        return Ok(false);
+    }
+    if !matches!(
+        db.execute("UPDATE items SET value = 11 WHERE id = 1")?,
+        ExecutionResult::RowsAffected(1)
+    ) || !db.rows_equal(
+        "SELECT id, value FROM items ORDER BY id",
+        &[
+            vec![SqlValue::Integer(1), SqlValue::Integer(11)],
+            vec![SqlValue::Integer(2), SqlValue::Integer(20)],
+        ],
+    )? {
+        return Ok(false);
+    }
+    if !matches!(
+        db.execute("DELETE FROM items WHERE id = 2")?,
+        ExecutionResult::RowsAffected(1)
+    ) {
+        return Ok(false);
+    }
+    db.rows_equal(
+        "SELECT id, value FROM items ORDER BY id",
+        &[vec![SqlValue::Integer(1), SqlValue::Integer(11)]],
+    )
 }
 
 pub fn recreate_table() -> Result<bool> {
