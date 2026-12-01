@@ -173,9 +173,6 @@ jobs:
       - name: Build Nim SQL parser library
         shell: bash
         run: bash scripts/build-nim-parser.sh --backend host
-      - name: Run Nim SQL parser tests
-        shell: bash
-        run: bash scripts/test-nim-parser.sh --backend host
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   clippy-beta:
@@ -197,9 +194,6 @@ jobs:
       - name: Build Nim SQL parser library
         shell: bash
         run: bash scripts/build-nim-parser.sh --backend host
-      - name: Run Nim SQL parser tests
-        shell: bash
-        run: bash scripts/test-nim-parser.sh --backend host
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   test:
@@ -434,10 +428,6 @@ jobs:
         shell: bash
         run: bash scripts/build-nim-parser.sh --backend host
 
-      - name: Run Nim SQL parser tests
-        shell: bash
-        run: bash scripts/test-nim-parser.sh --backend host
-
       - name: Generate coverage
         env:
           # cargo-llvm-cov は target/llvm-cov-target/ を使い、build.rs が設定した
@@ -641,6 +631,8 @@ jobs:
           echo "ALOPEX_PYTHON=$VENV_PY" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Check KV functional scenarios
+        run: python3 scripts/ci/run_functional.py
       - name: Install Python deps
         run: python -m pip install --upgrade pip maturin pytest numpy
       - name: Setup exact Nim parser toolchain
@@ -648,6 +640,8 @@ jobs:
       - name: Build Nim SQL parser library
         shell: bash
         run: bash scripts/build-nim-parser.sh --backend host
+      - name: Check SQL functional scenarios
+        run: python3 scripts/ci/run_functional.py --sql
       - name: Run Nim SQL parser tests
         shell: bash
         run: bash scripts/test-nim-parser.sh --backend host

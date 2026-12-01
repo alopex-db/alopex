@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "tests/functional",
     "crates/alopex-core",
     "crates/alopex-dataframe",
     "crates/alopex-sql",
