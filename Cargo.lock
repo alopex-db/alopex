@@ -341,6 +341,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "alopex-functional"
+version = "0.0.0"
+dependencies = [
+ "alopex-core 0.8.17",
+ "alopex-sql",
+ "tempfile",
+]
+
+[[package]]
 name = "alopex-py"
 version = "0.8.17"
 dependencies = [
