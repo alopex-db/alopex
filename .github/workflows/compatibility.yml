@@ -245,6 +245,7 @@ jobs:
           mkdir -p "$stage"
           for candidate in \
             libalopex_sql_parser.so \
+            libalopex_sql_parser.a \
             CONTRACT_VERSION \
             PARSER_CONTRACT_VERSION \
             SHA256SUMS; do
@@ -295,6 +296,7 @@ jobs:
         run: |
           for candidate in \
             libalopex_sql_parser.so \
+            libalopex_sql_parser.a \
             CONTRACT_VERSION \
             PARSER_CONTRACT_VERSION \
             SHA256SUMS; do
