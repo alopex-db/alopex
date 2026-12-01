@@ -52,18 +52,6 @@ RAW_STRESS_UPLOAD_RE = re.compile(
 CMS_UPLOAD_RE = re.compile(r"\.cms\b")
 
 
-# Only this single-file, failure-only export has a reviewed diagnostic boundary.
-STRESS_DIAGNOSTIC_UPLOAD = """      - name: Retain sealed stress diagnostic
-        if: failure() && steps.private_diagnostic.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: stress-diagnostic-${{ github.job }}-${{ strategy.job-index || 0 }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/stress-diagnostic-export/evidence.cms
-          retention-days: 1
-          compression-level: 0
-          if-no-files-found: error"""
-
-
 @dataclass(frozen=True)
 class Finding:
     rule_id: str
@@ -76,11 +64,6 @@ def audit_workflow_text(rel_path: str, text: str) -> list[Finding]:
     findings: list[Finding] = []
     name = Path(rel_path).name
     is_measurement = name in MEASUREMENT_WORKFLOWS
-    approved_cms_lines = set()
-    if rel_path == ".github/workflows/stress-tests.yml":
-        for match in re.finditer(re.escape(STRESS_DIAGNOSTIC_UPLOAD) + r"(?=\n\n      - name:)", text):
-            path_offset = match.start() + STRESS_DIAGNOSTIC_UPLOAD.index("          path:")
-            approved_cms_lines.add(text.count("\n", 0, path_offset) + 1)
     lines = text.splitlines()
 
     has_early_stop_control = bool(EARLY_STOP_RE.search(text))
@@ -146,7 +129,7 @@ def audit_workflow_text(rel_path: str, text: str) -> list[Finding]:
                 in_upload_block = False
 
         if in_upload_block and is_measurement:
-            if CMS_UPLOAD_RE.search(line) and lineno not in approved_cms_lines:
+            if CMS_UPLOAD_RE.search(line):
                 findings.append(
                     Finding(
                         rule_id="NO_PUBLIC_CMS_OR_RAW_STRESS_UPLOAD",
