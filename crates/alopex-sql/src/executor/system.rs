@@ -1,5 +1,6 @@
 use alopex_core::kv::{KVStore, RuntimeStats};
 
+use crate::ast::dml::LITERAL_TABLE;
 use crate::ast::expr::Literal;
 use crate::executor::ddl::sequence;
 use crate::executor::{ColumnInfo, ExecutionResult, ExecutorError, QueryResult, Result};
@@ -67,7 +68,7 @@ pub(crate) fn execute_sequence<'txn, S: KVStore + 'txn>(
 pub(crate) fn direct_sequence_call(plan: &LogicalPlan) -> Option<(&str, &str, Option<&str>)> {
     let (expression, alias) = match plan {
         LogicalPlan::Explain { input, .. } => return direct_sequence_call(input),
-        LogicalPlan::Scan { projection, .. } | LogicalPlan::Project { projection, .. } => {
+        LogicalPlan::Scan { table, projection } if table == LITERAL_TABLE => {
             let Projection::Columns(columns) = projection else {
                 return None;
             };
@@ -76,16 +77,17 @@ pub(crate) fn direct_sequence_call(plan: &LogicalPlan) -> Option<(&str, &str, Op
             }
             (&columns[0].expr, columns[0].alias.as_deref())
         }
-        LogicalPlan::Values { rows, .. } => (rows.first()?.first()?, None),
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => return direct_sequence_call(input),
+        LogicalPlan::Values { rows, .. }
+            if rows.len() == 1 && rows.first().is_some_and(|row| row.len() == 1) =>
+        {
+            (&rows[0][0], None)
+        }
         _ => return None,
     };
-    let Some(TypedExpr {
+    let TypedExpr {
         kind: TypedExprKind::FunctionCall { name, args, .. },
         ..
-    }) = Some(expression)
+    } = expression
     else {
         return None;
     };

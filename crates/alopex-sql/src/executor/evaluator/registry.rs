@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::executor::{ExecutorError, Result};
+use crate::executor::{EvaluationError, ExecutorError, Result};
 use crate::planner::typed_expr::TypedExpr;
 use crate::scalar::{self, ScalarSignature};
 use crate::storage::SqlValue;
@@ -76,11 +76,18 @@ fn system_placeholder(_values: &[SqlValue]) -> Result<SqlValue> {
     Ok(SqlValue::Null)
 }
 
+fn unsupported_sequence_context(_values: &[SqlValue]) -> Result<SqlValue> {
+    Err(ExecutorError::Evaluation(
+        EvaluationError::UnsupportedFunction(
+            "nextval/currval require a single-cell standalone SELECT or VALUES".into(),
+        ),
+    ))
+}
+
 fn evaluator_for(name: &str) -> (EvalFn, Option<LazyEvalFn>) {
     match name {
-        "memory_stats" | "io_stats" | "clear_cache" | "nextval" | "currval" => {
-            (system_placeholder, None)
-        }
+        "memory_stats" | "io_stats" | "clear_cache" => (system_placeholder, None),
+        "nextval" | "currval" => (unsupported_sequence_context, None),
         "now" | "current_timestamp" => (datetime::eval_now_values, Some(datetime::eval_now_lazy)),
         "vector_similarity" => (super::function_call::eval_vector_similarity_values, None),
         "vector_distance" => (super::function_call::eval_vector_distance_values, None),

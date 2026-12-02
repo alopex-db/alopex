@@ -71,6 +71,55 @@ async fn sequence_values_advance_and_commit_with_bigint_alias() {
 }
 
 #[tokio::test]
+async fn sequence_fast_path_does_not_discard_row_cardinality_or_filters() {
+    let store = Arc::new(MemoryKV::new());
+    let mut txn = transaction(&store, TxnMode::ReadWrite).await;
+    txn.async_execute("CREATE SEQUENCE counter START WITH 7")
+        .await
+        .unwrap();
+    txn.async_execute("CREATE TABLE seq_source (id BIGINT)")
+        .await
+        .unwrap();
+    txn.async_execute("INSERT INTO seq_source VALUES (1)")
+        .await
+        .unwrap();
+
+    let ExecutionResult::Query(filtered) = txn
+        .async_execute("SELECT nextval('counter') AS value FROM seq_source WHERE false")
+        .await
+        .unwrap()
+    else {
+        panic!("expected filtered query")
+    };
+    assert!(filtered.rows.is_empty());
+
+    let ExecutionResult::Query(limited) = txn
+        .async_execute("SELECT nextval('counter') AS value LIMIT 0")
+        .await
+        .unwrap()
+    else {
+        panic!("expected limited query")
+    };
+    assert!(limited.rows.is_empty());
+
+    for sql in [
+        "VALUES (nextval('counter')), (nextval('counter'))",
+        "VALUES (nextval('counter'), 1)",
+        "SELECT nextval('counter') AS value FROM seq_source",
+    ] {
+        assert!(matches!(
+            txn.async_execute(sql).await,
+            Err(ExecutorError::Evaluation(_))
+        ));
+    }
+
+    assert_eq!(
+        value(&mut txn, "SELECT nextval('counter') AS value").await,
+        7
+    );
+}
+
+#[tokio::test]
 async fn sequence_value_rollback_restores_allocation() {
     let store = Arc::new(MemoryKV::new());
     let mut txn = transaction(&store, TxnMode::ReadWrite).await;
