@@ -1717,7 +1717,11 @@ fn statement_effects_after_execution(
                     .enumerate()
                     .filter_map(|(old_index, old)| {
                         let old_table = old.table.as_ref()?;
-                        if after[old_index].table.is_some() {
+                        if after[old_index]
+                            .table
+                            .as_ref()
+                            .is_some_and(|table| table.table_id == old_table.table_id)
+                        {
                             return None;
                         }
                         after.iter().enumerate().find_map(|(new_index, new)| {
@@ -1748,6 +1752,17 @@ fn statement_effects_after_execution(
                                 table_id: old_table.table_id,
                             },
                         );
+                        if let Some(replacement) = new.table.as_ref() {
+                            if replacement.table_id != old_table.table_id {
+                                push_lifecycle_effect(
+                                    &mut lifecycle_effects,
+                                    TableLifecycleEffect::Created {
+                                        table_ref: TableRef::new(table_fqn_string(replacement)),
+                                        table_id: replacement.table_id,
+                                    },
+                                );
+                            }
+                        }
                         continue;
                     }
                     if renamed.iter().any(|(_, new_index)| *new_index == index) {
@@ -4105,6 +4120,75 @@ mod tests {
             .expect("restored table");
         assert_eq!(restored.columns.len(), 1);
         assert_eq!(restored.columns[0].name, "id");
+    }
+
+    #[tokio::test]
+    async fn rename_then_recreate_old_name_emits_rename_and_create_effects() {
+        use alopex_sql::planner::{plan_sql_for_routing, LogicalPlan};
+
+        let (_temp_dir, state) = catalog_guard_test_server();
+        execute_non_session_statements_with_routing(
+            state.clone(),
+            "CREATE TABLE lifecycle_a (id INTEGER)",
+            "lifecycle-setup",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("create initial table");
+
+        let mut planned = {
+            let catalog = state.catalog.read().expect("catalog");
+            plan_sql_for_routing(&*catalog, "ALTER TABLE lifecycle_a RENAME TO lifecycle_b")
+                .expect("plan rename")
+        };
+        let (_empty_temp_dir, empty_state) = catalog_guard_test_server();
+        planned.extend({
+            let catalog = empty_state.catalog.read().expect("empty catalog");
+            plan_sql_for_routing(&*catalog, "CREATE TABLE lifecycle_a (id INTEGER)")
+                .expect("plan replacement creation")
+        });
+        let candidates = table_lifecycle_candidates(&state, &planned).expect("lifecycle snapshot");
+        let old_id = state
+            .catalog
+            .read()
+            .expect("catalog")
+            .get_table("lifecycle_a")
+            .expect("original table")
+            .table_id;
+        {
+            let mut catalog = state.catalog.write().expect("catalog");
+            let mut renamed = catalog
+                .get_table("lifecycle_a")
+                .expect("original table")
+                .clone();
+            catalog.drop_table("lifecycle_a").expect("remove old name");
+            renamed.name = "lifecycle_b".into();
+            catalog.create_table(renamed).expect("register rename");
+            let LogicalPlan::CreateTable { table, .. } = &planned[1].plan else {
+                panic!("expected second statement to create table");
+            };
+            catalog
+                .create_table(table.clone())
+                .expect("register replacement under old name");
+        }
+        let new_id = state
+            .catalog
+            .read()
+            .expect("catalog")
+            .get_table("lifecycle_a")
+            .expect("new table under old name")
+            .table_id;
+        assert_ne!(old_id, new_id);
+
+        let (effects, _) = statement_effects_after_execution(&state, &candidates)
+            .expect("collect lifecycle effects");
+        assert!(matches!(
+            effects.as_slice(),
+            [
+                TableLifecycleEffect::Renamed { table_id, .. },
+                TableLifecycleEffect::Created { table_id: created_id, .. }
+            ] if *table_id == old_id && *created_id == new_id
+        ));
     }
 
     #[tokio::test]
