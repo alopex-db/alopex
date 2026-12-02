@@ -1525,7 +1525,12 @@ impl WalWriter {
         }
 
         self.section_header.refresh_crc();
-        persist_section_header(&mut self.file, 0, &self.section_header)?;
+        let persisted = persist_section_header(&mut self.file, 0, &self.section_header)
+            .and_then(|()| sync_file(&self.file));
+        if let Err(error) = persisted {
+            self.poisoned = true;
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -2151,7 +2156,12 @@ mod reader {
         writer.append(&e1).unwrap();
         writer.append(&e2).unwrap();
 
+        reset_sync_calls();
         writer.advance_start(e1_len).unwrap();
+        assert!(
+            sync_calls() >= 1,
+            "checkpoint reclaim must force WAL metadata"
+        );
 
         let mut reader = WalReader::open(&path, config).unwrap();
         let replay = reader.replay().unwrap();
