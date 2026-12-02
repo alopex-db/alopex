@@ -155,6 +155,7 @@ struct TableLifecycleState {
     table: TableMetadata,
 }
 
+#[derive(Clone)]
 enum TableLifecycleCandidate {
     SchemaTables(Vec<CatalogTableState>),
     Created {
@@ -818,7 +819,7 @@ pub(crate) async fn execute_session_statements_with_routing(
         };
 
         let completion_started = trace_id.map(|_| Instant::now());
-        let bookkeeping = statement_effects_after_execution(&state, lifecycle_candidates);
+        let bookkeeping = statement_effects_after_execution(&state, &lifecycle_candidates);
         let completion = match bookkeeping {
             Ok((lifecycle_effects, catalog_rollback_effects)) => {
                 if acquired_catalog_writer
@@ -836,7 +837,32 @@ pub(crate) async fn execute_session_statements_with_routing(
                     .await;
                 result.map_err(|err| ServerError::Sql(err.into()))
             }
-            Err(err) => Err(err),
+            Err(effect_error) => {
+                let mut rollback = handle
+                    .clone()
+                    .finalize_rollback_with_operation(&operation)
+                    .await;
+                rollback.catalog_rollback_effects.extend(
+                    catalog_rollback_effects_after_bookkeeping_failure(
+                        &state,
+                        &lifecycle_candidates,
+                    ),
+                );
+                let transaction_rollback = rollback
+                    .transaction
+                    .map_err(|err| ServerError::Sql(err.into()));
+                let catalog_rollback =
+                    state.apply_catalog_rollback_effects(rollback.catalog_rollback_effects);
+                drop(handle.take_catalog_txn_guard(&operation).await);
+                match (transaction_rollback, catalog_rollback) {
+                    (Ok(()), Ok(())) => Err(effect_error),
+                    (transaction, catalog) => Err(ServerError::Internal(format!(
+                        "SQL effect collection failed: {effect_error}; transaction rollback: {}; catalog rollback: {}",
+                        cleanup_result(&transaction),
+                        cleanup_result(&catalog),
+                    ))),
+                }
+            }
         };
 
         if let Some(started) = completion_started {
@@ -1067,9 +1093,17 @@ async fn execute_non_session_statements_with_routing_inner(
         };
 
         if timed_out {
-            let catalog_rollback_effects =
-                statement_effects_after_execution(&state, lifecycle_candidates)
-                    .map(|(_, effects)| effects);
+            let (catalog_rollback_effects, bookkeeping_error) =
+                match statement_effects_after_execution(&state, &lifecycle_candidates) {
+                    Ok((_, effects)) => (effects, None),
+                    Err(error) => (
+                        catalog_rollback_effects_after_bookkeeping_failure(
+                            &state,
+                            &lifecycle_candidates,
+                        ),
+                        Some(error),
+                    ),
+                };
             let execution_status = execution_result
                 .as_ref()
                 .map(|_| "ok".to_string())
@@ -1078,8 +1112,7 @@ async fn execute_non_session_statements_with_routing_inner(
                 .async_rollback()
                 .await
                 .map_err(|err| ServerError::Sql(err.into()));
-            let catalog_rollback = catalog_rollback_effects
-                .and_then(|effects| state.apply_catalog_rollback_effects(effects));
+            let catalog_rollback = state.apply_catalog_rollback_effects(catalog_rollback_effects);
             if transaction_rollback.is_err() || catalog_rollback.is_err() {
                 tracing::error!(
                     execution = %execution_status,
@@ -1088,13 +1121,16 @@ async fn execute_non_session_statements_with_routing_inner(
                     "timed-out non-session SQL coordinator cleanup failed after responding"
                 );
             }
+            if let Some(error) = bookkeeping_error {
+                tracing::error!(error = %error, "timed-out non-session SQL bookkeeping failed; rollback was attempted");
+            }
             drop(catalog_txn_operation);
             return;
         }
 
         let completion_started = Instant::now();
         let completion = match execution_result {
-            Ok(result) => match statement_effects_after_execution(&state, lifecycle_candidates) {
+            Ok(result) => match statement_effects_after_execution(&state, &lifecycle_candidates) {
                 Ok((lifecycle_effects, catalog_rollback_effects)) => {
                     match txn.async_commit().await {
                         Ok(()) => state
@@ -1120,28 +1156,42 @@ async fn execute_non_session_statements_with_routing_inner(
                     }
                 }
                 Err(effect_error) => {
+                    let catalog_rollback_effects =
+                        catalog_rollback_effects_after_bookkeeping_failure(
+                            &state,
+                            &lifecycle_candidates,
+                        );
                     let transaction_rollback = txn
                         .async_rollback()
                         .await
                         .map_err(|err| ServerError::Sql(err.into()));
-                    match transaction_rollback {
-                        Ok(()) => Err(effect_error),
-                        Err(rollback_error) => Err(ServerError::Internal(format!(
-                            "SQL effect collection failed: {effect_error}; transaction rollback: {rollback_error}"
+                    let catalog_rollback =
+                        state.apply_catalog_rollback_effects(catalog_rollback_effects);
+                    match (transaction_rollback, catalog_rollback) {
+                        (Ok(()), Ok(())) => Err(effect_error),
+                        (transaction, catalog) => Err(ServerError::Internal(format!(
+                            "SQL effect collection failed: {effect_error}; transaction rollback: {}; catalog rollback: {}",
+                            cleanup_result(&transaction),
+                            cleanup_result(&catalog),
                         ))),
                     }
                 }
             },
             Err(execution_error) => {
                 let catalog_rollback_effects =
-                    statement_effects_after_execution(&state, lifecycle_candidates)
-                        .map(|(_, effects)| effects);
+                    match statement_effects_after_execution(&state, &lifecycle_candidates) {
+                        Ok((_, effects)) => effects,
+                        Err(_) => catalog_rollback_effects_after_bookkeeping_failure(
+                            &state,
+                            &lifecycle_candidates,
+                        ),
+                    };
                 let transaction_rollback = txn
                     .async_rollback()
                     .await
                     .map_err(|err| ServerError::Sql(err.into()));
-                let catalog_rollback = catalog_rollback_effects
-                    .and_then(|effects| state.apply_catalog_rollback_effects(effects));
+                let catalog_rollback =
+                    state.apply_catalog_rollback_effects(catalog_rollback_effects);
                 match (transaction_rollback, catalog_rollback) {
                     (Ok(()), Ok(())) => Err(ServerError::Sql(execution_error.into())),
                     (transaction, catalog) => Err(ServerError::Internal(format!(
@@ -1638,11 +1688,11 @@ fn table_lifecycle_candidates(
 
 fn statement_effects_after_execution(
     state: &ServerState,
-    candidates: Vec<TableLifecycleCandidate>,
+    candidates: &[TableLifecycleCandidate],
 ) -> Result<(Vec<TableLifecycleEffect>, Vec<CatalogRollbackEffect>)> {
     let mut lifecycle_effects = Vec::new();
     let mut catalog_rollback_effects = Vec::new();
-    for candidate in candidates {
+    for candidate in candidates.iter().cloned() {
         match candidate {
             TableLifecycleCandidate::SchemaTables(before) => {
                 let after = {
@@ -1844,6 +1894,80 @@ fn statement_effects_after_execution(
         }
     }
     Ok((lifecycle_effects, catalog_rollback_effects))
+}
+
+fn catalog_rollback_effects_after_bookkeeping_failure(
+    state: &ServerState,
+    candidates: &[TableLifecycleCandidate],
+) -> Vec<CatalogRollbackEffect> {
+    // Effect collection can fail after the executor has already changed the
+    // in-memory catalog. Re-read through a poisoned lock so the owner can still
+    // construct rollback effects while it retains the catalog transaction gate.
+    let catalog = state
+        .catalog
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut effects = Vec::new();
+    for candidate in candidates {
+        match candidate {
+            TableLifecycleCandidate::SchemaTables(before) => {
+                effects.push(
+                    CatalogRollbackEffect::RestoreTablesAfterBookkeepingFailure {
+                        before: before.clone(),
+                    },
+                );
+            }
+            TableLifecycleCandidate::Created { table_name, before } => {
+                if let Some(after) = catalog.get_table(table_name) {
+                    if before.as_ref().map(|table| table.table_id) != Some(after.table_id) {
+                        effects.push(CatalogRollbackEffect::DropTable {
+                            table_name: after.name.clone(),
+                            table_id: after.table_id,
+                        });
+                    }
+                }
+            }
+            TableLifecycleCandidate::Dropped {
+                table_name,
+                before,
+                indexes,
+            } => {
+                if let Some(before) = before {
+                    if catalog.get_table(table_name).map(|table| table.table_id)
+                        != Some(before.table_id)
+                    {
+                        effects.push(CatalogRollbackEffect::CreateTable {
+                            table: Box::new(before.table.clone()),
+                            indexes: indexes.clone(),
+                        });
+                    }
+                }
+            }
+            TableLifecycleCandidate::CreateIndex { index_name, before } => {
+                if let Some(after) = catalog.get_index(index_name) {
+                    if before.as_ref().map(|(_, index)| index.index_id) != Some(after.index_id) {
+                        effects.push(CatalogRollbackEffect::DropIndex {
+                            index_name: after.name.clone(),
+                            index_id: after.index_id,
+                        });
+                    }
+                }
+            }
+            TableLifecycleCandidate::DropIndex { before, .. } => {
+                if let Some((table, index)) = before {
+                    if catalog.get_index(&index.name).map(|after| after.index_id)
+                        != Some(index.index_id)
+                    {
+                        effects.push(CatalogRollbackEffect::CreateIndex {
+                            index: Box::new(index.clone()),
+                            table_id: table.table_id,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    effects
 }
 
 fn push_lifecycle_effect(effects: &mut Vec<TableLifecycleEffect>, effect: TableLifecycleEffect) {
@@ -3912,6 +4036,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_schema_effect_collection_restores_catalog_snapshot() {
+        use alopex_sql::catalog::ColumnMetadata;
+        use alopex_sql::planner::{plan_sql_for_routing, ResolvedType};
+
+        let (_temp_dir, state) = catalog_guard_test_server();
+        execute_non_session_statements_with_routing(
+            state.clone(),
+            "CREATE TABLE bookkeeping_items (id INTEGER)",
+            "bookkeeping-setup",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("create initial table");
+
+        let candidates = {
+            let catalog = state.catalog.read().expect("catalog");
+            let planned = plan_sql_for_routing(
+                &*catalog,
+                "ALTER TABLE bookkeeping_items ADD COLUMN added INTEGER",
+            )
+            .expect("plan alter");
+            table_lifecycle_candidates(&state, &planned).expect("lifecycle snapshot")
+        };
+        {
+            let mut catalog = state.catalog.write().expect("catalog");
+            let mut changed = catalog
+                .get_table("bookkeeping_items")
+                .expect("table before mutation")
+                .clone();
+            changed
+                .columns
+                .push(ColumnMetadata::new("added", ResolvedType::Integer));
+            catalog.drop_table("bookkeeping_items").expect("drop table");
+            catalog
+                .create_table(changed)
+                .expect("recreate changed table");
+        }
+
+        let catalog = Arc::clone(&state.catalog);
+        assert!(std::thread::spawn(move || {
+            let _guard = catalog.write().expect("catalog lock");
+            panic!("inject catalog poison after DDL mutation");
+        })
+        .join()
+        .is_err());
+
+        let error = match statement_effects_after_execution(&state, &candidates) {
+            Ok(_) => panic!("poisoned catalog must fail effect collection"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("catalog lock poisoned"));
+        let rollback = catalog_rollback_effects_after_bookkeeping_failure(&state, &candidates);
+        assert!(matches!(
+            rollback.as_slice(),
+            [CatalogRollbackEffect::RestoreTablesAfterBookkeepingFailure { .. }]
+        ));
+        state
+            .apply_catalog_rollback_effects(rollback)
+            .expect("recover catalog after bookkeeping failure");
+
+        let catalog = state
+            .catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let restored = catalog
+            .get_table("bookkeeping_items")
+            .expect("restored table");
+        assert_eq!(restored.columns.len(), 1);
+        assert_eq!(restored.columns[0].name, "id");
+    }
+
+    #[tokio::test]
     async fn index_replacement_rollback_restores_original_metadata() {
         use alopex_sql::ast::ddl::IndexMethod;
         use alopex_sql::planner::plan_sql_for_routing;
@@ -3982,7 +4178,7 @@ mod tests {
         }
 
         let (_, rollback) =
-            statement_effects_after_execution(state, candidates).expect("replacement effects");
+            statement_effects_after_execution(state, &candidates).expect("replacement effects");
         state
             .apply_catalog_rollback_effects(rollback)
             .expect("rollback replacement");
@@ -4032,7 +4228,7 @@ mod tests {
             .create_table(table.clone())
             .expect("register created table");
         let (effects, rollback) =
-            statement_effects_after_execution(state, candidates).expect("creation effects");
+            statement_effects_after_execution(state, &candidates).expect("creation effects");
         assert!(matches!(
             effects.as_slice(),
             [TableLifecycleEffect::Created { table_id, .. }] if *table_id == table.table_id
@@ -4052,7 +4248,7 @@ mod tests {
         };
         let no_op_candidates = table_lifecycle_candidates(state, &no_op).expect("no-op candidates");
         let (no_op_effects, no_op_rollback) =
-            statement_effects_after_execution(state, no_op_candidates).expect("no-op effects");
+            statement_effects_after_execution(state, &no_op_candidates).expect("no-op effects");
         assert!(no_op_effects.is_empty());
         assert!(no_op_rollback.is_empty());
         state

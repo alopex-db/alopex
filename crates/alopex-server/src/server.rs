@@ -394,7 +394,7 @@ impl ServerState {
         let mut catalog = self
             .catalog
             .write()
-            .map_err(|_| ServerError::Internal("catalog lock poisoned".into()))?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut protected_tables = std::collections::HashSet::new();
         let mut protected_indexes = std::collections::HashSet::new();
         let mut result = Ok(());
@@ -409,6 +409,13 @@ impl ServerState {
                     before
                         .iter()
                         .chain(after)
+                        .flat_map(|state| state.indexes.iter().map(|index| index.name.clone()))
+                        .collect(),
+                ),
+                CatalogRollbackEffect::RestoreTablesAfterBookkeepingFailure { before } => (
+                    before.iter().map(|state| state.name.clone()).collect(),
+                    before
+                        .iter()
                         .flat_map(|state| state.indexes.iter().map(|index| index.name.clone()))
                         .collect(),
                 ),
@@ -449,6 +456,12 @@ impl ServerState {
                 match effect {
                     CatalogRollbackEffect::RestoreTables { before, after } => {
                         crate::catalog_rollback::restore(&mut *catalog, &before, &after)?;
+                    }
+                    CatalogRollbackEffect::RestoreTablesAfterBookkeepingFailure { before } => {
+                        crate::catalog_rollback::restore_after_bookkeeping_failure(
+                            &mut *catalog,
+                            &before,
+                        )?;
                     }
                     CatalogRollbackEffect::DropTable {
                         table_name,

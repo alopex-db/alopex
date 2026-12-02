@@ -99,6 +99,35 @@ pub(crate) fn restore(
     Ok(())
 }
 
+/// Restore snapshots after effect collection itself failed. The caller must
+/// still own the exclusive catalog transaction gate, so no foreign catalog
+/// mutation can be overwritten between execution and this recovery.
+pub(crate) fn restore_after_bookkeeping_failure(
+    catalog: &mut dyn Catalog,
+    before: &[CatalogTableState],
+) -> Result<()> {
+    for state in before {
+        if catalog.table_exists(&state.name) {
+            catalog
+                .drop_table(&state.name)
+                .map_err(|err| ServerError::Internal(err.to_string()))?;
+        }
+    }
+    for state in before {
+        if let Some(table) = &state.table {
+            catalog
+                .create_table(table.clone())
+                .map_err(|err| ServerError::Internal(err.to_string()))?;
+        }
+    }
+    for index in before.iter().flat_map(|state| &state.indexes) {
+        catalog
+            .create_index(index.clone())
+            .map_err(|err| ServerError::Internal(err.to_string()))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
