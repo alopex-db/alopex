@@ -197,7 +197,7 @@ pub(crate) fn reservation_bytes(
     Ok(bytes)
 }
 
-fn cleanup_prepared_spool(temporary: &Path, sealed: &Path, directory: &Path) -> Result<()> {
+fn cleanup_prepared_spool(temporary: &Path, sealed: &Path, _directory: &Path) -> Result<()> {
     #[cfg(windows)]
     let remove = |path: &Path| -> Result<()> {
         match fs::symlink_metadata(path) {
@@ -218,7 +218,7 @@ fn cleanup_prepared_spool(temporary: &Path, sealed: &Path, directory: &Path) -> 
     let temporary_error = remove(temporary).err();
     let sealed_error = remove(sealed).err();
     #[cfg(not(windows))]
-    let sync_error = sync_dir(directory).err();
+    let sync_error = sync_dir(_directory).err();
     #[cfg(windows)]
     let sync_error: Option<Error> = None;
     temporary_error
