@@ -32,6 +32,8 @@ a published digest. A fixed status receipt supports only its stated outcome.
 | SQL four-case qualification and stage diagnostics (#712) | Reject encrypted trial data. Require plaintext inputs and outputs sufficient to reproduce each public numerical claim. |
 | Selected-environment inventory, socket inventory, offline wire capture and inspector (#684) | Reject encrypted inventories and captures. Public status receipts do not establish the 54-cell performance comparison. |
 | Windows overflow compatibility and selected parity inventory | Reject encrypted diagnostics. Review the independent plaintext result against the particular claim. |
+| HNSW transaction memory and release-wheel measurements (#681, #693) | Reject encrypted samples and diagnostics. Require plaintext per-arm statistics and definitions for numerical comparisons. Review wheel identity and functional checks separately. |
+| Release tracker and test-environment receipts (#690, #804) | Follow each claim to its original plaintext result. An encrypted bundle or its digest cannot substantiate the numerical claim. |
 | Certificate rotation and transport checks | These establish properties of transport or certificate handling. They do not establish a measured value. |
 
 The historical WAL comparison used baseline `d995c550` and candidate
