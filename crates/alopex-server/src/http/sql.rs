@@ -2707,7 +2707,10 @@ fn classify_statement_schema(
         | alopex_sql::ast::StatementKind::AlterTable(_)
         | alopex_sql::ast::StatementKind::Truncate(_)
         | alopex_sql::ast::StatementKind::CreateIndex(_)
-        | alopex_sql::ast::StatementKind::DropIndex(_) => StatementSchemaClass::SchemaMutation,
+        | alopex_sql::ast::StatementKind::DropIndex(_)
+        | alopex_sql::ast::StatementKind::CreateSequence(_)
+        | alopex_sql::ast::StatementKind::AlterSequence(_)
+        | alopex_sql::ast::StatementKind::DropSequence(_) => StatementSchemaClass::SchemaMutation,
         alopex_sql::ast::StatementKind::Select(_)
         | alopex_sql::ast::StatementKind::Values(_)
         | alopex_sql::ast::StatementKind::Insert(_)
@@ -4407,6 +4410,14 @@ mod tests {
         assert!(!is_ddl("VALUES (1);"));
         assert!(!is_write_sql("VALUES (1);"));
         assert!(!is_ddl("INSERT INTO items (id) VALUES (1);"));
+    }
+
+    #[test]
+    fn sequence_ddl_is_included_in_schema_audit_classification() {
+        assert!(is_ddl("CREATE SEQUENCE ids"));
+        assert!(is_ddl("ALTER SEQUENCE ids RESTART WITH 10"));
+        assert!(is_ddl("DROP SEQUENCE ids"));
+        assert!(!is_ddl("SELECT nextval('ids')"));
     }
 
     #[test]
