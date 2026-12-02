@@ -2794,6 +2794,27 @@ mod tests {
     }
 
     #[test]
+    fn open_with_config_restores_persistent_sql_catalog() {
+        use alopex_sql::catalog::{Catalog, PersistentCatalog, TableMetadata};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("configured-db");
+        let db = Database::open_with_config(crate::EmbeddedConfig::disk(path.clone())).unwrap();
+        let mut persistent = PersistentCatalog::new(db.store.clone());
+        let table = TableMetadata::new("persisted", Vec::new());
+        let mut txn = db.store.begin(TxnMode::ReadWrite).unwrap();
+        persistent.persist_create_table(&mut txn, &table).unwrap();
+        txn.commit_self().unwrap();
+        drop(persistent);
+        db.close().unwrap();
+        drop(db);
+
+        let reopened = Database::open_with_config(crate::EmbeddedConfig::disk(path)).unwrap();
+        let catalog = reopened.sql_catalog.read().unwrap();
+        assert!(catalog.get_table("persisted").is_some());
+    }
+
+    #[test]
     fn owned_rollback_reuses_unmodified_cold_hnsw_load() {
         let db = Arc::new(Database::new());
         db.execute_sql(
