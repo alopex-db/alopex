@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -50,6 +51,10 @@ import issue681_hosted_rust_preflight as rust_preflight
 import issue681_hosted_storage as scoped_storage
 import issue681_public_assets_produce as producer
 
+SCOPE = (
+    "hosted release-profile four-cell Python KV/SQL WAL overflow "
+    "comparison; process-exit replay is not device power-loss proof"
+)
 CASE = "WAL_COST_682_PUBLIC"
 ERROR = "WAL_COST_682"
 SCHEMA = "alopex.issue682-wal-cost-public/v1"
@@ -171,41 +176,6 @@ FORBIDDEN_PUBLIC_TOKENS = (
     "ghs_",
     "ghp_",
 )
-
-DIAG_CODES = frozenset({
-    "PREFLIGHT_ENV",
-    "PREFLIGHT_SOURCE",
-    "PREFLIGHT_STORAGE",
-    "PREFLIGHT_RUST",
-    "ACQUIRE_SOURCES",
-    "ACQUIRE_NIM",
-    "ACQUIRE_NIMBLE",
-    "ACQUIRE_SEED",
-    "ACQUIRE_PARSER_BUILD",
-    "ACQUIRE_PARSER_STAGE",
-    "ACQUIRE_CARGO_VENDOR",
-    "BUILD_CARGO",
-    "BUILD_CARGO_EXIT",
-    "BUILD_CARGO_TIMEOUT",
-    "BUILD_CARGO_CAPACITY",
-    "BUILD_ELF",
-    "BUILD_STAGE",
-    "BUILD_SMOKE",
-    "MEASURE_CHILD",
-    "MEASURE_VERIFY",
-    "MEASURE_SUMMARY",
-    "AUDIT_PUBLIC",
-    "TIME_BUDGET",
-    "STORAGE_CAPACITY",
-    "STORAGE",
-    "PUBLIC_CAPACITY",
-    "TOOLCHAIN",
-    "PUBLIC_PARSER_INPUT",
-    "PUBLIC_VENDOR",
-    "PUBLIC_ACQUIRE",
-    ERROR,
-})
-
 
 def require(condition: bool, code: str = ERROR) -> None:
     if not condition:
@@ -339,6 +309,8 @@ def run_child(
     surface: str,
     size: int,
     expected_native: str,
+    *,
+    inspect_writer=None,
 ) -> None:
     """Isolated write/verify child matching public_api_cost.py semantics."""
     _pin_first_cpu()
@@ -408,7 +380,8 @@ def run_child(
             "MEASURE_VERIFY",
         )
         record.update(sizes(directory))
-        record["overflow_stats"] = db.wal_overflow_stats()
+        if inspect_writer is not None:
+            inspect_writer(db, record)
         sys.stdout.write(json.dumps(record, sort_keys=True) + "\n")
         sys.stdout.flush()
         os._exit(0)  # Exit without destructors/checkpoint to preserve live WAL.
@@ -531,15 +504,12 @@ def summarize(rows: list[dict[str, object]]) -> dict[str, object]:
         "warmup_excluded_from_medians": True,
         "writer_processes": len(ARMS) * len(SHAPES) * ROUNDS,
         "reader_processes": len(ARMS) * len(SHAPES) * ROUNDS * 2,
-        "scope": (
-            "hosted release-profile four-cell Python KV/SQL WAL overflow "
-            "comparison; process-exit replay is not device power-loss proof"
-        ),
+        "scope": SCOPE,
     }
 
 
 def _is_number(value: object) -> bool:
-    return type(value) in (int, float) and not isinstance(value, bool)
+    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def audit_public_report(raw: bytes) -> tuple[dict[str, object], str]:
@@ -570,7 +540,7 @@ def audit_public_report(raw: bytes) -> tuple[dict[str, object], str]:
         parsed["investigate_threshold"] == INVESTIGATE_RATIO_THRESHOLD,
         "AUDIT_PUBLIC",
     )
-    require(isinstance(parsed["scope"], str) and bool(parsed["scope"]), "AUDIT_PUBLIC")
+    require(parsed["scope"] == SCOPE, "AUDIT_PUBLIC")
 
     pins = parsed["pins"]
     require(type(pins) is dict and set(pins) == set(ARMS), "AUDIT_PUBLIC")
@@ -655,7 +625,8 @@ def _git_output(args: list[str], cwd: Path, env: dict[str, str]) -> str:
         cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         text=True,
         timeout=30,
         check=False,
@@ -686,13 +657,7 @@ def _acquire_pair_sources(
     git_home.mkdir(mode=0o700)
     git_env = acquire_source._git_env(git_home)
     sources: dict[str, Path] = {}
-    log_path = parent / "git-acquire.private.log"
-    fd = os.open(
-        log_path,
-        os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
-    with os.fdopen(fd, "wb") as log:
+    with open(os.devnull, "wb") as log:
         for arm in ARMS:
             pin = PINS[arm]
             checkout = parent / arm
@@ -772,14 +737,8 @@ def _build_parser_for_candidate(
         "GIT_CONFIG_NOSYSTEM": "1",
     }
     argv = _parser_build_argv(candidate_source, archive_dir, output_lib)
-    log_path = build_parent / "parser-build.private.log"
-    fd = os.open(
-        log_path,
-        os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
     deadline = time.monotonic() + 20 * 60
-    with os.fdopen(fd, "wb") as log:
+    with open(os.devnull, "wb") as log:
         guard(force=True)
         process = subprocess.Popen(
             argv,
@@ -853,14 +812,8 @@ def _stage_cargo_vendor(
             str(sources["before"] / "Cargo.toml"),
             str(partial),
         ]
-        log_path = scratch_parent / "cargo-vendor.private.log"
-        fd = os.open(
-            log_path,
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
-            0o600,
-        )
         deadline = time.monotonic() + timeout
-        with os.fdopen(fd, "wb") as log:
+        with open(os.devnull, "wb") as log:
             guard(force=True)
             process = subprocess.Popen(
                 argv,
@@ -980,14 +933,8 @@ def _build_and_stage_arm(
         "alopex-py",
         "--lib",
     ]
-    log_path = work_dir / f"build-{arm}.private.log"
-    fd = os.open(
-        log_path,
-        os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
     deadline = time.monotonic() + timeout_s
-    with os.fdopen(fd, "wb") as log:
+    with open(os.devnull, "wb") as log:
         try:
             guard(force=True)
         except BaseException:
@@ -1086,7 +1033,8 @@ def _build_and_stage_arm(
             ],
             env=smoke_env,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             timeout=CHILD_TIMEOUT_SECONDS,
             check=False,
@@ -1176,7 +1124,8 @@ def _run_measurement_matrix(
                             ],
                             env=env,
                             stdin=subprocess.DEVNULL,
-                            capture_output=True,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
                             text=True,
                             timeout=CHILD_TIMEOUT_SECONDS,
                             check=False,
@@ -1251,12 +1200,9 @@ def run_hosted_job(
         "audit": "pending",
         "export": "pending",
     }
-    current_stage = "preflight"
-    current_substage = "env"
     task_parent = home_parent = None
     try:
         # Stage 1: preflight
-        current_substage = "env"
         require(
             env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
             and env.get("GITHUB_REPOSITORY") == REPOSITORY_SLUG
@@ -1275,22 +1221,18 @@ def run_hosted_job(
         home_parent = Path(tempfile.mkdtemp(prefix=".alopex-682-home-", dir=home))
         os.chmod(home_parent, 0o700)
 
-        current_substage = "manifest"
         manifest = scoped_storage.make_manifest(
             workspace, runner_temp, task_parent=task_parent, home_parent=home_parent
         )
-        current_substage = "storage_guard"
         guard = capacity.HostStorageGuard(workspace, manifest=manifest)
         guard(force=True)
-        current_substage = "rust_install"
         rust_preflight.install_pinned_minimal(
-            guard, task_parent / "rustup-install.private.log"
+            guard, None
         )
         stages["preflight"] = "passed"
         _emit({"case": CASE, "stage": "preflight", "status": "passed"})
 
         # Stage 2: acquire
-        current_stage = "acquire"
         acquire_started = time.monotonic()
         dirs = {}
         for name in (
@@ -1309,25 +1251,17 @@ def run_hosted_job(
         cargo_home = home_parent / "cargo"
         cargo_home.mkdir(mode=0o700)
 
-        current_substage = "sources"
         sources, git_env = _acquire_pair_sources(dirs["sources"], guard)
         _emit({"case": CASE, "stage": "acquire", "substage": "sources", "status": "passed"})
 
-        current_substage = "nim_fetch"
-        nim_archive.fetch_archive(dirs["nim"], guard)
-        current_substage = "nim_extract"
-        extracted = nim_archive.extract_archive(dirs["nim"], guard)
-        current_substage = "parser_tools"
+        nim_archive.fetch_archive(dirs["nim"], guard, diagnostics=False)
+        extracted = nim_archive.extract_archive(dirs["nim"], guard, diagnostics=False)
         try:
             tools = parser_tools.verify_tools(extracted, guard)
         except ValueError:
-            current_substage = "nimble_install"
             parser_tools.install_pinned_nimble(extracted, guard)
-            current_substage = "parser_tools"
             tools = parser_tools.verify_tools(extracted, guard)
-        current_substage = "parser_seed"
-        seed = parser_seed.acquire_seed(dirs["seed"], guard, git_env)
-        current_substage = "parser_build"
+        seed = parser_seed.acquire_seed(dirs["seed"], guard, git_env, diagnostics=False)
         parser = _build_parser_for_candidate(
             sources["candidate"],
             tools["nim"],
@@ -1340,7 +1274,6 @@ def run_hosted_job(
         )
         _emit({"case": CASE, "stage": "acquire", "substage": "parser", "status": "passed"})
 
-        current_substage = "cargo_vendor"
         remaining_acquire = max(
             60, int(ACQUIRE_BUDGET_SECONDS - (time.monotonic() - acquire_started))
         )
@@ -1350,7 +1283,6 @@ def run_hosted_job(
         for reclaim in ("nim", "seed", "parser-build"):
             shutil.rmtree(dirs[reclaim], ignore_errors=True)
         guard(force=True)
-        current_substage = "checkpoint"
         check_checkpoint_budget(
             time.monotonic() - job_started, 10 * 60
         )
@@ -1363,12 +1295,10 @@ def run_hosted_job(
         })
 
         # Stage 3: build (serialized before -> candidate using shared target)
-        current_stage = "build"
         build_started = time.monotonic()
         packages: dict[str, Path] = {}
         pins: dict[str, dict[str, object]] = {}
         for arm in ARMS:
-            current_substage = f"build_{arm}"
             arm_started = time.monotonic()
             check_checkpoint_budget(time.monotonic() - job_started, 5 * 60)
             pkg_root, pin_entry = _build_and_stage_arm(
@@ -1397,7 +1327,6 @@ def run_hosted_job(
             shutil.rmtree(dirs[reclaim], ignore_errors=True)
         shutil.rmtree(cargo_home, ignore_errors=True)
         guard(force=True)
-        current_substage = "checkpoint"
         check_checkpoint_budget(time.monotonic() - job_started, 3 * 60)
         stages["build"] = "passed"
         _emit({
@@ -1408,8 +1337,6 @@ def run_hosted_job(
         })
 
         # Stage 4: measure (48 writers + 96 readers with per-round checkpoint)
-        current_stage = "measure"
-        current_substage = "matrix"
         measure_started = time.monotonic()
         hashes = {arm: str(pins[arm]["native_sha256"]) for arm in ARMS}
         if quick_shape is not None:
@@ -1445,18 +1372,7 @@ def run_hosted_job(
             dirs["work"],
             guard,
             job_started,
-            on_round=lambda idx, total, r_s, j_s: _emit({
-                "case": CASE,
-                "stage": "measure",
-                "substage": "round",
-                "round": idx,
-                "total_rounds": total,
-                "status": "passed",
-                "elapsed_s": round(r_s, 3),
-                "job_elapsed_s": int(j_s),
-            }),
         )
-        current_substage = "summarize"
         summary = summarize(rows)
         stages["measure"] = "passed"
         _emit({
@@ -1467,8 +1383,6 @@ def run_hosted_job(
         })
 
         # Stage 5: independent public audit
-        current_stage = "audit"
-        current_substage = "audit_public"
         report = {
             "schema": SCHEMA,
             "status": "measured",
@@ -1487,11 +1401,7 @@ def run_hosted_job(
         _emit({"case": CASE, "stage": "audit", "status": "passed"})
 
         # Stage 6: export allowlisted public JSON only
-        current_stage = "export"
-        current_substage = "write_export"
         export_dir = runner_temp / "issue682-public-export"
-        if export_dir.exists():
-            shutil.rmtree(export_dir)
         export_dir.mkdir(mode=0o700)
         os.chmod(export_dir, 0o700)
         export_file = export_dir / "issue682-wal-cost-public.json"
@@ -1507,29 +1417,8 @@ def run_hosted_job(
             "stages": stages,
         })
         return 0
-    except ValueError as exc:
-        code = str(exc) if str(exc) in DIAG_CODES else ERROR
-        stages[current_stage] = "failed"
-        _emit({
-            "case": CASE,
-            "outcome": "failed",
-            "error_code": code,
-            "failed_stage": current_stage,
-            "failed_substage": current_substage,
-            "stages": stages,
-        })
-        return 1
-    except BaseException as exc:
-        stages[current_stage] = "failed"
-        _emit({
-            "case": CASE,
-            "outcome": "failed",
-            "error_code": ERROR,
-            "error_type": type(exc).__name__,
-            "failed_stage": current_stage,
-            "failed_substage": current_substage,
-            "stages": stages,
-        })
+    except Exception:
+        _emit({"case": CASE, "outcome": "failed", "error_code": ERROR})
         return 1
     finally:
         for directory in (task_parent, home_parent):
@@ -1537,8 +1426,13 @@ def run_hosted_job(
                 shutil.rmtree(directory, ignore_errors=True)
 
 
+class PublicArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "WAL_COST_INVALID_ARGUMENTS\n")
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = PublicArgumentParser(description=__doc__)
     parser.add_argument("--child", choices=("write", "verify"))
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--surface", choices=("kv", "sql"))
@@ -1557,15 +1451,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.regression_ratio is not None or args.compare_full:
         parser.error("--regression-ratio and --compare-full require --quick")
     if args.child:
-        require(
-            args.fixture is not None
-            and args.surface is not None
-            and args.size is not None
-            and args.native_sha is not None
-            and HEX64.fullmatch(args.native_sha) is not None,
-            "MEASURE_VERIFY",
-        )
-        run_child(args.child, args.fixture, args.surface, args.size, args.native_sha)
+        try:
+            require(
+                args.fixture is not None
+                and args.surface is not None
+                and args.size is not None
+                and args.native_sha is not None
+                and HEX64.fullmatch(args.native_sha) is not None,
+                "MEASURE_VERIFY",
+            )
+            run_child(args.child, args.fixture, args.surface, args.size, args.native_sha)
+        except Exception:
+            _emit({"case": CASE, "outcome": "failed", "error_code": "MEASURE_CHILD"})
+            return 1
         return 0
     return run_hosted_job()
 

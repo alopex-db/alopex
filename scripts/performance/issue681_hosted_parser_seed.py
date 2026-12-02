@@ -203,7 +203,7 @@ def _verify_seed(seed, log, guard):
     guard()
 
 
-def acquire_seed(parent, guard, git_env, *, diag=None):
+def acquire_seed(parent, guard, git_env, *, diag=None, diagnostics=True):
     """Return an authenticated owner-only seed, or only PUBLIC_PARSER_INPUT."""
     owned_dirs = []
     owned_log = None
@@ -216,12 +216,16 @@ def acquire_seed(parent, guard, git_env, *, diag=None):
         _sealed_git_env(git_env)
         source._trusted_git()
         guard()
-        log_path = parent / "seed.private.log"
-        fd = os.open(log_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
-                     getattr(os, "O_NOFOLLOW", 0), 0o600)
-        log_info = os.fstat(fd)
-        owned_log = (log_info.st_dev, log_info.st_ino)
-        with os.fdopen(fd, "wb") as log:
+        if diagnostics:
+            log_path = parent / "seed.private.log"
+            fd = os.open(log_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
+                         getattr(os, "O_NOFOLLOW", 0), 0o600)
+            log_info = os.fstat(fd)
+            owned_log = (log_info.st_dev, log_info.st_ino)
+            stream = os.fdopen(fd, "wb")
+        else:
+            stream = open(os.devnull, "wb")
+        with stream as log:
             checkouts = parent / "checkouts"
             seed = parent / "seed"
             checkouts.mkdir(mode=0o700)

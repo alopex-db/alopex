@@ -2077,12 +2077,15 @@ jobs:
             fi
           fi
           python3 -B scripts/performance/issue682_hosted_wal_cost.py "${args[@]}"
+      - name: Reject unexpected WAL publication content
+        if: ${{ success() && inputs.wal_quick == '' }}
+        run: python3 -B scripts/performance/audit_wal_public_export.py "$RUNNER_TEMP/issue682-public-export"
       - name: Upload audited public WAL cost JSON artifact
         if: ${{ success() && inputs.wal_quick == '' }}
         uses: actions/upload-artifact@v4
         with:
           name: issue682-wal-cost-public-${{ github.run_id }}
-          path: ${{ runner.temp }}/issue682-public-export/
+          path: ${{ runner.temp }}/issue682-public-export/issue682-wal-cost-public.json
           if-no-files-found: error
           retention-days: 14
   s04_inspect:

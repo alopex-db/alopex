@@ -17,6 +17,7 @@ PERF_DIR = Path(__file__).resolve().parents[1]
 if str(PERF_DIR) not in sys.path:
     sys.path.insert(0, str(PERF_DIR))
 
+from audit_wal_public_export import audit_directory
 import issue682_hosted_wal_cost as mod
 
 
@@ -78,6 +79,24 @@ def _sample_report(*, after_commit_ns: int = 100, before_commit_ns: int = 100):
 
 
 class Issue682HostedWalCostTests(unittest.TestCase):
+    def test_public_export_rejects_extra_files_and_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "issue682-wal-cost-public.json"
+            report = _sample_report()
+            path.write_bytes(mod._canonical(report))
+            audit_directory(root)
+            for name in ("private-evidence.cms", ".hidden"):
+                extra = root / name
+                extra.touch()
+                with self.assertRaises(ValueError):
+                    audit_directory(root)
+                extra.unlink()
+            report["medians"]["before-kv-16"]["debug"] = "detail"
+            path.write_bytes(mod._canonical(report))
+            with self.assertRaises(ValueError):
+                audit_directory(root)
+
     def test_literal_pins_and_options_match_contract(self):
         self.assertEqual(
             mod.PINS["before"]["commit"], "d995c550152e734ce821eb3de93180b533aad2f7"
@@ -301,6 +320,7 @@ class Issue682HostedWalCostTests(unittest.TestCase):
             self.assertEqual(w.returncode, 0, w.stderr)
             wdata = json.loads(w.stdout)
             self.assertEqual(wdata["status"], "passed")
+            self.assertNotIn("overflow_stats", wdata)
             self.assertEqual(wdata["wal_bytes"], 64)
 
             v = subprocess.run(

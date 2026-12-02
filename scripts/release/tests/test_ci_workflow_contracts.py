@@ -132,7 +132,7 @@ class CiWorkflowContractTests(unittest.TestCase):
             if name != "wal_cost_682":
                 self.assertIn("!inputs.wal_cost_mode", job["if"], name)
         steps = wal_job["steps"]
-        self.assertEqual(len(steps), 4)
+        self.assertEqual(len(steps), 5)
         self.assertEqual(steps[0]["name"], "Gate selected source and storage before checkout")
         self.assertIn("Fetch exact selected source", steps[1]["name"])
         self.assertIn("GIT_CONFIG_NOSYSTEM", steps[1]["run"])
@@ -147,8 +147,10 @@ class CiWorkflowContractTests(unittest.TestCase):
             steps[2]["run"],
         )
         self.assertEqual(steps[3]["if"], "${{ success() && inputs.wal_quick == '' }}")
-        self.assertEqual(steps[3]["uses"], "actions/upload-artifact@v4")
-        self.assertEqual(steps[3]["with"]["path"], "${{ runner.temp }}/issue682-public-export/")
+        self.assertIn("audit_wal_public_export.py", steps[3]["run"])
+        self.assertEqual(steps[4]["if"], steps[3]["if"])
+        self.assertEqual(steps[4]["uses"], "actions/upload-artifact@v4")
+        self.assertEqual(steps[4]["with"]["path"], "${{ runner.temp }}/issue682-public-export/issue682-wal-cost-public.json")
         serialized = json.dumps(wal_job)
         for forbidden in ("private-evidence.cms", "native-evidence-cert.pem", "docker"):
             self.assertNotIn(forbidden, serialized)

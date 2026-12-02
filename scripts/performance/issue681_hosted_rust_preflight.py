@@ -115,11 +115,11 @@ def _stop_process(process):
         process.wait()
 
 
-def install_pinned_minimal(guard, log_path: Path, *, timeout: int = 300):
+def install_pinned_minimal(guard, log_path: Path | None, *, timeout: int = 300):
     """Install pinned Rust VERSION --profile minimal under storage guard, then verify check()."""
-    require(callable(guard) and isinstance(log_path, Path) and
+    require(callable(guard) and (log_path is None or (isinstance(log_path, Path) and
             log_path.is_absolute() and not log_path.exists() and
-            not log_path.is_symlink() and type(timeout) is int and 1 <= timeout <= 600)
+            not log_path.is_symlink())) and type(timeout) is int and 1 <= timeout <= 600)
     check_admission()
     home = Path.home()
     search = str(home / ".cargo/bin") + ":/usr/local/bin:/usr/bin:/bin"
@@ -127,12 +127,17 @@ def install_pinned_minimal(guard, log_path: Path, *, timeout: int = 300):
     environment = {"HOME": str(home), "PATH": search, "LANG": "C",
                    "RUSTUP_AUTO_INSTALL": "0"}
     guard()
-    fd = os.open(log_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
-                 getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        info = os.fstat(stream.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and
-                stat.S_IMODE(info.st_mode) == 0o600)
+    if log_path is None:
+        stream = open(os.devnull, "wb")
+    else:
+        fd = os.open(log_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
+                     getattr(os, "O_NOFOLLOW", 0), 0o600)
+        stream = os.fdopen(fd, "wb")
+    with stream:
+        if log_path is not None:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and
+                    stat.S_IMODE(info.st_mode) == 0o600)
         process = subprocess.Popen(
             [str(rustup), "toolchain", "install", VERSION,
              "--profile", "minimal", "--no-self-update"],

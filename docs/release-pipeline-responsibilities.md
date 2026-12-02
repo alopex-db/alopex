@@ -164,3 +164,5 @@ Neither job is in the primary Core/RC/Python dependency graph. Primary Linux,
 Windows, and Apple Silicon jobs remain mandatory. The optional workflow uses
 stable Core assets and can run after primary delivery; queued, running, or failed
 Intel jobs do not change primary qualification or publication status.
+
+For review of WAL measurements and historical encrypted artifacts, see the [public evidence criteria](release/wal-measurement-evidence.md).
