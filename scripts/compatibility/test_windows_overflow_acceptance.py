@@ -7,17 +7,14 @@ import tempfile
 from pathlib import Path
 import unittest
 import json
-import contextlib
-import io
 from unittest import mock
 import subprocess
 import time
-import windows_overflow_acceptance as acceptance
+import windows_overflow_debug as acceptance
 
-from windows_overflow_acceptance import (
-    STAGES, PHASES, PILOT_PHASES, OLD_WHEEL_NAME, OLD_WHEEL_SHA256, EvidenceError,
-    pilot_peak_allocated_bytes, pilot_projected_seconds, projected_full_time, validate_pilot_admission,
-    public_result, publish,
+from windows_overflow_debug import (
+    STAGES, EvidenceError,
+    pilot_peak_allocated_bytes, pilot_projected_seconds, projected_full_time,
     require_runner, validate_python_report,
     validate_pytest, validate_rust_log,
     native_git_bash, retry_readonly,
@@ -35,9 +32,9 @@ class AcceptanceGuardTests(unittest.TestCase):
             gate = job.index("- name: Admit physical volumes before checkout and tool setup")
             checkout = job.index("- uses: actions/checkout@v4")
             python_setup = job.index("- uses: actions/setup-python@v5")
-            prepare = job.index("windows_overflow_acceptance.py prepare")
+            prepare = job.index("windows_overflow_public.py prepare")
             rust_setup = job.index("- uses: dtolnay/rust-toolchain@1.96.0")
-            nim_setup = job.index("windows_overflow_acceptance.py toolchain")
+            nim_setup = job.index("windows_overflow_public.py toolchain")
             self.assertLess(gate, checkout)
             self.assertLess(checkout, python_setup)
             self.assertLess(python_setup, prepare)
@@ -49,7 +46,7 @@ class AcceptanceGuardTests(unittest.TestCase):
             self.assertIn("id: python_setup", job[python_setup:prepare])
             guarded_tail = job[nim_setup:]
             guard = "if: always() && steps.checkout.outcome == 'success' && steps.python_setup.outcome == 'success'"
-            self.assertEqual(guarded_tail.count(guard), 3)
+            self.assertEqual(guarded_tail.count(guard), 2)
 
     def test_physical_admission_records_private_volumes_and_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -108,33 +105,6 @@ class AcceptanceGuardTests(unittest.TestCase):
                     with self.assertRaises(EvidenceError) as caught:
                         owner.run("physical-stop", ["pilot-command"])
                 self.assertEqual(caught.exception.code, marker)
-
-    def test_evidence_certificate_has_exact_cross_platform_checkout_bytes(self):
-        attributes = (acceptance.REPO / ".gitattributes").read_text(encoding="utf-8")
-        self.assertIn("/.github/ops/native-evidence-cert.pem text eol=lf", attributes.splitlines())
-        self.assertEqual(acceptance.digest(acceptance.EVIDENCE_CERT),
-                         acceptance.EVIDENCE_CERT_SHA256)
-
-    def test_full_prepare_rejects_missing_or_stale_pilot_admission(self):
-        source = {"sha": "a" * 40, "tree": "b" * 40,
-                  "workflow_sha256": "c" * 64, "driver_sha256": "d" * 64}
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "admission.json"
-            with self.assertRaises(EvidenceError):
-                validate_pilot_admission(path, source)
-            receipt = {"schema": "alopex.windows-overflow-pilot-admission/v1",
-                       "pilot_run_id": "123", "pilot_run_attempt": "1",
-                       "source_sha": source["sha"], "source_tree": source["tree"],
-                       "workflow_sha256": source["workflow_sha256"],
-                       "driver_sha256": source["driver_sha256"],
-                       "artifact_sha256": "e" * 64, "admitted": True}
-            path.write_text(json.dumps(receipt))
-            self.assertEqual(validate_pilot_admission(path, source), receipt)
-            receipt["source_sha"] = "f" * 40
-            path.write_text(json.dumps(receipt))
-            with self.assertRaises(EvidenceError) as caught:
-                validate_pilot_admission(path, source)
-            self.assertEqual(caught.exception.code, "PILOT")
 
     def test_stalled_pilot_command_stops_owned_tree_at_twenty_minutes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -228,150 +198,52 @@ class AcceptanceGuardTests(unittest.TestCase):
         timings["rust-case"] = 90.0
         self.assertGreater(pilot_projected_seconds(timings) + 600, 6_600)
 
-    def test_pilot_public_receipt_requires_source_probe_and_cleanup(self):
-        sha = "a" * 40
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            for phase in PILOT_PHASES:
-                (output / f"phase-{phase}.json").write_text(json.dumps({
-                    "phase": phase, "status": "passed"}))
-            source = {"sha": sha, "tree": "b" * 40,
-                      "workflow_sha256": "c" * 64, "driver_sha256": "d" * 64,
-                      "run_id": "123", "attempt": "1"}
-            (output / "source.json").write_text(json.dumps(source))
-            (output / "cleanup.json").write_text(json.dumps({
-                "target_removed": True, "work_removed": True}))
-            pilot = {"source": source, "budget_admitted": True,
-                     "probe_counts": {"ordinary": 1, "rust": 1, "python": 1,
-                                      "old_wheel": 1}}
-            (output / "pilot.json").write_text(json.dumps(pilot))
-            public = public_result(output, sha, "windows-overflow-pilot")
-            self.assertEqual(public["outcome"], "passed")
-            self.assertEqual(public["case"], "WINDOWS_OVERFLOW_PILOT")
-            self.assertEqual(public["source_tree"], "b" * 40)
-            pilot["probe_counts"]["python"] = 0
-            (output / "pilot.json").write_text(json.dumps(pilot))
-            self.assertEqual(public_result(output, sha, "windows-overflow-pilot")[
-                "error_code"], "PILOT")
-
-    def test_public_output_does_not_follow_a_symlink(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "outside").mkdir()
-            try:
-                (root / "output").symlink_to(root / "outside", target_is_directory=True)
-            except (OSError, NotImplementedError):
-                self.skipTest("symlink creation unavailable")
-            with self.assertRaises(EvidenceError):
-                publish(root / "output", "a" * 40)
-            self.assertEqual(list((root / "outside").iterdir()), [])
-
-    def test_manual_workflow_uploads_only_fixed_public_and_encrypted_files(self):
+    def test_manual_workflow_uploads_only_audited_plaintext(self):
         workflow = (acceptance.REPO / ".github/workflows/compatibility.yml").read_text()
         pilot_job = workflow.split("  windows-overflow-pilot:", 1)[1].split(
             "  windows-overflow-public:", 1)[0]
         self.assertLess(pilot_job.index("Start bounded pilot clock"),
                         pilot_job.index("actions/checkout@v4"))
-        self.assertLess(pilot_job.index("windows_overflow_acceptance.py prepare"),
-                        pilot_job.index("windows_overflow_acceptance.py toolchain"))
-        self.assertLess(pilot_job.index("windows_overflow_acceptance.py toolchain"),
-                        pilot_job.index("windows_overflow_acceptance.py parser"))
+        self.assertLess(pilot_job.index("windows_overflow_public.py prepare"),
+                        pilot_job.index("windows_overflow_public.py toolchain"))
+        self.assertLess(pilot_job.index("windows_overflow_public.py toolchain"),
+                        pilot_job.index("windows_overflow_public.py parser"))
         self.assertNotIn("uses: ./.github/actions/setup-nim-parser-toolchain", pilot_job)
         self.assertNotIn("-m unittest", pilot_job)
         self.assertNotIn("CARGO_TARGET_DIR:", pilot_job)
-        self.assertLess(pilot_job.index("windows_overflow_acceptance.py pilot"),
-                        pilot_job.index("windows_overflow_acceptance.py cleanup"))
+        self.assertLess(pilot_job.index("windows_overflow_public.py pilot"),
+                        pilot_job.index("windows_overflow_public.py cleanup"))
         self.assertEqual(workflow.count("inputs.acceptance_suite == 'full'"), 3)
         job = workflow.split("  windows-overflow-public:", 1)[1].split(
             "  historical-parser:", 1)[0]
         self.assertLess(job.index("Start full-job clock before checkout"),
                         job.index("actions/checkout@v4"))
-        self.assertLess(job.index("windows_pilot_attestation.py"),
-                        job.index("windows_overflow_acceptance.py prepare"))
-        self.assertLess(job.index("windows_overflow_acceptance.py prepare"),
-                        job.index("windows_overflow_acceptance.py toolchain"))
-        self.assertLess(job.index("windows_overflow_acceptance.py toolchain"),
-                        job.index("windows_overflow_acceptance.py parser"))
+        self.assertLess(job.index("windows_public_evidence.py admit"),
+                        job.index("windows_overflow_public.py prepare"))
+        self.assertLess(job.index("windows_overflow_public.py prepare"),
+                        job.index("windows_overflow_public.py toolchain"))
+        self.assertLess(job.index("windows_overflow_public.py toolchain"),
+                        job.index("windows_overflow_public.py parser"))
         self.assertNotIn("uses: ./.github/actions/setup-nim-parser-toolchain", job)
         self.assertNotIn("-m unittest", job)
         self.assertNotIn("CARGO_TARGET_DIR:", job)
-        upload = job.split("      - name: Upload encrypted diagnostics and validated public result", 1)[1]
-        self.assertIn("artifacts/windows-overflow-public/public.json", upload)
-        self.assertIn("artifacts/windows-overflow-public/private-evidence.cms", upload)
-        self.assertNotIn("**/", upload)
-        self.assertNotIn("*.log", upload)
-        self.assertNotIn("*.jsonl", upload)
-        self.assertLess(job.index("run: python scripts/compatibility/windows_overflow_acceptance.py publish"),
-                        job.index("      - name: Upload encrypted diagnostics and validated public result"))
+        for entry in (pilot_job, job):
+            self.assertNotIn("windows_overflow_debug", entry)
+            self.assertNotIn(".cms", entry)
+            self.assertIn("path: artifacts/windows-overflow-public/public.json", entry)
+            self.assertIn("if: always() && steps.public_audit.outcome == 'success'", entry)
+            self.assertLess(entry.index("windows_public_evidence.py audit"),
+                            entry.index("uses: actions/upload-artifact"))
 
-    def test_command_failure_keeps_private_exception_out_of_actions_log(self):
+    def test_debug_failure_retains_local_cause(self):
         with tempfile.TemporaryDirectory() as directory:
-            stderr = io.StringIO()
-            with (mock.patch.object(acceptance, "REPO", Path(directory)),
-                  mock.patch.object(acceptance, "Acceptance",
-                                    side_effect=RuntimeError("C:\\secret\\private.log")),
-                  mock.patch.object(acceptance.sys, "argv", ["acceptance", "normal"]),
-                  contextlib.redirect_stderr(stderr)):
-                self.assertEqual(acceptance.main(), 1)
-            self.assertEqual(stderr.getvalue().strip(), "WINDOWS_OVERFLOW_NORMAL")
-            private = Path(directory) / "artifacts/windows-overflow-public/phase-normal.private.log"
-            self.assertIn("C:\\secret", private.read_text())
-
-    def test_public_result_preserves_distinct_physical_failure_codes(self):
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            for code in ("PHYSICAL_SPACE", "VOLUME_COVERAGE"):
-                (output / "phase-prepare.json").write_text(json.dumps({
-                    "phase": "prepare", "status": "failed", "error_code": code}))
-                public = public_result(output, "a" * 40, "windows-overflow-pilot")
-                self.assertEqual(public["error_code"], code)
-                self.assertEqual(set(public), {"schema", "case", "outcome",
-                                               "error_code", "source_sha"})
-
-    def test_public_result_allowlists_success_and_fixed_failure_codes(self):
-        sha = "a" * 40
-        openssl = shutil.which("openssl")
-        if openssl is None:
-            self.skipTest("OpenSSL unavailable for local CMS verification")
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory)
-            for phase in PHASES:
-                (output / f"phase-{phase}.json").write_text(
-                    json.dumps({"phase": phase, "status": "passed"}))
-            source = {"sha": sha, "private_path": "C:\\private\\do-not-upload"}
-            (output / "source.json").write_text(json.dumps(source))
-            (output / "result.json").write_text(json.dumps({
-                "status": "passed", "source": source, "rust_boundary_cases": 24,
-                "python_boundary_cases": 24, "ordinary_python_cases": 15,
-                "legacy_container_processes": 4, "legacy_live_wal_processes": 6,
-                "legacy_wheel_sha256": OLD_WHEEL_SHA256,
-                "raw_exception": "C:\\private\\do-not-upload"}))
-            (output / "legacy-wheel-identity.json").write_text(json.dumps({
-                "filename": OLD_WHEEL_NAME, "sha256": OLD_WHEEL_SHA256}))
-            (output / "cleanup.json").write_text(json.dumps({
-                "target_removed": True, "work_removed": True,
-                "private_path": "C:\\private\\do-not-upload"}))
-            (output / "phase-legacy.json").write_text(json.dumps({
-                "phase": "legacy", "status": "failed", "secret": "C:\\private"}))
-            self.assertEqual(public_result(output, sha)["error_code"], "LEGACY")
-            (output / "phase-legacy.json").write_text(json.dumps({
-                "phase": "legacy", "status": "passed"}))
-            self.assertTrue(publish(output, sha, openssl))
-            public = (output / "public.json").read_text()
-            self.assertNotIn("private", public)
-            self.assertEqual(set(json.loads(public)), {
-                "schema", "case", "outcome", "error_code", "source_sha",
-                "ciphertext_sha256", "old_wheel_sha256"})
-            self.assertEqual({k: v for k, v in json.loads(public).items()
-                              if k != "ciphertext_sha256"}, {
-                "schema": "alopex.windows-overflow-public/v1",
-                "case": "WINDOWS_OVERFLOW_PUBLIC", "outcome": "passed",
-                "error_code": None, "source_sha": sha,
-                "old_wheel_sha256": OLD_WHEEL_SHA256})
-            self.assertTrue((output / "private-evidence.cms").is_file())
-            self.assertFalse((output / "source.json").exists())
-            self.assertNotIn("C:\\private", public)
-            self.assertIsNone(public_result(output, "invalid")["source_sha"])
+            root = Path(directory)
+            owner = mock.Mock(output=root)
+            owner.normal.side_effect = RuntimeError("private cause")
+            with mock.patch.object(acceptance, "Acceptance", return_value=owner):
+                self.assertFalse(acceptance.run_phase("normal", root))
+            self.assertIn("private cause", (root / "phase-normal.private.log").read_text())
+            self.assertFalse((root / "public.json").exists())
 
     def test_git_bash_is_selected_without_path_fallback_to_wsl(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -415,16 +287,11 @@ class AcceptanceGuardTests(unittest.TestCase):
             shutil.rmtree(root, onerror=retry_readonly)
             self.assertFalse(root.exists())
 
-    def test_manual_host_is_required(self):
-        env = {"RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_EVENT_NAME": "workflow_dispatch",
-               "ALOPEX_ACCEPTANCE_SUITE": "windows-overflow"}
-        require_runner("win32", env)
-        require_runner("win32", dict(env, ALOPEX_ACCEPTANCE_SUITE="windows-overflow-pilot"))
-        for platform, changes in (("linux", {}), ("win32", {"RUNNER_ENVIRONMENT": "self-hosted"}),
-                                  ("win32", {"GITHUB_EVENT_NAME": "pull_request"}),
-                                  ("win32", {"ALOPEX_ACCEPTANCE_SUITE": "full"})):
-            with self.subTest(platform=platform, changes=changes), self.assertRaises(RuntimeError):
-                require_runner(platform, dict(env, **changes))
+    def test_debug_entry_runs_only_on_local_windows(self):
+        require_runner("win32", {})
+        for platform, env in (("linux", {}), ("win32", {"GITHUB_ACTIONS": "true"})):
+            with self.assertRaises(RuntimeError):
+                require_runner(platform, env)
 
     def test_python_receipt_cannot_hide_missing_failed_or_duplicate_cases(self):
         cases = [{"case": f"{surface}-{mode}-{stage}", "status": "passed",
@@ -500,7 +367,7 @@ class AcceptanceGuardTests(unittest.TestCase):
             }
             with mock.patch.object(acceptance.sys, "platform", "win32"), \
                  mock.patch.dict(os.environ, env, clear=False):
-                owner = acceptance.Acceptance("pilot")
+                owner = acceptance.Acceptance("pilot", Path(directory))
             self.assertEqual(owner.env["CARGO_PROFILE_TEST_OPT_LEVEL"], "0")
 
     def test_stop_process_tree_accepts_taskkill_128_when_process_exited_and_fails_if_alive(self):

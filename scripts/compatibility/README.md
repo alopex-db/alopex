@@ -326,30 +326,30 @@ and unique key enforcement. Forced exit avoids destructor-driven convergence.
 Afterward rebuild the ordinary extension without `RUSTFLAGS`, import that exact
 copy in a fresh process and assert
 `not hasattr(alopex._alopex, '_arm_wal_test_fault')`. Preserve its separate hash.
-The existing **Compatibility** workflow has an explicit manual
-`acceptance_suite=windows-overflow` selection. Dispatch it on the exact reviewed
-branch, without adding a workflow to main. It runs only the hosted Windows
-public overflow acceptance job; ordinary PR/push and scheduled selection is
-unchanged. The manual job builds a normal extension (15 small API cases and
-hook absence), runs the instrumented Rust24/Python24 cases, then checks the
-published 0.8.16 wheel/container and independently built registry-core/live-WAL
-clients. It retains source/tree/native identities and per-phase receipts.
+The **Compatibility** workflow runs the public Windows pilot with
+`acceptance_suite=windows-overflow-pilot`. For the full suite, select
+`windows-overflow` and supply the successful pilot run ID and attempt from
+the same source. Both jobs use `windows_overflow_public.py`. The pilot probes
+whether the full run fits the execution budget. The full suite checks observable
+database behavior, including recovery of KV values and SQL rows after a failed
+commit or forced exit, SQL uniqueness after reopening, and an old reader's
+refusal to open an upgraded store without modifying it. The full suite builds
+the ordinary extension and a separate fault-instrumented extension.
 
-`windows_overflow_acceptance.py prepare` measures the isolated runner before
-toolchain/build work and declares at most 28 GB additional storage. All product
-builds use one target, two jobs, no incremental/debug symbols, and the existing
-storage watchdog. A measurement error, declared growth exhaustion, or 40 GB
-host usage stops work. The always-run cleanup removes target, owned packages,
-venvs, fixtures and parser binaries after saving compact receipts. The workflow
-uploads only JSON/JSONL/log/XML, never the built DLLs or test databases.
+The public entry produces a single `public.json` containing the suite,
+outcome, fixed failure code when applicable, source identities, and run
+identity. The workflow audits the complete export directory before upload.
+A successful pilot qualifies the source for a full run. The full run records
+its own result.
 
-The seven local guard tests need only the standard library:
-`python -m unittest discover -s scripts/compatibility -p test_windows_overflow_acceptance.py`.
-They reject nonmanual/self-hosted execution, missing/duplicate cases, hash
-mismatches, failure/skip receipts and a Rust summary without actual case names.
-They also select Git for Windows Bash explicitly (never the WSL launcher) and
-exercise removal of owned read-only Git pack files while preserving other I/O
-errors. They do not execute a native build or establish Windows acceptance.
+For local diagnosis on Windows, use a dedicated checkout with Git for Windows,
+Python 3.11 and Rust 1.96 available. Run
+`python scripts/compatibility/windows_overflow_debug.py pilot --directory <new-local-directory>`,
+or select `full` to exercise the complete suite. Choose a new directory
+outside the checkout. Read the failed phase log under its `diagnostics`
+directory to locate the failing operation. Debugging keeps detailed command
+output and per-case records locally. Parser compilation also produces native
+build files in the checkout.
 
 The harnesses support native Unix and Windows. Existing non-Windows results
 do not qualify Windows: run the same Rust24/Python24 cases against the exact

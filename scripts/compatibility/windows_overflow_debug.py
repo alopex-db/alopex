@@ -1,9 +1,4 @@
-"""Manual hosted-Windows public WAL acceptance, with bounded serial builds.
-
-This is development acceptance, not a power-loss test or release-wheel proof.
-The workflow selects each phase explicitly and always retains receipts before
-cleaning its disposable runner. No native build runs when this module is imported.
-"""
+"""Run Windows WAL debugging locally and retain private diagnostics."""
 from __future__ import annotations
 
 import argparse
@@ -13,16 +8,20 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import subprocess
 import sys
-import tempfile
 import time
 import traceback
 import xml.etree.ElementTree as ET
-import zipfile
 
 import storage
+from windows_overflow_common import (
+    FULL_CLEANUP_RESERVE_SECONDS, FULL_EARLY_STOP_SECONDS,
+    OLD_WHEEL_NAME, OLD_WHEEL_SHA256, PHYSICAL_CLEANUP_RESERVE_BYTES,
+    PHYSICAL_START_FREE_BYTES, PILOT_JOB_EARLY_STOP_SECONDS, PILOT_MAX_SECONDS,
+    TOOLCHAIN_MAX_SECONDS, EvidenceError, native_git_bash, pilot_projected_seconds,
+    projected_full_time, require, retry_readonly, stop_process_tree,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
@@ -30,41 +29,12 @@ STAGES = ("spool_write", "spool_sync", "spool_publish", "before_reference",
           "reference_append_sync", "reference_force_sync")
 PHASES = ("prepare", "toolchain", "parser", "normal", "instrumented", "legacy", "verify", "cleanup")
 PILOT_PHASES = ("prepare", "toolchain", "parser", "pilot", "cleanup")
-PHASE_CODES = {phase: phase.upper() for phase in (*PHASES, "pilot")}
-PUBLIC_SCHEMA = "alopex.windows-overflow-public/v1"
-PILOT_SCHEMA = "alopex.windows-overflow-pilot/v1"
-EVIDENCE_CERT = REPO / ".github/ops/native-evidence-cert.pem"
-EVIDENCE_CERT_SHA256 = "e8a39adb8f76185a87f805f6d083bdbe2bd7ea5d3bc05607f1a7a2e0deb8b775"
 MAX_PRIVATE_BYTES = 268_435_456
-OLD_WHEEL_NAME = "alopex-0.8.16-cp38-abi3-win_amd64.whl"
-OLD_WHEEL_SHA256 = "194401d71e5c41ab8e976330f6007529961aeeb1773aa9162a321725f079a0be"
-PILOT_MAX_SECONDS = 1_200
-PILOT_JOB_EARLY_STOP_SECONDS = 1_500
-TOOLCHAIN_MAX_SECONDS = 720
-FULL_EARLY_STOP_SECONDS = 6_600
-FULL_CLEANUP_RESERVE_SECONDS = 600
-PHYSICAL_START_FREE_BYTES = 8_000_000_000
-PHYSICAL_CLEANUP_RESERVE_BYTES = 2_000_000_000
-EXPECTED_STAGE_SECONDS = {"toolchain": 600, "parser": 240, "normal": 960, "instrumented": 1_920,
-                          "legacy": 1_200, "verify": 240}
-
-
-class EvidenceError(Exception):
-    def __init__(self, code):
-        self.code = code
-        super().__init__(code)
-
-
-def require(condition, message):
-    if not condition:
-        raise RuntimeError(message)
 
 
 def require_runner(platform, env):
-    require(platform == "win32" and env.get("RUNNER_ENVIRONMENT") == "github-hosted"
-            and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-            and env.get("ALOPEX_ACCEPTANCE_SUITE") in ("windows-overflow", "windows-overflow-pilot"),
-            "requires the explicitly selected manual suite on hosted Windows")
+    require(platform == "win32" and not env.get("GITHUB_ACTIONS"),
+            "Windows debugging requires a local Windows checkout")
     require(not sys.flags.optimize, "Python assertions must be enabled")
 
 
@@ -73,185 +43,8 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def native_git_bash(git_executable):
-    # PowerShell's PATH can resolve plain `bash` to System32's WSL launcher.
-    # Anchor this native parser build to the Git for Windows installation.
-    require(git_executable is not None, "Git for Windows executable is required")
-    git = Path(git_executable).resolve()
-    require(git.name.lower() == "git.exe", "expected native Git for Windows")
-    for bash in (git.parent / "bash.exe", git.parent.parent / "bin/bash.exe"):
-        if bash.is_file():
-            return bash
-    raise RuntimeError("Git for Windows bash.exe not found; do not fall back to WSL")
-
-
-def retry_readonly(function, path, error_info):
-    # Git pack files in the job-owned Nimble cache can carry FILE_ATTRIBUTE_READONLY.
-    # Retry only that known case; keep sharing/ACL/other IO failures visible.
-    error = error_info[1]
-    entry = Path(path)
-    if (not isinstance(error, PermissionError) or function not in (os.unlink, os.remove, os.rmdir)
-            or entry.is_symlink() or entry.stat().st_mode & stat.S_IWRITE):
-        raise error
-    entry.chmod(entry.stat().st_mode | stat.S_IWRITE)
-    function(path)
-
-
 def write(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-
-
-def validate_pilot_admission(path, source):
-    if not path:
-        raise EvidenceError("PILOT")
-    try:
-        pilot = json.loads(Path(path).read_text(encoding="utf-8"))
-        expected_keys = {"schema", "pilot_run_id", "pilot_run_attempt", "source_sha",
-                         "source_tree", "workflow_sha256", "driver_sha256",
-                         "artifact_sha256", "admitted"}
-        if (set(pilot) != expected_keys or
-                pilot["schema"] != "alopex.windows-overflow-pilot-admission/v1" or
-                pilot["admitted"] is not True or pilot["source_sha"] != source["sha"] or
-                pilot["source_tree"] != source["tree"] or
-                pilot["workflow_sha256"] != source["workflow_sha256"] or
-                pilot["driver_sha256"] != source["driver_sha256"]):
-            raise EvidenceError("PILOT")
-    except (OSError, ValueError, KeyError, TypeError):
-        raise EvidenceError("PILOT") from None
-    return pilot
-
-
-def public_result(output, source_sha, suite="windows-overflow"):
-    """Construct the public receipt from fixed fields, never from raw diagnostics."""
-    pilot_mode = suite == "windows-overflow-pilot"
-    result = {"schema": PILOT_SCHEMA if pilot_mode else PUBLIC_SCHEMA,
-              "case": "WINDOWS_OVERFLOW_PILOT" if pilot_mode else "WINDOWS_OVERFLOW_PUBLIC",
-              "outcome": "failed", "error_code": "EVIDENCE", "source_sha": source_sha}
-    if suite not in ("windows-overflow", "windows-overflow-pilot") or not re.fullmatch(
-            r"[0-9a-f]{40}", source_sha):
-        return dict(result, source_sha=None)
-    for phase in PILOT_PHASES if pilot_mode else PHASES:
-        try:
-            receipt = json.loads((output / f"phase-{phase}.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return dict(result, error_code="MISSING_" + PHASE_CODES[phase])
-        if receipt != {"phase": phase, "status": "passed"}:
-            code = receipt.get("error_code") if isinstance(receipt, dict) else None
-            allowed = {"OLD_WHEEL", "STORAGE", "SOURCE", "CASE", "TIME_BUDGET",
-                       "PILOT", "STOP_FAILURE", "PHYSICAL_SPACE", "VOLUME_COVERAGE"}
-            return dict(result, error_code=code if isinstance(code, str) and code in allowed
-                        else PHASE_CODES[phase])
-    try:
-        source = json.loads((output / "source.json").read_text(encoding="utf-8"))
-        cleanup = json.loads((output / "cleanup.json").read_text(encoding="utf-8"))
-        if source["sha"] != source_sha:
-            return dict(result, error_code="SOURCE")
-        if cleanup["target_removed"] is not True or cleanup["work_removed"] is not True:
-            return dict(result, error_code="CLEANUP")
-        if pilot_mode:
-            pilot = json.loads((output / "pilot.json").read_text(encoding="utf-8"))
-            if (pilot["source"] != source or pilot["budget_admitted"] is not True
-                    or pilot["probe_counts"] != {"ordinary": 1, "rust": 1,
-                                                  "python": 1, "old_wheel": 1}):
-                return dict(result, error_code="PILOT")
-            return dict(result, outcome="passed", error_code=None,
-                        source_tree=source["tree"], workflow_sha256=source["workflow_sha256"],
-                        driver_sha256=source["driver_sha256"], run_id=source["run_id"],
-                        run_attempt=source["attempt"], budget_admitted=True)
-        private = json.loads((output / "result.json").read_text(encoding="utf-8"))
-        old_wheel = json.loads((output / "legacy-wheel-identity.json").read_text(encoding="utf-8"))
-        if private["source"] != source:
-            return dict(result, error_code="SOURCE")
-        if (old_wheel != {"filename": OLD_WHEEL_NAME, "sha256": OLD_WHEEL_SHA256}
-                or private["legacy_wheel_sha256"] != OLD_WHEEL_SHA256):
-            return dict(result, error_code="OLD_WHEEL")
-        if (private["status"] != "passed"
-                or tuple(private[key] for key in ("rust_boundary_cases", "python_boundary_cases",
-                                                  "ordinary_python_cases", "legacy_container_processes",
-                                                  "legacy_live_wal_processes")) != (24, 24, 15, 4, 6)):
-            return dict(result, error_code="CASE")
-        if cleanup["target_removed"] is not True or cleanup["work_removed"] is not True:
-            return dict(result, error_code="CLEANUP")
-    except (OSError, ValueError, KeyError, TypeError):
-        return result
-    return dict(result, outcome="passed", error_code=None, old_wheel_sha256=OLD_WHEEL_SHA256)
-
-
-def private_files(output):
-    files = []
-    total = 0
-    for path in output.rglob("*"):
-        if path.name in ("public.json", "private-evidence.cms"):
-            continue
-        if path.is_symlink() or not (path.is_file() or path.is_dir()):
-            raise EvidenceError("PRIVATE_FILE")
-        if path.is_file():
-            total += path.stat().st_size
-            if total > MAX_PRIVATE_BYTES:
-                raise EvidenceError("PRIVATE_SIZE")
-            files.append(path)
-    return files
-
-
-def native_openssl():
-    bash = native_git_bash(shutil.which("git"))
-    for openssl in (bash.parent / "openssl.exe",
-                    bash.parent.parent / "usr/bin/openssl.exe",
-                    bash.parent.parent / "mingw64/bin/openssl.exe"):
-        if openssl.is_file():
-            return openssl
-    raise EvidenceError("SEAL_TOOL")
-
-
-def seal_private(output, openssl=None):
-    if digest(EVIDENCE_CERT) != EVIDENCE_CERT_SHA256:
-        raise EvidenceError("CERT")
-    files = private_files(output)
-    if not files:
-        raise EvidenceError("EVIDENCE")
-    with tempfile.TemporaryDirectory(prefix="alopex-windows-evidence-",
-                                     dir=os.environ.get("RUNNER_TEMP")) as temporary:
-        archive = Path(temporary) / "private.zip"
-        encrypted = Path(temporary) / "private.cms"
-        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-            for path in files:
-                bundle.write(path, path.relative_to(output))
-        result = subprocess.run([str(openssl or native_openssl()), "cms", "-encrypt",
-                                 "-binary", "-aes256", "-outform", "DER", "-in",
-                                 str(archive), "-out", str(encrypted), str(EVIDENCE_CERT)],
-                                stdin=subprocess.DEVNULL, capture_output=True,
-                                timeout=60, check=False)
-        if result.returncode or not encrypted.is_file() or not encrypted.stat().st_size:
-            raise EvidenceError("SEAL")
-        encrypted.replace(output / "private-evidence.cms")
-    for child in output.iterdir():
-        if child.name in ("private-evidence.cms", "public.json"):
-            continue
-        if child.is_dir() and not child.is_symlink():
-            shutil.rmtree(child)
-        else:
-            child.unlink()
-    return digest(output / "private-evidence.cms")
-
-
-def publish(output, source_sha, openssl=None, suite="windows-overflow"):
-    if output.is_symlink():
-        raise EvidenceError("PRIVATE_FILE")
-    output.mkdir(parents=True, exist_ok=True)
-    if (output / "public.json").is_symlink() or (output / "private-evidence.cms").is_symlink():
-        raise EvidenceError("PRIVATE_FILE")
-    public = public_result(output, source_sha, suite)
-    try:
-        public["ciphertext_sha256"] = seal_private(output, openssl)
-    except EvidenceError as error:
-        public.update(outcome="failed", error_code=error.code)
-    except (OSError, ValueError, subprocess.TimeoutExpired, subprocess.SubprocessError):
-        public.update(outcome="failed", error_code="SEAL")
-    write(output / "public.json", public)
-    print(("WINDOWS_OVERFLOW_PILOT_" if suite == "windows-overflow-pilot"
-           else "WINDOWS_OVERFLOW_PUBLIC_") + ("PASSED" if public["outcome"] == "passed"
-                                              else public["error_code"]), flush=True)
-    return public["outcome"] == "passed"
 
 
 def validate_python_report(report, native_sha):
@@ -316,44 +109,15 @@ def pilot_peak_allocated_bytes(path):
     return peak
 
 
-def pilot_projected_seconds(timings):
-    """Conservative full-workload forecast; unmeasured legacy work keeps its reserve."""
-    required = ("toolchain", "parser", "runtime-venv", "pytest-install", "normal-build", "normal-package",
-                "ordinary-case", "rust-build", "rust-case", "instrumented-build",
-                "instrumented-package", "python-case",
-                "legacy-venv", "legacy-download", "legacy-install", "legacy-import")
-    if set(timings) != set(required) or any(not isinstance(timings[key], (int, float))
-                                            or timings[key] <= 0 for key in required):
-        raise EvidenceError("PILOT")
-    case_cost = (15 * timings["ordinary-case"] + 24 * timings["rust-case"]
-                 + 24 * timings["python-case"])
-    setup_cost = sum(timings[key] for key in required
-                     if key not in ("ordinary-case", "rust-case", "python-case"))
-    return 2 * (setup_cost + case_cost) + 25 * 60 + 5 * 60 + 5 * 60
-
-
-def projected_full_time(job_started, now, phase, phase_started):
-    stages = tuple(EXPECTED_STAGE_SECONDS)
-    if phase not in ("prepare", *stages) or not (0 <= job_started <= phase_started <= now):
-        raise EvidenceError("TIME_BUDGET")
-    remaining = sum(EXPECTED_STAGE_SECONDS[name] for name in stages)
-    if phase != "prepare":
-        index = stages.index(phase)
-        stage_elapsed = now - phase_started
-        remaining = (max(EXPECTED_STAGE_SECONDS[phase] - stage_elapsed, stage_elapsed)
-                     + sum(EXPECTED_STAGE_SECONDS[name] for name in stages[index + 1:]))
-    return now - job_started + remaining + FULL_CLEANUP_RESERVE_SECONDS
-
-
 class Acceptance:
-    def __init__(self, phase):
+    def __init__(self, phase, directory):
         require_runner(sys.platform, os.environ)
         self.suite = os.environ["ALOPEX_ACCEPTANCE_SUITE"]
         self.phase = phase
         self.phase_started = time.time()
-        self.work = Path(os.environ["RUNNER_TEMP"]).resolve() / "alopex-windows-overflow-public"
-        self.output = REPO / "artifacts/windows-overflow-public"
-        self.target = REPO / "target"
+        self.work = directory / "work"
+        self.output = directory / "diagnostics"
+        self.target = directory / "target"
         self.parser = REPO / "crates/alopex-sql/nim-sql-parser"
         self.python = self.work / "runtime/Scripts/python.exe"
         self.env = dict(os.environ, CARGO_TARGET_DIR=str(self.target), CARGO_INCREMENTAL="0",
@@ -477,24 +241,7 @@ class Acceptance:
         if projected >= FULL_EARLY_STOP_SECONDS:
             raise EvidenceError("TIME_BUDGET")
 
-    @staticmethod
-    def stop_process_tree(process):
-        if process.poll() is not None:
-            return
-        # taskkill /T /F returns exit code 128 if any descendant exited between
-        # tree enumeration and termination; verify termination via process.wait().
-        try:
-            subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                           stdin=subprocess.DEVNULL, capture_output=True,
-                           timeout=30, check=False)
-        except (OSError, subprocess.TimeoutExpired):
-            if process.poll() is None:
-                raise EvidenceError("STOP_FAILURE") from None
-            return
-        try:
-            process.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            raise EvidenceError("STOP_FAILURE") from None
+    stop_process_tree = staticmethod(stop_process_tree)
 
     def prepare(self):
         self.output.mkdir(parents=True, exist_ok=False)
@@ -516,15 +263,9 @@ class Acceptance:
                   "tree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"],
                                                    cwd=REPO, text=True,
                                                    stderr=subprocess.STDOUT).strip(),
-                  "run_id": os.environ["GITHUB_RUN_ID"],
-                  "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
                   "runner_os": sys.platform,
                   "driver_sha256": digest(__file__),
                   "workflow_sha256": digest(REPO / ".github/workflows/compatibility.yml")}
-        if self.suite == "windows-overflow":
-            pilot = validate_pilot_admission(
-                os.environ.get("ALOPEX_PILOT_ADMISSION_PATH", ""), source)
-            write(self.output / "pilot-admission.json", pilot)
         write(self.output / "source.json", source)
         write(self.output / "plan.json", {
             "unanswered": "Windows public API error/exit recovery and real 0.8.16 refusal",
@@ -536,9 +277,6 @@ class Acceptance:
             "stop_bytes": storage.STOP_BYTES, "cleanup": "always, after compact receipts",
             "scope": "24 Rust + 24 Python boundaries, 15 ordinary cases, old container/live WAL",
             "excluded": "load/performance, hardware power loss, release-wheel qualification"})
-        self.run("contract-tests", [sys.executable, "-m", "unittest", "discover",
-                                    "-s", "scripts/compatibility", "-p", "test_windows_*.py",
-                                    "-q"], additional=100_000_000, read_output=False)
 
     def parser_temp_dir(self):
         # Keep Git Bash /tmp on the runner's C: Temp volume during Nim MSVC
@@ -789,66 +527,72 @@ class Acceptance:
 
     def cleanup(self):
         self.output.mkdir(parents=True, exist_ok=True)
-        # Only the guarded, disposable hosted job may remove this shared target.
+        # These paths are under the newly created run directory.
         for path in (self.target, self.work, self.output / "live-wal/store",
                      Path(os.environ["RUNNER_TEMP"]) / "alopex-nim-parser-toolchain"):
             if path.exists():
                 shutil.rmtree(path, onerror=retry_readonly)
-        # Remove generated parser binaries, preserving tracked contract/source files.
-        tracked = set(subprocess.check_output(["git", "ls-files", "--", str(self.parser)],
-                                              cwd=REPO, text=True,
-                                              stderr=subprocess.STDOUT).splitlines())
-        for path in self.parser.iterdir():
-            if path.suffix in (".dll", ".a", ".lib", ".pdb") and str(path.relative_to(REPO)).replace("\\", "/") not in tracked:
-                path.unlink()
         final = storage.check(self.output / "storage.jsonl")
         write(self.output / "cleanup.json", {"allocated_bytes": final["allocated_bytes"],
                                              "target_removed": not self.target.exists(),
                                              "work_removed": not self.work.exists()})
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=(*PHASES, "pilot", "publish"))
-    phase = parser.parse_args().phase
-    output = REPO / "artifacts/windows-overflow-public"
-    if phase == "publish":
-        try:
-            return 0 if publish(output, os.environ.get("GITHUB_SHA", ""),
-                                suite=os.environ.get("ALOPEX_ACCEPTANCE_SUITE", "")) else 1
-        except (OSError, ValueError, EvidenceError):
-            print("WINDOWS_OVERFLOW_PUBLIC_EVIDENCE", file=sys.stderr)
-            return 1
+def run_phase(phase, directory):
+    owner = Acceptance(phase, directory)
     result = {"phase": phase, "status": "failed"}
     try:
-        owner = Acceptance(phase)
-        if (phase in ("pilot",) and owner.suite != "windows-overflow-pilot"
-                or phase in ("normal", "instrumented", "legacy", "verify")
-                and owner.suite != "windows-overflow"):
-            raise EvidenceError("SUITE")
         getattr(owner, "build_parser" if phase == "parser" else phase)()
         if phase != "cleanup":
             owner.check_time_budget()
         result["status"] = "passed"
-        return 0
-    except Exception as error:
-        if isinstance(error, EvidenceError):
-            result["error_code"] = error.code
-        try:
-            output.mkdir(parents=True, exist_ok=True)
-            (output / f"phase-{phase}.private.log").write_text(
-                traceback.format_exc(), encoding="utf-8")
-        except OSError:
-            pass
-        print("WINDOWS_OVERFLOW_" + result.get("error_code", PHASE_CODES[phase]),
-              file=sys.stderr)
-        return 1
+        return True
+    except Exception:
+        owner.output.mkdir(exist_ok=True)
+        (owner.output / f"phase-{phase}.private.log").write_text(traceback.format_exc(),
+                                                                 encoding="utf-8")
+        return False
     finally:
-        try:
-            if output.exists():
-                write(output / f"phase-{phase}.json", result)
-        except OSError:
-            pass
+        write(owner.output / f"phase-{phase}.json", result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("suite", choices=("pilot", "full"))
+    parser.add_argument("--directory", required=True, type=Path,
+                        help="New local directory outside the checkout")
+    args = parser.parse_args()
+    require_runner(sys.platform, os.environ)
+    directory = args.directory.resolve()
+    if directory.is_relative_to(REPO):
+        parser.error("select a new directory outside the checkout")
+    directory.mkdir(mode=0o700, exist_ok=False)
+    os.environ.update(RUNNER_TEMP=str(directory), RUNNER_OS="Windows",
+                      ALOPEX_JOB_STARTED_UNIX=str(int(time.time())),
+                      ALOPEX_ACCEPTANCE_SUITE=("windows-overflow-pilot" if args.suite == "pilot"
+                                              else "windows-overflow"))
+    for key in ("GITHUB_ENV", "GITHUB_PATH", "GITHUB_OUTPUT"):
+        path = directory / key.lower()
+        path.touch()
+        os.environ[key] = str(path)
+    phases = PILOT_PHASES if args.suite == "pilot" else PHASES
+    passed = False
+    try:
+        for phase in phases[:-1]:
+            if not run_phase(phase, directory):
+                break
+            if phase == "toolchain":
+                for line in Path(os.environ["GITHUB_ENV"]).read_text().splitlines():
+                    key, value = line.split("=", 1)
+                    if key in {"ALOPEX_NIM_BIN", "ALOPEX_NIMBLE_DIR", "NIMBLE_DIR"}:
+                        os.environ[key] = value
+                paths = Path(os.environ["GITHUB_PATH"]).read_text().splitlines()
+                os.environ["PATH"] = os.pathsep.join([*reversed(paths), os.environ["PATH"]])
+        else:
+            passed = True
+    finally:
+        cleaned = run_phase("cleanup", directory)
+    return 0 if passed and cleaned else 1
 
 
 if __name__ == "__main__":

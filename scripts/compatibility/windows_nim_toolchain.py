@@ -1,7 +1,7 @@
 """Bounded, quiet Nim bootstrap for the hosted Windows compatibility suite.
 
-UC #682: the caller runs this process through its private-log storage watchdog.
-No archive contents, paths, or subprocess diagnostics are written to Actions.
+The caller selects the output sink and enforces the job storage budget.
+Version checks consume bounded stdout in memory.
 """
 from __future__ import annotations
 
@@ -15,8 +15,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
+
+from windows_overflow_common import EvidenceError, quiet_command
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -132,18 +135,12 @@ def extract(archive: Path, destination: Path) -> Path:
 
 def verify_version(nim: Path) -> None:
     try:
-        with tempfile.TemporaryFile() as output:
-            result = subprocess.run([str(nim), "--version"], stdin=subprocess.DEVNULL,
-                                    stdout=output, stderr=subprocess.STDOUT,
-                                    timeout=20, check=False)
-            output.seek(0)
-            first = output.read(4096).decode("utf-8", errors="replace")
-            if result.returncode or not re.search(
-                    r"(?m)^Nim Compiler Version 2\.2\.10(?:\s|$)", first):
-                raise BootstrapError("NIM_VERSION")
+        first = quiet_command([str(nim), "--version"], max_stdout=4096, deadline=time.monotonic() + 20)
+        if not re.search(r"(?m)^Nim Compiler Version 2\.2\.10(?:\s|$)", first):
+            raise BootstrapError("NIM_VERSION")
     except BootstrapError:
         raise
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except (EvidenceError, OSError, subprocess.TimeoutExpired) as error:
         raise BootstrapError("NIM_VERSION") from error
 
 

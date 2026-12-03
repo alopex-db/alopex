@@ -45,13 +45,17 @@ def verify(db, surface, committed):
 
 
 def verify_indexes(db, committed):
-    for statement in ("INSERT INTO items VALUES (2, 'unused', 'z')",
-                      "INSERT INTO items VALUES (9, 'a', 'z')"):
+    for statement, constraint, column in (
+            ("INSERT INTO items VALUES (2, 'unused', 'z')", "PRIMARY KEY", "id"),
+            ("INSERT INTO items VALUES (9, 'a', 'z')", "UNIQUE", "code")):
         tx = db.begin(TxnMode.READ_WRITE)
         failed = False
         try:
             tx.execute_sql(statement)
-        except AlopexError:
+        except AlopexError as error:
+            assert error.code == "ALOPEX-E999"
+            assert f"{constraint} constraint violated" in str(error)
+            assert f'["{column}"]' in str(error)
             failed = True
         finally:
             tx.rollback()
@@ -90,48 +94,56 @@ def child(path, surface, mode, stage):
     os._exit(0)  # Bypass Database cleanup/converge, preserving the fault boundary.
 
 
+def exercise(fixture, surface, mode, stage, run_fault):
+    """Exercise one transaction, inject the fault, then verify two independent reopens."""
+    path = fixture / "db.alopex"
+    db = open_db(path)
+    if surface == "sql":
+        db.execute_sql("CREATE TABLE items (id INT PRIMARY KEY, code TEXT UNIQUE, value TEXT)")
+        db.execute_sql("INSERT INTO items VALUES (1, 'old', 'ok')")
+    else:
+        tx = db.begin(TxnMode.READ_WRITE)
+        tx.put(b"old", b"ok")
+        tx.commit()
+    db.close()
+    del db
+    code, markers = run_fault(path, surface, mode, stage)
+    assert code == (80 + stage if mode == "exit" else 0)
+    assert "ARMED" in markers
+    if mode == "error":
+        assert "ERROR_RETURNED" in markers
+    size = sum(p.stat().st_size for p in fixture.rglob("*") if p.is_file())
+    assert 0 < size <= 1024 * 1024
+    for _ in range(2):
+        db = open_db(path)
+        try:
+            verify(db, surface, stage >= 5)
+            assert db.wal_overflow_stats()["gc_failures"] == 0
+            if surface == "sql":
+                verify_indexes(db, stage >= 5)
+        finally:
+            db.close()
+        del db
+    return size
+
+
 def case(output, surface, mode, stage):
     name = f"{surface}-{mode}-{STAGES[stage]}"
     fixture = output / name
     fixture.mkdir()
-    path = fixture / "db.alopex"
     result = {"case": name, "stage": stage, "status": "failed"}
-    try:
-        db = open_db(path)
-        if surface == "sql":
-            db.execute_sql("CREATE TABLE items (id INT PRIMARY KEY, code TEXT UNIQUE, value TEXT)")
-            db.execute_sql("INSERT INTO items VALUES (1, 'old', 'ok')")
-        else:
-            tx = db.begin(TxnMode.READ_WRITE)
-            tx.put(b"old", b"ok")
-            tx.commit()
-        db.close()
-        del db
+
+    def run_fault(path, surface, mode, stage):
+        command = [sys.executable, str(Path(__file__).resolve()), "--child",
+                   str(path), surface, mode, str(stage)]
         log_path = output / (name + ".log")
         with log_path.open("w") as log:
-            process = subprocess.run(
-                [sys.executable, str(Path(__file__).resolve()), "--child", str(path),
-                 surface, mode, str(stage)], stdout=log, stderr=subprocess.STDOUT,
-                timeout=30, check=False,
-            )
-        log = log_path.read_text()
-        assert process.returncode == (80 + stage if mode == "exit" else 0), log
-        assert "ARMED" in log, log
-        if mode == "error":
-            assert "ERROR_RETURNED" in log, log
-        # One previous key/row, two pending keys/rows; cap physical fixture too.
-        size = sum(p.stat().st_size for p in fixture.rglob("*") if p.is_file())
-        assert size <= 1024 * 1024, size
-        for _ in range(2):
-            db = open_db(path)
-            try:
-                verify(db, surface, stage >= 5)
-                assert db.wal_overflow_stats()["gc_failures"] == 0
-                if surface == "sql":
-                    verify_indexes(db, stage >= 5)
-            finally:
-                db.close()
-            del db
+            process = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT,
+                                     timeout=30, check=False)
+        return process.returncode, log_path.read_text().splitlines()
+
+    try:
+        size = exercise(fixture, surface, mode, stage, run_fault)
         result.update(status="passed", fixture_bytes=size, reopen_cycles=2)
     except Exception:
         result["failure"] = traceback.format_exc()
