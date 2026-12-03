@@ -160,6 +160,21 @@ fn plan_exprs(plan: &LogicalPlan) -> Vec<&TypedExpr> {
     }
 }
 
+/// Check planned query expressions, including nested scalar expressions and subqueries.
+pub(crate) fn contains_store_function(plan: &LogicalPlan) -> bool {
+    fn contains(expr: &TypedExpr) -> bool {
+        matches!(&expr.kind, TypedExprKind::FunctionCall { name, .. }
+            if crate::executor::system::canonical_store_function(name).is_some())
+            || nested_plan(expr).is_some_and(contains_store_function)
+            || expr_children(expr).into_iter().any(contains)
+    }
+    plan_exprs(plan).into_iter().any(contains)
+        || plan
+            .explain_children()
+            .into_iter()
+            .any(contains_store_function)
+}
+
 /// Visits each boxed subquery in a stable structural order, including children.
 /// The caller keeps the owning expression alive; no address is dereferenced later.
 pub(super) fn visit_expr(expr: &TypedExpr, visit: &mut impl FnMut(&LogicalPlan)) {

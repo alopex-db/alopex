@@ -60,6 +60,7 @@ mod scan;
 pub(crate) mod statement_subqueries;
 pub mod subquery;
 mod subquery_plan;
+pub(crate) use subquery_plan::contains_store_function;
 pub mod window;
 
 pub use columnar_scan::{ColumnarScanIterator, create_columnar_scan_iterator};

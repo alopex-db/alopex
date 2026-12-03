@@ -13,6 +13,9 @@ import subprocess
 REPO = Path(__file__).resolve().parents[2]
 
 
+CERT_SHA256 = "e8a39adb8f76185a87f805f6d083bdbe2bd7ea5d3bc05607f1a7a2e0deb8b775"
+
+
 def reviewed_pin(source):
     tree = ast.parse(Path(source).read_text())
     values = [ast.literal_eval(node.value) for node in tree.body
@@ -67,13 +70,14 @@ def check(certificate, expected_sha256, *, minimum_seconds=0, now=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--certificate", type=Path, default=REPO / ".github/ops/native-evidence-cert.pem")
-    parser.add_argument("--pin-source", type=Path, default=REPO / "scripts/ops/s04_inspect_seal.py")
+    parser.add_argument("--pin-source", type=Path, default=None)
     parser.add_argument("--expected-sha256")
     parser.add_argument("--minimum-seconds", type=int, default=86400)
     args = parser.parse_args()
     try:
-        result = check(args.certificate, args.expected_sha256 or reviewed_pin(args.pin_source),
-                       minimum_seconds=args.minimum_seconds)
+        expected = args.expected_sha256 or (
+            reviewed_pin(args.pin_source) if args.pin_source else CERT_SHA256)
+        result = check(args.certificate, expected, minimum_seconds=args.minimum_seconds)
     except Exception as error:
         allowed = {"CERT_INVALID", "CERT_PIN_INVALID", "CERT_MISMATCH", "CERT_WINDOW_INVALID",
                    "CERT_NOT_YET_VALID", "CERT_EXPIRED", "CERT_EXPIRING"}

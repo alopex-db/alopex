@@ -32,7 +32,7 @@ class SameJob(unittest.TestCase):
         self.assertIn("inputs.issue_number == '684' && inputs.s04_capture_mode", source)
         self.assertLess(source.index("--execute"), source.index("s04_same_job_capture.py"))
         self.assertIn("--cli /usr/bin/docker", source)
-        self.assertIn("native-s04-wire-export/private-evidence.cms", source)
+        self.assertNotIn("native-s04-wire-export/private-evidence.cms", source)
 
     def test_fake_version_uses_selected_api(self):
         status, payload = capture.wire.response(b"GET /version HTTP/1.1", "1.48", "28.0.4")
@@ -41,7 +41,7 @@ class SameJob(unittest.TestCase):
 
 
 class Sealing(unittest.TestCase):
-    def test_seals_offline_receipt_then_removes_plaintext(self):
+    def test_validates_offline_receipt_then_removes_plaintext(self):
         with tempfile.TemporaryDirectory() as directory:
             private = Path(directory) / "private"
             export = Path(directory) / "export"
@@ -49,9 +49,10 @@ class Sealing(unittest.TestCase):
             receipt = private / "s04-wire.private.json"
             receipt.write_text(json.dumps({"fake_only": True, "outcome": "CAPTURE_COMPLETE"}))
             receipt.chmod(0o600)
-            public, code = sealer.seal(private, export, "success")
+            public, code = sealer.capture_status(private, "success")
             self.assertEqual((public["outcome"], code), ("captured_offline", 0))
-            self.assertTrue((export / "private-evidence.cms").is_file())
+            self.assertEqual(set(public), {"case", "schema", "outcome", "error_code"})
+            self.assertFalse(export.exists())
             self.assertFalse(receipt.exists())
 
     def test_failed_capture_exposes_only_fixed_status(self):
@@ -62,12 +63,12 @@ class Sealing(unittest.TestCase):
             receipt = private / "s04-wire.private.json"
             receipt.write_text("private wire")
             receipt.chmod(0o600)
-            public, code = sealer.seal(private, export, "failure")
-            self.assertEqual((public["error_code"], code), ("SEAL_FAILED", 1))
+            public, code = sealer.capture_status(private, "failure")
+            self.assertEqual((public["error_code"], code), ("RECEIPT_INVALID", 1))
             self.assertFalse(receipt.exists())
             self.assertFalse((export / "private-evidence.cms").exists())
 
-    def test_incomplete_capture_keeps_only_encrypted_diagnostic(self):
+    def test_incomplete_capture_removes_private_diagnostic(self):
         with tempfile.TemporaryDirectory() as directory:
             private = Path(directory) / "private"
             export = Path(directory) / "export"
@@ -77,9 +78,10 @@ class Sealing(unittest.TestCase):
                                            "outcome": "CAPTURE_INCOMPLETE",
                                            "records": [{"body_hex": "private"}]}))
             receipt.chmod(0o600)
-            public, code = sealer.seal(private, export, "failure")
+            public, code = sealer.capture_status(private, "failure")
             self.assertEqual((public["error_code"], code), ("CAPTURE_INCOMPLETE", 1))
-            self.assertTrue((export / "private-evidence.cms").is_file())
+            self.assertEqual(set(public), {"case", "schema", "outcome", "error_code"})
+            self.assertFalse(export.exists())
             self.assertFalse(receipt.exists())
 
 

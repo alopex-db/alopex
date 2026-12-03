@@ -1,26 +1,15 @@
 #!/usr/bin/env python3
-"""Seal the S04 read-only inspector receipt; export only CMS and fixed status."""
+"""Validate the S04 inspector receipt and export fixed status."""
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
-import subprocess
-import tempfile
 
-REPO = Path(__file__).resolve().parents[2]
-CERT = REPO / ".github/ops/native-evidence-cert.pem"
-CERT_SHA256 = "e8a39adb8f76185a87f805f6d083bdbe2bd7ea5d3bc05607f1a7a2e0deb8b775"
 MAX_PLAINTEXT = 1_048_576
-MAX_CIPHERTEXT = 2_097_152
-
-
-def digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def owner_only(path: Path) -> bool:
@@ -29,19 +18,14 @@ def owner_only(path: Path) -> bool:
             not stat.S_IMODE(info.st_mode) & 0o077)
 
 
-def _seal_inner(private: Path, export: Path, inspect_outcome: str,
-                *, seal_failure: bool = False) -> tuple[dict, int]:
+def inspect_status(private: Path, inspect_outcome: str,
+                *, validate_failure: bool = False) -> tuple[dict, int]:
     """Return allowlisted status and exit code; never return private exception text."""
     public = {"schema": "alopex.s04-readonly-inspect/v1", "case": "S04_INSPECT",
               "outcome": "failed", "error_code": "INCOMPLETE"}
     receipt = private / "inspector.private.json"
-    ciphertext = export / "private-evidence.cms"
     try:
-        export.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not owner_only(export):
-            public["error_code"] = "EXPORT_MODE"
-            return public, 1
-        if inspect_outcome != "success" and not seal_failure:
+        if inspect_outcome != "success" and not validate_failure:
             public["error_code"] = "INSPECT_FAILED"
             return public, 1
         if not owner_only(private):
@@ -71,39 +55,18 @@ def _seal_inner(private: Path, export: Path, inspect_outcome: str,
                     "METADATA_INVALID", "OS_ERROR", "UNEXPECTED"} or len(raw) != 5):
             public["error_code"] = "RECEIPT_INVALID"
             return public, 1
-        if digest(CERT) != CERT_SHA256:
-            public["error_code"] = "CERT_MISMATCH"
-            return public, 1
-        fd, temp_name = tempfile.mkstemp(prefix=".s04-cms-", dir=export)
-        os.close(fd)
-        temporary = Path(temp_name)
-        try:
-            process = subprocess.run(["openssl", "cms", "-encrypt", "-binary", "-aes256",
-                                      "-outform", "DER", "-in", str(receipt), "-out",
-                                      str(temporary), str(CERT)], stdin=subprocess.DEVNULL,
-                                     capture_output=True, check=False, timeout=30)
-            if process.returncode or not 0 < temporary.stat().st_size <= MAX_CIPHERTEXT:
-                public["error_code"] = "SEAL_FAILED"
-                return public, 1
-            if ciphertext.exists():
-                public["error_code"] = "EXPORT_EXISTS"
-                return public, 1
-            temporary.replace(ciphertext)
-        finally:
-            temporary.unlink(missing_ok=True)
-        public["ciphertext_sha256"] = digest(ciphertext)
         if inspect_outcome == "success":
             public.update(outcome="inspected_read_only", error_code=None)
             return public, 0
         public["error_code"] = "INSPECT_FAILED"
         return public, 1
-    except (OSError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
-        public["error_code"] = "SEAL_FAILED"
+    except (OSError, ValueError, TypeError, KeyError):
+        public["error_code"] = "RECEIPT_INVALID"
         return public, 1
 
 
-def seal(private: Path, export: Path, inspect_outcome: str) -> tuple[dict, int]:
-    public, code = _seal_inner(private, export, inspect_outcome)
+def inspect_and_clean(private: Path, inspect_outcome: str) -> tuple[dict, int]:
+    public, code = inspect_status(private, inspect_outcome)
     # No plaintext inspector receipt enters an artifact, including failures.
     if private.name == "alopex-s04-inspect" and private.is_dir() and not private.is_symlink():
         try:
@@ -115,24 +78,30 @@ def seal(private: Path, export: Path, inspect_outcome: str) -> tuple[dict, int]:
     return public, code
 
 
+def publish_status(export: Path, public: dict) -> None:
+    # A fresh directory binds the upload to this run even on a reused runner.
+    export.mkdir(mode=0o700)
+    fd = os.open(export / "public.json", os.O_WRONLY | os.O_CREAT |
+                 os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(public, stream, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with open(output, "a", encoding="utf-8") as stream:
+            stream.write("status_ready=true\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--private", type=Path, required=True)
     parser.add_argument("--export", type=Path, required=True)
     parser.add_argument("--inspect-outcome", required=True)
     args = parser.parse_args()
-    public, code = seal(args.private, args.export, args.inspect_outcome)
+    public, code = inspect_and_clean(args.private, args.inspect_outcome)
     try:
-        args.export.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not owner_only(args.export):
-            raise OSError("export directory is not private")
-        payload = (json.dumps(public, sort_keys=True) + "\n").encode()
-        fd = os.open(args.export / "public.json", os.O_WRONLY | os.O_CREAT |
-                     os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
+        publish_status(args.export, public)
     except OSError:
         print('{"case":"S04_INSPECT","outcome":"evidence_failed"}')
         return 1

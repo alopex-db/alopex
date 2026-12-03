@@ -1525,8 +1525,17 @@ impl WalWriter {
         }
 
         self.section_header.refresh_crc();
-        persist_section_header(&mut self.file, 0, &self.section_header)?;
-        Ok(())
+        self.write_section_header()?;
+        self.sync_or_poison()
+    }
+
+    fn write_section_header(&mut self) -> Result<()> {
+        persist_section_header(&mut self.file, 0, &self.section_header)
+            .inspect_err(|_| self.poisoned = true)
+    }
+
+    fn sync_or_poison(&mut self) -> Result<()> {
+        sync_file(&self.file).inspect_err(|_| self.poisoned = true)
     }
 
     /// Truncate the logical WAL tail after recovery stopped at the last valid boundary.
@@ -1547,8 +1556,8 @@ impl WalWriter {
         self.section_header.is_full = false;
         self.used_bytes = ring_distance(self.section_header.start_offset, new_end, self.ring_len);
         self.section_header.refresh_crc();
-        persist_section_header(&mut self.file, 0, &self.section_header)?;
-        sync_file(&self.file)?;
+        self.write_section_header()?;
+        self.sync_or_poison()?;
         Ok(())
     }
 
@@ -1598,14 +1607,15 @@ impl WalWriter {
         let write_offset = self.section_header.end_offset;
         let file_offset =
             ring_logical_to_physical(write_offset, self.segment_size, self.segment_data_len)?;
-        self.write_ring(write_offset, encoded, lsn)?;
+        self.write_ring(write_offset, encoded, lsn)
+            .inspect_err(|_| self.poisoned = true)?;
 
         let new_end = write_offset + entry_len;
         self.section_header.end_offset = new_end % self.ring_len;
         self.used_bytes += entry_len;
         self.section_header.is_full = self.used_bytes == self.ring_len;
         self.section_header.refresh_crc();
-        persist_section_header(&mut self.file, 0, &self.section_header)?;
+        self.write_section_header()?;
 
         let sync_duration_ms = self.maybe_sync_with_stats(encoded.len())?;
         Ok(WalAppendStats {
@@ -1619,7 +1629,7 @@ impl WalWriter {
         match self.config.sync_mode {
             SyncMode::EveryWrite => {
                 let start = Instant::now();
-                sync_file(&self.file)?;
+                self.sync_or_poison()?;
                 let ms = start.elapsed().as_millis() as u64;
                 self.pending_sync = 0;
                 self.last_sync = Instant::now();
@@ -1635,7 +1645,7 @@ impl WalWriter {
                     || elapsed >= Duration::from_millis(max_wait_ms);
                 if should_sync {
                     let start = Instant::now();
-                    sync_file(&self.file)?;
+                    self.sync_or_poison()?;
                     let ms = start.elapsed().as_millis() as u64;
                     self.pending_sync = 0;
                     self.last_sync = Instant::now();
@@ -1654,7 +1664,7 @@ impl WalWriter {
     pub fn force_sync(&mut self) -> Result<u64> {
         self.ensure_healthy()?;
         let start = Instant::now();
-        sync_file(&self.file)?;
+        self.sync_or_poison()?;
         let ms = start.elapsed().as_millis() as u64;
         self.pending_sync = 0;
         self.last_sync = Instant::now();
@@ -2135,6 +2145,60 @@ mod reader {
     }
 
     #[test]
+    fn failed_wal_writes_require_reopen() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal");
+        let config = WalConfig {
+            segment_size: 4096,
+            max_segments: 1,
+            ..Default::default()
+        };
+        let entry = WalEntry::put(1, b"k".to_vec(), b"v".to_vec());
+        for operation in ["reclaim", "truncate", "append"] {
+            let mut writer = WalWriter::create(&path, config.clone(), 10, 1).unwrap();
+            writer.append(&entry).unwrap();
+            writer.file = File::open(&path).unwrap();
+            let result = match operation {
+                "reclaim" => writer.advance_start(writer.end_offset()),
+                "truncate" => writer.truncate_tail_to(0),
+                _ => writer.append(&entry).map(|_| ()),
+            };
+            assert!(result.is_err(), "{operation}");
+            writer.file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            assert!(writer.append(&entry).is_err(), "{operation}");
+            assert!(writer.force_sync().is_err(), "{operation}");
+            drop(writer);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_wal_sync_requires_reopen() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal");
+        let config = WalConfig {
+            segment_size: 4096,
+            max_segments: 1,
+            ..Default::default()
+        };
+        let mut writer = WalWriter::create(&path, config, 10, 1).unwrap();
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let wal_file = std::mem::replace(&mut writer.file, File::from(OwnedFd::from(socket)));
+        assert!(writer.force_sync().is_err());
+        writer.file = wal_file;
+        assert!(writer.advance_start(0).is_err());
+        assert!(writer.force_sync().is_err());
+    }
+
+    #[test]
     fn wal_reader_skips_entries_before_start_offset() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("wal_reader_start");
@@ -2151,7 +2215,12 @@ mod reader {
         writer.append(&e1).unwrap();
         writer.append(&e2).unwrap();
 
+        reset_sync_calls();
         writer.advance_start(e1_len).unwrap();
+        assert!(
+            sync_calls() >= 1,
+            "checkpoint reclaim must force WAL metadata"
+        );
 
         let mut reader = WalReader::open(&path, config).unwrap();
         let replay = reader.replay().unwrap();

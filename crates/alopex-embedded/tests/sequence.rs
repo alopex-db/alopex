@@ -2,6 +2,63 @@ use alopex_embedded::Database;
 use alopex_sql::ExecutionResult;
 
 #[test]
+fn store_functions_respect_query_shape_and_explain() {
+    let db = Database::new();
+    db.execute_sql("CREATE TABLE source (id BIGINT)").unwrap();
+    db.execute_sql("CREATE SEQUENCE ids START WITH 10").unwrap();
+    for sql in [
+        "SELECT clear_cache() FROM source",
+        "SELECT nextval('ids') FROM source",
+    ] {
+        let error = db.execute_sql(sql).unwrap_err();
+        assert!(
+            error.to_string().contains("standalone single-cell"),
+            "{error}"
+        );
+    }
+    db.execute_sql("INSERT INTO source VALUES (1)").unwrap();
+    for sql in [
+        "SELECT clear_cache() FROM source WHERE false",
+        "SELECT clear_cache() LIMIT 0",
+    ] {
+        let ExecutionResult::Query(query) = db.execute_sql(sql).unwrap() else {
+            panic!("expected rows")
+        };
+        assert!(query.rows.is_empty());
+    }
+    db.execute_sql("EXPLAIN SELECT nextval('ids')").unwrap();
+    db.execute_sql("EXPLAIN ANALYZE SELECT nextval('ids')")
+        .unwrap();
+    let ExecutionResult::Query(query) = db
+        .execute_sql("SELECT nextval('ids') WHERE true LIMIT 1")
+        .unwrap()
+    else {
+        panic!("expected rows")
+    };
+    assert_eq!(query.rows, vec![vec![alopex_sql::SqlValue::BigInt(11)]]);
+    let alopex_embedded::SqlStreamingResult::Query(mut rows) = db
+        .execute_sql_streaming("SELECT nextval('ids') LIMIT 1")
+        .unwrap()
+    else {
+        panic!("expected owned rows")
+    };
+    assert_eq!(
+        rows.next_row().unwrap().unwrap(),
+        vec![alopex_sql::SqlValue::BigInt(12)]
+    );
+    assert!(rows.next_row().unwrap().is_none());
+    let alopex_embedded::StreamingQueryResult::QueryProcessed(row) = db
+        .execute_sql_with_rows("SELECT nextval('ids') WHERE true", |mut rows| {
+            rows.next_row()
+        })
+        .unwrap()
+    else {
+        panic!("expected callback rows")
+    };
+    assert_eq!(row.unwrap(), vec![alopex_sql::SqlValue::BigInt(13)]);
+}
+
+#[test]
 fn sequence_ddl_is_transactional_and_persistent() {
     let db = Database::new();
     assert_eq!(

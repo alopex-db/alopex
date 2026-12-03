@@ -90,6 +90,11 @@ pub enum CatalogRollbackEffect {
         before: Vec<CatalogTableState>,
         after: Vec<CatalogTableState>,
     },
+    /// Restore catalog snapshots after effect collection failed while the
+    /// coordinator still owns the exclusive catalog transaction gate.
+    RestoreTablesAfterBookkeepingFailure {
+        before: Vec<CatalogTableState>,
+    },
     DropTable {
         table_name: String,
         table_id: u32,

@@ -17,7 +17,7 @@ LOCK = HERE / "sql-diagnostic-lock.json"
 
 
 class WorkflowDiagnosticTests(unittest.TestCase):
-    def test_same_job_qualification_then_cms_only_diagnostic(self):
+    def test_same_job_qualification_then_private_diagnostic(self):
         ruby = ('require "yaml"; require "json"; '
                 'd=YAML.load_file(ARGV.fetch(0)); puts JSON.generate(d)')
         doc = json.loads(subprocess.check_output(
@@ -30,17 +30,17 @@ class WorkflowDiagnosticTests(unittest.TestCase):
                         names.index("Qualify 1951 on this runner"))
         self.assertLess(names.index("Qualify 1951 on this runner"),
                         names.index("Run paired 12-cell SQL stage diagnostic"))
-        self.assertLess(names.index("Run paired 12-cell SQL stage diagnostic"),
-                        names.index("Preserve encrypted diagnostic evidence"))
-        upload = steps[names.index("Preserve encrypted diagnostic evidence")]
-        self.assertEqual(upload["with"]["path"],
-                         "${{ runner.temp }}/alopex-712-diagnostic/export/evidence.cms")
-        self.assertEqual(upload["if"],
-                         "always() && !cancelled() && inputs.sql_diagnostic_mode && steps.diagnostic.outcome != 'skipped'")
-        self.assertNotIn("plain", upload["with"]["path"])
+        uploads = [step["with"]["path"] for step in steps
+                   if step.get("uses", "").startswith("actions/upload-artifact@")]
+        self.assertEqual(set(uploads), {
+            "native-qualification-export/public.json",
+            "native-final-sql-export/public.json",
+            "native-s04-wire-export/public.json",
+            "native-sql-four-case-export/public.json",
+        })
         self.assertIn("sql_diagnostic_mode", doc.get("on", doc.get("true"))["workflow_dispatch"]["inputs"])
 
-    def test_nonsecret_source_lock_and_cms_upload(self):
+    def test_nonsecret_source_lock(self):
         lock = json.loads(LOCK.read_text())
         self.assertLessEqual(LOCK.stat().st_size, 16_384)
         self.assertEqual(set(lock), {"schema", "pin"})

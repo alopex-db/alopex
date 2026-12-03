@@ -49,7 +49,7 @@ class SameJobOfflineTests(unittest.TestCase):
         source = (REPO / ".github/workflows/alopex-performance.yml").read_text()
         positions = [source.index(token) for token in (
             "Bound checkout before source acquisition", "--admission-only",
-            "--acquire-assets", "--execute", "Preserve encrypted qualification evidence",
+            "--acquire-assets", "--execute", "Upload public qualification status",
             "scripts/ops/four_case_job.py run",
             "native-sql-four-case-export/public.json")]
         self.assertEqual(positions, sorted(positions))
