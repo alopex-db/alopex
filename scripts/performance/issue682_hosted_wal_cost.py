@@ -182,6 +182,109 @@ def require(condition: bool, code: str = ERROR) -> None:
         raise ValueError(code)
 
 
+def validate_pins(pins: object) -> dict[str, dict[str, str]]:
+    require(type(pins) is dict and set(pins) == set(ARMS), "PREFLIGHT_PINS")
+    normalized: dict[str, dict[str, str]] = {}
+    for arm in ARMS:
+        entry = pins[arm]
+        require(type(entry) is dict and set(entry) == {"commit", "tree", "lock"}, "PREFLIGHT_PINS")
+        commit, tree, lock = entry["commit"], entry["tree"], entry["lock"]
+        require(isinstance(commit, str) and HEX40.fullmatch(commit) is not None, "PREFLIGHT_PINS")
+        require(isinstance(tree, str) and HEX40.fullmatch(tree) is not None, "PREFLIGHT_PINS")
+        require(isinstance(lock, str) and HEX64.fullmatch(lock) is not None, "PREFLIGHT_PINS")
+        normalized[arm] = {"commit": commit, "tree": tree, "lock": lock}
+    return normalized
+
+
+def candidate_pin_from_checkout(
+    workspace: Path,
+    *,
+    expected_commit: str | None = None,
+    expected_tree: str | None = None,
+) -> dict[str, str]:
+    require(workspace.is_dir() and not workspace.is_symlink(), "PREFLIGHT_PINS")
+    git_env = {
+        "HOME": str(Path.home()),
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ASKPASS": "/bin/false",
+    }
+    try:
+        commit = _git_output(["rev-parse", "HEAD"], workspace, git_env)
+        tree = _git_output(["rev-parse", "HEAD^{tree}"], workspace, git_env)
+        dirty = _git_output(["status", "--porcelain", "--untracked-files=all"], workspace, git_env)
+    except ValueError:
+        raise ValueError("PREFLIGHT_PINS") from None
+    require(dirty == "", "PREFLIGHT_PINS")
+    if expected_commit is not None:
+        require(commit == expected_commit, "PREFLIGHT_PINS")
+    if expected_tree is not None:
+        require(tree == expected_tree, "PREFLIGHT_PINS")
+    lock_path = workspace / "Cargo.lock"
+    require(lock_path.is_file() and not lock_path.is_symlink(), "PREFLIGHT_PINS")
+    return {"commit": commit, "tree": tree, "lock": digest_file(lock_path)}
+
+
+def load_pins_file(path: Path) -> dict[str, dict[str, str]]:
+    require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 16_384, "PREFLIGHT_PINS")
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object_pairs)
+    except (OSError, UnicodeError, ValueError):
+        raise ValueError("PREFLIGHT_PINS") from None
+    return validate_pins(parsed)
+
+
+def resolve_pins(
+    *,
+    pins_file: Path | None = None,
+    candidate_head: bool = False,
+    before_commit: str | None = None,
+    before_tree: str | None = None,
+    before_lock: str | None = None,
+    candidate_commit: str | None = None,
+    candidate_tree: str | None = None,
+    candidate_lock: str | None = None,
+    workspace: Path | None = None,
+    expected_commit: str | None = None,
+    expected_tree: str | None = None,
+) -> dict[str, dict[str, str]]:
+    before_triplet = (before_commit, before_tree, before_lock)
+    candidate_triplet = (candidate_commit, candidate_tree, candidate_lock)
+    has_any_before = any(v is not None for v in before_triplet)
+    has_all_before = all(v is not None for v in before_triplet)
+    has_any_candidate = any(v is not None for v in candidate_triplet)
+    has_all_candidate = all(v is not None for v in candidate_triplet)
+    require(not (has_any_before and not has_all_before), "PREFLIGHT_PINS")
+    require(not (has_any_candidate and not has_all_candidate), "PREFLIGHT_PINS")
+    if pins_file is not None:
+        require(not candidate_head and not has_any_before and not has_any_candidate, "PREFLIGHT_PINS")
+        return load_pins_file(pins_file)
+    if candidate_head:
+        require(not has_any_candidate and workspace is not None, "PREFLIGHT_PINS")
+    resolved = {arm: dict(PINS[arm]) for arm in ARMS}
+    if has_all_before:
+        resolved["before"] = {
+            "commit": str(before_commit),
+            "tree": str(before_tree),
+            "lock": str(before_lock),
+        }
+    if candidate_head:
+        assert workspace is not None
+        resolved["candidate"] = candidate_pin_from_checkout(
+            workspace, expected_commit=expected_commit, expected_tree=expected_tree
+        )
+    elif has_all_candidate:
+        resolved["candidate"] = {
+            "commit": str(candidate_commit),
+            "tree": str(candidate_tree),
+            "lock": str(candidate_lock),
+        }
+    return validate_pins(resolved)
+
+
 def _canonical(value: object) -> bytes:
     return (
         json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -512,8 +615,13 @@ def _is_number(value: object) -> bool:
     return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
-def audit_public_report(raw: bytes) -> tuple[dict[str, object], str]:
+def audit_public_report(
+    raw: bytes,
+    *,
+    expected_pins: dict[str, dict[str, str]] | None = None,
+) -> tuple[dict[str, object], str]:
     """Independently verify canonical public JSON allowlist and recalculations."""
+    target_pins = PINS if expected_pins is None else validate_pins(expected_pins)
     require(
         isinstance(raw, bytes) and 0 < len(raw) <= MAX_PUBLIC_BYTES,
         "AUDIT_PUBLIC",
@@ -547,9 +655,9 @@ def audit_public_report(raw: bytes) -> tuple[dict[str, object], str]:
     for arm in ARMS:
         entry = pins[arm]
         require(type(entry) is dict and set(entry) == PIN_KEYS, "AUDIT_PUBLIC")
-        require(entry["source_commit"] == PINS[arm]["commit"], "AUDIT_PUBLIC")
-        require(entry["source_tree"] == PINS[arm]["tree"], "AUDIT_PUBLIC")
-        require(entry["cargo_lock_sha256"] == PINS[arm]["lock"], "AUDIT_PUBLIC")
+        require(entry["source_commit"] == target_pins[arm]["commit"], "AUDIT_PUBLIC")
+        require(entry["source_tree"] == target_pins[arm]["tree"], "AUDIT_PUBLIC")
+        require(entry["cargo_lock_sha256"] == target_pins[arm]["lock"], "AUDIT_PUBLIC")
         require(entry["profile"] == "release", "AUDIT_PUBLIC")
         require(entry["ordinary_extension"] is True, "AUDIT_PUBLIC")
         for key in (
@@ -650,7 +758,10 @@ def _verify_checkout(source: Path, pin: dict[str, str], env: dict[str, str]) -> 
 
 
 def _acquire_pair_sources(
-    parent: Path, guard: capacity.HostStorageGuard
+    parent: Path,
+    guard: capacity.HostStorageGuard,
+    *,
+    pins: dict[str, dict[str, str]] = PINS,
 ) -> tuple[dict[str, Path], dict[str, str]]:
     acquire_source._trusted_git()
     git_home = parent / "git-home"
@@ -659,7 +770,7 @@ def _acquire_pair_sources(
     sources: dict[str, Path] = {}
     with open(os.devnull, "wb") as log:
         for arm in ARMS:
-            pin = PINS[arm]
+            pin = pins[arm]
             checkout = parent / arm
             checkout.mkdir(mode=0o700)
             acquire_source._git(["init", "-q"], checkout, guard, log, git_env)
@@ -711,6 +822,8 @@ def _build_parser_for_candidate(
     stage_parent: Path,
     guard: capacity.HostStorageGuard,
     git_env: dict[str, str],
+    *,
+    candidate_pin: dict[str, str] = PINS["candidate"],
 ) -> dict[str, object]:
     require(not PARSER_SCRATCH.exists(), "ACQUIRE_PARSER_BUILD")
     output_dir = build_parent / "lib"
@@ -765,7 +878,7 @@ def _build_parser_for_candidate(
         not PARSER_SCRATCH.exists() and not Path(str(PARSER_SCRATCH) + ".lock").exists(),
         "ACQUIRE_PARSER_BUILD",
     )
-    _verify_checkout(candidate_source, PINS["candidate"], git_env)
+    _verify_checkout(candidate_source, candidate_pin, git_env)
     staged = parser_stage.stage_parser(archive_dir, stage_parent, guard)
     require(
         producer.verify_parser(
@@ -860,9 +973,18 @@ def _stage_cargo_vendor(
 
 
 def _hash_python_tree(pkg_root: Path) -> str:
+    require(pkg_root.is_dir() and not pkg_root.is_symlink(), "BUILD_STAGE")
+    entries = list(pkg_root.rglob("*"))
+    require(not any(p.is_symlink() for p in entries), "BUILD_STAGE")
     hasher = hashlib.sha256()
     files = sorted(
-        p for p in pkg_root.rglob("*") if p.is_file() and p.name != "_alopex.abi3.so"
+        p
+        for p in entries
+        if p.is_file()
+        and p.name != "_alopex.abi3.so"
+        and not p.name.endswith(".pyc")
+        and p.relative_to(pkg_root).parts[0] != "native"
+        and "__pycache__" not in p.relative_to(pkg_root).parts
     )
     require(bool(files), "BUILD_STAGE")
     for path in files:
@@ -881,6 +1003,8 @@ def _build_and_stage_arm(
     work_dir: Path,
     guard: capacity.HostStorageGuard,
     timeout_s: int,
+    *,
+    arm_pin: dict[str, str] | None = None,
 ) -> tuple[Path, dict[str, object]]:
     home = Path.home()
     search = str(home / ".cargo/bin") + ":/usr/local/bin:/usr/bin:/bin"
@@ -1043,10 +1167,11 @@ def _build_and_stage_arm(
     finally:
         shutil.rmtree(smoke_dir, ignore_errors=True)
 
+    target_pin = PINS[arm] if arm_pin is None else arm_pin
     pin_entry = {
-        "source_commit": PINS[arm]["commit"],
-        "source_tree": PINS[arm]["tree"],
-        "cargo_lock_sha256": PINS[arm]["lock"],
+        "source_commit": target_pin["commit"],
+        "source_tree": target_pin["tree"],
+        "cargo_lock_sha256": target_pin["lock"],
         "parser_sha256": parser["parser_sha256"],
         "parser_record_sha256": parser["parser_record_sha256"],
         "native_sha256": native_sha256,
@@ -1189,6 +1314,12 @@ def run_hosted_job(
     quick_shape: tuple[str, int] | None = None,
     regression_ratio: float | None = None,
     compare_full: bool = False,
+    *,
+    pins: dict[str, dict[str, str]] | None = None,
+    pins_file: Path | None = None,
+    candidate_head: bool = False,
+    before_override: dict[str, str] | None = None,
+    candidate_override: dict[str, str] | None = None,
 ) -> int:
     env = os.environ
     job_started = time.monotonic()
@@ -1214,6 +1345,26 @@ def run_hosted_job(
             "PREFLIGHT_ENV",
         )
         workspace = Path(env["GITHUB_WORKSPACE"]).resolve(strict=True)
+        if pins is not None:
+            require(
+                pins_file is None and not candidate_head and before_override is None and candidate_override is None,
+                "PREFLIGHT_PINS",
+            )
+            active_pins = validate_pins(pins)
+        else:
+            active_pins = resolve_pins(
+                pins_file=pins_file,
+                candidate_head=candidate_head,
+                before_commit=before_override["commit"] if before_override else None,
+                before_tree=before_override["tree"] if before_override else None,
+                before_lock=before_override["lock"] if before_override else None,
+                candidate_commit=candidate_override["commit"] if candidate_override else None,
+                candidate_tree=candidate_override["tree"] if candidate_override else None,
+                candidate_lock=candidate_override["lock"] if candidate_override else None,
+                workspace=workspace if candidate_head else None,
+                expected_commit=env["EXPECTED_CONTROLLER_SHA"],
+                expected_tree=env["EXPECTED_WAL_COST_SOURCE_TREE"],
+            )
         runner_temp = Path(env["RUNNER_TEMP"]).resolve(strict=True)
         home = Path.home().resolve(strict=True)
         task_parent = Path(tempfile.mkdtemp(prefix="issue682-task-", dir=runner_temp))
@@ -1251,7 +1402,7 @@ def run_hosted_job(
         cargo_home = home_parent / "cargo"
         cargo_home.mkdir(mode=0o700)
 
-        sources, git_env = _acquire_pair_sources(dirs["sources"], guard)
+        sources, git_env = _acquire_pair_sources(dirs["sources"], guard, pins=active_pins)
         _emit({"case": CASE, "stage": "acquire", "substage": "sources", "status": "passed"})
 
         nim_archive.fetch_archive(dirs["nim"], guard, diagnostics=False)
@@ -1271,6 +1422,7 @@ def run_hosted_job(
             dirs["parser-stage"],
             guard,
             git_env,
+            candidate_pin=active_pins["candidate"],
         )
         _emit({"case": CASE, "stage": "acquire", "substage": "parser", "status": "passed"})
 
@@ -1311,6 +1463,7 @@ def run_hosted_job(
                 dirs["work"],
                 guard,
                 BUILD_ARM_TIMEOUT_SECONDS,
+                arm_pin=active_pins[arm],
             )
             packages[arm] = pkg_root
             pins[arm] = pin_entry
@@ -1396,7 +1549,7 @@ def run_hosted_job(
             **summary,
         }
         canonical_bytes = _canonical(report)
-        _, public_sha256 = audit_public_report(canonical_bytes)
+        _, public_sha256 = audit_public_report(canonical_bytes, expected_pins=active_pins)
         stages["audit"] = "passed"
         _emit({"case": CASE, "stage": "audit", "status": "passed"})
 
@@ -1441,13 +1594,62 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quick", choices=tuple(f"{s}-{n}" for s, n in SHAPES))
     parser.add_argument("--regression-ratio", type=float)
     parser.add_argument("--compare-full", action="store_true")
+    parser.add_argument("--candidate-head", action="store_true")
+    parser.add_argument("--pins-file", type=Path)
+    parser.add_argument("--before-commit")
+    parser.add_argument("--before-tree")
+    parser.add_argument("--before-lock")
+    parser.add_argument("--candidate-commit")
+    parser.add_argument("--candidate-tree")
+    parser.add_argument("--candidate-lock")
     args = parser.parse_args(argv)
+    before_triplet = (args.before_commit, args.before_tree, args.before_lock)
+    candidate_triplet = (args.candidate_commit, args.candidate_tree, args.candidate_lock)
+    has_any_before = any(v is not None for v in before_triplet)
+    has_all_before = all(v is not None for v in before_triplet)
+    has_any_candidate = any(v is not None for v in candidate_triplet)
+    has_all_candidate = all(v is not None for v in candidate_triplet)
+    any_pin_option = args.candidate_head or args.pins_file is not None or has_any_before or has_any_candidate
+    if args.child and any_pin_option:
+        parser.error("pin selection flags cannot be combined with --child")
+    if has_any_before and not has_all_before:
+        parser.error("--before-commit, --before-tree, and --before-lock must be given together")
+    if has_any_candidate and not has_all_candidate:
+        parser.error("--candidate-commit, --candidate-tree, and --candidate-lock must be given together")
+    if args.pins_file is not None and (args.candidate_head or has_any_before or has_any_candidate):
+        parser.error("--pins-file cannot be combined with --candidate-head or explicit arm pins")
+    if args.candidate_head and has_any_candidate:
+        parser.error("--candidate-head cannot be combined with --candidate-* pins")
+    for val in (args.before_commit, args.before_tree, args.candidate_commit, args.candidate_tree):
+        if val is not None and HEX40.fullmatch(val) is None:
+            parser.error("commit and tree pins must be 40-char lowercase hex")
+    for val in (args.before_lock, args.candidate_lock):
+        if val is not None and HEX64.fullmatch(val) is None:
+            parser.error("Cargo.lock pins must be 64-char lowercase hex")
+    before_override = (
+        {"commit": args.before_commit, "tree": args.before_tree, "lock": args.before_lock}
+        if has_all_before
+        else None
+    )
+    candidate_override = (
+        {"commit": args.candidate_commit, "tree": args.candidate_tree, "lock": args.candidate_lock}
+        if has_all_candidate
+        else None
+    )
     if args.quick:
         if args.child or not (args.regression_ratio is not None and
                               1 < args.regression_ratio < float("inf")):
             parser.error("--quick requires a finite --regression-ratio above 1")
         surface, size = args.quick.split("-")
-        return run_hosted_job((surface, int(size)), args.regression_ratio, args.compare_full)
+        return run_hosted_job(
+            (surface, int(size)),
+            args.regression_ratio,
+            args.compare_full,
+            pins_file=args.pins_file,
+            candidate_head=args.candidate_head,
+            before_override=before_override,
+            candidate_override=candidate_override,
+        )
     if args.regression_ratio is not None or args.compare_full:
         parser.error("--regression-ratio and --compare-full require --quick")
     if args.child:
@@ -1465,7 +1667,12 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"case": CASE, "outcome": "failed", "error_code": "MEASURE_CHILD"})
             return 1
         return 0
-    return run_hosted_job()
+    return run_hosted_job(
+        pins_file=args.pins_file,
+        candidate_head=args.candidate_head,
+        before_override=before_override,
+        candidate_override=candidate_override,
+    )
 
 
 if __name__ == "__main__":

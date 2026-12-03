@@ -120,6 +120,9 @@ class CiWorkflowContractTests(unittest.TestCase):
             capture_output=True, text=True, check=True, timeout=5,
         )
         document = json.loads(parsed.stdout)
+        trigger = document.get("on") or document.get("true") or {}
+        inputs_map = trigger["workflow_dispatch"]["inputs"]
+        self.assertLessEqual(len(inputs_map), 25)
         jobs = document["jobs"]
         wal_job = jobs["wal_cost_682"]
         self.assertIn("expected_wal_cost_source_tree", workflow)
@@ -138,6 +141,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn("GIT_CONFIG_NOSYSTEM", steps[1]["run"])
         self.assertIn("HEAD^{tree}", steps[1]["run"])
         self.assertEqual(steps[2]["timeout-minutes"], 75)
+        self.assertIn("args=(--candidate-head)", steps[2]["run"])
         self.assertIn(
             'python3 -B scripts/performance/issue682_hosted_wal_cost.py "${args[@]}"',
             steps[2]["run"],
@@ -147,7 +151,14 @@ class CiWorkflowContractTests(unittest.TestCase):
             steps[2]["run"],
         )
         self.assertEqual(steps[3]["if"], "${{ success() && inputs.wal_quick == '' }}")
-        self.assertIn("audit_wal_public_export.py", steps[3]["run"])
+        self.assertIn("audit_wal_public_export.py --candidate-head", steps[3]["run"])
+        self.assertEqual(
+            steps[3]["env"],
+            {
+                "EXPECTED_CONTROLLER_SHA": "${{ inputs.expected_controller_sha }}",
+                "EXPECTED_WAL_COST_SOURCE_TREE": "${{ inputs.expected_wal_cost_source_tree }}",
+            },
+        )
         self.assertEqual(steps[4]["if"], steps[3]["if"])
         self.assertEqual(steps[4]["uses"], "actions/upload-artifact@v4")
         self.assertEqual(steps[4]["with"]["path"], "${{ runner.temp }}/issue682-public-export/issue682-wal-cost-public.json")
