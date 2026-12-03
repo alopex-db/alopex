@@ -36,8 +36,8 @@ class SelectedInventoryTests(unittest.TestCase):
         self.assertIn("inputs.issue_number == '712'", inventory)
         self.assertIn("inputs.expected_inventory_sha == github.sha", inventory)
         self.assertIn("timeout-minutes: 10", inventory)
-        self.assertIn("private-evidence.cms", inventory)
-        self.assertIn("public.json", inventory)
+        self.assertNotIn("private-evidence.cms", inventory)
+        self.assertIn("path: parity-selected-inventory-export/public.json", inventory)
         self.assertIn("if: always() && steps.seal.outcome == 'success'", inventory)
         for forbidden in ("services:", "docker run", "podman run", "docker pull", "podman pull", "cargo build"):
             self.assertNotIn(forbidden, inventory)
@@ -111,7 +111,7 @@ class SelectedInventoryTests(unittest.TestCase):
             self.assertFalse((export / "private-evidence.cms").exists())
             self.assertFalse(private.exists())
 
-    def test_sealer_encrypts_and_removes_plaintext(self):
+    def test_status_excludes_private_receipt_and_removes_plaintext(self):
         with tempfile.TemporaryDirectory() as tmp:
             private = Path(tmp) / "private"
             private.mkdir(mode=0o700)
@@ -121,8 +121,8 @@ class SelectedInventoryTests(unittest.TestCase):
                 status, result = sealer.seal(private, export, "success")
             self.assertEqual(result, 0)
             self.assertEqual(status["outcome"], "collected_not_qualified")
-            self.assertEqual(len(status["ciphertext_sha256"]), 64)
-            self.assertTrue((export / "private-evidence.cms").is_file())
+            self.assertEqual(set(status), {"schema", "case", "outcome", "error_code"})
+            self.assertEqual(list(export.iterdir()), [])
             self.assertFalse(private.exists())
 
     def test_stale_receipt_is_rejected_before_encryption(self):
@@ -155,7 +155,7 @@ class SelectedInventoryTests(unittest.TestCase):
             self.assertEqual((export / "private-evidence.cms").read_bytes(), b"stale")
             self.assertEqual((export / "public.json").read_text(), "stale")
 
-    def test_current_incomplete_receipt_is_encrypted_for_diagnosis(self):
+    def test_current_incomplete_receipt_exports_only_allowed_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             private = Path(tmp) / "private"
             private.mkdir(mode=0o700)
@@ -166,7 +166,7 @@ class SelectedInventoryTests(unittest.TestCase):
             self.assertEqual(result, 0)
             self.assertEqual(status["error_code"], "STORAGE_COVERAGE")
             self.assertEqual(status["outcome"], "failed")
-            self.assertTrue((export / "private-evidence.cms").is_file())
+            self.assertEqual(list(export.iterdir()), [])
             self.assertFalse(private.exists())
 
     def test_plaintext_cleanup_failure_blocks_upload(self):

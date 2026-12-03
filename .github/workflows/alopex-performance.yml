@@ -1491,27 +1491,24 @@ jobs:
           ref: ${{ inputs.expected_controller_sha }}
           fetch-depth: 1
           persist-credentials: false
-      - name: Check evidence recipient validity before socket collection
-        run: python3 -B scripts/ops/check_evidence_certificate.py --minimum-seconds 86400
       - name: Collect selected socket metadata without connection
         id: collect
         env:
           EXPECTED_CONTROLLER_SHA: ${{ inputs.expected_controller_sha }}
           ISSUE_NUMBER: ${{ inputs.issue_number }}
         run: python3 -B scripts/ops/s04_socket_inventory.py
-      - name: Seal private socket inventory
+      - name: Validate private socket inventory
+        id: socket_status
         if: always() && steps.collect.outcome != 'skipped'
         env:
           COLLECT_OUTCOME: ${{ steps.collect.outcome }}
         run: python3 -B scripts/ops/s04_socket_inventory_seal.py
-      - name: Upload encrypted socket inventory
-        if: always() && steps.collect.outcome != 'skipped'
+      - name: Upload public socket inventory status
+        if: always() && steps.socket_status.outputs.status_ready == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: s04-socket-metadata-inventory
-          path: |
-            native-s04-socket-inventory-export/private-evidence.cms
-            native-s04-socket-inventory-export/public.json
+          path: native-s04-socket-inventory-export/public.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -1529,12 +1526,11 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 -B scripts/ops/hosted_test_env_inventory.py
-      - name: Preserve encrypted inventory
-        if: always()
+      - name: Upload public host inventory status
         uses: actions/upload-artifact@v4
         with:
           name: host-preflight-inventory
-          path: native-inventory-export/
+          path: native-inventory-export/public.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -1778,12 +1774,12 @@ jobs:
           ALOPEX_804_ASSETS: ${{ runner.temp }}/alopex-804-candidate
           ALOPEX_FOUR_CASE_LOCK_SHA256: ${{ inputs.four_case_lock_sha256 }}
         run: python3 -B scripts/ops/hosted_test_env_qualification_four_case.py --execute
-      - name: Preserve encrypted qualification evidence
+      - name: Upload public qualification status
         if: always() && !inputs.sql_four_case_mode && !inputs.sql_final_mode
         uses: actions/upload-artifact@v4
         with:
           name: hosted-test-env-qualification
-          path: native-qualification-export/
+          path: native-qualification-export/public.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -1851,7 +1847,8 @@ jobs:
         run: |
           python3 -B scripts/ops/s04_same_job_capture.py \
             --private "$RUNNER_TEMP/alopex-804-qualification" --cli /usr/bin/docker
-      - name: Seal offline S04 wire evidence
+      - name: Validate offline S04 wire receipt
+        id: wire_status
         if: always() && inputs.s04_capture_mode && steps.s04_capture.outcome != 'skipped'
         env:
           CAPTURE_OUTCOME: ${{ steps.s04_capture.outcome }}
@@ -1859,14 +1856,12 @@ jobs:
           python3 -B scripts/ops/s04_capture_seal.py \
             --private "$RUNNER_TEMP/alopex-804-qualification" \
             --export native-s04-wire-export --capture-outcome "$CAPTURE_OUTCOME"
-      - name: Upload only encrypted S04 wire and public status
-        if: always() && inputs.s04_capture_mode && steps.s04_capture.outcome != 'skipped'
+      - name: Upload public S04 wire status
+        if: always() && steps.wire_status.outputs.status_ready == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: s04-offline-wire-capture
-          path: |
-            native-s04-wire-export/private-evidence.cms
-            native-s04-wire-export/public.json
+          path: native-s04-wire-export/public.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -1908,15 +1903,6 @@ jobs:
           EXPECTED_CONTROLLER_SHA: ${{ inputs.expected_controller_sha }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 -B scripts/ops/diagnostic_entrypoint.py
-      - name: Preserve encrypted diagnostic evidence
-        if: always() && !cancelled() && inputs.sql_diagnostic_mode && steps.diagnostic.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
-        with:
-          name: private-sql-stage-diagnostic
-          path: ${{ runner.temp }}/alopex-712-diagnostic/export/evidence.cms
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
   wal_cost_682:
     if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.wal_cost_mode && inputs.issue_number == '682' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode }}
     runs-on: ubuntu-24.04
@@ -2168,7 +2154,7 @@ jobs:
 
               aggregate = sum(allocation(root) for root in roots)
               code = 'CAPACITY'
-              # One GiB covers checkout, the <=1 MiB receipt, and <=2 MiB CMS export.
+              # One GiB covers checkout, the <=1 MiB receipt, and fixed public status.
               assert aggregate + 1_000_000_000 < 40_000_000_000
               assert aggregate + 1_000_000_000 < 50_000_000_000
               for root in (workspace, temporary, docker):
@@ -2185,8 +2171,6 @@ jobs:
           ref: ${{ inputs.expected_controller_sha }}
           fetch-depth: 1
           persist-credentials: false
-      - name: Check evidence recipient validity before work
-        run: python3 -B scripts/ops/check_evidence_certificate.py --minimum-seconds 86400
       - name: Inspect selected Docker context read-only
         id: inspect
         run: |
@@ -2197,7 +2181,8 @@ jobs:
           python3 -B scripts/ops/s04_wire_preflight.py \
             --output "$private/inspector.private.json" --cli /usr/bin/docker \
             inspect --context "$context"
-      - name: Seal bounded private inspector evidence
+      - name: Validate private inspector receipt
+        id: inspect_status
         if: always() && steps.inspect.outcome != 'skipped'
         env:
           INSPECT_OUTCOME: ${{ steps.inspect.outcome }}
@@ -2206,14 +2191,12 @@ jobs:
             --private "$RUNNER_TEMP/alopex-s04-inspect" \
             --export native-s04-inspect-export \
             --inspect-outcome "$INSPECT_OUTCOME"
-      - name: Upload only encrypted inspector and public status
-        if: always() && steps.inspect.outcome != 'skipped'
+      - name: Upload public inspector status
+        if: always() && steps.inspect_status.outputs.status_ready == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: s04-readonly-inspect
-          path: |
-            native-s04-inspect-export/private-evidence.cms
-            native-s04-inspect-export/public.json
+          path: native-s04-inspect-export/public.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

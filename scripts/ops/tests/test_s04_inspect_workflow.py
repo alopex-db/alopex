@@ -1,10 +1,8 @@
-"""Inspect-only workflow and private CMS exporter checks."""
+"""Inspect-only workflow and public status exporter checks."""
 import importlib.util
 import json
 import os
 from pathlib import Path
-import shutil
-import stat
 import subprocess
 import tempfile
 import unittest
@@ -53,7 +51,7 @@ class Workflow(unittest.TestCase):
         self.assertNotIn(" capture ", mode)
         self.assertNotIn("hosted_test_env_qualification.py", mode)
         self.assertNotIn("s04-relay", mode)
-        self.assertIn("native-s04-inspect-export/private-evidence.cms", mode)
+        self.assertNotIn("native-s04-inspect-export/private-evidence.cms", mode)
         self.assertIn("native-s04-inspect-export/public.json", mode)
 
     def test_workflow_parses_as_yaml(self):
@@ -113,26 +111,18 @@ class Sealer(unittest.TestCase):
         os.chmod(export, 0o700)
         return private, export
 
-    def test_success_seals_and_deletes_plaintext(self):
-        if not shutil.which("openssl"):
-            self.skipTest("OpenSSL unavailable")
+    def test_success_validates_and_deletes_plaintext(self):
         with tempfile.TemporaryDirectory() as directory:
             private, export = self.setup_paths(Path(directory))
             receipt = private / "inspector.private.json"
             receipt.write_text(json.dumps({"read_only": True, "endpoint": "private"}))
             receipt.chmod(0o600)
-            public, code = sealer.seal(private, export, "success")
+            public, code = sealer.inspect_and_clean(private, "success")
             self.assertEqual(code, 0)
             self.assertEqual(public["outcome"], "inspected_read_only")
-            self.assertEqual(public["ciphertext_sha256"],
-                             sealer.digest(export / "private-evidence.cms"))
             self.assertFalse(private.exists())
-            self.assertNotIn(b'"endpoint": "private"',
-                             (export / "private-evidence.cms").read_bytes())
-            parsed = subprocess.run(["openssl", "cms", "-cmsout", "-print", "-inform", "DER",
-                                     "-in", str(export / "private-evidence.cms")],
-                                    capture_output=True, check=False)
-            self.assertEqual(parsed.returncode, 0)
+            self.assertEqual(set(public), {"schema", "case", "outcome", "error_code"})
+            self.assertEqual(list(export.iterdir()), [])
 
     def test_failed_inspect_cleans_plaintext_and_emits_fixed_code(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -140,23 +130,27 @@ class Sealer(unittest.TestCase):
             receipt = private / "inspector.private.json"
             receipt.write_text("sensitive detail")
             receipt.chmod(0o600)
-            public, code = sealer.seal(private, export, "failure")
+            public, code = sealer.inspect_and_clean(private, "failure")
             self.assertEqual((code, public["error_code"]), (1, "INSPECT_FAILED"))
             self.assertFalse(private.exists())
             self.assertFalse((export / "private-evidence.cms").exists())
             self.assertNotIn("sensitive", json.dumps(public))
 
-    def test_wrong_cert_blocks_export_and_cleans_plaintext(self):
+    def test_rejects_stale_status_without_marking_it_ready(self):
         with tempfile.TemporaryDirectory() as directory:
-            private, export = self.setup_paths(Path(directory))
-            receipt = private / "inspector.private.json"
-            receipt.write_text('{"read_only":true}')
-            receipt.chmod(0o600)
-            with patch.object(sealer, "CERT_SHA256", "0" * 64):
-                public, code = sealer.seal(private, export, "success")
-            self.assertEqual((code, public["error_code"]), (1, "CERT_MISMATCH"))
-            self.assertFalse(private.exists())
-            self.assertFalse((export / "private-evidence.cms").exists())
+            root = Path(directory)
+            export = root / "export"
+            output = root / "outputs"
+            public = {"outcome": "failed"}
+            with patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}):
+                sealer.publish_status(export, public)
+                self.assertEqual(json.loads((export / "public.json").read_text()), public)
+                self.assertEqual(output.read_text(), "status_ready=true\n")
+                output.write_text("")
+                with self.assertRaises(FileExistsError):
+                    sealer.publish_status(export, {"outcome": "success"})
+                self.assertEqual(output.read_text(), "")
+                self.assertEqual(json.loads((export / "public.json").read_text()), public)
 
 
 if __name__ == "__main__":

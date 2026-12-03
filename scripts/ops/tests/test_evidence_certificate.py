@@ -23,7 +23,7 @@ class CertificateTests(unittest.TestCase):
 
     def test_current_pem_matches_reviewed_pin(self):
         self.assertEqual(hashlib.sha256((REPO/'.github/ops/native-evidence-cert.pem').read_bytes()).hexdigest(),
-                         reviewed_pin(OPS/'s04_inspect_seal.py'))
+                         reviewed_pin(OPS/'check_evidence_certificate.py'))
 
     def test_reviewed_certificate_dates_and_identity(self):
         result = check(self.cert, self.pin, now=self.start)
@@ -79,10 +79,12 @@ class CertificateTests(unittest.TestCase):
             match = re.search(r'^  '+name+r':\n(.*?)(?=^  [a-z0-9_]+:|\Z)', source, re.M | re.S)
             self.assertIsNotNone(match, name)
             job = match.group(1)
+            if name in {'s04_inspect', 's04_socket_inventory'}:
+                self.assertNotIn('check_evidence_certificate.py', job)
+                self.assertIn("outputs.status_ready == 'true'", job)
+                continue
             self.assertLess(job.index('check_evidence_certificate.py'), job.index(work))
             self.assertIn('--minimum-seconds 86400', job)
-            if name == 's04_socket_inventory':
-                self.assertIn("if: always() && steps.collect.outcome != 'skipped'", job)
         qualification = source.split('  qualification:\n', 1)[1].split('  wal_cost_682:\n', 1)[0]
         recipient_step = qualification.split('      - name: Check evidence recipient validity before work\n', 1)[1].split('      - name:', 1)[0]
         self.assertIn('if: ${{ !inputs.sql_four_case_mode && !inputs.sql_final_mode }}', recipient_step)
@@ -91,7 +93,7 @@ class CertificateTests(unittest.TestCase):
         self.assertNotIn('native-evidence-cert.pem', wal_cost)
         self.assertNotIn('private-evidence.cms', wal_cost)
         self.assertNotIn('frozen-wal-controller', wal_cost)
-        current_pin = reviewed_pin(OPS/'s04_inspect_seal.py')
+        current_pin = reviewed_pin(OPS/'check_evidence_certificate.py')
         self.assertNotEqual(current_pin, self.pin)
 
     def test_synthetic_rotation_and_archived_decryption(self):

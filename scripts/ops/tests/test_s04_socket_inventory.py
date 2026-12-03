@@ -8,7 +8,6 @@ from pathlib import Path
 import socket
 import stat
 import subprocess
-import shutil
 import tempfile
 import textwrap
 import unittest
@@ -182,9 +181,7 @@ class SocketInventoryTests(unittest.TestCase):
                                                  "EXPECTED_CONTROLLER_SHA": "b" * 40})
             selected.assert_not_called()
 
-    def test_failure_receipt_is_encrypted_and_public_status_is_fixed(self):
-        if not shutil.which("openssl"):
-            self.skipTest("OpenSSL unavailable")
+    def test_failure_receipt_is_removed_and_public_status_is_fixed(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             expected = "a" * 40
@@ -212,18 +209,12 @@ class SocketInventoryTests(unittest.TestCase):
                     os.chdir(previous)
             export = work / "native-s04-socket-inventory-export"
             public = json.loads((export / "public.json").read_text())
-            self.assertEqual(set(public), {"schema", "case", "outcome", "error_code",
-                                           "ciphertext_sha256"})
+            self.assertEqual(set(public), {"schema", "case", "outcome", "error_code"})
             self.assertEqual((public["outcome"], public["error_code"]),
                              ("failed", "INSPECT_FAILED"))
             self.assertFalse(private.exists())
-            ciphertext = (export / "private-evidence.cms").read_bytes()
-            self.assertNotIn(b"CONTEXT_METADATA_CARDINALITY", ciphertext)
+            self.assertEqual([item.name for item in export.iterdir()], ["public.json"])
             self.assertNotIn("CONTEXT_METADATA_CARDINALITY", json.dumps(public))
-            parsed = subprocess.run(["openssl", "cms", "-cmsout", "-print", "-inform", "DER",
-                                     "-in", str(export / "private-evidence.cms")],
-                                    capture_output=True, check=False)
-            self.assertEqual(parsed.returncode, 0)
 
     def test_sealer_public_fields_are_allowlisted(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -233,7 +224,7 @@ class SocketInventoryTests(unittest.TestCase):
             sealed = {"error_code": None, "ciphertext_sha256": "a" * 64,
                       "selected_endpoint": "/private/socket"}
             with patch.dict(os.environ, {"RUNNER_TEMP": str(work), "COLLECT_OUTCOME": "success"}), \
-                    patch.object(sealer, "_seal_inner", return_value=(sealed, 0)), \
+                    patch.object(sealer, "inspect_status", return_value=(sealed, 0)), \
                     patch("sys.stdout"):
                 previous = Path.cwd()
                 try:
@@ -242,7 +233,7 @@ class SocketInventoryTests(unittest.TestCase):
                 finally:
                     os.chdir(previous)
             public = json.loads((work / "native-s04-socket-inventory-export/public.json").read_text())
-            self.assertEqual(set(public), {"schema", "case", "outcome", "error_code", "ciphertext_sha256"})
+            self.assertEqual(set(public), {"schema", "case", "outcome", "error_code"})
             self.assertNotIn("/private/socket", json.dumps(public))
 
     def test_workflow_separates_inventory_from_connection_jobs(self):

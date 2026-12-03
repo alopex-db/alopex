@@ -1,23 +1,14 @@
-"""Encrypt selected-runner facts; export only CMS and fixed public status."""
+"""Validate the private inventory and export its fixed public status."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
-import subprocess
 import sys
-import tempfile
 
 from parity_selected_inventory import CODES, MAX_RECEIPT, PRIVATE_NAME, SCHEMA
-
-REPO = Path(__file__).resolve().parents[2]
-CERT = REPO / ".github/ops/native-evidence-cert.pem"
-CERT_SHA256 = "d33a612dab2f76986e0dc6ba0ba45be15265ceccd2d56b07c14f9f696259f6b2"
-MAX_CIPHERTEXT = 2_097_152
-
 
 def owner_only(path: Path, directory: bool) -> bool:
     info = path.lstat()
@@ -58,29 +49,8 @@ def _seal_inner(private: Path, export: Path, collect_outcome: str) -> tuple[dict
             public["error_code"] = code
         else:
             return public, 1
-        if hashlib.sha256(CERT.read_bytes()).hexdigest() != CERT_SHA256:
-            public.update(outcome="failed", error_code="CERT")
-            return public, 1
-        fd, name = tempfile.mkstemp(prefix=".parity-cms-", dir=export)
-        os.close(fd)
-        temp = Path(name)
-        try:
-            result = subprocess.run(["openssl", "cms", "-encrypt", "-binary", "-aes256",
-                                     "-outform", "DER", "-in", str(receipt), "-out",
-                                     str(temp), str(CERT)], stdin=subprocess.DEVNULL,
-                                    capture_output=True, timeout=30, check=False)
-            if result.returncode or not 0 < temp.stat().st_size <= MAX_CIPHERTEXT:
-                public.update(outcome="failed", error_code="SEAL")
-                return public, 1
-            temp.replace(export / "private-evidence.cms")
-        finally:
-            temp.unlink(missing_ok=True)
-        public["ciphertext_sha256"] = hashlib.sha256(
-            (export / "private-evidence.cms").read_bytes()).hexdigest()
-        # A successfully sealed incomplete receipt is uploadable evidence;
-        # the collector step still records the diagnostic failure for the job.
         return public, 0
-    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+    except (OSError, ValueError, TypeError):
         public.update(outcome="failed", error_code="SEAL")
         return public, 1
 
@@ -93,7 +63,6 @@ def seal(private: Path, export: Path, collect_outcome: str) -> tuple[dict, int]:
         elif private.exists():
             raise OSError("private owner or mode")
     except OSError:
-        # An encrypted copy does not justify uploading while plaintext remains.
         public.update(outcome="failed", error_code="CLEANUP")
         return public, 1
     return public, result
@@ -105,7 +74,8 @@ def main() -> int:
     export = Path("parity-selected-inventory-export")
     public, result = seal(private, export, os.environ.get("COLLECT_OUTCOME", ""))
     try:
-        export.mkdir(mode=0o700, exist_ok=True)
+        if result:
+            return result
         with (export / "public.json").open("xb") as stream:
             stream.write((json.dumps(public, sort_keys=True) + "\n").encode())
     except OSError:

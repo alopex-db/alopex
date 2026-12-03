@@ -27,17 +27,16 @@ evidence.
 
 1. Replace only `.github/ops/native-evidence-cert.pem` with the reviewed public
    certificate. In the same commit, update `CERT_SHA256` in
-   `scripts/ops/s04_inspect_seal.py`; `s04_capture_seal.py` imports the S04 pin.
+   `scripts/ops/check_evidence_certificate.py`, which checks the pinned recipient for private diagnostic workflows.
    The public-only `scripts/ops/four_case_job.py` has no certificate pin or CMS
    sealing path. Replacing the PEM alone causes the remaining pinned paths to
    reject the certificate. The former Stage-2 CMS finalizer is absent from the
    current source and must not be restored for this rotation.
-2. Review every certificate consumer: `scripts/ops/evidence.py`, both S04
-   sealers, `s04_socket_inventory_seal.py`, `same_job_four_case.py`, `hosted_test_env_qualification.py`,
+2. Review every certificate consumer: `scripts/ops/evidence.py`, `same_job_four_case.py`, `hosted_test_env_qualification.py`,
    `hosted_test_env_qualification_1951.py`, `hosted_test_env_inventory.py`,
    `diagnostic_entrypoint.py`, and `wal_cost_next/seal_wrapper.py`. Confirm
    that no workflow embeds a stale certificate digest or private-key location.
-3. Run the focused S04/ops sealer tests and one bounded qualification smoke on
+3. Run the focused ops certificate and private sealer tests and one bounded qualification smoke on
    the exact source commit. Verify a new CMS receipt and its public ciphertext
    digest, then decrypt with the new key and check the original receipt bytes.
    Keep capacity, isolation, cleanup and source identity gates in force.
@@ -46,7 +45,11 @@ evidence.
    source for selected evidence runs. Preserve existing ciphertext and old keys
    until their retention period ends; never rewrite historical receipts.
 
-A failed expiry check blocks admission for new collection; keep encryption and
+The S04 inspector, socket inventory and offline wire status exporters validate
+the private receipt, remove it and emit a fixed plaintext status. They require
+no recipient certificate. Public measurement acceptance uses allowlisted plaintext.
+
+A failed expiry check blocks admission for new encrypted collection; keep encryption and
 the approved evidence route in force. If the key/certificate pair or smoke fails,
 stop the rotation and retain the existing source and ciphertext.
 
@@ -103,7 +106,7 @@ identity; accepting an arbitrary replacement keyring alongside its own hash
 would not establish trust. Rotating the CMS recipient changes none of these
 Ubuntu signing keys or trust decisions.
 
-### Consumers and retained evidence
+### Consumers and retained evidence at the November 20 audit
 
 | Path | Role and acceptance |
 | --- | --- |

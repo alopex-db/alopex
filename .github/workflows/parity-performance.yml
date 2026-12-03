@@ -73,20 +73,18 @@ jobs:
           PARITY_ISSUE_NUMBER: ${{ inputs.issue_number }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 -B scripts/performance/parity_selected_inventory.py
-      - name: Seal private inventory and fixed status
+      - name: Validate private inventory and write public status
         id: seal
         if: always()
         env:
           COLLECT_OUTCOME: ${{ steps.collect.outcome }}
         run: python3 -B scripts/performance/parity_selected_inventory_seal.py
-      - name: Upload encrypted inventory and fixed status
+      - name: Upload public inventory status
         if: always() && steps.seal.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: parity-selected-runner-inventory
-          path: |
-            parity-selected-inventory-export/private-evidence.cms
-            parity-selected-inventory-export/public.json
+          path: parity-selected-inventory-export/public.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

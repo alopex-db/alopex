@@ -41,3 +41,7 @@ The historical WAL comparison used baseline `d995c550` and candidate
 commit median. The four published ratios, rounded to four decimal places, are
 0.1554 and 0.9651 for KV and 0.1863 and 1.0461 for SQL, in ascending value
 size. Current release qualification requires its own source-bound evidence.
+
+The [original plaintext report](https://github.com/alopex-db/alopex/blob/0dfc4bacc2a51c77e72101f77d69ba83dcdfeeee/docs/release/wal-cost-46106358352/issue682-wal-cost-public.json)
+and its [source and artifact provenance](https://github.com/alopex-db/alopex/blob/0dfc4bacc2a51c77e72101f77d69ba83dcdfeeee/docs/release/wal-cost-46106358352/provenance.json)
+are pinned to the historical evidence commit.
