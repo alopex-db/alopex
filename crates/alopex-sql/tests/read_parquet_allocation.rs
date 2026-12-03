@@ -3260,6 +3260,383 @@ fn issue577_page_reader_adapter_preserves_empty_file() {
     assert!(maximum <= LIMIT);
 }
 
+fn rewrite_first_page_header(
+    file: &tempfile::NamedTempFile,
+    mutate: impl FnOnce(&mut parquet_wire::format::PageHeader),
+) {
+    use std::io::Cursor;
+    use thrift::protocol::TCompactInputProtocol;
+
+    let bytes = std::fs::read(file.path()).unwrap();
+    let footer_size =
+        u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap()) as usize;
+    let footer_start = bytes.len() - 8 - footer_size;
+    let mut footer = wire_footer(&bytes);
+    let (has_dict, page_offset) = {
+        let metadata = footer.row_groups[0].columns[0].meta_data.as_ref().unwrap();
+        (
+            metadata.dictionary_page_offset.is_some(),
+            metadata
+                .dictionary_page_offset
+                .unwrap_or(metadata.data_page_offset) as usize,
+        )
+    };
+
+    let mut cursor = Cursor::new(&bytes[page_offset..footer_start]);
+    let mut header = parquet_wire::format::PageHeader::read_from_in_protocol(
+        &mut TCompactInputProtocol::new(&mut cursor),
+    )
+    .unwrap();
+    let old_header_len = cursor.position() as usize;
+    mutate(&mut header);
+    let mut new_header = Vec::new();
+    header
+        .write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut new_header))
+        .unwrap();
+
+    let delta = new_header.len() as i64 - old_header_len as i64;
+    let mut updated = bytes[..footer_start].to_vec();
+    updated.splice(page_offset..page_offset + old_header_len, new_header);
+    {
+        let group = &mut footer.row_groups[0];
+        group.total_byte_size += delta;
+        if let Some(size) = &mut group.total_compressed_size {
+            *size += delta;
+        }
+        let chunk = &mut group.columns[0];
+        let metadata = chunk.meta_data.as_mut().unwrap();
+        if has_dict {
+            metadata.data_page_offset += delta;
+        }
+        metadata.total_compressed_size += delta;
+        metadata.total_uncompressed_size += delta;
+        chunk.offset_index_offset = None;
+        chunk.offset_index_length = None;
+        chunk.column_index_offset = None;
+        chunk.column_index_length = None;
+    }
+
+    let mut encoded_footer = Vec::new();
+    footer
+        .write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut encoded_footer))
+        .unwrap();
+    updated.extend_from_slice(&encoded_footer);
+    updated.extend_from_slice(&(encoded_footer.len() as u32).to_le_bytes());
+    updated.extend_from_slice(b"PAR1");
+    std::fs::write(file.path(), updated).unwrap();
+}
+
+#[test]
+fn issue740_mismatched_v2_page_header_rejected_before_allocation() {
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+    use parquet::file::properties::WriterVersion;
+    use parquet_wire::format::{DataPageHeader, DataPageHeaderV2, Encoding};
+
+    let v1_sub = || DataPageHeader::new(3, Encoding::PLAIN, Encoding::RLE, Encoding::RLE, None);
+    let v2_sub = || DataPageHeaderV2::new(3, 0, 3, Encoding::PLAIN, 1, 0, Some(false), None);
+
+    for compression in [
+        Compression::GZIP(Default::default()),
+        Compression::ZSTD(Default::default()),
+        Compression::BROTLI(Default::default()),
+        Compression::SNAPPY,
+    ] {
+        let limit = codec_test_limit(compression);
+        for case in [
+            "data_page_with_v2_subheader",
+            "dictionary_page_with_v2_subheader",
+            "data_page_v2_with_v1_subheader_only",
+            "data_page_v2_with_extra_v1_subheader",
+        ] {
+            let is_v1 = matches!(
+                case,
+                "data_page_with_v2_subheader" | "dictionary_page_with_v2_subheader"
+            );
+            let dictionary = case == "dictionary_page_with_v2_subheader";
+            let file = tempfile::NamedTempFile::with_suffix(".parquet").unwrap();
+            let schema = if dictionary {
+                Arc::new(Schema::new(vec![Field::new(
+                    "label",
+                    DataType::Utf8,
+                    false,
+                )]))
+            } else {
+                Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]))
+            };
+            let batch = if dictionary {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(StringArray::from(vec![
+                        "repeat", "repeat", "repeat",
+                    ]))],
+                )
+                .unwrap()
+            } else {
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(vec![10, 20, 30]))],
+                )
+                .unwrap()
+            };
+            let properties = WriterProperties::builder()
+                .set_writer_version(if is_v1 {
+                    WriterVersion::PARQUET_1_0
+                } else {
+                    WriterVersion::PARQUET_2_0
+                })
+                .set_dictionary_enabled(dictionary)
+                .set_compression(compression)
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(File::create(file.path()).unwrap(), schema, Some(properties))
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+
+            rewrite_first_page_header(&file, |header| match case {
+                "data_page_with_v2_subheader" => {
+                    assert_eq!(header.type_, parquet_wire::format::PageType::DATA_PAGE);
+                    header.data_page_header_v2 = Some(v2_sub());
+                }
+                "dictionary_page_with_v2_subheader" => {
+                    assert_eq!(
+                        header.type_,
+                        parquet_wire::format::PageType::DICTIONARY_PAGE
+                    );
+                    header.data_page_header_v2 = Some(v2_sub());
+                }
+                "data_page_v2_with_v1_subheader_only" => {
+                    assert_eq!(header.type_, parquet_wire::format::PageType::DATA_PAGE_V2);
+                    header.data_page_header_v2 = None;
+                    header.data_page_header = Some(v1_sub());
+                }
+                "data_page_v2_with_extra_v1_subheader" => {
+                    assert_eq!(header.type_, parquet_wire::format::PageType::DATA_PAGE_V2);
+                    header.data_page_header = Some(v1_sub());
+                }
+                _ => unreachable!(),
+            });
+
+            let (result, maximum) = execute_observed_with_alias(&file, "", Some(limit), || {});
+            assert!(
+                maximum <= limit,
+                "case={case} compression={compression:?} exceeded limit: {maximum} > {limit}"
+            );
+            assert!(
+                matches!(result, Err(ExecutorError::BulkLoad(_))),
+                "case={case} compression={compression:?} expected BulkLoad error, got {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue740_parquet_v2_real_data_edge_cases_preserve_rows() {
+    use arrow_array::builder::{Float32Builder, ListBuilder};
+    use arrow_array::{Array, Int64Array, LargeStringArray, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+    use parquet::column::page::Page;
+    use parquet::file::properties::WriterVersion;
+    use parquet::schema::types::ColumnPath;
+
+    let mut items_builder = ListBuilder::new(Float32Builder::new());
+    items_builder.values().append_value(1.0);
+    items_builder.values().append_value(2.0);
+    items_builder.append(true);
+    items_builder.append(true); // empty list
+    items_builder.append(false); // null list
+    items_builder.append(false); // second consecutive null list -> all-null page
+    items_builder.values().append_value(3.5);
+    items_builder.values().append_null();
+    items_builder.values().append_value(4.25);
+    items_builder.append(true);
+    items_builder.values().append_value(5.0);
+    items_builder.append(true);
+    let items_array = items_builder.finish();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("note", DataType::LargeUtf8, true),
+        Field::new("payload", DataType::LargeUtf8, true),
+        Field::new("items", items_array.data_type().clone(), true),
+    ]));
+    let long_a = "compressible_parquet_v2_segment_".repeat(8);
+    let long_b = "second_row_group_v2_segment_".repeat(8);
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![
+                Some(10),
+                None,
+                None,
+                None,
+                Some(50),
+                Some(60),
+            ])),
+            Arc::new(LargeStringArray::from(vec![
+                Some("n0"),
+                Some("n1"),
+                None,
+                Some("n3"),
+                Some("n4"),
+                Some("n5"),
+            ])),
+            Arc::new(LargeStringArray::from(vec![
+                Some(long_a.as_str()),
+                None,
+                None,
+                Some(long_a.as_str()),
+                Some(long_b.as_str()),
+                None,
+            ])),
+            Arc::new(items_array),
+        ],
+    )
+    .unwrap();
+
+    for compression in [
+        Compression::UNCOMPRESSED,
+        Compression::SNAPPY,
+        Compression::GZIP(Default::default()),
+        Compression::ZSTD(Default::default()),
+        Compression::BROTLI(Default::default()),
+        Compression::LZ4_RAW,
+    ] {
+        // Default Brotli uses a 4 MiB ringbuffer window for multi-hundred-byte string pages.
+        let limit = if matches!(compression, Compression::BROTLI(_)) {
+            6 * 1024 * 1024
+        } else {
+            codec_test_limit(compression)
+        };
+        let file = tempfile::NamedTempFile::with_suffix(".parquet").unwrap();
+        let properties = WriterProperties::builder()
+            .set_writer_version(WriterVersion::PARQUET_2_0)
+            .set_dictionary_enabled(false)
+            .set_compression(compression)
+            .set_column_data_page_v2_compression_ratio_threshold(ColumnPath::from("note"), 0.01)
+            .set_max_row_group_row_count(Some(4))
+            .set_data_page_row_count_limit(2)
+            .set_write_batch_size(1)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            File::create(file.path()).unwrap(),
+            Arc::clone(&schema),
+            Some(properties),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let reference = SerializedFileReader::new(File::open(file.path()).unwrap()).unwrap();
+        assert_eq!(reference.num_row_groups(), 2);
+        let mut v2_pages = 0_usize;
+        let mut saw_nonzero_def = false;
+        let mut saw_nonzero_rep = false;
+        let mut saw_compressed_true = false;
+        let mut saw_compressed_false = false;
+        let mut saw_all_null_page = false;
+        for group_idx in 0..reference.num_row_groups() {
+            let group = reference.get_row_group(group_idx).unwrap();
+            for col_idx in 0..group.num_columns() {
+                let mut pages = group.get_column_page_reader(col_idx).unwrap();
+                while let Some(page) = pages.get_next_page().unwrap() {
+                    let Page::DataPageV2 {
+                        num_values,
+                        num_nulls,
+                        def_levels_byte_len,
+                        rep_levels_byte_len,
+                        is_compressed,
+                        ..
+                    } = page
+                    else {
+                        panic!("expected only DataPageV2 pages, got {page:?}");
+                    };
+                    v2_pages += 1;
+                    if def_levels_byte_len > 0 {
+                        saw_nonzero_def = true;
+                    }
+                    if rep_levels_byte_len > 0 {
+                        saw_nonzero_rep = true;
+                    }
+                    if is_compressed {
+                        saw_compressed_true = true;
+                    } else {
+                        saw_compressed_false = true;
+                    }
+                    if num_values > 0 && num_nulls == num_values {
+                        saw_all_null_page = true;
+                    }
+                }
+            }
+        }
+        assert!(v2_pages >= 8);
+        assert!(saw_nonzero_def, "missing non-zero def_levels_byte_len");
+        assert!(saw_nonzero_rep, "missing non-zero rep_levels_byte_len");
+        assert!(saw_compressed_false, "missing is_compressed=false page");
+        assert!(saw_all_null_page, "missing all-null V2 page");
+        if !matches!(compression, Compression::UNCOMPRESSED) {
+            assert!(
+                saw_compressed_true,
+                "missing is_compressed=true page for {compression:?}"
+            );
+        }
+
+        let (result, maximum) = execute_observed_with_alias(&file, "", Some(limit), || {});
+        let ExecutionResult::Query(result) = result.unwrap() else {
+            panic!("expected query result for {compression:?}");
+        };
+        assert!(maximum <= limit);
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![
+                    SqlValue::BigInt(10),
+                    SqlValue::Text("n0".into()),
+                    SqlValue::Text(long_a.clone()),
+                    SqlValue::Array(vec![SqlValue::Float(1.0), SqlValue::Float(2.0)]),
+                ],
+                vec![
+                    SqlValue::Null,
+                    SqlValue::Text("n1".into()),
+                    SqlValue::Null,
+                    SqlValue::Array(vec![]),
+                ],
+                vec![
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                    SqlValue::Null,
+                ],
+                vec![
+                    SqlValue::Null,
+                    SqlValue::Text("n3".into()),
+                    SqlValue::Text(long_a.clone()),
+                    SqlValue::Null,
+                ],
+                vec![
+                    SqlValue::BigInt(50),
+                    SqlValue::Text("n4".into()),
+                    SqlValue::Text(long_b.clone()),
+                    SqlValue::Array(vec![
+                        SqlValue::Float(3.5),
+                        SqlValue::Null,
+                        SqlValue::Float(4.25),
+                    ]),
+                ],
+                vec![
+                    SqlValue::BigInt(60),
+                    SqlValue::Text("n5".into()),
+                    SqlValue::Null,
+                    SqlValue::Array(vec![SqlValue::Float(5.0)]),
+                ],
+            ]
+        );
+    }
+}
+
 fn wire_footer(bytes: &[u8]) -> parquet_wire::format::FileMetaData {
     let size =
         u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap()) as usize;
