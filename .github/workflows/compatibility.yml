@@ -203,6 +203,8 @@ jobs:
         timeout-minutes: 25
         run: python scripts/compatibility/windows_overflow_public.py legacy
       - name: Reconcile all source-bound acceptance receipts
+        env:
+          ALOPEX_PILOT_ADMISSION_PATH: ${{ runner.temp }}/alopex-pilot-admission.json
         run: python scripts/compatibility/windows_overflow_public.py verify
       - name: Remove owned binaries and fixtures, record final storage
         if: always() && steps.checkout.outcome == 'success' && steps.python_setup.outcome == 'success'
@@ -214,6 +216,8 @@ jobs:
       - name: Audit complete plaintext export directory
         id: public_audit
         if: always() && steps.public_result.outcome == 'success'
+        env:
+          ALOPEX_PILOT_ADMISSION_PATH: ${{ runner.temp }}/alopex-pilot-admission.json
         run: python scripts/compatibility/windows_public_evidence.py audit artifacts/windows-overflow-public
       - name: Upload audited plaintext acceptance result
         if: always() && steps.public_audit.outcome == 'success'

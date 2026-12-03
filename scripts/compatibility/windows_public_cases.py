@@ -34,7 +34,9 @@ def ordinary(r, env, *, single=False):
                     "-p", "no:cacheprovider", "-p", "no:faulthandler", selector,
                     "--basetemp", r.work / "pytest"], env=env, capture=True)
     count = 1 if single else 15
-    require(re.search(rf"^{count} passed in [^\n]+$", output, re.M))
+    require(re.search(rf"^{count} passed(?:, \d+ warnings?)? in [^\n]+$", output, re.M) is not None)
+    require(re.search(r"\b(?:failed|skipped|errors?|xfailed|xpassed|deselected)\b", output, re.I) is None)
+    r.record_count("ordinary_python", count)
 
 
 def package_digest(env):
@@ -43,8 +45,12 @@ def package_digest(env):
 
 
 def python_boundaries(r, env, *, single=False):
-    r.run([r.python, SCRIPT, "boundaries", r.work, package_digest(env),
-           "pilot" if single else "all"], env=env)
+    output = r.run([r.python, SCRIPT, "boundaries", r.work, package_digest(env),
+                    "pilot" if single else "all"], env=env, capture=True)
+    data = json.loads(output)
+    expected = 1 if single else 24
+    require(isinstance(data, dict) and data == {"cases": expected})
+    r.record_count("python_boundary", expected)
 
 
 def setup_runtime(r):
@@ -86,6 +92,7 @@ def instrumented(r):
     passed = re.findall(r"^test (\S+) \.\.\. ok\s*$", output, re.M)
     require(len(passed) == len(expected) and set(passed) == expected and
             "24 passed; 0 failed; 0 ignored" in output)
+    r.record_count("rust_boundary", len(passed))
     build_extension(r, env, 8_000_000_000)
     python_boundaries(r, r.package("instrumented"))
 
@@ -104,6 +111,7 @@ def load_legacy(r, timed):
     timed("legacy-import", lambda: r.run([old, "-c", "import alopex,importlib.metadata,pathlib,sys; "
           "assert importlib.metadata.version('alopex')=='0.8.16' and "
           "pathlib.Path(alopex.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve())"]))
+    r.record_legacy_wheel(contract.OLD_WHEEL_SHA256)
     return old
 
 
@@ -130,6 +138,7 @@ def pilot(r):
                    "--test-threads=1"], env=env, capture=True), child=True)
     require(re.findall(r"^test (\S+) \.\.\. ok\s*$", stdout, re.M) == ["kv::error_spool_write"]
             and "1 passed; 0 failed; 0 ignored" in stdout)
+    r.record_count("rust_boundary", 1)
     timed("instrumented-build", lambda: build_extension(r, env, 8_000_000_000))
     env = timed("instrumented-package", lambda: r.package("instrumented"))
     timed("python-case", lambda: python_boundaries(r, env, single=True), child=True)
@@ -144,6 +153,7 @@ def legacy(r):
     native = package_digest(current_env)
     db = r.work / "legacy.alopex"
     fingerprint = ""
+    done = 0
     for phase in ("legacy-write", "upgrade", "legacy-reject", "reopen"):
         is_old = phase.startswith("legacy-")
         value = r.run([old if is_old else r.python, SCRIPT, "container", phase, db, native, fingerprint],
@@ -151,6 +161,9 @@ def legacy(r):
         if phase == "legacy-write":
             fingerprint = value.strip()
             require(re.fullmatch("[0-9a-f]{64}", fingerprint))
+        done += 1
+        r.record_count("legacy_container", done)
+    require(done == 4)
     for name in ("wal-v0816", "wal-current"):
         r.run(["cargo", "build", "--locked", "--manifest-path", HERE / name / "Cargo.toml"],
               additional=5_000_000_000)
@@ -162,11 +175,18 @@ def live_cases(r):
     live_wal.legacy_crate()
     old = r.target / "debug/alopex-wal-v0816.exe"
     current = r.target / "debug/alopex-wal-current.exe"
+    executed = 0
 
     def invoke(binary, phase, data, index):
         return json.loads(r.run([binary, phase, data], capture=True))
 
-    live_wal.exercise(old, current, r.work / "live-store", invoke)
+    def on_phase(*_args):
+        nonlocal executed
+        executed += 1
+        r.record_count("legacy_live_wal", executed)
+
+    live_wal.exercise(old, current, r.work / "live-store", invoke, record=on_phase)
+    require(executed == 6)
 
 
 def container_case(phase, path, native, original):
@@ -186,7 +206,7 @@ def container_case(phase, path, native, original):
 def boundary_matrix(work, native, single):
     import publication_python as probe
     require(digest(Path(probe._alopex.__file__)) == native)
-    cases = (("kv", "error", 1),) if single else (
+    cases = (("kv", "error", 1),) if single else tuple(
         (surface, mode, stage) for surface in ("kv", "sql")
         for mode in ("error", "exit") for stage in probe.STAGES)
     def run_fault(path, surface, mode, stage):
@@ -194,9 +214,13 @@ def boundary_matrix(work, native, single):
                                timeout=30, text=True, check=False)
         return child.returncode, child.stdout.splitlines()
 
+    executed = 0
     for surface, mode, stage in cases:
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             probe.exercise(Path(tmp), surface, mode, stage, run_fault)
+        executed += 1
+    require(executed == len(cases))
+    print(json.dumps({"cases": executed}, sort_keys=True))
 
 
 if __name__ == "__main__":

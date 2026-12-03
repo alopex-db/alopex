@@ -336,11 +336,14 @@ commit or forced exit, SQL uniqueness after reopening, and an old reader's
 refusal to open an upgraded store without modifying it. The full suite builds
 the ordinary extension and a separate fault-instrumented extension.
 
-The public entry produces a single `public.json` containing the suite,
-outcome, fixed failure code when applicable, source identities, and run
-identity. The workflow audits the complete export directory before upload.
-A successful pilot qualifies the source for a full run. The full run records
-its own result.
+The public entry produces a single `public.json` (`v3` schema) containing the
+suite, outcome, fixed failure code when applicable, canonical LF source
+identities (`source_sha`, `source_tree`, `workflow_sha256`, `driver_sha256`),
+run identity, explicit scope metadata (`build_profile`, `parser_mode`, `scope`),
+`completed_phases`, runtime-verified `counts`, `legacy_wheel_sha256`, and for
+full runs the linked `pilot` (`run_id`, `run_attempt`, `artifact_sha256`).
+The workflow audits the complete export directory before upload. A successful
+pilot qualifies the source for a full run. The full run records its own result.
 
 For local diagnosis on Windows, use a dedicated checkout with Git for Windows,
 Python 3.11 and Rust 1.96 available. Run

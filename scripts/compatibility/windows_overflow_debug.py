@@ -43,6 +43,11 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def canonical_text_digest(path):
+    """Hash a text source file using canonical LF line endings across CRLF/LF checkouts."""
+    return hashlib.sha256(Path(path).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def write(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
@@ -264,8 +269,8 @@ class Acceptance:
                                                    cwd=REPO, text=True,
                                                    stderr=subprocess.STDOUT).strip(),
                   "runner_os": sys.platform,
-                  "driver_sha256": digest(__file__),
-                  "workflow_sha256": digest(REPO / ".github/workflows/compatibility.yml")}
+                  "driver_sha256": canonical_text_digest(__file__),
+                  "workflow_sha256": canonical_text_digest(REPO / ".github/workflows/compatibility.yml")}
         write(self.output / "source.json", source)
         write(self.output / "plan.json", {
             "unanswered": "Windows public API error/exit recovery and real 0.8.16 refusal",

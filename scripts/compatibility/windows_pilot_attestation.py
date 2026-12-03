@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import urllib.parse
 import urllib.request
 
@@ -30,6 +31,23 @@ def require(value: bool, code: str) -> None:
 def sha256_file(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def canonical_source_sha256(rel_path: str, *, repo_root: Path = REPO_ROOT) -> str:
+    """Hash a tracked text source using canonical LF bytes matching HEAD:<path>."""
+    target = repo_root / rel_path
+    require(not target.is_symlink() and target.is_file(), "SOURCE")
+    working = target.read_bytes().replace(b"\r\n", b"\n")
+    try:
+        blob = subprocess.check_output(
+            ["git", "-C", str(repo_root), "cat-file", "blob", f"HEAD:{rel_path}"],
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise AdmissionError("SOURCE") from None
+    require(working == blob, "SOURCE")
+    return hashlib.sha256(blob).hexdigest()
 
 
 def _hex(value: object, length: int) -> bool:
