@@ -1257,10 +1257,10 @@ def run_hosted_job(
         nim_archive.fetch_archive(dirs["nim"], guard, diagnostics=False)
         extracted = nim_archive.extract_archive(dirs["nim"], guard, diagnostics=False)
         try:
-            tools = parser_tools.verify_tools(extracted, guard)
+            tools = parser_tools.verify_tools(extracted, guard, diagnostics=False)
         except ValueError:
-            parser_tools.install_pinned_nimble(extracted, guard)
-            tools = parser_tools.verify_tools(extracted, guard)
+            parser_tools.install_pinned_nimble(extracted, guard, diagnostics=False)
+            tools = parser_tools.verify_tools(extracted, guard, diagnostics=False)
         seed = parser_seed.acquire_seed(dirs["seed"], guard, git_env, diagnostics=False)
         parser = _build_parser_for_candidate(
             sources["candidate"],
