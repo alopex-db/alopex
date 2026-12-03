@@ -14,20 +14,16 @@ import storage
 import windows_public_cases as cases
 import windows_public_evidence as evidence
 from windows_overflow_common import (
-    EvidenceError, FULL_EARLY_STOP_SECONDS, PHYSICAL_CLEANUP_RESERVE_BYTES,
-    PHYSICAL_START_FREE_BYTES, PILOT_JOB_EARLY_STOP_SECONDS, PILOT_MAX_SECONDS,
-    TOOLCHAIN_MAX_SECONDS, native_git_bash, projected_full_time, quiet_command,
-    retry_readonly,
+    EvidenceError, FULL_EARLY_STOP_SECONDS, OLD_WHEEL_SHA256,
+    PHYSICAL_CLEANUP_RESERVE_BYTES, PHYSICAL_START_FREE_BYTES,
+    PILOT_JOB_EARLY_STOP_SECONDS, PILOT_MAX_SECONDS, TOOLCHAIN_MAX_SECONDS,
+    native_git_bash, projected_full_time, quiet_command, retry_readonly,
 )
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 GROWTH = 28_000_000_000
-SUITES = {
-    evidence.PILOT: ("prepare", "toolchain", "parser", "pilot", "cleanup"),
-    evidence.FULL: ("prepare", "toolchain", "parser", "normal", "instrumented",
-                    "legacy", "verify", "cleanup"),
-}
+SUITES = evidence.PHASES
 
 
 class PublicAcceptance:
@@ -54,7 +50,16 @@ class PublicAcceptance:
         self.phase_started = time.time()
         self.job_started = int(os.environ["ALOPEX_JOB_STARTED_UNIX"])
         self.last_child_seconds = 0.0
-        self.state = {"completed": [], "error": None, "durations": {}, "initial": 0, "owned": False}
+        self.state = {
+            "completed": [],
+            "error": None,
+            "durations": {},
+            "initial": 0,
+            "owned": False,
+            "counts": {k: 0 for k in evidence.EXPECTED_COUNTS[self.suite]},
+            "legacy_wheel_sha256": None,
+            "pilot": None,
+        }
         self.env = dict(os.environ, CARGO_TARGET_DIR=str(self.target), CARGO_INCREMENTAL="0",
                         CARGO_PROFILE_DEV_DEBUG="0", CARGO_PROFILE_TEST_DEBUG="0",
                         CARGO_PROFILE_TEST_OPT_LEVEL="0", CARGO_BUILD_JOBS="2",
@@ -129,12 +134,29 @@ class PublicAcceptance:
     def duration(self, phase):
         return self.state["durations"][phase]
 
+    def record_count(self, key, value):
+        expected = evidence.EXPECTED_COUNTS[self.suite]
+        if key not in expected or type(value) is not int or not 0 <= value <= expected[key]:
+            raise EvidenceError("CASE")
+        self.state["counts"][key] = value
+
+    def record_legacy_wheel(self, sha256):
+        if sha256 != OLD_WHEEL_SHA256:
+            raise EvidenceError("OLD_WHEEL")
+        self.state["counts"]["legacy_wheel"] = 1
+        self.state["legacy_wheel_sha256"] = sha256
+
     def prepare(self):
         evidence.checkout_identity()
         if not 0 <= self.phase_started - self.job_started < 600:
             raise EvidenceError("TIME_BUDGET")
         if self.suite == evidence.FULL:
-            evidence.validate_admission(os.environ.get("ALOPEX_PILOT_ADMISSION_PATH", ""))
+            receipt = evidence.validate_admission(os.environ.get("ALOPEX_PILOT_ADMISSION_PATH", ""))
+            self.state["pilot"] = {
+                "run_id": receipt["pilot_run_id"],
+                "run_attempt": receipt["pilot_run_attempt"],
+                "artifact_sha256": receipt["artifact_sha256"],
+            }
         self.state["initial"] = self.allocated(PHYSICAL_START_FREE_BYTES)
         if self.state["initial"] + GROWTH >= storage.STOP_BYTES:
             raise EvidenceError("STORAGE")
@@ -203,7 +225,18 @@ class PublicAcceptance:
             code = self.state["error"]
             if self.state["completed"] != list(self.phases):
                 code = code or "EVIDENCE"
-            evidence.write_result(self.output, self.suite, code is None, code)
+            if code is None and self.state["counts"] != evidence.EXPECTED_COUNTS[self.suite]:
+                code = "CASE"
+            evidence.write_result(
+                self.output,
+                self.suite,
+                code is None,
+                code,
+                completed_phases=self.state["completed"],
+                counts=self.state["counts"],
+                legacy_wheel_sha256=self.state["legacy_wheel_sha256"],
+                pilot=self.state["pilot"] if self.suite == evidence.FULL else None,
+            )
             self.state_path.unlink(missing_ok=True)
             return
         try:
@@ -222,6 +255,17 @@ class PublicAcceptance:
                     self.toolchain()
                 elif self.phase == "verify":
                     evidence.checkout_identity()
+                    receipt = evidence.validate_admission(os.environ.get("ALOPEX_PILOT_ADMISSION_PATH", ""))
+                    expected_pilot = {
+                        "run_id": receipt["pilot_run_id"],
+                        "run_attempt": receipt["pilot_run_attempt"],
+                        "artifact_sha256": receipt["artifact_sha256"],
+                    }
+                    if self.state["pilot"] != expected_pilot:
+                        raise EvidenceError("PILOT")
+                    if (self.state["counts"] != evidence.EXPECTED_COUNTS[evidence.FULL]
+                            or self.state["legacy_wheel_sha256"] != OLD_WHEEL_SHA256):
+                        raise EvidenceError("CASE")
                 else:
                     getattr(cases, self.phase)(self)
                 self.time_guard()

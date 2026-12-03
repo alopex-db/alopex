@@ -234,6 +234,7 @@ class AcceptanceGuardTests(unittest.TestCase):
             self.assertIn("if: always() && steps.public_audit.outcome == 'success'", entry)
             self.assertLess(entry.index("windows_public_evidence.py audit"),
                             entry.index("uses: actions/upload-artifact"))
+        self.assertEqual(job.count("ALOPEX_PILOT_ADMISSION_PATH:"), 4)
 
     def test_debug_failure_retains_local_cause(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,9 +1,11 @@
 """Offline source and artifact admission negatives; no network or build."""
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
 import stat
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -11,6 +13,7 @@ import urllib.error
 import warnings
 import zipfile
 
+from windows_overflow_common import OLD_WHEEL_SHA256
 import windows_public_evidence as admission
 
 
@@ -34,6 +37,12 @@ class PilotAttestationTests(unittest.TestCase):
             "source_tree": TREE, "workflow_sha256": WORKFLOW_HASH,
             "driver_sha256": DRIVER_HASH, "run_id": str(RUN_ID),
             "run_attempt": str(ATTEMPT),
+            "build_profile": admission.BUILD_PROFILE,
+            "parser_mode": admission.PARSER_MODE,
+            "scope": admission.SCOPE,
+            "completed_phases": list(admission.PHASES[admission.PILOT]),
+            "counts": dict(admission.EXPECTED_COUNTS[admission.PILOT]),
+            "legacy_wheel_sha256": OLD_WHEEL_SHA256,
         }
         self.run = {
             "id": RUN_ID, "run_attempt": ATTEMPT, "event": "workflow_dispatch",
@@ -131,16 +140,144 @@ class PilotAttestationTests(unittest.TestCase):
         for key, value in (("source_tree", "e" * 40),
                            ("workflow_sha256", "e" * 64),
                            ("driver_sha256", "e" * 64),
-                           ("outcome", "failed"), ("run_attempt", "99")):
+                           ("outcome", "failed"), ("run_attempt", "99"),
+                           ("build_profile", "release"),
+                           ("parser_mode", "wheel_bundle"),
+                           ("scope", "tampered"),
+                           ("completed_phases", ["prepare"]),
+                           ("counts", {"ordinary_python": 0, "rust_boundary": 1, "python_boundary": 1, "legacy_wheel": 1}),
+                           ("legacy_wheel_sha256", "f" * 64)):
             with self.subTest(key=key):
                 original = self.public[key]
                 self.public[key] = value
                 self.make_archive()
                 self.rejects("PUBLIC")
                 self.public[key] = original
+        self.public["pilot"] = {"run_id": "1", "run_attempt": "1", "artifact_sha256": "0" * 64}
+        self.make_archive()
+        self.rejects("PUBLIC")
+        del self.public["pilot"]
         self.public["private_path"] = "C:\\secret\\diagnostics"
         self.make_archive()
         self.rejects("PUBLIC")
+
+    def test_canonical_source_sha256_normalizes_crlf_and_rejects_dirty_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            env = {
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], env=env, check=True)
+            rel = "sample.py"
+            lf_bytes = b"line1\nline2\n"
+            target = repo / rel
+            target.write_bytes(lf_bytes)
+            subprocess.run(["git", "-C", str(repo), "add", rel], env=env, check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], env=env, check=True)
+
+            expected = hashlib.sha256(lf_bytes).hexdigest()
+            self.assertEqual(admission.canonical_source_sha256(rel, repo_root=repo), expected)
+
+            # CRLF checkout on Windows must yield the identical canonical LF SHA-256.
+            target.write_bytes(b"line1\r\nline2\r\n")
+            self.assertEqual(admission.canonical_source_sha256(rel, repo_root=repo), expected)
+
+            # Content modification must fail closed with SOURCE.
+            target.write_bytes(b"line1\r\nmodified\r\n")
+            with self.assertRaises(admission.AdmissionError) as caught:
+                admission.canonical_source_sha256(rel, repo_root=repo)
+            self.assertEqual(caught.exception.code, "SOURCE")
+
+            # Symlink replacement must fail closed with SOURCE.
+            other = repo / "other.py"
+            other.write_bytes(lf_bytes)
+            target.unlink()
+            target.symlink_to(other)
+            with self.assertRaises(admission.AdmissionError) as caught:
+                admission.canonical_source_sha256(rel, repo_root=repo)
+            self.assertEqual(caught.exception.code, "SOURCE")
+
+    def test_full_v3_report_requires_pilot_linkage_and_complete_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            export = root / "export"
+            export.mkdir()
+            admission_file = root / "admission.json"
+            pilot_link = {"run_id": str(RUN_ID), "run_attempt": str(ATTEMPT), "artifact_sha256": "e" * 64}
+            admission_file.write_text(json.dumps({
+                "schema": admission.ADMISSION,
+                **self.identity,
+                "pilot_run_id": pilot_link["run_id"],
+                "pilot_run_attempt": pilot_link["run_attempt"],
+                "artifact_sha256": pilot_link["artifact_sha256"],
+                "admitted": True,
+            }), encoding="utf-8")
+            full_report = {
+                "schema": admission.SCHEMAS[admission.FULL],
+                "case": "WINDOWS_OVERFLOW_PUBLIC",
+                "outcome": "passed",
+                "error_code": None,
+                **self.identity,
+                "run_id": "456",
+                "run_attempt": "1",
+                "build_profile": admission.BUILD_PROFILE,
+                "parser_mode": admission.PARSER_MODE,
+                "scope": admission.SCOPE,
+                "completed_phases": list(admission.PHASES[admission.FULL]),
+                "counts": dict(admission.EXPECTED_COUNTS[admission.FULL]),
+                "legacy_wheel_sha256": OLD_WHEEL_SHA256,
+                "pilot": dict(pilot_link),
+            }
+            (export / "public.json").write_text(json.dumps(full_report, sort_keys=True) + "\n", encoding="utf-8")
+            env = {
+                "ALOPEX_ACCEPTANCE_SUITE": admission.FULL,
+                "GITHUB_RUN_ID": "456",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "ALOPEX_PILOT_ADMISSION_PATH": str(admission_file),
+            }
+            with mock.patch.dict("os.environ", env), \
+                 mock.patch.object(admission, "checkout_identity", return_value=self.identity):
+                admission.audit(export)
+
+                # Missing admission file on passed full report fails with PILOT.
+                with mock.patch.dict("os.environ", {"ALOPEX_PILOT_ADMISSION_PATH": str(root / "missing.json")}):
+                    with self.assertRaises(admission.AdmissionError) as caught:
+                        admission.audit(export)
+                    self.assertEqual(caught.exception.code, "PILOT")
+
+                # Mismatched pilot link fails with PILOT.
+                tampered_pilot = dict(full_report, pilot=dict(pilot_link, artifact_sha256="0" * 64))
+                (export / "public.json").write_text(json.dumps(tampered_pilot, sort_keys=True) + "\n", encoding="utf-8")
+                with self.assertRaises(admission.AdmissionError) as caught:
+                    admission.audit(export)
+                self.assertEqual(caught.exception.code, "PILOT")
+
+                # Partial counts on passed report fail with PUBLIC.
+                bad_counts = dict(full_report, counts=dict(admission.EXPECTED_COUNTS[admission.FULL], rust_boundary=23))
+                (export / "public.json").write_text(json.dumps(bad_counts, sort_keys=True) + "\n", encoding="utf-8")
+                with self.assertRaises(admission.AdmissionError) as caught:
+                    admission.audit(export)
+                self.assertEqual(caught.exception.code, "PUBLIC")
+
+                # Pre-prepare failure (e.g. failed pilot admission) allows pilot=None and no admission file.
+                pre_fail = {
+                    **full_report,
+                    "outcome": "failed",
+                    "error_code": "EVIDENCE",
+                    "completed_phases": [],
+                    "counts": {k: 0 for k in admission.EXPECTED_COUNTS[admission.FULL]},
+                    "legacy_wheel_sha256": None,
+                    "pilot": None,
+                }
+                (export / "public.json").write_text(json.dumps(pre_fail, sort_keys=True) + "\n", encoding="utf-8")
+                with mock.patch.dict("os.environ", {"ALOPEX_PILOT_ADMISSION_PATH": str(root / "missing.json")}):
+                    admission.audit(export)
 
     def test_main_mocks_http_and_prints_only_fixed_codes(self):
         output = Path(self.temp.name) / "admission.json"

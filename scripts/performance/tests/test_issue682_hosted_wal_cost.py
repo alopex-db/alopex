@@ -18,6 +18,7 @@ if str(PERF_DIR) not in sys.path:
     sys.path.insert(0, str(PERF_DIR))
 
 from audit_wal_public_export import audit_directory
+import audit_wal_public_export as audit_mod
 import issue682_hosted_wal_cost as mod
 
 
@@ -434,6 +435,173 @@ class QuickOutcomeTests(unittest.TestCase):
         next(row for row in rows if row["engine"] == "candidate"
              and row["round"] == 1)["commit_ns"] = 100
         self.assertEqual(mod._quick_outcome(rows, 1.25), "inconclusive")
+
+
+class PinAndDeterminismTests(unittest.TestCase):
+    def test_hash_python_tree_determinism_and_exclusions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hashes = []
+            for idx in (1, 2):
+                pkg = root / f"tree{idx}" / "alopex"
+                (pkg / "native").mkdir(parents=True)
+                (pkg / "__pycache__").mkdir()
+                (pkg / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+                (pkg / "asyncio.py").write_text("ASYNC = True\n", encoding="utf-8")
+                (pkg / "py.typed").write_text("", encoding="utf-8")
+                # Non-deterministic native parser/extension and bytecode outputs must not affect the digest.
+                (pkg / "_alopex.abi3.so").write_bytes(f"ext-{idx}".encode("utf-8"))
+                (pkg / "native" / "libalopex_sql_parser.so").write_bytes(f"parser-{idx}".encode("utf-8"))
+                (pkg / "native" / "SHA256SUMS").write_text(f"{idx:064x}  libalopex_sql_parser.so\n", encoding="utf-8")
+                (pkg / "native" / "CONTRACT_VERSION").write_text(f"0.28.{idx}\n", encoding="utf-8")
+                (pkg / "__pycache__" / "__init__.cpython-311.pyc").write_bytes(f"pyc-{idx}".encode("utf-8"))
+                (pkg / "extra.pyc").write_bytes(f"pyc2-{idx}".encode("utf-8"))
+                hashes.append(mod._hash_python_tree(pkg))
+            self.assertEqual(hashes[0], hashes[1])
+
+            (root / "tree2" / "alopex" / "__init__.py").write_text("VALUE = 2\n", encoding="utf-8")
+            self.assertNotEqual(hashes[0], mod._hash_python_tree(root / "tree2" / "alopex"))
+
+            (root / "tree1" / "alopex" / "badlink").symlink_to(root / "tree1" / "alopex" / "__init__.py")
+            with self.assertRaisesRegex(ValueError, "BUILD_STAGE"):
+                mod._hash_python_tree(root / "tree1" / "alopex")
+
+    def test_resolve_pins_and_audit_with_custom_candidate_and_pins_file(self):
+        self.assertEqual(mod.resolve_pins(), mod.PINS)
+        custom_candidate = {
+            "commit": "f8047f52dee83dca3618c9ea76e20a00e5f99359",
+            "tree": "09c3136074da09a21bb38f918decb478beb7d692",
+            "lock": "8f4f2ad1cfd7671bb6808eec5e76112de0cca41efa6ab1b4890cd0424b54a462",
+        }
+        custom_pins = mod.resolve_pins(
+            candidate_commit=custom_candidate["commit"],
+            candidate_tree=custom_candidate["tree"],
+            candidate_lock=custom_candidate["lock"],
+        )
+        self.assertEqual(custom_pins["before"], mod.PINS["before"])
+        self.assertEqual(custom_pins["candidate"], custom_candidate)
+
+        report = _sample_report()
+        report["pins"]["candidate"]["source_commit"] = custom_candidate["commit"]
+        report["pins"]["candidate"]["source_tree"] = custom_candidate["tree"]
+        report["pins"]["candidate"]["cargo_lock_sha256"] = custom_candidate["lock"]
+        raw = mod._canonical(report)
+
+        with self.assertRaisesRegex(ValueError, "AUDIT_PUBLIC"):
+            mod.audit_public_report(raw)
+        mod.audit_public_report(raw, expected_pins=custom_pins)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            export_dir = root / "export"
+            export_dir.mkdir()
+            (export_dir / "issue682-wal-cost-public.json").write_bytes(raw)
+            pins_path = root / "pins.json"
+            pins_path.write_text(json.dumps(custom_pins), encoding="utf-8")
+
+            self.assertEqual(mod.load_pins_file(pins_path), custom_pins)
+            self.assertEqual(audit_mod.main(["--pins-file", str(pins_path), str(export_dir)]), 0)
+            self.assertEqual(
+                audit_mod.main([
+                    "--candidate-commit", custom_candidate["commit"],
+                    "--candidate-tree", custom_candidate["tree"],
+                    "--candidate-lock", custom_candidate["lock"],
+                    str(export_dir),
+                ]),
+                0,
+            )
+            self.assertNotEqual(audit_mod.main([str(export_dir)]), 0)
+
+            with self.assertRaisesRegex(ValueError, "PREFLIGHT_PINS"):
+                mod.resolve_pins(pins_file=pins_path, candidate_head=True)
+            with self.assertRaisesRegex(ValueError, "PREFLIGHT_PINS"):
+                mod.resolve_pins(before_commit=mod.PINS["before"]["commit"])
+            with self.assertRaisesRegex(ValueError, "PREFLIGHT_PINS"):
+                mod.resolve_pins(
+                    candidate_head=True,
+                    candidate_commit=custom_candidate["commit"],
+                    candidate_tree=custom_candidate["tree"],
+                    candidate_lock=custom_candidate["lock"],
+                    workspace=root,
+                )
+            with self.assertRaises(SystemExit) as caught:
+                mod.main(["--candidate-head", "--candidate-commit", custom_candidate["commit"],
+                          "--candidate-tree", custom_candidate["tree"],
+                          "--candidate-lock", custom_candidate["lock"]])
+            self.assertEqual(caught.exception.code, 2)
+
+    def test_candidate_pin_from_checkout_real_git_repo_and_cli_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            git_env = {
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_AUTHOR_NAME": "Test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "Test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], env=git_env, check=True)
+            lock_path = repo / "Cargo.lock"
+            lock_path.write_text("# lock v1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "Cargo.lock"], env=git_env, check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], env=git_env, check=True)
+
+            head = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
+            lock_sha = hashlib.sha256(lock_path.read_bytes()).hexdigest()
+
+            pin = mod.candidate_pin_from_checkout(repo, expected_commit=head, expected_tree=tree)
+            self.assertEqual(pin, {"commit": head, "tree": tree, "lock": lock_sha})
+
+            export_dir = root / "export"
+            export_dir.mkdir()
+            report = _sample_report()
+            report["pins"]["candidate"]["source_commit"] = head
+            report["pins"]["candidate"]["source_tree"] = tree
+            report["pins"]["candidate"]["cargo_lock_sha256"] = lock_sha
+            (export_dir / "issue682-wal-cost-public.json").write_bytes(mod._canonical(report))
+
+            saved_env = {k: os.environ.get(k) for k in ("GITHUB_WORKSPACE", "EXPECTED_CONTROLLER_SHA", "EXPECTED_WAL_COST_SOURCE_TREE", "GITHUB_ACTIONS")}
+            try:
+                os.environ["GITHUB_WORKSPACE"] = str(repo)
+                os.environ["EXPECTED_CONTROLLER_SHA"] = head
+                os.environ["EXPECTED_WAL_COST_SOURCE_TREE"] = tree
+                os.environ["GITHUB_ACTIONS"] = "true"
+                self.assertEqual(audit_mod.main(["--candidate-head", str(export_dir)]), 0)
+                os.environ["EXPECTED_WAL_COST_SOURCE_TREE"] = "0" * 40
+                self.assertEqual(audit_mod.main(["--candidate-head", str(export_dir)]), 1)
+            finally:
+                for k, v in saved_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            with self.assertRaisesRegex(ValueError, "PREFLIGHT_PINS"):
+                mod.candidate_pin_from_checkout(repo, expected_commit="0" * 40)
+
+            (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "PREFLIGHT_PINS"):
+                mod.candidate_pin_from_checkout(repo)
+
+    def test_in_tree_historical_wal_cost_report_passes_audit_and_recomputes_ratios(self):
+        repo_root = PERF_DIR.parents[1]
+        report_path = repo_root / "docs/release/wal-cost-46106358352/issue682-wal-cost-public.json"
+        raw = report_path.read_bytes()
+        self.assertEqual(
+            hashlib.sha256(raw).hexdigest(),
+            "25265c81ce1d6bc1386ec8bdb97f8638eec09066771de248bec7b3f9e23a948e",
+        )
+        parsed, sha = mod.audit_public_report(raw)
+        self.assertEqual(sha, "25265c81ce1d6bc1386ec8bdb97f8638eec09066771de248bec7b3f9e23a948e")
+        ratios = parsed["commit_after_before_ratios"]
+        self.assertEqual(round(ratios["kv-16"], 4), 0.1554)
+        self.assertEqual(round(ratios["kv-2048"], 4), 0.9651)
+        self.assertEqual(round(ratios["sql-16"], 4), 0.1863)
+        self.assertEqual(round(ratios["sql-2048"], 4), 1.0461)
 
 
 if __name__ == "__main__":

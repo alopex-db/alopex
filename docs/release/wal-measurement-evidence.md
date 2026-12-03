@@ -1,14 +1,22 @@
 # WAL measurement and public evidence
 
 For the four-cell comparison, run the `wal_cost_682` workflow job. Its public
-entry point is `scripts/performance/issue682_hosted_wal_cost.py`. It builds the
-pinned arms, times the public KV and SQL operations, validates two independent
-reopens per write, excludes warmup, and exports one plaintext
-`issue682-wal-cost-public.json`. It records the source pins, comparison
-conditions, per-cell medians, threshold and candidate/baseline ratios.
-The export gate rejects extra files, links, unexpected fields and inconsistent
-ratios. On a measurement failure the job returns a fixed error and skips the
-upload. Quick comparisons retain their status-only output.
+entry point is `scripts/performance/issue682_hosted_wal_cost.py`. By default in
+`wal_cost_682`, it passes `--candidate-head` to evaluate the exact checked-out
+candidate commit (matching `expected_controller_sha` and
+`expected_wal_cost_source_tree`) against the pinned baseline arm; explicit
+`--pins-file` or `--before-*`/`--candidate-*` flags allow comparing other
+reviewed commit/tree/`Cargo.lock` pairs while keeping historical `d995c550` /
+`09e95da3` as the standalone script default. It builds the selected arms, times
+the public KV and SQL operations, validates two independent reopens per write,
+excludes warmup, and exports one plaintext `issue682-wal-cost-public.json`. It
+records the source pins (with `python_tree_sha256` hashing only deterministic
+Python package files, excluding `_alopex.abi3.so`, compiled caches, and
+`native/` parser artifacts), comparison conditions, per-cell medians, threshold
+and candidate/baseline ratios. The export gate rejects extra files, links,
+unexpected fields and inconsistent ratios. On a measurement failure the job
+returns a fixed error and skips the upload. Quick comparisons retain their
+status-only output.
 
 For private diagnosis, use the Python interpreter with the installed Alopex
 package and run `scripts/performance/issue682_debug_wal_cost.py --directory
@@ -42,6 +50,8 @@ commit median. The four published ratios, rounded to four decimal places, are
 0.1554 and 0.9651 for KV and 0.1863 and 1.0461 for SQL, in ascending value
 size. Current release qualification requires its own source-bound evidence.
 
-The [original plaintext report](https://github.com/alopex-db/alopex/blob/0dfc4bacc2a51c77e72101f77d69ba83dcdfeeee/docs/release/wal-cost-46106358352/issue682-wal-cost-public.json)
-and its [source and artifact provenance](https://github.com/alopex-db/alopex/blob/0dfc4bacc2a51c77e72101f77d69ba83dcdfeeee/docs/release/wal-cost-46106358352/provenance.json)
-are pinned to the historical evidence commit.
+The [in-tree historical report](wal-cost-46106358352/issue682-wal-cost-public.json)
+and [source provenance](wal-cost-46106358352/provenance.json) are integrated
+from the pinned historical evidence commit
+([report URL](https://github.com/alopex-db/alopex/blob/0dfc4bacc2a51c77e72101f77d69ba83dcdfeeee/docs/release/wal-cost-46106358352/issue682-wal-cost-public.json),
+[provenance URL](https://github.com/alopex-db/alopex/blob/0dfc4bacc2a51c77e72101f77d69ba83dcdfeeee/docs/release/wal-cost-46106358352/provenance.json)).

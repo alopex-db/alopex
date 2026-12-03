@@ -2052,7 +2052,7 @@ jobs:
           RUNNER_KIND: github_hosted_ubuntu2404
           WAL_QUICK: ${{ inputs.wal_quick }}
         run: |
-          args=()
+          args=(--candidate-head)
           if [[ -n "$WAL_QUICK" ]]; then
             if [[ ! "$WAL_QUICK" =~ ^((kv|sql)-(16|2048)):([0-9]+([.][0-9]+)?)(:compare)?$ ]]; then
               exit 2
@@ -2065,7 +2065,10 @@ jobs:
           python3 -B scripts/performance/issue682_hosted_wal_cost.py "${args[@]}"
       - name: Reject unexpected WAL publication content
         if: ${{ success() && inputs.wal_quick == '' }}
-        run: python3 -B scripts/performance/audit_wal_public_export.py "$RUNNER_TEMP/issue682-public-export"
+        env:
+          EXPECTED_CONTROLLER_SHA: ${{ inputs.expected_controller_sha }}
+          EXPECTED_WAL_COST_SOURCE_TREE: ${{ inputs.expected_wal_cost_source_tree }}
+        run: python3 -B scripts/performance/audit_wal_public_export.py --candidate-head "$RUNNER_TEMP/issue682-public-export"
       - name: Upload audited public WAL cost JSON artifact
         if: ${{ success() && inputs.wal_quick == '' }}
         uses: actions/upload-artifact@v4
