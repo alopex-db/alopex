@@ -31,24 +31,53 @@ pub(super) fn collect_recovered(directory: &Path, references: &[Reference]) -> R
 fn collect_matching(directory: &Path, predicate: impl Fn(&str) -> bool) -> Result<()> {
     // Validate the entire directory before deleting anything, including symlinks.
     disk::directory_usage(directory)?;
+    let mut changed = false;
+    let mut failure = None;
     for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        if entry
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failure = Some(error.into());
+                break;
+            }
+        };
+        let should_collect = entry
             .file_name()
             .to_str()
-            .is_some_and(|name| retired(name).is_some() || predicate(name))
-        {
-            fault(5)?;
-            #[cfg(windows)]
-            disk::garbage::remove(&entry.path())?;
-            #[cfg(not(windows))]
-            fs::remove_file(entry.path())?;
+            .is_some_and(|name| retired(name).is_some() || predicate(name));
+        if !should_collect {
+            continue;
+        }
+        if let Err(error) = fault(5) {
+            failure = Some(error);
+            break;
+        }
+        #[cfg(windows)]
+        let removed = disk::garbage::remove(&entry.path()).map_err(Error::from);
+        #[cfg(not(windows))]
+        let removed = fs::remove_file(entry.path()).map_err(Error::from);
+        match removed {
+            Ok(()) => changed = true,
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
         }
     }
-    fault(6)?;
+    if failure.is_none() {
+        failure = fault(6).err();
+    }
     #[cfg(not(windows))]
-    disk::sync_dir(directory)?;
-    Ok(())
+    if changed {
+        if let Err(error) = disk::sync_dir(directory) {
+            if failure.is_none() {
+                failure = Some(error);
+            }
+        }
+    }
+    #[cfg(windows)]
+    let _deleted_any = changed;
+    failure.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

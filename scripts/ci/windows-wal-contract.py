@@ -136,7 +136,7 @@ for name, command in commands:
             raise SystemExit(f"{name}: expected native tests did not run")
         if name == "hnsw-cosine-kernel" and re.findall(r"^HNSW_COSINE_KERNEL=(avx|scalar)$", contents, re.M) not in (["avx"], ["scalar"]):
             raise SystemExit(f"{name}: runtime kernel evidence missing")
-    required = {"readonly-recovery": "3 passed; 0 failed", "lowlevel-writer": "36 passed; 0 failed",
+    required = {"readonly-recovery": "3 passed; 0 failed", "lowlevel-writer": "39 passed; 0 failed; 0 ignored",
                 "spool-codec": "29 passed; 0 failed; 0 ignored",
                 "windows-publication": "5 passed; 0 failed", "lsm-publication": "12 passed; 0 failed",
                 "container-fence": "11 passed; 0 failed", "directory-publication": "8 passed; 0 failed",

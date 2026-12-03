@@ -73,6 +73,13 @@ fn spool_identity_conflicts_with_sealed_and_temporary_files() {
     fs::write(&temporary, b"preserved temporary spool").unwrap();
     assert!(spool_identity_conflicts(&fixture.spools, identity).unwrap());
     fs::remove_file(&temporary).unwrap();
+    let retired = fixture.spools.join(format!(
+        ".gc-0000000000000010-{}",
+        sealed.file_name().unwrap().to_string_lossy()
+    ));
+    fs::write(&retired, b"retired spool").unwrap();
+    assert!(spool_identity_conflicts(&fixture.spools, identity).unwrap());
+    fs::remove_file(&retired).unwrap();
     assert!(!spool_identity_conflicts(&fixture.spools, identity).unwrap());
 }
 
@@ -508,6 +515,59 @@ fn corrupt_reference_crc_is_an_uncommitted_ring_tail() {
         }
     );
     assert!(spool_path(&f.spools, id(1)).exists());
+}
+
+#[test]
+fn corrupt_crc_precedes_reference_shape_validation() {
+    let f = Fixture::new();
+    let mut writer = f.writer();
+    let d = append(&mut writer, &f, 1).unwrap();
+    let mut bytes = reference(d);
+    bytes[8..12].copy_from_slice(&47u32.to_le_bytes()); // invalid reference size
+    writer.write_ring(0, &bytes, 1).unwrap();
+    writer.force_sync().unwrap();
+    assert_eq!(f.recover(0).unwrap().0.stopped_at, Some(0));
+}
+
+#[test]
+fn corrupt_crc_precedes_inline_budget_validation() {
+    let f = Fixture::new();
+    let mut writer = f.writer();
+    let entry = WalEntry::put(1, vec![1], vec![9; 96]);
+    let mut bytes = entry.encode().unwrap();
+    writer.append(&entry).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    writer.write_ring(0, &bytes, 1).unwrap();
+    writer.force_sync().unwrap();
+    let tight = OverflowLimits::new(SpoolLimits::new(256, 512, 32).unwrap(), 1024, 64).unwrap();
+    let mut reader = WalReader::open_overflow(&f.wal, f.config.clone()).unwrap();
+    assert_eq!(
+        reader
+            .recover_overflow(&f.spools, 0, tight, |_| Ok(()))
+            .unwrap()
+            .stopped_at,
+        Some(0)
+    );
+}
+
+#[test]
+fn checkpointed_oversized_inline_record_survives_v2_activation() {
+    let f = Fixture::new();
+    let mut writer = WalWriter::create(&f.wal, f.config.clone(), 1, 1).unwrap();
+    writer
+        .append(&WalEntry::put(1, vec![1], vec![9; 96]))
+        .unwrap();
+    writer.force_sync().unwrap();
+    drop(writer);
+    drop(activate(&f.wal, f.config.clone(), 1024).unwrap());
+
+    let tight = OverflowLimits::new(SpoolLimits::new(256, 512, 32).unwrap(), 1024, 64).unwrap();
+    let mut reader = WalReader::open_overflow(&f.wal, f.config.clone()).unwrap();
+    let recovered = reader.recover_overflow(&f.spools, 1, tight, |_| Ok(()));
+    assert!(
+        recovered.is_ok(),
+        "checkpointed entries must not consume replay budget"
+    );
 }
 
 #[test]
