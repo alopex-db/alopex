@@ -141,6 +141,21 @@ pub(crate) fn spool_identity_conflicts(directory: &Path, identity: SpoolIdentity
             Err(error) => return Err(error.into()),
         }
     }
+    let sealed_name = sealed
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("invalid spool identity path"))?;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(garbage::retired)
+            .is_some_and(|(_, original)| original == sealed_name)
+        {
+            return Ok(true);
+        }
+    }
     Ok(false)
 }
 
@@ -180,6 +195,36 @@ pub(crate) fn reservation_bytes(
         return Err(full("single spool exceeds directory budget"));
     }
     Ok(bytes)
+}
+
+fn cleanup_prepared_spool(temporary: &Path, sealed: &Path, _directory: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let remove = |path: &Path| -> Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => garbage::remove(path).map_err(Into::into),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    };
+    #[cfg(not(windows))]
+    let remove = |path: &Path| -> Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    };
+
+    let temporary_error = remove(temporary).err();
+    let sealed_error = remove(sealed).err();
+    #[cfg(not(windows))]
+    let sync_error = sync_dir(_directory).err();
+    #[cfg(windows)]
+    let sync_error: Option<Error> = None;
+    temporary_error
+        .or(sealed_error)
+        .or(sync_error)
+        .map_or(Ok(()), Err)
 }
 
 // Unlike the legacy best-effort container helper, never ignore missing paths or
@@ -389,12 +434,12 @@ impl WalWriter {
         let descriptor = match prepared {
             Ok(value) => value,
             Err(error) => {
-                // No reference was attempted. Failed cleanup stays on disk and
-                // is included in the next reservation; it is never discounted.
-                let _ = fs::remove_file(&temporary);
-                let _ = fs::remove_file(&sealed);
-                #[cfg(not(windows))]
-                let _ = sync_dir(directory);
+                // No reference was attempted. Retire prepared files durably;
+                // if that cannot be proven, fence this writer until reopen.
+                if let Err(cleanup_error) = cleanup_prepared_spool(&temporary, &sealed, directory) {
+                    self.poisoned = true;
+                    return Err(cleanup_error);
+                }
                 return Err(error);
             }
         };
@@ -571,35 +616,32 @@ impl WalReader {
                 outcome.stopped_at = Some(cursor);
                 break;
             }
+            if !self.ring_record_crc_matches(cursor, total)? {
+                outcome.stopped_at = Some(cursor);
+                break;
+            }
+            let lsn = u64::from_le_bytes(prefix[..8].try_into().unwrap());
             let is_reference = prefix[12] == REFERENCE_TAG;
             if is_reference && total != REFERENCE_BYTES as u64 {
                 return Err(invalid("invalid overflow reference length"));
             }
-            if !is_reference && total > limits.inline_bytes as u64 {
+            if !is_reference && lsn > checkpoint_lsn && total > limits.inline_bytes as u64 {
                 return Err(full("inline WAL record exceeds encoded-byte budget"));
             }
-            let bytes = read_ring_bytes(
-                &mut self.file,
-                cursor,
-                total as usize,
-                self.segment_size,
-                self.segment_data_len,
-                self.ring_len,
-            )?;
-            let end = bytes.len() - 4;
-            if crc32fast::hash(&bytes[..end])
-                != u32::from_le_bytes(bytes[end..].try_into().unwrap())
-            {
-                outcome.stopped_at = Some(cursor);
-                break;
-            }
-            let lsn = u64::from_le_bytes(bytes[..8].try_into().unwrap());
             if lsn == 0 || previous.is_some_and(|last| lsn <= last) {
                 return Err(invalid("overflow WAL LSNs must strictly increase"));
             }
             previous = Some(lsn);
             outcome.last_lsn = outcome.last_lsn.max(lsn);
             if is_reference {
+                let bytes = read_ring_bytes(
+                    &mut self.file,
+                    cursor,
+                    total as usize,
+                    self.segment_size,
+                    self.segment_data_len,
+                    self.ring_len,
+                )?;
                 let expected = descriptor(&bytes)?;
                 if lsn > checkpoint_lsn {
                     let path = spool_path(directory, expected.identity());
@@ -618,14 +660,20 @@ impl WalReader {
                     })?;
                     visitor(RecoveryEvent::End)?;
                 }
-            } else {
+            } else if lsn > checkpoint_lsn {
+                let bytes = read_ring_bytes(
+                    &mut self.file,
+                    cursor,
+                    total as usize,
+                    self.segment_size,
+                    self.segment_data_len,
+                    self.ring_len,
+                )?;
                 let (entry, consumed) = WalEntry::decode(&bytes)?;
                 if consumed != bytes.len() {
                     return Err(invalid("trailing bytes in inline WAL record"));
                 }
-                if lsn > checkpoint_lsn {
-                    visitor(RecoveryEvent::Inline(&entry))?;
-                }
+                visitor(RecoveryEvent::Inline(&entry))?;
             }
             if lsn > checkpoint_lsn {
                 outcome.records += 1;
@@ -634,6 +682,37 @@ impl WalReader {
             remaining -= total;
         }
         Ok(outcome)
+    }
+
+    fn ring_record_crc_matches(&mut self, cursor: u64, total: u64) -> Result<bool> {
+        const CRC_CHUNK_BYTES: usize = 64 * 1024;
+        let payload_len = total - 4;
+        let mut remaining = payload_len;
+        let mut offset = cursor;
+        let mut checksum = crc32fast::Hasher::new();
+        while remaining > 0 {
+            let chunk_len = remaining.min(CRC_CHUNK_BYTES as u64) as usize;
+            let chunk = read_ring_bytes(
+                &mut self.file,
+                offset,
+                chunk_len,
+                self.segment_size,
+                self.segment_data_len,
+                self.ring_len,
+            )?;
+            checksum.update(&chunk);
+            offset = (offset + chunk_len as u64) % self.ring_len;
+            remaining -= chunk_len as u64;
+        }
+        let stored = read_ring_bytes(
+            &mut self.file,
+            (cursor + payload_len) % self.ring_len,
+            4,
+            self.segment_size,
+            self.segment_data_len,
+            self.ring_len,
+        )?;
+        Ok(checksum.finalize() == u32::from_le_bytes(stored.try_into().unwrap()))
     }
 }
 

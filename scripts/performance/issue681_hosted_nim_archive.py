@@ -91,7 +91,7 @@ def _private_reason(root, stage, error):
         pass
 
 
-def fetch_archive(root, guard):
+def fetch_archive(root, guard, *, diagnostics=True):
     """Save verified archive in one owner-only root; expose fixed failures only."""
     output = partial = None
     first = second = None
@@ -146,7 +146,8 @@ def fetch_archive(root, guard):
         os.replace(partial, output)
         return output
     except BaseException as error:
-        _private_reason(root, stage, error)
+        if diagnostics:
+            _private_reason(root, stage, error)
         try:
             if created_partial:
                 partial.unlink(missing_ok=True)
@@ -210,7 +211,7 @@ def _promote_noreplace(source, target):
         raise OSError(ctypes.get_errno(), "promotion")
 
 
-def extract_archive(root, guard):
+def extract_archive(root, guard, *, diagnostics=True):
     """Reauthenticate and safely unpack one complete compiler input tree."""
     partial = None
     owned_partial = None
@@ -302,7 +303,8 @@ def extract_archive(root, guard):
         _promote_noreplace(partial, output)
         return output
     except BaseException as error:
-        _private_reason(root, stage, error)
+        if diagnostics:
+            _private_reason(root, stage, error)
         if owned_partial is not None:
             try:
                 _remove_owned_tree(partial, owned_partial)

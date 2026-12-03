@@ -47,6 +47,52 @@ def read(db, upgraded):
         assert tx.get(b"new") == (b"x" * 65 if upgraded else None)
 
 
+def exercise(phase, path, legacy_version, candidate_native_sha256, check_original, on_refusal=None):
+    """Run a real old-reader/upgrade phase. Callers own evidence and cross-process state."""
+    native_path = Path(native.__file__).resolve()
+    native_sha = digest(native_path)
+    legacy = phase.startswith("legacy-")
+    if legacy:
+        assert importlib.metadata.version("alopex") == legacy_version
+    else:
+        assert candidate_native_sha256 == native_sha, "candidate binary mismatch"
+    if phase == "legacy-write":
+        assert not path.exists() and not Path(str(path) + ".d").exists()
+        db = alopex.Database.open(str(path))
+        tx = db.begin(alopex.TxnMode.READ_WRITE)
+        tx.put(b"old", b"ok")
+        tx.commit()
+        read(db, False)
+        db.close()
+    elif phase == "upgrade":
+        check_original(files(path))
+        db = alopex.Database.open(str(path), wal_overflow=options(path))
+        read(db, False)
+        tx = db.begin(alopex.TxnMode.READ_WRITE)
+        tx.put(b"new", b"x" * 65)
+        tx.commit()
+        read(db, True)
+        db.close()
+    elif phase == "legacy-reject":
+        before = files(path)
+        try:
+            db = alopex.Database.open(str(path))
+        except alopex.AlopexError as error:
+            # Require an explicit incompatible-version failure, not an arbitrary error.
+            assert "incompatible version:" in str(error).lower(), str(error)
+            if on_refusal is not None:
+                on_refusal(error)
+        else:
+            db.close()
+            raise AssertionError("legacy reader accepted the fenced format")
+        assert files(path) == before, "legacy refusal changed database bytes"
+    else:
+        db = alopex.Database.open(str(path), wal_overflow=options(path))
+        read(db, True)
+        db.close()
+    return files(path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=["legacy-write", "upgrade", "legacy-reject", "reopen"])
@@ -57,51 +103,20 @@ def main():
     args = parser.parse_args()
     args.evidence.mkdir(parents=True, exist_ok=True)
     native_path = Path(native.__file__).resolve()
-    native_sha = digest(native_path)
     legacy = args.phase.startswith("legacy-")
-    if legacy:
-        assert importlib.metadata.version("alopex") == args.legacy_version
-    else:
-        assert args.candidate_native_sha256 == native_sha, "candidate binary mismatch"
-    result = {"phase": args.phase, "native": str(native_path), "native_sha256": native_sha,
+    result = {"phase": args.phase, "native": str(native_path), "native_sha256": digest(native_path),
               "legacy_version": args.legacy_version if legacy else None}
-    path = args.db.resolve()
-    if args.phase == "legacy-write":
-        assert not path.exists() and not Path(str(path) + ".d").exists()
-        db = alopex.Database.open(str(path))
-        tx = db.begin(alopex.TxnMode.READ_WRITE)
-        tx.put(b"old", b"ok")
-        tx.commit()
-        read(db, False)
-        db.close()
-    elif args.phase == "upgrade":
+
+    def check_original(actual):
         receipt = json.loads((args.evidence / "legacy-write.json").read_text())
-        assert files(path) == receipt["files"], "old bytes changed before candidate open"
-        db = alopex.Database.open(str(path), wal_overflow=options(path))
-        read(db, False)
-        tx = db.begin(alopex.TxnMode.READ_WRITE)
-        tx.put(b"new", b"x" * 65)
-        tx.commit()
-        read(db, True)
-        db.close()
-    elif args.phase == "legacy-reject":
-        before = files(path)
-        try:
-            db = alopex.Database.open(str(path))
-        except alopex.AlopexError as error:
-            # Require an explicit incompatible-version failure, not an arbitrary error.
-            assert "incompatible version:" in str(error).lower(), str(error)
-            result["error"] = str(error)
-            result["code"] = getattr(error, "code", None)
-        else:
-            db.close()
-            raise AssertionError("legacy reader accepted the fenced format")
-        assert files(path) == before, "legacy refusal changed database bytes"
-    else:
-        db = alopex.Database.open(str(path), wal_overflow=options(path))
-        read(db, True)
-        db.close()
-    result["files"] = files(path)
+        assert actual == receipt["files"], "old bytes changed before candidate open"
+
+    def on_refusal(error):
+        result["error"] = str(error)
+        result["code"] = getattr(error, "code", None)
+
+    result["files"] = exercise(args.phase, args.db.resolve(), args.legacy_version,
+                               args.candidate_native_sha256, check_original, on_refusal)
     result["result"] = "pass"
     (args.evidence / (args.phase + ".json")).write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))

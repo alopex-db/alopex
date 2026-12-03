@@ -39,6 +39,46 @@ def wal_version(directory):
     return int.from_bytes(data[24:26], "little")
 
 
+def legacy_crate():
+    lock = tomllib.loads((ROOT / "wal-v0816/Cargo.lock").read_text())
+    old_core, = [p for p in lock["package"] if p["name"] == "alopex-core"]
+    assert old_core["version"] == "0.8.16"
+    assert old_core["source"] == "registry+https://github.com/rust-lang/crates.io-index"
+    assert len(old_core["checksum"]) == 64
+    return old_core
+
+
+def exercise(legacy, candidate, data, invoke, record=None):
+    """Drive six independent clients and verify the real WAL and reader behavior."""
+    phases = [(legacy, "legacy-write"), (candidate, "current-read"),
+              (candidate, "upgrade"), (legacy, "legacy-reject"),
+              (candidate, "reopen"), (candidate, "reopen")]
+    for index, (binary, phase) in enumerate(phases):
+        before = files(data)
+        receipt = invoke(binary, phase, data, index)
+        assert receipt["phase"] == phase and receipt["result"] == "pass"
+        after = files(data)
+        version = wal_version(data)
+        assert version == (2 if index < 2 else 3)
+        if index == 0:
+            original_lsn = receipt["last_lsn"]
+        if phase in ("legacy-write", "current-read"):
+            assert list(after) == ["lsm.wal"], "expected WAL only, no SST/checkpoint"
+        if phase in ("current-read", "upgrade"):
+            assert receipt["last_lsn"] == original_lsn
+        if phase in ("current-read", "legacy-reject"):
+            assert before == after, f"{phase} changed storage bytes"
+        if phase == "reopen":
+            assert receipt["last_lsn"] > original_lsn
+            assert receipt["checkpoint_lsn"] is not None
+            assert receipt["checkpoint_lsn"] < receipt["last_lsn"]
+            if index == 5:
+                assert receipt["last_lsn"] == previous_lsn and after == previous_files
+            previous_lsn, previous_files = receipt["last_lsn"], after
+        if record is not None:
+            record(receipt, before, after, version)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy", type=Path, required=True)
@@ -49,11 +89,7 @@ def main():
     assert legacy != candidate
     args.output.mkdir(parents=True, exist_ok=False)
     data = args.output / "store"  # Plain directory; no closed container substitute.
-    lock = tomllib.loads((ROOT / "wal-v0816/Cargo.lock").read_text())
-    old_core, = [p for p in lock["package"] if p["name"] == "alopex-core"]
-    assert old_core["version"] == "0.8.16"
-    assert old_core["source"] == "registry+https://github.com/rust-lang/crates.io-index"
-    assert len(old_core["checksum"]) == 64
+    old_core = legacy_crate()
     report = {
         "contract": "live WAL recovery; no mid-publication kill/power-loss claim",
         "legacy_crate": old_core,
@@ -66,36 +102,19 @@ def main():
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "phases": [],
     }
+    def invoke(binary, phase, data, index):
+        run = subprocess.run([str(binary), phase, str(data.resolve())],
+                             capture_output=True, text=True, timeout=30)
+        (args.output / f"{index}-{phase}.log").write_text(run.stdout + run.stderr)
+        assert run.returncode == 0, f"{phase} failed; see phase log"
+        return json.loads(run.stdout)
+
+    def record(receipt, before, after, version):
+        receipt.update(files_before=before, files_after=after, wal_version=version)
+        report["phases"].append(receipt)
+
     try:
-        phases = [(legacy, "legacy-write"), (candidate, "current-read"),
-                  (candidate, "upgrade"), (legacy, "legacy-reject"),
-                  (candidate, "reopen"), (candidate, "reopen")]
-        for index, (binary, phase) in enumerate(phases):
-            before = files(data)
-            run = subprocess.run([str(binary), phase, str(data.resolve())],
-                                 capture_output=True, text=True, timeout=30)
-            (args.output / f"{index}-{phase}.log").write_text(run.stdout + run.stderr)
-            assert run.returncode == 0, f"{phase} failed; see phase log"
-            receipt = json.loads(run.stdout)
-            assert receipt["phase"] == phase and receipt["result"] == "pass"
-            after = files(data)
-            version = wal_version(data)
-            assert version == (2 if index < 2 else 3)
-            if phase in ("legacy-write", "current-read"):
-                assert list(after) == ["lsm.wal"], "expected WAL only, no SST/checkpoint"
-            if phase in ("current-read", "upgrade"):
-                assert receipt["last_lsn"] == report["phases"][0]["last_lsn"]
-            if phase in ("current-read", "legacy-reject"):
-                assert before == after, f"{phase} changed storage bytes"
-            if phase == "reopen":
-                assert receipt["last_lsn"] > report["phases"][0]["last_lsn"]
-                assert receipt["checkpoint_lsn"] is not None
-                assert receipt["checkpoint_lsn"] < receipt["last_lsn"]
-                if index == 5:
-                    assert receipt["last_lsn"] == report["phases"][4]["last_lsn"]
-                    assert after == report["phases"][4]["files_after"]
-            receipt.update(files_before=before, files_after=after, wal_version=version)
-            report["phases"].append(receipt)
+        exercise(legacy, candidate, data, invoke, record)
         report["result"] = "pass"
     except BaseException as error:
         report.update(result="fail", error=repr(error))

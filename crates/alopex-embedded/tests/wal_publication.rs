@@ -92,13 +92,30 @@ fn verify(db: &Database, sql: bool, committed: bool) {
 
 fn verify_indexes(db: &Database, committed: bool) {
     // Test the pending primary and unique keys independently, then rollback.
-    for sql in [
-        "INSERT INTO items VALUES (2, 'unused', 'z')",
-        "INSERT INTO items VALUES (9, 'a', 'z')",
+    for (sql, constraint, column) in [
+        (
+            "INSERT INTO items VALUES (2, 'unused', 'z')",
+            "PRIMARY KEY",
+            "id",
+        ),
+        ("INSERT INTO items VALUES (9, 'a', 'z')", "UNIQUE", "code"),
     ] {
         let mut tx = db.begin(TxnMode::ReadWrite).unwrap();
-        assert_eq!(tx.execute_sql(sql).is_err(), committed, "{sql}");
+        let result = tx.execute_sql(sql);
         tx.rollback().unwrap();
+        if committed {
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Sql(alopex_sql::SqlError::Execution { code: "ALOPEX-E999", ref message }))
+                        if message.contains(&format!("{constraint} constraint violated"))
+                            && message.contains(&format!(r#"["{column}"]"#))
+                ),
+                "{sql}: {result:?}"
+            );
+        } else {
+            result.unwrap();
+        }
     }
 }
 
@@ -159,16 +176,25 @@ fn boundary(sql: bool, exit: bool, point: u8) {
         if sql { "sql" } else { "kv" },
         if exit { "exit" } else { "error" }
     );
+    let public_case =
+        std::env::var_os("ALOPEX_WAL_PUBLIC_CASES").as_deref() == Some(std::ffi::OsStr::new("1"));
     let log_path = dir.path().join("child.log");
-    let log = fs::File::create(&log_path).unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
         .args(["--exact", "child", "--ignored", "--nocapture"])
         .env("ALOPEX_DB_BOUNDARY", &spec)
-        .env("ALOPEX_DB_PATH", &path)
-        .stdout(Stdio::from(log.try_clone().unwrap()))
-        .stderr(Stdio::from(log))
-        .spawn()
-        .unwrap();
+        .env("ALOPEX_DB_PATH", &path);
+    if public_case {
+        // The child emits two short fault markers. Never open a diagnostic file
+        // or capture panic diagnostics on the public path.
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+    } else {
+        let log = fs::File::create(&log_path).unwrap();
+        command
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log));
+    }
+    let mut child = command.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -177,6 +203,9 @@ fn boundary(sql: bool, exit: bool, point: u8) {
         if Instant::now() >= deadline {
             child.kill().unwrap();
             child.wait().unwrap();
+            if public_case {
+                panic!("public WAL child timed out");
+            }
             panic!(
                 "{spec} timed out: {}",
                 fs::read_to_string(&log_path).unwrap()
@@ -184,7 +213,11 @@ fn boundary(sql: bool, exit: bool, point: u8) {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    let log = fs::read_to_string(log_path).unwrap();
+    let log = if public_case {
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    } else {
+        fs::read_to_string(log_path).unwrap()
+    };
     assert_eq!(
         status.code(),
         Some(if exit { 80 + i32::from(point) } else { 0 }),

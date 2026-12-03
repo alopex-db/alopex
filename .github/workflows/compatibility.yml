@@ -98,31 +98,34 @@ jobs:
         with:
           python-version: '3.11'
       - name: Admit bounded hosted pilot and record source
-        run: python scripts/compatibility/windows_overflow_acceptance.py prepare
+        run: python scripts/compatibility/windows_overflow_public.py prepare
       - uses: dtolnay/rust-toolchain@1.96.0
         timeout-minutes: 5
-      - name: Prepare exact Nim parser toolchain privately
+      - name: Prepare exact Nim parser toolchain
         timeout-minutes: 13
-        run: python scripts/compatibility/windows_overflow_acceptance.py toolchain
+        run: python scripts/compatibility/windows_overflow_public.py toolchain
       - name: Build parser under storage watchdog
-        run: python scripts/compatibility/windows_overflow_acceptance.py parser
+        run: python scripts/compatibility/windows_overflow_public.py parser
       - name: Probe representative current-source paths
         timeout-minutes: 22
-        run: python scripts/compatibility/windows_overflow_acceptance.py pilot
+        run: python scripts/compatibility/windows_overflow_public.py pilot
       - name: Remove owned pilot binaries and fixtures
         if: always() && steps.checkout.outcome == 'success' && steps.python_setup.outcome == 'success'
-        run: python scripts/compatibility/windows_overflow_acceptance.py cleanup
-      - name: Seal pilot diagnostics and publish fixed status
+        run: python scripts/compatibility/windows_overflow_public.py cleanup
+      - name: Write plaintext pilot result
+        id: public_result
         if: always() && steps.checkout.outcome == 'success' && steps.python_setup.outcome == 'success'
-        run: python scripts/compatibility/windows_overflow_acceptance.py publish
-      - name: Upload exact pilot evidence files
-        if: always() && steps.checkout.outcome == 'success' && steps.python_setup.outcome == 'success'
+        run: python scripts/compatibility/windows_overflow_public.py publish
+      - name: Audit complete plaintext export directory
+        id: public_audit
+        if: always() && steps.public_result.outcome == 'success'
+        run: python scripts/compatibility/windows_public_evidence.py audit artifacts/windows-overflow-public
+      - name: Upload audited plaintext pilot result
+        if: always() && steps.public_audit.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: windows-overflow-pilot-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            artifacts/windows-overflow-public/public.json
-            artifacts/windows-overflow-public/private-evidence.cms
+          path: artifacts/windows-overflow-public/public.json
           if-no-files-found: error
           retention-days: 14
 
@@ -178,48 +181,46 @@ jobs:
           ALOPEX_PILOT_RUN_ID: ${{ inputs.pilot_run_id }}
           ALOPEX_PILOT_RUN_ATTEMPT: ${{ inputs.pilot_run_attempt }}
           ALOPEX_PILOT_ADMISSION_PATH: ${{ runner.temp }}/alopex-pilot-admission.json
-        run: >-
-          python scripts/compatibility/windows_pilot_attestation.py
-          --repository "$env:GITHUB_REPOSITORY"
-          --run-id "$env:ALOPEX_PILOT_RUN_ID"
-          --run-attempt "$env:ALOPEX_PILOT_RUN_ATTEMPT"
-          --output "$env:ALOPEX_PILOT_ADMISSION_PATH"
+        run: python scripts/compatibility/windows_public_evidence.py admit "$env:ALOPEX_PILOT_ADMISSION_PATH"
       - name: Record source, scope and measured host budget
         env:
           ALOPEX_PILOT_ADMISSION_PATH: ${{ runner.temp }}/alopex-pilot-admission.json
-        run: python scripts/compatibility/windows_overflow_acceptance.py prepare
+        run: python scripts/compatibility/windows_overflow_public.py prepare
       - uses: dtolnay/rust-toolchain@1.96.0
         timeout-minutes: 5
-      - name: Prepare exact Nim parser toolchain privately
+      - name: Prepare exact Nim parser toolchain
         timeout-minutes: 13
-        run: python scripts/compatibility/windows_overflow_acceptance.py toolchain
+        run: python scripts/compatibility/windows_overflow_public.py toolchain
       - name: Build parser under storage watchdog
-        run: python scripts/compatibility/windows_overflow_acceptance.py parser
+        run: python scripts/compatibility/windows_overflow_public.py parser
       - name: Normal extension and 15 ordinary public API cases
         timeout-minutes: 45
-        run: python scripts/compatibility/windows_overflow_acceptance.py normal
+        run: python scripts/compatibility/windows_overflow_public.py normal
       - name: Instrumented Rust and Python boundary cases (24 each)
         timeout-minutes: 45
-        run: python scripts/compatibility/windows_overflow_acceptance.py instrumented
+        run: python scripts/compatibility/windows_overflow_public.py instrumented
       - name: Published old reader, container and live WAL compatibility
         timeout-minutes: 25
-        run: python scripts/compatibility/windows_overflow_acceptance.py legacy
+        run: python scripts/compatibility/windows_overflow_public.py legacy
       - name: Reconcile all source-bound acceptance receipts
-        run: python scripts/compatibility/windows_overflow_acceptance.py verify
+        run: python scripts/compatibility/windows_overflow_public.py verify
       - name: Remove owned binaries and fixtures, record final storage
         if: always() && steps.checkout.outcome == 'success' && steps.python_setup.outcome == 'success'
-        run: python scripts/compatibility/windows_overflow_acceptance.py cleanup
+        run: python scripts/compatibility/windows_overflow_public.py cleanup
       - name: Validate fixed public Windows acceptance result
+        id: public_result
         if: always() && steps.checkout.outcome == 'success' && steps.python_setup.outcome == 'success'
-        run: python scripts/compatibility/windows_overflow_acceptance.py publish
-      - name: Upload encrypted diagnostics and validated public result
-        if: always() && steps.checkout.outcome == 'success' && steps.python_setup.outcome == 'success'
+        run: python scripts/compatibility/windows_overflow_public.py publish
+      - name: Audit complete plaintext export directory
+        id: public_audit
+        if: always() && steps.public_result.outcome == 'success'
+        run: python scripts/compatibility/windows_public_evidence.py audit artifacts/windows-overflow-public
+      - name: Upload audited plaintext acceptance result
+        if: always() && steps.public_audit.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: windows-overflow-public-${{ github.sha }}
-          path: |
-            artifacts/windows-overflow-public/public.json
-            artifacts/windows-overflow-public/private-evidence.cms
+          path: artifacts/windows-overflow-public/public.json
           if-no-files-found: error
           retention-days: 14
 

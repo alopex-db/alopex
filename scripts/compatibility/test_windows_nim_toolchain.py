@@ -98,15 +98,10 @@ class NimToolchainTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             nim = Path(directory) / "nim.exe"
             nim.touch()
-            def version(command, **kwargs):
-                kwargs["stdout"].write(b"Nim Compiler Version 2.2.10 [Windows: amd64]\n")
-                return mock.Mock(returncode=0)
-            with mock.patch.object(toolchain.subprocess, "run", side_effect=version):
+            with mock.patch.object(toolchain, "quiet_command", return_value="Nim Compiler Version 2.2.10 [Windows: amd64]") as probe:
                 toolchain.verify_version(nim)
-            def wrong_version(command, **kwargs):
-                kwargs["stdout"].write(b"C:\\private\\path Nim Compiler Version 2.2.9\n")
-                return mock.Mock(returncode=0)
-            with mock.patch.object(toolchain.subprocess, "run", side_effect=wrong_version):
+                self.assertEqual(probe.call_args.kwargs["max_stdout"], 4096)
+            with mock.patch.object(toolchain, "quiet_command", return_value="Nim Compiler Version 2.2.9"):
                 with self.assertRaises(toolchain.BootstrapError) as error:
                     toolchain.verify_version(nim)
             self.assertEqual(error.exception.code, "NIM_VERSION")

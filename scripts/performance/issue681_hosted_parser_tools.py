@@ -73,7 +73,7 @@ def _stop_group(process):
     process.wait(timeout=5)
 
 
-def _run_tool(argv, probe, name, guard):
+def _run_tool(argv, probe, name, guard, *, diagnostics=True):
     output = probe / (name + ".private.out")
     environment = {
         "HOME": str(probe), "XDG_CONFIG_HOME": str(probe),
@@ -113,10 +113,11 @@ def _run_tool(argv, probe, name, guard):
                 stopped = True
         require(process.wait(timeout=1) == 0)
         guard()
-        fd = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
-                     getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(captured)
+        if diagnostics:
+            fd = os.open(output, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
+                         getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(captured)
         return captured.decode("utf-8")
     finally:
         if process is not None and not stopped:
@@ -126,7 +127,7 @@ def _run_tool(argv, probe, name, guard):
             process.stdout.close()
 
 
-def verify_tools(extracted, guard):
+def verify_tools(extracted, guard, *, diagnostics=True):
     """Return fixed verified paths, or fixed PUBLIC_PARSER_INPUT failure."""
     probe = None
     identity = None
@@ -153,7 +154,7 @@ def verify_tools(extracted, guard):
         info = probe.lstat()
         identity = (info.st_dev, info.st_ino)
         stage = "tools-nim"
-        nim_output = _run_tool([nim, "--version"], probe, "nim", guard)
+        nim_output = _run_tool([nim, "--version"], probe, "nim", guard, diagnostics=diagnostics)
         versions = re.findall(r"(?m)^Nim Compiler Version "
                               r"([0-9]+\.[0-9]+\.[0-9]+)(?:\s|$)",
                               nim_output)
@@ -162,7 +163,7 @@ def verify_tools(extracted, guard):
         nimble_output = _run_tool([
             nimble, "--nimbleDir:" + str(probe), "--nim:" + str(nim),
             "--useSystemNim", "--offline", "--version",
-        ], probe, "nimble", guard)
+        ], probe, "nimble", guard, diagnostics=diagnostics)
         nimble_versions = re.findall(r"(?m)^nimble v([0-9]+\.[0-9]+\.[0-9]+)"
                                      r"(?:\s|$)", nimble_output)
         hashes = re.findall(r"(?m)^git hash: ([0-9a-f]{40})$",
@@ -175,7 +176,7 @@ def verify_tools(extracted, guard):
         guard()
         return {"nim": nim, "nimble": nimble}
     except BaseException as error:
-        if isinstance(extracted, Path):
+        if diagnostics and isinstance(extracted, Path):
             archive._private_reason(extracted.parent, stage, error)
         if probe is not None and identity is not None:
             try:
@@ -185,7 +186,7 @@ def verify_tools(extracted, guard):
         raise ValueError("PUBLIC_PARSER_INPUT") from None
 
 
-def install_pinned_nimble(extracted, guard, *, diag=None):
+def install_pinned_nimble(extracted, guard, *, diag=None, diagnostics=True):
     """Install cryptographically pinned Nimble 0.22.3 (42ef70c2) release binary."""
     first = second = None
     partial = None
@@ -295,7 +296,7 @@ def install_pinned_nimble(extracted, guard, *, diag=None):
             diag.pop("code", None)
         return nimble
     except BaseException as error:
-        if isinstance(extracted, Path):
+        if diagnostics and isinstance(extracted, Path):
             archive._private_reason(extracted.parent, stage, error)
         if created_partial and partial is not None:
             try:
