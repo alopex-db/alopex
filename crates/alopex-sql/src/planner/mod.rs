@@ -698,12 +698,88 @@ impl PlanningDiagnostic {
     }
 }
 
+// A table-name DDL batch executes statement by statement. Routing needs the
+// same name visibility before execution, including temporary names in swaps.
+// Plain CREATE, DROP and RENAME only consult table names during planning.
+// The executor resolves FK targets and indexes in the actual catalog. CTAS,
+// reads, and other statements retain the normal catalog and read policies.
+fn plan_table_name_batch<C: Catalog + ?Sized>(
+    catalog: &C,
+    statements: &[Statement],
+) -> Result<Option<Vec<PlannedStatement>>, PlannerError> {
+    use crate::ast::AlterTableAction::RenameTable;
+    use crate::catalog::MemoryCatalog;
+    if statements.len() < 2 {
+        return Ok(None);
+    }
+    let mut names = HashSet::new();
+    let mut has_rename = false;
+    for stmt in statements {
+        match &stmt.kind {
+            StatementKind::CreateTable(create) if create.query.is_none() => {
+                names.insert(create.name.as_str());
+            }
+            StatementKind::DropTable(drop) => {
+                names.insert(drop.name.as_str());
+            }
+            StatementKind::AlterTable(AlterTable {
+                name,
+                action: RenameTable { new_name },
+                ..
+            }) => {
+                names.insert(name.as_str());
+                names.insert(new_name.as_str());
+                has_rename = true;
+            }
+            _ => return Ok(None),
+        }
+    }
+    if !has_rename {
+        return Ok(None);
+    }
+    let mut preview = MemoryCatalog::new();
+    for name in names {
+        if let Some(table) = catalog.get_table(name) {
+            preview.create_table(table.clone())?;
+        }
+    }
+    let mut planned = Vec::with_capacity(statements.len());
+    for stmt in statements {
+        let item = plan_statement_for_routing(&preview, stmt)?;
+        match &item.plan {
+            LogicalPlan::CreateTable { table, .. } if !preview.table_exists(&table.name) => {
+                preview.create_table(table.clone())?;
+            }
+            LogicalPlan::DropTable { name, .. } if preview.table_exists(name) => {
+                preview.drop_table(name)?;
+            }
+            LogicalPlan::AlterTable {
+                name,
+                action: RenameTable { new_name },
+                ..
+            } => {
+                if let Some(mut table) = preview.get_table(name).cloned() {
+                    preview.drop_table(name)?;
+                    table.name.clone_from(new_name);
+                    preview.create_table(table)?;
+                }
+            }
+            _ => {}
+        }
+        planned.push(item);
+    }
+    Ok(Some(planned))
+}
+
 /// Parse and plan SQL without executing it, returning SQL-owned routing input.
 pub fn plan_sql_for_routing<C: Catalog + ?Sized>(
     catalog: &C,
     sql: &str,
 ) -> Result<Vec<PlannedStatement>, SqlError> {
     let statements = Parser::parse_sql(&AlopexDialect, sql).map_err(SqlError::from)?;
+    if let Some(planned) = plan_table_name_batch(catalog, &statements)? {
+        return Ok(planned);
+    }
     statements
         .iter()
         .map(|statement| plan_statement_for_routing(catalog, statement).map_err(SqlError::from))
@@ -723,6 +799,11 @@ pub(crate) fn plan_sql_for_routing_with_read_options<C: Catalog + ?Sized>(
     };
     let statements = Parser::parse_sql(&AlopexDialect, sql)
         .map_err(|error| routing_error(SqlError::from(error)))?;
+    if let Some(planned) = plan_table_name_batch(catalog, &statements)
+        .map_err(|error| routing_error(SqlError::from(error)))?
+    {
+        return Ok(planned);
+    }
     statements
         .iter()
         .map(|statement| {
@@ -1539,7 +1620,16 @@ impl<'a, C: Catalog + ?Sized> Planner<'a, C> {
                 input: Box::new(self.plan(statement)?),
             });
         }
-        self.plan_classified_statement(stmt, classify_generic_host_statement(&stmt.kind))
+        let plan =
+            self.plan_classified_statement(stmt, classify_generic_host_statement(&stmt.kind))?;
+        if !crate::executor::is_store_direct_plan(&plan)
+            && crate::executor::query::contains_store_function(&plan)
+        {
+            return Err(PlannerError::invalid_expression(
+                "store-backed function requires a standalone single-cell SELECT or VALUES",
+            ));
+        }
+        Ok(plan)
     }
 
     fn plan_classified_statement(

@@ -45,6 +45,7 @@ use crate::session::{
 
 #[cfg(test)]
 thread_local! {
+    static POISON_BEFORE_EFFECT_COLLECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     // Current-thread tests can hold the coordinator alive after its response.
     static CATALOG_RESPONSE_BARRIER: std::cell::RefCell<Option<tokio::sync::oneshot::Receiver<()>>> =
         const { std::cell::RefCell::new(None) };
@@ -157,7 +158,10 @@ struct TableLifecycleState {
 
 #[derive(Clone)]
 enum TableLifecycleCandidate {
-    SchemaTables(Vec<CatalogTableState>),
+    SchemaTables {
+        before: Vec<CatalogTableState>,
+        renames: Vec<(String, String)>,
+    },
     Created {
         table_name: String,
         before: Option<TableLifecycleState>,
@@ -646,7 +650,7 @@ pub(crate) async fn execute_session_statements_with_routing(
     if let Some(started) = operation_started {
         log_sql_inner_timing(trace_id, "session_operation_wait", started.elapsed());
     }
-    let schema_mutation = is_ddl(sql);
+    let schema_mutation = mutates_catalog(sql);
     let retain_catalog_reader = is_write_sql(sql) && !schema_mutation;
     let guard_kind = handle.catalog_txn_guard_kind(&operation).await;
     let catalog_txn_operation = match (guard_kind, schema_mutation) {
@@ -923,7 +927,7 @@ pub(crate) async fn execute_non_session_statements_with_routing_under_catalog_re
     Vec<alopex_sql::executor::ExecutionResult>,
     Vec<RoutingDiagnostics>,
 )> {
-    if is_ddl(sql) {
+    if mutates_catalog(sql) {
         return Err(ServerError::Internal(
             "pre-acquired catalog read guard cannot execute DDL".into(),
         ));
@@ -952,7 +956,7 @@ async fn execute_non_session_statements_with_routing_inner(
     let trace_id = sql_timing_id(correlation_id);
     let sql = sql.to_string();
     let correlation_id = correlation_id.to_string();
-    let schema_mutation = is_ddl(&sql);
+    let schema_mutation = mutates_catalog(&sql);
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let setup_started = Instant::now();
@@ -1592,6 +1596,7 @@ fn table_lifecycle_candidates(
             .read()
             .map_err(|_| ServerError::Internal("catalog lock poisoned".into()))?;
         let mut names = std::collections::BTreeSet::new();
+        let mut renames = Vec::new();
         for statement in planned {
             match executing_plan(statement) {
                 LogicalPlan::CreateTable { table, .. }
@@ -1603,6 +1608,7 @@ fn table_lifecycle_candidates(
                     names.insert(name.clone());
                     if let alopex_sql::ast::AlterTableAction::RenameTable { new_name } = action {
                         names.insert(new_name.clone());
+                        renames.push((name.clone(), new_name.clone()));
                     }
                 }
                 LogicalPlan::DropTable { name, .. }
@@ -1621,9 +1627,13 @@ fn table_lifecycle_candidates(
                 _ => {}
             }
         }
-        return Ok(vec![TableLifecycleCandidate::SchemaTables(
-            crate::catalog_rollback::capture(&*guard, &names.into_iter().collect::<Vec<_>>()),
-        )]);
+        return Ok(vec![TableLifecycleCandidate::SchemaTables {
+            before: crate::catalog_rollback::capture(
+                &*guard,
+                &names.into_iter().collect::<Vec<_>>(),
+            ),
+            renames,
+        }]);
     }
     let mut candidates = Vec::new();
     for statement in planned {
@@ -1690,11 +1700,21 @@ fn statement_effects_after_execution(
     state: &ServerState,
     candidates: &[TableLifecycleCandidate],
 ) -> Result<(Vec<TableLifecycleEffect>, Vec<CatalogRollbackEffect>)> {
+    #[cfg(test)]
+    if POISON_BEFORE_EFFECT_COLLECTION.with(|flag| flag.replace(false)) {
+        let catalog = state.catalog.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = catalog.write().expect("catalog lock");
+            panic!("inject DDL bookkeeping failure");
+        })
+        .join()
+        .is_err());
+    }
     let mut lifecycle_effects = Vec::new();
     let mut catalog_rollback_effects = Vec::new();
     for candidate in candidates.iter().cloned() {
         match candidate {
-            TableLifecycleCandidate::SchemaTables(before) => {
+            TableLifecycleCandidate::SchemaTables { before, renames } => {
                 let after = {
                     let guard = state
                         .catalog
@@ -1709,94 +1729,63 @@ fn statement_effects_after_execution(
                     )
                 };
                 let mut changed = false;
-                // A rename keeps the table ID. Pair the removed old name with
-                // the added new name before emitting effects, so placement
-                // consumers move targets instead of tombstoning them.
-                let renamed = before
+                let initial: std::collections::HashSet<_> = before
                     .iter()
-                    .enumerate()
-                    .filter_map(|(old_index, old)| {
-                        let old_table = old.table.as_ref()?;
-                        if after[old_index]
-                            .table
-                            .as_ref()
-                            .is_some_and(|table| table.table_id == old_table.table_id)
-                        {
-                            return None;
+                    .filter_map(|entry| entry.table.as_ref().map(|table| table.table_id))
+                    .collect();
+                let surviving: std::collections::HashSet<_> = after
+                    .iter()
+                    .filter_map(|entry| entry.table.as_ref().map(|table| table.table_id))
+                    .collect();
+                let mut moving = std::collections::HashMap::new();
+                for entry in &before {
+                    if let Some(table) = &entry.table {
+                        if surviving.contains(&table.table_id) {
+                            moving.insert(table.name.clone(), table.clone());
+                        } else {
+                            lifecycle_effects.push(TableLifecycleEffect::Dropped {
+                                table_ref: TableRef::new(table_fqn_string(table)),
+                                table_id: table.table_id,
+                            });
                         }
-                        after.iter().enumerate().find_map(|(new_index, new)| {
-                            (before[new_index].table.is_none()
-                                && new
-                                    .table
-                                    .as_ref()
-                                    .is_some_and(|table| table.table_id == old_table.table_id))
-                            .then_some((old_index, new_index))
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                for (index, (old, new)) in before.iter().zip(&after).enumerate() {
+                    }
+                }
+                // Replay the actual intermediate names of surviving tables so a
+                // swap cannot mark the other table's placement stale.
+                for (old, new) in renames {
+                    if let Some(mut table) = moving.remove(&old) {
+                        let old_ref = TableRef::new(table_fqn_string(&table));
+                        table.name.clone_from(&new);
+                        lifecycle_effects.push(TableLifecycleEffect::Renamed {
+                            old_ref,
+                            new_ref: TableRef::new(table_fqn_string(&table)),
+                            table_id: table.table_id,
+                        });
+                        moving.insert(new, table);
+                    }
+                }
+                for (old, new) in before.iter().zip(&after) {
                     if crate::catalog_rollback::same(old, new)? {
                         continue;
                     }
                     changed = true;
-                    if let Some((_, new_index)) =
-                        renamed.iter().find(|(old_index, _)| *old_index == index)
-                    {
-                        let old_table = old.table.as_ref().expect("rename source");
-                        let new_table = after[*new_index].table.as_ref().expect("rename target");
-                        push_lifecycle_effect(
-                            &mut lifecycle_effects,
-                            TableLifecycleEffect::Renamed {
-                                old_ref: TableRef::new(table_fqn_string(old_table)),
-                                new_ref: TableRef::new(table_fqn_string(new_table)),
-                                table_id: old_table.table_id,
-                            },
-                        );
-                        if let Some(replacement) = new.table.as_ref() {
-                            if replacement.table_id != old_table.table_id {
-                                push_lifecycle_effect(
-                                    &mut lifecycle_effects,
-                                    TableLifecycleEffect::Created {
-                                        table_ref: TableRef::new(table_fqn_string(replacement)),
-                                        table_id: replacement.table_id,
-                                    },
-                                );
-                            }
-                        }
-                        continue;
-                    }
-                    if renamed.iter().any(|(_, new_index)| *new_index == index) {
-                        continue;
-                    }
-                    match (&old.table, &new.table) {
-                        (Some(old), Some(new)) if old.table_id == new.table_id => {
-                            push_lifecycle_effect(
-                                &mut lifecycle_effects,
-                                TableLifecycleEffect::SchemaChanged {
-                                    table_ref: TableRef::new(table_fqn_string(new)),
-                                    table_id: new.table_id,
-                                },
-                            );
-                        }
-                        (old, new) => {
-                            if let Some(old) = old {
-                                push_lifecycle_effect(
-                                    &mut lifecycle_effects,
-                                    TableLifecycleEffect::Dropped {
-                                        table_ref: TableRef::new(table_fqn_string(old)),
-                                        table_id: old.table_id,
-                                    },
-                                );
-                            }
-                            if let Some(new) = new {
-                                push_lifecycle_effect(
-                                    &mut lifecycle_effects,
-                                    TableLifecycleEffect::Created {
-                                        table_ref: TableRef::new(table_fqn_string(new)),
-                                        table_id: new.table_id,
-                                    },
-                                );
-                            }
+                    if let Some(table) = &new.table {
+                        let table_ref = TableRef::new(table_fqn_string(table));
+                        let table_id = table.table_id;
+                        if !initial.contains(&table_id) {
+                            lifecycle_effects.push(TableLifecycleEffect::Created {
+                                table_ref,
+                                table_id,
+                            });
+                        } else if old
+                            .table
+                            .as_ref()
+                            .is_some_and(|old| old.table_id == table_id)
+                        {
+                            lifecycle_effects.push(TableLifecycleEffect::SchemaChanged {
+                                table_ref,
+                                table_id,
+                            });
                         }
                     }
                 }
@@ -1925,7 +1914,7 @@ fn catalog_rollback_effects_after_bookkeeping_failure(
     let mut effects = Vec::new();
     for candidate in candidates {
         match candidate {
-            TableLifecycleCandidate::SchemaTables(before) => {
+            TableLifecycleCandidate::SchemaTables { before, .. } => {
                 effects.push(
                     CatalogRollbackEffect::RestoreTablesAfterBookkeepingFailure {
                         before: before.clone(),
@@ -2155,6 +2144,7 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
     let timeout = state.config.query_timeout;
     let memory_policy = MemoryControlPolicy::from_env();
     let metrics = state.metrics.clone();
+    let actor = ctx.actor.clone();
     let mut audit = None;
     if state.config.audit_log_enabled && is_ddl(&sql) {
         audit = Some(state.audit.clone());
@@ -2312,7 +2302,7 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                 }
             }
             None => {
-                let catalog_txn_operation = if is_ddl(&sql) {
+                let catalog_txn_operation = if mutates_catalog(&sql) {
                     let ordering = match wait_for_stream_start(
                         &sender,
                         deadline,
@@ -2559,7 +2549,7 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
             }
         }
         if let Some(logger) = audit {
-            logger.log_ddl(&sql, None, &correlation_id);
+            logger.log_ddl(&sql, actor.as_deref(), &correlation_id);
         }
         metrics.record_query(start.elapsed(), success);
         let _ = send_stream_item_until(
@@ -2677,13 +2667,14 @@ fn type_to_string(data_type: &alopex_sql::planner::ResolvedType) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatementSchemaClass {
     SchemaMutation,
+    SequenceDdl,
     NonSchema,
     Unsupported,
 }
 
 impl StatementSchemaClass {
     fn is_schema_mutation(self) -> bool {
-        matches!(self, Self::SchemaMutation)
+        matches!(self, Self::SchemaMutation | Self::SequenceDdl)
     }
 }
 
@@ -2707,10 +2698,10 @@ fn classify_statement_schema(
         | alopex_sql::ast::StatementKind::AlterTable(_)
         | alopex_sql::ast::StatementKind::Truncate(_)
         | alopex_sql::ast::StatementKind::CreateIndex(_)
-        | alopex_sql::ast::StatementKind::DropIndex(_)
-        | alopex_sql::ast::StatementKind::CreateSequence(_)
+        | alopex_sql::ast::StatementKind::DropIndex(_) => StatementSchemaClass::SchemaMutation,
+        alopex_sql::ast::StatementKind::CreateSequence(_)
         | alopex_sql::ast::StatementKind::AlterSequence(_)
-        | alopex_sql::ast::StatementKind::DropSequence(_) => StatementSchemaClass::SchemaMutation,
+        | alopex_sql::ast::StatementKind::DropSequence(_) => StatementSchemaClass::SequenceDdl,
         alopex_sql::ast::StatementKind::Select(_)
         | alopex_sql::ast::StatementKind::Values(_)
         | alopex_sql::ast::StatementKind::Insert(_)
@@ -2722,13 +2713,21 @@ fn classify_statement_schema(
     }
 }
 
+fn mutates_catalog(sql: &str) -> bool {
+    has_schema_class(sql, |class| class == StatementSchemaClass::SchemaMutation)
+}
+
 fn is_ddl(sql: &str) -> bool {
+    has_schema_class(sql, StatementSchemaClass::is_schema_mutation)
+}
+
+fn has_schema_class(sql: &str, matches: impl Fn(StatementSchemaClass) -> bool) -> bool {
     let Ok(statements) = alopex_sql::parser::Parser::parse_sql(&AlopexDialect, sql) else {
         return false;
     };
     statements
         .iter()
-        .any(|statement| classify_statement_schema(&statement.kind).is_schema_mutation())
+        .any(|statement| matches(classify_statement_schema(&statement.kind)))
 }
 
 fn is_write_sql(sql: &str) -> bool {
@@ -4055,69 +4054,38 @@ mod tests {
 
     #[tokio::test]
     async fn failed_schema_effect_collection_restores_catalog_snapshot() {
-        use alopex_sql::catalog::ColumnMetadata;
-        use alopex_sql::planner::{plan_sql_for_routing, ResolvedType};
-
         let (_temp_dir, state) = catalog_guard_test_server();
+        let timeout = Duration::from_secs(2);
         execute_non_session_statements_with_routing(
             state.clone(),
             "CREATE TABLE bookkeeping_items (id INTEGER)",
-            "bookkeeping-setup",
+            "setup",
+            timeout,
+        )
+        .await
+        .expect("create table");
+        POISON_BEFORE_EFFECT_COLLECTION.with(|flag| flag.set(true));
+        let failure = execute_non_session_statements_with_routing(
+            state.clone(),
+            "ALTER TABLE bookkeeping_items ADD COLUMN added INTEGER",
+            "fault",
+            timeout,
+        )
+        .await
+        .expect_err("bookkeeping must fail the transaction");
+        assert!(
+            failure.to_string().contains("catalog lock poisoned"),
+            "{failure}"
+        );
+        execute_non_session_statements_with_routing(
+            state.clone(),
+            "SELECT id FROM bookkeeping_items",
+            "bookkeeping-recovery",
             Duration::from_secs(2),
         )
         .await
-        .expect("create initial table");
-
-        let candidates = {
-            let catalog = state.catalog.read().expect("catalog");
-            let planned = plan_sql_for_routing(
-                &*catalog,
-                "ALTER TABLE bookkeeping_items ADD COLUMN added INTEGER",
-            )
-            .expect("plan alter");
-            table_lifecycle_candidates(&state, &planned).expect("lifecycle snapshot")
-        };
-        {
-            let mut catalog = state.catalog.write().expect("catalog");
-            let mut changed = catalog
-                .get_table("bookkeeping_items")
-                .expect("table before mutation")
-                .clone();
-            changed
-                .columns
-                .push(ColumnMetadata::new("added", ResolvedType::Integer));
-            catalog.drop_table("bookkeeping_items").expect("drop table");
-            catalog
-                .create_table(changed)
-                .expect("recreate changed table");
-        }
-
-        let catalog = Arc::clone(&state.catalog);
-        assert!(std::thread::spawn(move || {
-            let _guard = catalog.write().expect("catalog lock");
-            panic!("inject catalog poison after DDL mutation");
-        })
-        .join()
-        .is_err());
-
-        let error = match statement_effects_after_execution(&state, &candidates) {
-            Ok(_) => panic!("poisoned catalog must fail effect collection"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("catalog lock poisoned"));
-        let rollback = catalog_rollback_effects_after_bookkeeping_failure(&state, &candidates);
-        assert!(matches!(
-            rollback.as_slice(),
-            [CatalogRollbackEffect::RestoreTablesAfterBookkeepingFailure { .. }]
-        ));
-        state
-            .apply_catalog_rollback_effects(rollback)
-            .expect("recover catalog after bookkeeping failure");
-
-        let catalog = state
-            .catalog
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .expect("subsequent routed query sees the restored catalog");
+        let catalog = state.catalog.read().expect("restored catalog lock");
         let restored = catalog
             .get_table("bookkeeping_items")
             .expect("restored table");
@@ -4127,71 +4095,65 @@ mod tests {
 
     #[tokio::test]
     async fn rename_then_recreate_old_name_emits_rename_and_create_effects() {
-        use alopex_sql::planner::{plan_sql_for_routing, LogicalPlan};
-
+        use alopex_sql::planner::plan_sql_for_routing;
         let (_temp_dir, state) = catalog_guard_test_server();
+        let timeout = Duration::from_secs(3);
         execute_non_session_statements_with_routing(
             state.clone(),
-            "CREATE TABLE lifecycle_a (id INTEGER)",
-            "lifecycle-setup",
-            Duration::from_secs(2),
+            "CREATE TABLE lifecycle_a (id INTEGER); CREATE TABLE lifecycle_b (id INTEGER); CREATE TABLE external_parent(id INTEGER PRIMARY KEY)",
+            "setup",
+            timeout,
         )
         .await
-        .expect("create initial table");
-
-        let mut planned = {
-            let catalog = state.catalog.read().expect("catalog");
-            plan_sql_for_routing(&*catalog, "ALTER TABLE lifecycle_a RENAME TO lifecycle_b")
-                .expect("plan rename")
+        .expect("create original tables");
+        let table_id = |name: &str| {
+            state
+                .catalog
+                .read()
+                .unwrap()
+                .get_table(name)
+                .unwrap()
+                .table_id
         };
-        let (_empty_temp_dir, empty_state) = catalog_guard_test_server();
-        planned.extend({
-            let catalog = empty_state.catalog.read().expect("empty catalog");
-            plan_sql_for_routing(&*catalog, "CREATE TABLE lifecycle_a (id INTEGER)")
-                .expect("plan replacement creation")
-        });
-        let candidates = table_lifecycle_candidates(&state, &planned).expect("lifecycle snapshot");
-        let old_id = state
-            .catalog
-            .read()
-            .expect("catalog")
-            .get_table("lifecycle_a")
-            .expect("original table")
-            .table_id;
-        {
-            let mut catalog = state.catalog.write().expect("catalog");
-            let mut renamed = catalog
-                .get_table("lifecycle_a")
-                .expect("original table")
-                .clone();
-            catalog.drop_table("lifecycle_a").expect("remove old name");
-            renamed.name = "lifecycle_b".into();
-            catalog.create_table(renamed).expect("register rename");
-            let LogicalPlan::CreateTable { table, .. } = &planned[1].plan else {
-                panic!("expected second statement to create table");
-            };
-            catalog
-                .create_table(table.clone())
-                .expect("register replacement under old name");
-        }
-        let new_id = state
-            .catalog
-            .read()
-            .expect("catalog")
-            .get_table("lifecycle_a")
-            .expect("new table under old name")
-            .table_id;
-        assert_ne!(old_id, new_id);
-
-        let (effects, _) = statement_effects_after_execution(&state, &candidates)
-            .expect("collect lifecycle effects");
-        assert!(matches!(
-            effects.as_slice(),
-            [
-                TableLifecycleEffect::Renamed { table_id, .. },
-                TableLifecycleEffect::Created { table_id: created_id, .. }
-            ] if *table_id == old_id && *created_id == new_id
-        ));
+        let a = table_id("lifecycle_a");
+        let b = table_id("lifecycle_b");
+        let batch = "DROP TABLE lifecycle_b; ALTER TABLE lifecycle_a RENAME TO lifecycle_b; CREATE TABLE lifecycle_a (id INTEGER REFERENCES external_parent(id))";
+        let planned =
+            plan_sql_for_routing(&*state.catalog.read().unwrap(), batch).expect("plan real batch");
+        let candidates = table_lifecycle_candidates(&state, &planned).expect("snapshot");
+        execute_non_session_statements_with_routing(state.clone(), batch, "rename", timeout)
+            .await
+            .expect("execute batch");
+        let replacement = table_id("lifecycle_a");
+        assert_eq!(table_id("lifecycle_b"), a);
+        assert_ne!(replacement, a);
+        let (effects, _) = statement_effects_after_execution(&state, &candidates).expect("effects");
+        assert!(matches!(effects.as_slice(), [
+            TableLifecycleEffect::Dropped { table_id: dropped, .. },
+            TableLifecycleEffect::Renamed { table_id: moved, .. },
+            TableLifecycleEffect::Created { table_id: created, .. },
+        ] if (*dropped,*moved,*created) == (b,a,replacement)));
+        let missing_parent = execute_non_session_statements_with_routing(
+            state.clone(),
+            "INSERT INTO lifecycle_a VALUES(123)",
+            "fk",
+            timeout,
+        )
+        .await
+        .expect_err("foreign key to a table outside the DDL batch survives");
+        assert!(
+            missing_parent
+                .to_string()
+                .to_lowercase()
+                .contains("foreign key"),
+            "{missing_parent}"
+        );
+        let swap = "ALTER TABLE lifecycle_a RENAME TO tmp; ALTER TABLE lifecycle_b RENAME TO lifecycle_a; ALTER TABLE tmp RENAME TO lifecycle_b";
+        execute_non_session_statements_with_routing(state.clone(), swap, "swap", timeout)
+            .await
+            .expect("swap via temporary name");
+        assert_eq!(table_id("lifecycle_b"), replacement);
+        assert_eq!(table_id("lifecycle_a"), a);
     }
 
     #[tokio::test]
@@ -4412,9 +4374,105 @@ mod tests {
         assert!(!is_ddl("INSERT INTO items (id) VALUES (1);"));
     }
 
+    #[tokio::test]
+    async fn sequence_ddl_audits_the_request_actor_without_a_catalog_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("audit.jsonl");
+        let state = crate::Server::new(crate::config::ServerConfig {
+            data_dir: temp.path().join("data"),
+            audit_log_enabled: true,
+            audit_log_output: crate::audit::AuditLogOutput::File { path: path.clone() },
+            ..Default::default()
+        })
+        .unwrap()
+        .state;
+        let ctx = RequestContext {
+            actor: Some("sequence-owner".into()),
+            correlation_id: "seq-audit".into(),
+        };
+        let _reader = state.catalog_txn_gate.clone().read_owned().await;
+        let request = SqlRequest {
+            sql: "CREATE SEQUENCE ids".into(),
+            session_id: None,
+            streaming: false,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            execute_non_streaming(state.clone(), &request, &ctx),
+        )
+        .await
+        .unwrap()
+        .expect("ordinary sequence request");
+        let response = stream_response(
+            state.clone(),
+            SqlRequest {
+                sql: "DROP SEQUENCE ids".into(),
+                streaming: true,
+                ..request
+            },
+            &ctx,
+        );
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(3),
+            axum::body::to_bytes(response.into_body(), 8192),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        assert!(body.contains("query API requires SELECT"), "{body}");
+        // The stream only accepts reads: the rejected DROP must leave ids available.
+        let session_id = state.session_manager.create_session().await.unwrap();
+        state
+            .session_manager
+            .begin_transaction(&session_id)
+            .await
+            .unwrap();
+        let session_request = SqlRequest {
+            sql: "ALTER SEQUENCE ids RESTART WITH 17".into(),
+            session_id: Some(session_id.to_string()),
+            streaming: false,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            execute_non_streaming(state.clone(), &session_request, &ctx),
+        )
+        .await
+        .unwrap()
+        .expect("session sequence request with concurrent catalog reader");
+        state
+            .finalize_session(
+                &session_id,
+                crate::server::SessionFinalizationAction::Commit,
+            )
+            .await
+            .unwrap();
+        state.audit.flush().unwrap();
+        let log = std::fs::read_to_string(path).unwrap();
+        let entries: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 3, "{log}");
+        for (entry, sql) in entries.iter().zip([
+            "CREATE SEQUENCE ids",
+            "DROP SEQUENCE ids",
+            "ALTER SEQUENCE ids RESTART WITH 17",
+        ]) {
+            assert_eq!(entry["event_type"], "ddl_execute");
+            assert_eq!(entry["actor"], "sequence-owner");
+            assert_eq!(entry["correlation_id"], "seq-audit");
+            assert_eq!(entry["details"]["sql"], sql);
+        }
+    }
+
     #[test]
     fn sequence_ddl_is_included_in_schema_audit_classification() {
         assert!(is_ddl("CREATE SEQUENCE ids"));
+        assert!(!mutates_catalog("CREATE SEQUENCE ids"));
+        assert!(mutates_catalog(
+            "CREATE SEQUENCE ids; CREATE TABLE items (id INTEGER)"
+        ));
         assert!(is_ddl("ALTER SEQUENCE ids RESTART WITH 10"));
         assert!(is_ddl("DROP SEQUENCE ids"));
         assert!(!is_ddl("SELECT nextval('ids')"));

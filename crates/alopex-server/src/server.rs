@@ -391,6 +391,12 @@ impl ServerState {
         if effects.is_empty() {
             return Ok(());
         }
+        let restoring_bookkeeping_snapshot = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                CatalogRollbackEffect::RestoreTablesAfterBookkeepingFailure { .. }
+            )
+        });
         let mut catalog = self
             .catalog
             .write()
@@ -558,6 +564,9 @@ impl ServerState {
                 protected_indexes.extend(indexes);
             }
             result = result.and(effect_result);
+        }
+        if restoring_bookkeeping_snapshot && result.is_ok() {
+            self.catalog.clear_poison();
         }
         result
     }

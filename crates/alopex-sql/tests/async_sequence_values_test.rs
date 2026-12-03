@@ -80,6 +80,11 @@ async fn sequence_fast_path_does_not_discard_row_cardinality_or_filters() {
     txn.async_execute("CREATE TABLE seq_source (id BIGINT)")
         .await
         .unwrap();
+    assert!(matches!(
+        txn.async_execute("SELECT nextval('counter') FROM seq_source")
+            .await,
+        Err(ExecutorError::Planner(_))
+    ));
     txn.async_execute("INSERT INTO seq_source VALUES (1)")
         .await
         .unwrap();
@@ -93,14 +98,15 @@ async fn sequence_fast_path_does_not_discard_row_cardinality_or_filters() {
     };
     assert!(filtered.rows.is_empty());
 
-    let ExecutionResult::Query(limited) = txn
-        .async_execute("SELECT nextval('counter') AS value LIMIT 0")
-        .await
-        .unwrap()
-    else {
-        panic!("expected limited query")
-    };
-    assert!(limited.rows.is_empty());
+    for sql in [
+        "SELECT nextval('counter') AS value LIMIT 0",
+        "SELECT nextval('counter') AS value LIMIT 1 OFFSET 1",
+    ] {
+        let ExecutionResult::Query(limited) = txn.async_execute(sql).await.unwrap() else {
+            panic!("expected limited query")
+        };
+        assert!(limited.rows.is_empty());
+    }
 
     for sql in [
         "VALUES (nextval('counter')), (nextval('counter'))",
@@ -109,12 +115,16 @@ async fn sequence_fast_path_does_not_discard_row_cardinality_or_filters() {
     ] {
         assert!(matches!(
             txn.async_execute(sql).await,
-            Err(ExecutorError::Evaluation(_))
+            Err(ExecutorError::Planner(_))
         ));
     }
 
     assert_eq!(
-        value(&mut txn, "SELECT nextval('counter') AS value").await,
+        value(
+            &mut txn,
+            "SELECT nextval('counter') AS value WHERE true LIMIT 1"
+        )
+        .await,
         7
     );
 }
