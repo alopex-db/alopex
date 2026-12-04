@@ -1105,6 +1105,18 @@ impl Database {
     }
 
     /// Creates a fully in-memory clone of the current database.
+    ///
+    /// Copies all KV pairs, reloads the SQL catalog, and preserves V2 columnar
+    /// segments, `segment_config`, HNSW cache limits, and effective `memory_limit`.
+    /// Arbitrary raw KV keys written via `Transaction::put` (including keys
+    /// starting with `0x11`, `0x12`, `0x13`, `0x14`, or `0x15`) are preserved
+    /// verbatim unless an entry matches an exact producer-owned columnar
+    /// key/value layout (see `ColumnarKvsBridge::decode_segments_from_snapshot`
+    /// for documented exact-layout collision boundaries).
+    ///
+    /// Disk databases containing provisioned V08 chunked columnar segments
+    /// (`PREFIX_COLUMN_SEGMENT_V08`) are rejected because `StorageMode::InMemory`
+    /// does not support V08 streaming (`requires_v08_chunked_layout`).
     pub fn clone_to_memory(&self) -> Result<Self> {
         let snapshot = self.snapshot_pairs()?;
         let segments = match self.columnar_mode {
