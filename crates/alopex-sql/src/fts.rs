@@ -132,14 +132,13 @@ pub(crate) fn analyzer_version(config: &str) -> Result<&'static str, String> {
 }
 
 fn japanese_words(_: &str, input: &str) -> Result<Vec<Token>, String> {
-    use lindera::{
-        dictionary::{DictionaryKind, load_dictionary_from_kind},
-        mode::Mode,
-        segmenter::Segmenter,
-    };
+    use lindera::{dictionary::load_dictionary_from_path, mode::Mode, segmenter::Segmenter};
     static SEGMENTER: std::sync::LazyLock<Result<Segmenter, String>> =
         std::sync::LazyLock::new(|| {
-            load_dictionary_from_kind(DictionaryKind::IPADIC)
+            let path = std::env::var_os("ALOPEX_FTS_IPADIC_DIR").ok_or(
+                "Japanese analyzer requires an external IPADIC dictionary (ALOPEX_FTS_IPADIC_DIR)",
+            )?;
+            load_dictionary_from_path(std::path::Path::new(&path))
                 .map(|dictionary| Segmenter::new(Mode::Normal, dictionary, None))
                 .map_err(|error| error.to_string())
         });

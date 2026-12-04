@@ -390,6 +390,7 @@ fn bounded_fts_still_validates_later_matches() {
 }
 
 #[test]
+#[ignore = "requires an external compiled IPADIC at ALOPEX_FTS_IPADIC_DIR"]
 fn japanese_raw_text_search_preserves_offsets_and_index_results() {
     let (mut executor, catalog) = setup();
     run(
@@ -434,6 +435,7 @@ fn japanese_raw_text_search_preserves_offsets_and_index_results() {
 }
 
 #[test]
+#[ignore = "requires an external compiled IPADIC at ALOPEX_FTS_IPADIC_DIR"]
 fn japanese_frequent_term_keeps_late_best_match() {
     let (mut executor, catalog) = setup();
     run(
@@ -499,6 +501,7 @@ fn registered_analyzer_used_by_sql_index_and_highlight() {
 }
 
 #[test]
+#[ignore = "requires an external compiled IPADIC at ALOPEX_FTS_IPADIC_DIR"]
 fn japanese_inflected_verb_matches_lemma() {
     let (mut executor, catalog) = setup();
     run(
@@ -533,4 +536,38 @@ fn japanese_inflected_verb_matches_lemma() {
             ]]
         );
     }
+}
+
+#[test]
+fn unconfigured_install_serves_simple_and_reports_missing_japanese_dictionary() {
+    const CHILD: &str = "ALOPEX_TEST_EXTERNAL_DICTIONARY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "unconfigured_install_serves_simple_and_reports_missing_japanese_dictionary",
+            ])
+            .env_remove("ALOPEX_FTS_IPADIC_DIR")
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let (mut executor, catalog) = setup();
+    let err = run(
+        &mut executor,
+        &catalog,
+        "SELECT TO_TSVECTOR('japanese','東京')",
+    )
+    .unwrap_err();
+    assert!(err.contains("ALOPEX_FTS_IPADIC_DIR"), "{err}");
+    assert!(
+        run(
+            &mut executor,
+            &catalog,
+            "SELECT TO_TSVECTOR('simple','Tokyo')"
+        )
+        .is_ok()
+    );
 }

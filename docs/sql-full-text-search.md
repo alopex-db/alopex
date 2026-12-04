@@ -33,7 +33,9 @@ index with the same configuration and otherwise performs an equivalent scan.
   supported as deterministic Unicode runs; v0.8.10 does not claim dictionary
   segmentation or morphological analysis.
 - `english` adds deterministic ASCII suffix reduction.
-- `japanese` uses Lindera with embedded IPADIC morphological analysis.
+- `japanese` uses Lindera with an externally installed, compiled IPADIC dictionary.
+  Set `ALOPEX_FTS_IPADIC_DIR` before starting the process to enable Japanese queries.
+  The server ships without a Japanese dictionary.
   Known words are matched by dictionary form; unknown words use their surface.
   Highlighting uses byte ranges in the original UTF-8 document. Select the same configuration for indexing
   and querying:
