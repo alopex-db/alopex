@@ -259,6 +259,7 @@ pub struct Database {
     pub(crate) columnar_bridge: ColumnarKvsBridge,
     pub(crate) columnar_memory: Option<InMemorySegmentStore>,
     pub(crate) segment_config: SegmentConfigV2,
+    pub(crate) memory_limit: Option<usize>,
     pub(crate) cluster_state: RwLock<cluster_state::EmbeddedClusterState>,
 }
 
@@ -485,6 +486,7 @@ impl Database {
             columnar_bridge,
             columnar_memory,
             segment_config,
+            memory_limit,
             cluster_state: RwLock::new(cluster_state::EmbeddedClusterState::default()),
         }
     }
@@ -1105,18 +1107,56 @@ impl Database {
     /// Creates a fully in-memory clone of the current database.
     pub fn clone_to_memory(&self) -> Result<Self> {
         let snapshot = self.snapshot_pairs()?;
-        let mut cloned = Database::open_in_memory()?;
-        if snapshot.is_empty() {
-            return Ok(cloned);
+        let segments = match self.columnar_mode {
+            StorageMode::Disk => ColumnarKvsBridge::decode_segments_from_snapshot(&snapshot)
+                .map_err(|error| Error::Core(error.into()))?,
+            StorageMode::InMemory => self
+                .columnar_memory
+                .as_ref()
+                .ok_or_else(|| {
+                    Error::Core(alopex_core::Error::InvalidFormat(
+                        "in-memory columnar store is not initialized".into(),
+                    ))
+                })?
+                .snapshot_segments(),
+        };
+        let cache_stats = self.hnsw_cache_stats();
+        let memory_limit = self.effective_memory_limit();
+        let mut cloned = Database::open_with_config(EmbeddedConfig {
+            hnsw_cache_bytes: Some(cache_stats.limit_bytes),
+            hnsw_cache_entries: Some(cache_stats.limit_entries),
+            path: None,
+            storage_mode: StorageMode::InMemory,
+            memory_limit,
+            segment_config: self.segment_config.clone(),
+        })?;
+        if !snapshot.is_empty() {
+            let mut txn = cloned.begin(TxnMode::ReadWrite)?;
+            for (key, value) in snapshot {
+                txn.put(&key, &value)?;
+            }
+            txn.commit()?;
         }
-
-        let mut txn = cloned.begin(TxnMode::ReadWrite)?;
-        for (key, value) in snapshot {
-            txn.put(&key, &value)?;
-        }
-        txn.commit()?;
         cloned.load_sql_catalog()?;
+
+        let target = cloned.columnar_memory.as_ref().ok_or_else(|| {
+            Error::Core(alopex_core::Error::InvalidFormat(
+                "in-memory clone has no columnar store".into(),
+            ))
+        })?;
+        for (table_id, segment_id, segment) in segments {
+            target
+                .write_segment_with_id(table_id, segment_id, segment)
+                .map_err(|error| Error::Core(error.into()))?;
+        }
         Ok(cloned)
+    }
+
+    pub(crate) fn effective_memory_limit(&self) -> Option<usize> {
+        match self.store.as_ref() {
+            AnyKV::Memory(kv) => kv.txn_manager().memory_limit(),
+            _ => self.memory_limit,
+        }
     }
 
     /// Clears all data while keeping the database usable.
@@ -1136,6 +1176,9 @@ impl Database {
     pub fn set_memory_limit(&self, bytes: Option<usize>) {
         if let AnyKV::Memory(kv) = self.store.as_ref() {
             kv.txn_manager().set_memory_limit(bytes);
+        }
+        if let Some(columnar) = &self.columnar_memory {
+            columnar.set_memory_limit(bytes.map(|v| v as u64));
         }
     }
 

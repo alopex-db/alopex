@@ -1,5 +1,6 @@
 //! KVS ブリッジ: カラムナーセグメントをトランザクション経由で読み書きする。
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use crate::kv::any::{AnyKV, AnyKVTransaction};
 use crate::kv::{KVStore, KVTransaction};
 use crate::storage::format::bincode_config;
 use crate::txn::TxnManager;
-use crate::types::TxnMode;
+use crate::types::{Key, TxnMode, Value};
 
 /// キーレイアウトおよびプレフィックス。
 pub mod key_layout {
@@ -374,6 +375,92 @@ impl ColumnarKvsBridge {
         }
         Ok(result)
     }
+
+    /// Decodes all disk V2 columnar segments from a single consistent KV snapshot.
+    ///
+    /// Rejects provisioned V08 chunked layouts, multi-column split keys, malformed
+    /// key lengths, duplicate index entries, unindexed segment blobs, dangling
+    /// index references, and corrupt bincode payloads.
+    pub fn decode_segments_from_snapshot(
+        snapshot: &[(Key, Value)],
+    ) -> Result<Vec<(u32, u64, ColumnSegmentV2)>> {
+        let mut indexed = Vec::new();
+        let mut indexed_set = HashSet::new();
+        let mut raw_segments: HashMap<(u32, u64), &[u8]> = HashMap::new();
+
+        for (key, value) in snapshot {
+            match key.first().copied() {
+                Some(key_layout::PREFIX_COLUMN_SEGMENT_V08) => {
+                    return Err(ColumnarError::InvalidFormat(
+                        "unsupported V08 chunked disk columnar segment layout for in-memory clone"
+                            .into(),
+                    ));
+                }
+                Some(key_layout::PREFIX_SEGMENT_INDEX) => {
+                    if key.len() != 5 {
+                        return Err(ColumnarError::InvalidFormat(
+                            "invalid columnar segment index key length".into(),
+                        ));
+                    }
+                    let table_id = u32::from_le_bytes([key[1], key[2], key[3], key[4]]);
+                    let index: Vec<u64> = bincode_config()
+                        .deserialize(value)
+                        .map_err(|e| ColumnarError::InvalidFormat(e.to_string()))?;
+                    for segment_id in index {
+                        if !indexed_set.insert((table_id, segment_id)) {
+                            return Err(ColumnarError::InvalidFormat(
+                                "duplicate columnar segment id in index".into(),
+                            ));
+                        }
+                        indexed.push((table_id, segment_id));
+                    }
+                }
+                Some(key_layout::PREFIX_COLUMN_SEGMENT) => {
+                    if key.len() != 15 {
+                        return Err(ColumnarError::InvalidFormat(
+                            "invalid columnar segment key length".into(),
+                        ));
+                    }
+                    let table_id = u32::from_le_bytes([key[1], key[2], key[3], key[4]]);
+                    let segment_id = u64::from_le_bytes([
+                        key[5], key[6], key[7], key[8], key[9], key[10], key[11], key[12],
+                    ]);
+                    let column_idx = u16::from_le_bytes([key[13], key[14]]);
+                    if column_idx != 0 {
+                        return Err(ColumnarError::InvalidFormat(
+                            "unsupported multi-column disk columnar segment layout".into(),
+                        ));
+                    }
+                    raw_segments.insert((table_id, segment_id), value.as_slice());
+                }
+                _ => {}
+            }
+        }
+
+        for key in raw_segments.keys() {
+            if !indexed_set.contains(key) {
+                return Err(ColumnarError::InvalidFormat(
+                    "unindexed columnar segment in disk snapshot".into(),
+                ));
+            }
+        }
+
+        indexed.sort_unstable();
+
+        let mut segments = Vec::with_capacity(indexed.len());
+        for (table_id, segment_id) in indexed {
+            let bytes = raw_segments
+                .get(&(table_id, segment_id))
+                .copied()
+                .ok_or(ColumnarError::NotFound)?;
+            let segment: ColumnSegmentV2 = bincode_config()
+                .deserialize(bytes)
+                .map_err(|e| ColumnarError::InvalidFormat(e.to_string()))?;
+            segments.push((table_id, segment_id, segment));
+        }
+
+        Ok(segments)
+    }
 }
 
 impl RangeAddressableSegmentProvider for ColumnarKvsBridge {
@@ -571,5 +658,150 @@ mod tests {
             bridge.streaming_layout_preflight_v08(18, 4).unwrap(),
             StreamingSegmentLayoutPreflightV08::Available
         );
+    }
+
+    fn snapshot_from_store(store: &AnyKV) -> Vec<(Key, Value)> {
+        let mut txn = store.begin(TxnMode::ReadOnly).unwrap();
+        let pairs: Vec<(Key, Value)> = txn.scan_prefix(b"").unwrap().collect();
+        txn.commit_self().unwrap();
+        pairs
+    }
+
+    #[test]
+    fn decode_segments_from_snapshot_decodes_sorted_v2_segments_and_ignores_unrelated_keys() {
+        let store = Arc::new(AnyKV::Memory(MemoryKV::new()));
+        let bridge = ColumnarKvsBridge::new(store.clone());
+        let seg = make_segment();
+
+        let id_20_a = bridge.write_segment(20, &seg).unwrap();
+        let id_5_a = bridge.write_segment(5, &seg).unwrap();
+        let id_20_b = bridge.write_segment(20, &seg).unwrap();
+        assert_eq!((id_20_a, id_5_a, id_20_b), (0, 0, 1));
+
+        {
+            let manager = store.txn_manager();
+            let mut txn = manager.begin(TxnMode::ReadWrite).unwrap();
+            txn.put(b"plain:key".to_vec(), b"plain:value".to_vec())
+                .unwrap();
+            txn.put(vec![key_layout::PREFIX_TABLE_META, 1, 2], vec![9])
+                .unwrap();
+            manager.commit(txn).unwrap();
+        }
+
+        let snapshot = snapshot_from_store(&store);
+        let decoded = ColumnarKvsBridge::decode_segments_from_snapshot(&snapshot).unwrap();
+        let keys: Vec<(u32, u64)> = decoded.iter().map(|(t, s, _)| (*t, *s)).collect();
+        assert_eq!(keys, vec![(5, 0), (20, 0), (20, 1)]);
+
+        for (_, _, segment) in decoded {
+            let reader =
+                SegmentReaderV2::open(Box::new(InMemorySegmentSource::new(segment.data))).unwrap();
+            let batches = reader.read_columns(&[0, 1]).unwrap();
+            assert_eq!(batches[0].num_rows(), 3);
+        }
+    }
+
+    #[test]
+    fn decode_segments_from_snapshot_rejects_v08_layout() {
+        let store = Arc::new(AnyKV::Memory(MemoryKV::new()));
+        let bridge = ColumnarKvsBridge::new(store.clone());
+        bridge.write_segment(1, &make_segment()).unwrap();
+
+        let v08_only = vec![(key_layout::v08_header_key(1, 0), vec![1, 2, 3])];
+        let err = ColumnarKvsBridge::decode_segments_from_snapshot(&v08_only).unwrap_err();
+        assert!(matches!(err, ColumnarError::InvalidFormat(_)));
+
+        let mut mixed = snapshot_from_store(&store);
+        mixed.push((key_layout::v08_header_key(1, 1), vec![1, 2, 3]));
+        let err = ColumnarKvsBridge::decode_segments_from_snapshot(&mixed).unwrap_err();
+        assert!(matches!(err, ColumnarError::InvalidFormat(_)));
+    }
+
+    #[test]
+    fn decode_segments_from_snapshot_rejects_unsupported_and_corrupt_layouts() {
+        let seg = make_segment();
+        let seg_bytes = bincode_config().serialize(&seg).unwrap();
+        let valid_index_bytes = bincode_config().serialize(&vec![0u64]).unwrap();
+
+        // Multi-column split key (column_idx != 0).
+        let split_snap = vec![
+            (key_layout::segment_index_key(7), valid_index_bytes.clone()),
+            (key_layout::column_segment_key(7, 0, 1), seg_bytes.clone()),
+        ];
+        assert!(matches!(
+            ColumnarKvsBridge::decode_segments_from_snapshot(&split_snap),
+            Err(ColumnarError::InvalidFormat(_))
+        ));
+
+        // Malformed 0x11 segment key length.
+        let bad_seg_key = vec![(
+            vec![key_layout::PREFIX_COLUMN_SEGMENT, 1, 2],
+            seg_bytes.clone(),
+        )];
+        assert!(matches!(
+            ColumnarKvsBridge::decode_segments_from_snapshot(&bad_seg_key),
+            Err(ColumnarError::InvalidFormat(_))
+        ));
+
+        // Malformed 0x12 index key length.
+        let bad_idx_key = vec![(
+            vec![key_layout::PREFIX_SEGMENT_INDEX, 1, 2],
+            valid_index_bytes.clone(),
+        )];
+        assert!(matches!(
+            ColumnarKvsBridge::decode_segments_from_snapshot(&bad_idx_key),
+            Err(ColumnarError::InvalidFormat(_))
+        ));
+
+        // Duplicate segment id in index.
+        let dup_idx = bincode_config().serialize(&vec![0u64, 0u64]).unwrap();
+        let dup_snap = vec![
+            (key_layout::segment_index_key(7), dup_idx),
+            (key_layout::column_segment_key(7, 0, 0), seg_bytes.clone()),
+        ];
+        assert!(matches!(
+            ColumnarKvsBridge::decode_segments_from_snapshot(&dup_snap),
+            Err(ColumnarError::InvalidFormat(_))
+        ));
+
+        // Unindexed 0x11 segment key.
+        let unindexed_snap = vec![
+            (
+                key_layout::segment_index_key(7),
+                bincode_config().serialize(&Vec::<u64>::new()).unwrap(),
+            ),
+            (key_layout::column_segment_key(7, 0, 0), seg_bytes.clone()),
+        ];
+        assert!(matches!(
+            ColumnarKvsBridge::decode_segments_from_snapshot(&unindexed_snap),
+            Err(ColumnarError::InvalidFormat(_))
+        ));
+
+        // Dangling index entry (missing 0x11 blob) -> NotFound.
+        let dangling_snap = vec![(key_layout::segment_index_key(7), valid_index_bytes.clone())];
+        assert!(matches!(
+            ColumnarKvsBridge::decode_segments_from_snapshot(&dangling_snap),
+            Err(ColumnarError::NotFound)
+        ));
+
+        // Corrupt index bytes -> InvalidFormat.
+        let corrupt_idx_snap = vec![(key_layout::segment_index_key(7), vec![0xff, 0xff])];
+        assert!(matches!(
+            ColumnarKvsBridge::decode_segments_from_snapshot(&corrupt_idx_snap),
+            Err(ColumnarError::InvalidFormat(_))
+        ));
+
+        // Corrupt segment payload bytes -> InvalidFormat.
+        let corrupt_seg_snap = vec![
+            (key_layout::segment_index_key(7), valid_index_bytes),
+            (
+                key_layout::column_segment_key(7, 0, 0),
+                vec![0xff, 0xff, 0xff],
+            ),
+        ];
+        assert!(matches!(
+            ColumnarKvsBridge::decode_segments_from_snapshot(&corrupt_seg_snap),
+            Err(ColumnarError::InvalidFormat(_))
+        ));
     }
 }
