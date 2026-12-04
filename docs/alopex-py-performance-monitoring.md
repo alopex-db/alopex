@@ -31,7 +31,7 @@ and advisory issue creation. Rendered Markdown never becomes machine input.
 |---|---|---|---|---|---|
 | `crates/alopex-py/tests/benchmarks/test_performance.py` | Measures three overheads and checks correctness | Emit numeric benchmark/xUnit properties; keep correctness assertions | shrink | Old compound strings and `min()` aggregation are absent | Targeted pytest plus JSON inspection |
 | `.github/workflows/alopex-py.yml` | Runs all benchmarks in ordinary CI | Retain an advisory artifact job outside `ci-success`; run the three correctness assertions in the required Polars lane | shrink | Performance values are absent from assertions | Harness contract and Polars tests |
-| `.github/workflows/alopex-performance.yml` | Not previously present | Trusted, serialized measurement composition root | replace | A successor persists the same schema and reports | Manual workflow run |
+| `.github/workflows/alopex-py-advisory.yml` | Restored separately from qualification | Trusted, serialized measurement composition root | replace | A successor persists the same schema and reports | Manual workflow run |
 | `scripts/performance/alopex_py_metrics.py` | Not previously present | Normalize, compare, retain, and render canonical data | replace | A versioned migration covers all history | Unit and replay tests |
 | `performance-history/history.json` | Ephemeral Actions artifact only | Canonical, idempotent history | move | A migrated store is verified before branch removal | Rerun the same commit and inspect one record |
 | `performance-history/index.md` | Not previously present | Regenerable commit trend table | replace | It can be regenerated from `history.json` | `record` command |
@@ -39,7 +39,7 @@ and advisory issue creation. Rendered Markdown never becomes machine input.
 
 ## Measurement profile
 
-The dedicated workflow runs on one `ubuntu-24.04` GitHub-hosted runner and is
+The dedicated `alopex-py-advisory.yml` workflow runs on one `ubuntu-24.04` GitHub-hosted runner and is
 globally serialized by the `alopex-performance-history` concurrency group. The
 queue retains up to 100 pending runs so rapid pushes do not silently replace an
 older pending measurement. The workload is pinned to one CPU with `taskset`, and
@@ -48,8 +48,9 @@ the Python dependencies, Nim, and the Nim packages are pinned. These settings
 are mirrored in `scripts/performance/profile-v1.json`, checked against the
 workflow, and included in the workload signature.
 
-CPU model, kernel, governor, turbo setting, dependency versions, `Cargo.lock`
-hash, and workload hash are recorded. The workload hash covers the benchmark
+CPU model, kernel, governor and turbo setting contribute to an opaque environment
+fingerprint. Public records retain that fingerprint, approved dependency versions,
+`Cargo.lock` hash and workload hash. Machine details remain private. The workload hash covers the benchmark
 and native-parser build inputs, but not the analyzer/renderer. `Cargo.lock` and
 the installed `alopex` version are provenance for the subject under test, not
 environment identity; including either would reset the baseline at the exact
@@ -67,11 +68,14 @@ persist history or notify an issue.
 
 Each successful run produces:
 
-- `benchmark.json`: raw pytest-benchmark output;
-- `performance-junit.xml`: xUnit 1 properties cross-checked against the JSON;
 - `current.json`: normalized numeric record;
 - `comparison.json`: distribution comparison and notification decision;
 - `report.md`: human-facing advisory summary.
+
+Raw pytest-benchmark JSON, xUnit properties and captured test output stay in runner
+temporary storage. The upload auditor rejects unexpected files, record keys and
+report content. Historical records are projected into the same public schema,
+preserving their environment fingerprints and series identities.
 
 Trusted `main`, scheduled, manual-on-main, `v*`, and `alopex-py-v*` runs update
 the `performance-history` branch. A record is keyed by commit, environment
