@@ -291,3 +291,100 @@ fn ts_match_operator_matches_ts_rank() {
         ]
     );
 }
+
+#[test]
+fn frequent_term_fts_returns_exact_bounded_windows() {
+    let (mut executor, catalog) = setup();
+    run(&mut executor, &catalog, "CREATE TABLE docs(body TEXT)").unwrap();
+    run(
+        &mut executor,
+        &catalog,
+        "INSERT INTO docs SELECT 'token other' FROM GENERATE_SERIES(1,100000) AS g(n)",
+    )
+    .unwrap();
+    let source = "FROM FTS_SEARCH('docs','body','token')";
+    let all = format!("SELECT row_id {source}");
+    assert_eq!(
+        run(&mut executor, &catalog, &all)
+            .unwrap()
+            .unwrap()
+            .rows
+            .len(),
+        100_000
+    );
+    run(&mut executor, &catalog, "INSERT INTO docs VALUES ('token')").unwrap();
+    for indexed in [false, true] {
+        if indexed {
+            run(
+                &mut executor,
+                &catalog,
+                "CREATE INDEX ix ON docs(body) USING FTS",
+            )
+            .unwrap();
+        }
+        assert!(
+            run(&mut executor, &catalog, &all)
+                .unwrap_err()
+                .contains("exceeds 100000")
+        );
+        let first = run(&mut executor, &catalog, &format!("{all} LIMIT 10"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.rows.len(), 10);
+        let ranked = run(
+            &mut executor,
+            &catalog,
+            &format!("SELECT document, rank {source} ORDER BY rank DESC LIMIT 10"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ranked.rows.len(), 10);
+        assert_eq!(
+            ranked.rows[0],
+            vec![SqlValue::Text("token".into()), SqlValue::Double(1.0)]
+        );
+        let offset = run(
+            &mut executor,
+            &catalog,
+            &format!("SELECT row_id {source} ORDER BY rank DESC LIMIT 3 OFFSET 1"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(offset.rows, first.rows[..3]);
+        // A filter between LIMIT and the function changes which rows qualify.
+        // The direct-window optimization must not cross this boundary.
+        let filtered = format!("{all} WHERE rank = 1.0 LIMIT 1");
+        assert!(
+            run(&mut executor, &catalog, &filtered)
+                .unwrap_err()
+                .contains("exceeds 100000")
+        );
+    }
+}
+
+#[test]
+fn bounded_fts_still_validates_later_matches() {
+    let (mut executor, catalog) = setup();
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE TABLE docs(body TEXT); INSERT INTO docs VALUES ('token')",
+    )
+    .unwrap();
+    // The input is within the document limit; the added highlight tags exceed it.
+    let document = format!("{}{}", "token ".repeat(60000), " ".repeat(350000));
+    run(
+        &mut executor,
+        &catalog,
+        &format!("INSERT INTO docs VALUES ('{document}')"),
+    )
+    .unwrap();
+    for tail in ["LIMIT 1", "ORDER BY rank DESC LIMIT 1"] {
+        let query = format!("SELECT row_id FROM FTS_SEARCH('docs','body','token') {tail}");
+        assert!(
+            run(&mut executor, &catalog, &query)
+                .unwrap_err()
+                .contains("headline exceeds")
+        );
+    }
+}
