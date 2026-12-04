@@ -166,3 +166,10 @@ stable Core assets and can run after primary delivery; queued, running, or faile
 Intel jobs do not change primary qualification or publication status.
 
 For review of WAL measurements and historical encrypted artifacts, see the [public evidence criteria](release/wal-measurement-evidence.md).
+
+## Python performance advisory
+
+| Job | Responsibility | Evidence |
+|---|---|---|
+| `alopex-py-advisory.yml:measure` | Run the pinned Python measurement with read-only permissions and validate public records | Audited current record, comparison, rendered report and pipeline status |
+| `alopex-py-advisory.yml:persist` | Update canonical history and release reports for trusted refs and notify advisory regressions | Idempotent history commits, release measurement or missing-measurement reports |
