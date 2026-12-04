@@ -1678,6 +1678,196 @@ mod tests {
     }
 
     #[test]
+    fn clone_to_memory_copies_columnar_segments_from_both_storage_modes() {
+        let memory = Database::open_with_config(EmbeddedConfig {
+            hnsw_cache_bytes: Some(2 * 1024 * 1024),
+            hnsw_cache_entries: Some(5),
+            ..EmbeddedConfig::in_memory_with_limit(1024 * 1024).with_segment_config(
+                SegmentConfigV2 {
+                    row_group_size: 17,
+                    ..SegmentConfigV2::default()
+                },
+            )
+        })
+        .unwrap();
+        let memory_id = memory
+            .write_columnar_segment("memory", make_batch())
+            .unwrap();
+        let memory_handle = format!("{}:{memory_id}", memory.resolve_table_id("memory").unwrap());
+        memory
+            .create_columnar_index(&memory_handle, "val", ColumnarIndexType::Minmax)
+            .unwrap();
+
+        let memory_clone = memory.clone_to_memory().unwrap();
+        assert!(matches!(memory_clone.storage_mode(), StorageMode::InMemory));
+        let mem_batches = memory_clone
+            .read_columnar_segment("memory", memory_id, Some(&["val"]))
+            .unwrap();
+        assert_eq!(mem_batches.len(), 1);
+        assert!(matches!(&mem_batches[0].columns[0], Column::Int64(v) if v == &[10, 20, 30]));
+        assert_eq!(
+            memory_clone.list_columnar_segments().unwrap(),
+            vec![memory_handle.clone()]
+        );
+        assert_eq!(memory_clone.in_memory_usage(), memory.in_memory_usage());
+        assert_eq!(memory_clone.effective_memory_limit(), Some(1024 * 1024));
+        assert_eq!(memory_clone.segment_config.row_group_size, 17);
+        let cache = memory_clone.hnsw_cache_stats();
+        assert_eq!(cache.limit_bytes, 2 * 1024 * 1024);
+        assert_eq!(cache.limit_entries, 5);
+        let mem_indexes = memory_clone.list_columnar_indexes(&memory_handle).unwrap();
+        assert_eq!(mem_indexes.len(), 1);
+        assert_eq!(mem_indexes[0].column, "val");
+        assert_eq!(mem_indexes[0].index_type, ColumnarIndexType::Minmax);
+
+        // Bidirectional columnar isolation for in-memory source.
+        let mem_clone_next = memory_clone
+            .write_columnar_segment("memory", make_batch())
+            .unwrap();
+        assert_eq!(mem_clone_next, memory_id + 1);
+        assert_eq!(memory.list_columnar_segments().unwrap().len(), 1);
+        let mem_source_next = memory
+            .write_columnar_segment("memory_src_only", make_batch())
+            .unwrap();
+        assert!(memory_clone
+            .read_columnar_segment("memory_src_only", mem_source_next, None)
+            .is_err());
+
+        let dir = tempdir().unwrap();
+        let disk = Database::open_with_config(EmbeddedConfig {
+            hnsw_cache_bytes: Some(0),
+            hnsw_cache_entries: Some(3),
+            ..EmbeddedConfig::disk(dir.path().join("db")).with_segment_config(SegmentConfigV2 {
+                row_group_size: 13,
+                ..SegmentConfigV2::default()
+            })
+        })
+        .unwrap();
+        let disk_id = disk.write_columnar_segment("disk", make_batch()).unwrap();
+        let disk_handle = format!("{}:{disk_id}", disk.resolve_table_id("disk").unwrap());
+        disk.create_columnar_index(&disk_handle, "id", ColumnarIndexType::Bloom)
+            .unwrap();
+
+        let disk_clone = disk.clone_to_memory().unwrap();
+        assert!(matches!(disk_clone.storage_mode(), StorageMode::InMemory));
+        let disk_batches = disk_clone
+            .read_columnar_segment("disk", disk_id, None)
+            .unwrap();
+        assert_eq!(disk_batches[0].num_rows(), 3);
+        assert!(matches!(&disk_batches[0].columns[1], Column::Int64(v) if v == &[10, 20, 30]));
+        assert_eq!(
+            disk_clone.list_columnar_segments().unwrap(),
+            vec![disk_handle.clone()]
+        );
+        assert!(disk_clone.in_memory_usage().unwrap() > 0);
+        assert_eq!(disk_clone.segment_config.row_group_size, 13);
+        let disk_cache = disk_clone.hnsw_cache_stats();
+        assert_eq!(disk_cache.limit_bytes, 0);
+        assert_eq!(disk_cache.limit_entries, 3);
+        let disk_indexes = disk_clone.list_columnar_indexes(&disk_handle).unwrap();
+        assert_eq!(disk_indexes.len(), 1);
+        assert_eq!(disk_indexes[0].column, "id");
+        assert_eq!(disk_indexes[0].index_type, ColumnarIndexType::Bloom);
+
+        // Bidirectional columnar isolation for disk source.
+        let disk_clone_next = disk_clone
+            .write_columnar_segment("disk", make_batch())
+            .unwrap();
+        assert_eq!(disk_clone_next, disk_id + 1);
+        assert_eq!(disk.list_columnar_segments().unwrap().len(), 1);
+        let disk_source_next = disk
+            .write_columnar_segment("disk_src_only", make_batch())
+            .unwrap();
+        assert!(disk_clone
+            .read_columnar_segment("disk_src_only", disk_source_next, None)
+            .is_err());
+    }
+
+    #[test]
+    fn clone_to_memory_rejects_v08_disk_segment_layout() {
+        let dir = tempdir().unwrap();
+        let disk = Database::open_with_config(EmbeddedConfig::disk(dir.path().join("db"))).unwrap();
+        provision_v08_int64_fixture(&disk, 42, 0);
+
+        let err = match disk.clone_to_memory() {
+            Ok(_) => panic!("V08 disk segment layout must be rejected"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            Error::Core(alopex_core::Error::Columnar(ColumnarError::InvalidFormat(
+                _
+            )))
+        ));
+    }
+
+    #[test]
+    fn clone_to_memory_rejects_corrupt_or_oversized_memory_limit() {
+        // Disk DB with explicit tiny memory_limit must reject oversized clone.
+        let dir = tempdir().unwrap();
+        let disk = Database::open_with_config(EmbeddedConfig {
+            path: Some(dir.path().join("db")),
+            storage_mode: StorageMode::Disk,
+            memory_limit: Some(1),
+            segment_config: SegmentConfigV2::default(),
+            hnsw_cache_bytes: None,
+            hnsw_cache_entries: None,
+        })
+        .unwrap();
+        disk.write_columnar_segment("disk", make_batch()).unwrap();
+        let err = match disk.clone_to_memory() {
+            Ok(_) => panic!("tiny disk memory_limit must reject clone"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            Error::Core(
+                alopex_core::Error::MemoryLimitExceeded { .. }
+                    | alopex_core::Error::Columnar(ColumnarError::MemoryLimitExceeded { .. })
+            )
+        ));
+
+        // In-memory DB with runtime tightened memory_limit below existing columnar data must fail.
+        let mem = Database::open_in_memory().unwrap();
+        mem.write_columnar_segment("mem", make_batch()).unwrap();
+        mem.set_memory_limit(Some(1));
+        let err = match mem.clone_to_memory() {
+            Ok(_) => panic!("runtime tiny memory_limit must reject columnar clone"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            Error::Core(alopex_core::Error::Columnar(
+                ColumnarError::MemoryLimitExceeded { .. }
+            ))
+        ));
+
+        // Corrupt disk KVS (dangling segment index entry) must fail instead of returning a partial clone.
+        let corrupt_dir = tempdir().unwrap();
+        let corrupt_disk =
+            Database::open_with_config(EmbeddedConfig::disk(corrupt_dir.path().join("corrupt")))
+                .unwrap();
+        {
+            let manager = corrupt_disk.store.txn_manager();
+            let mut txn = manager.begin(TxnMode::ReadWrite).unwrap();
+            txn.put(
+                key_layout::segment_index_key(99),
+                bincode_config().serialize(&vec![0u64]).unwrap(),
+            )
+            .unwrap();
+            manager.commit(txn).unwrap();
+        }
+        let err = match corrupt_disk.clone_to_memory() {
+            Ok(_) => panic!("dangling segment index must fail clone"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            Error::Core(alopex_core::Error::Columnar(ColumnarError::NotFound))
+        ));
+    }
+
+    #[test]
     fn transaction_write_and_read() {
         let dir = tempdir().unwrap();
         let wal = dir.path().join("wal.log");

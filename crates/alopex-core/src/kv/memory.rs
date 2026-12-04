@@ -575,6 +575,11 @@ impl MemoryTxnManager {
         *guard = limit;
     }
 
+    /// Returns the currently configured memory limit in bytes, if any.
+    pub fn memory_limit(&self) -> Option<usize> {
+        *self.state.memory_limit.read().unwrap()
+    }
+
     /// Returns a snapshot clone of all key/value pairs.
     pub fn snapshot(&self) -> Vec<(Key, Value)> {
         let data = self.state.data.read().unwrap();
