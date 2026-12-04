@@ -42,7 +42,13 @@ index with the same configuration and otherwise performs an equivalent scan.
 
 Documents are limited to 1 MiB and 65,536 tokens. Queries are limited to
 4 KiB, 1,024 terms, and nesting depth 64. `FTS_SEARCH` returns at most 100,000
-rows. Malformed queries and limit violations fail before partial results are
+rows. Without a limit, a 100,001st match is an error. A plain finite
+`LIMIT` directly on the search, optionally with `ORDER BY rank DESC`,
+can select a window of up to 100,000 rows (including any `OFFSET`)
+even when more documents match. Ranked searches consider every match
+before selecting the best rows. This applies to both scan and index paths.
+If a filter, join, other sort order or `WITH TIES` intervenes, the function
+still materializes its matches subject to the original cap. Malformed queries and limit violations fail before partial results are
 returned.
 
 ## Compatibility and distribution

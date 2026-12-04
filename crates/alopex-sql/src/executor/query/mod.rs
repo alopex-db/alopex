@@ -526,7 +526,7 @@ fn execute_query_result_with_context<
         ..
     } = &plan
     {
-        let rows = execute_table_function(txn, catalog, &plan, outer, memory, context)?;
+        let rows = execute_table_function(txn, catalog, &plan, outer, memory, context, None)?;
         let projection = Projection::All(schema.iter().map(|column| column.name.clone()).collect());
         return project::execute_project(rows, &projection, schema);
     }
@@ -976,6 +976,11 @@ fn build_iterator_pipeline_with_outer<
     Vec<crate::catalog::ColumnMetadata>,
 )> {
     if outer.is_none()
+        && let Some(result) = build_fts_limit(txn, catalog, &plan, memory, context)?
+    {
+        return Ok(result);
+    }
+    if outer.is_none()
         && (context.statement_subqueries.is_none() || !subquery::plan_contains_subquery(&plan))
         && let Some(result) = build_primary_key_ordered_limit(txn, catalog, &plan)?
     {
@@ -1309,7 +1314,7 @@ fn build_iterator_pipeline_with_outer<
         }
         ref table_function @ LogicalPlan::TableFunction { ref schema, .. } => {
             let rows =
-                execute_table_function(txn, catalog, table_function, outer, memory, context)?;
+                execute_table_function(txn, catalog, table_function, outer, memory, context, None)?;
             let schema = schema.clone();
             let projection =
                 Projection::All(schema.iter().map(|column| column.name.clone()).collect());
@@ -2143,6 +2148,7 @@ fn execute_table_function<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTx
     outer: Option<&Row>,
     memory: Option<&MemoryPolicy>,
     context: &QueryExecutionContext,
+    fts_window: Option<FtsWindow>,
 ) -> Result<Vec<Row>> {
     use crate::planner::TableFunctionKind;
 
@@ -2225,7 +2231,7 @@ fn execute_table_function<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTx
                     .collect()
             })
         }
-        TableFunctionKind::FtsSearch => execute_fts_search(txn, catalog, &values),
+        TableFunctionKind::FtsSearch => execute_fts_search(txn, catalog, &values, fts_window),
         TableFunctionKind::ReadParquet => {
             let Some(SqlValue::Text(path)) = values.first() else {
                 return Err(ExecutorError::InvalidOperation {
@@ -2250,10 +2256,89 @@ fn execute_table_function<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTx
     }
 }
 
+const FTS_MAX_ROWS: usize = 100_000;
+
+#[derive(Clone, Copy)]
+struct FtsWindow {
+    count: usize,
+    rank_desc: bool,
+}
+
+/// Only a direct Limit -> [Sort(rank DESC)] -> FTS_SEARCH can reduce
+/// materialization here. Filters, joins, WITH TIES and other sort keys
+/// retain their ordinary relational evaluation.
+fn build_fts_limit<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<'txn, S>>(
+    txn: &mut T,
+    catalog: &C,
+    plan: &LogicalPlan,
+    memory: Option<&MemoryPolicy>,
+    context: &QueryExecutionContext,
+) -> Result<Option<Pipeline>> {
+    let LogicalPlan::Limit {
+        input,
+        limit: Some(limit),
+        offset,
+        ties: None,
+        ..
+    } = plan
+    else {
+        return Ok(None);
+    };
+    let count = limit.saturating_add(offset.unwrap_or(0));
+    if count > FTS_MAX_ROWS as u64 {
+        return Ok(None);
+    }
+    let (source, order_by) = match input.as_ref() {
+        LogicalPlan::Sort { input, order_by } => (input.as_ref(), order_by.as_slice()),
+        source => (source, &[][..]),
+    };
+    let LogicalPlan::TableFunction {
+        function: crate::planner::TableFunctionKind::FtsSearch,
+        schema,
+        ..
+    } = source
+    else {
+        return Ok(None);
+    };
+    let rank_desc = match order_by {
+        [] => false,
+        [key]
+            if !key.asc
+                && matches!(&key.expr.kind, TypedExprKind::ColumnRef { column_index: 2, column, .. } if column == "rank") =>
+        {
+            true
+        }
+        _ => return Ok(None),
+    };
+    let window = FtsWindow {
+        count: count as usize,
+        rank_desc,
+    };
+    let rows = execute_table_function(txn, catalog, source, None, memory, context, Some(window))?;
+    let input = iterator::VecIterator::new(rows, schema.clone());
+    let input: Box<dyn RowIterator> = if rank_desc {
+        // Keep the normal sort policy (including memory accounting) for the finalists.
+        Box::new(SortIterator::new_with_policy(
+            input,
+            order_by,
+            memory.cloned(),
+        )?)
+    } else {
+        Box::new(input)
+    };
+    let projection = Projection::All(schema.iter().map(|column| column.name.clone()).collect());
+    Ok(Some((
+        Box::new(LimitIterator::new(input, Some(*limit), *offset)),
+        projection,
+        schema.clone(),
+    )))
+}
+
 fn execute_fts_search<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<'txn, S>>(
     txn: &mut T,
     catalog: &C,
     values: &[SqlValue],
+    window: Option<FtsWindow>,
 ) -> Result<Vec<Row>> {
     let argument = |index: usize| match values.get(index) {
         Some(SqlValue::Text(value)) => Ok(value.as_str()),
@@ -2331,6 +2416,9 @@ fn execute_fts_search<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<'t
     };
 
     let mut output = Vec::new();
+    // Rank is a finite, nonnegative fraction. Its IEEE bits sort in numeric
+    // order. Reverse row id makes the last tied match the first to evict.
+    let mut ranked = std::collections::BTreeMap::new();
     let mut start_row_id = 0u64;
     loop {
         let rows = txn.with_table(&table, |storage| {
@@ -2366,13 +2454,32 @@ fn execute_fts_search<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<'t
                 operation: "FTS_SEARCH".into(),
                 reason: "row id exceeds BIGINT".into(),
             })?;
+            // Validate every match, including a discarded headline that may exceed
+            // the document-size limit after highlighting.
             let headline = crate::fts::headline(config, document, &query).map_err(|reason| {
                 ExecutorError::InvalidOperation {
                     operation: "FTS_SEARCH".into(),
                     reason,
                 }
             })?;
-            if output.len() == 100_000 {
+            if window.is_some_and(|w| w.count == 0 || (!w.rank_desc && output.len() == w.count)) {
+                continue;
+            }
+            let score = crate::fts::rank(&tokens, &query);
+            let key = (score.to_bits(), std::cmp::Reverse(row_id));
+            if let Some(w) = window
+                && w.rank_desc
+                && ranked.len() == w.count
+            {
+                if ranked
+                    .first_key_value()
+                    .is_some_and(|(worst, _)| *worst >= key)
+                {
+                    continue;
+                }
+                ranked.pop_first();
+            }
+            if output.len() == FTS_MAX_ROWS {
                 return Err(ExecutorError::InvalidOperation {
                     operation: "FTS_SEARCH".into(),
                     reason: "result exceeds 100000 rows".into(),
@@ -2381,13 +2488,19 @@ fn execute_fts_search<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<'t
             let mut values = vec![
                 SqlValue::BigInt(row_id),
                 SqlValue::Text(document.clone()),
-                SqlValue::Double(crate::fts::rank(&tokens, &query)),
+                SqlValue::Double(score),
                 SqlValue::Text(headline),
             ];
             values.extend(primary_key_indices.iter().map(|index| row[*index].clone()));
-            output.push(Row::new(row_id as u64, values));
+            let row = Row::new(row_id as u64, values);
+            if window.is_some_and(|w| w.rank_desc) {
+                ranked.insert(key, row);
+            } else {
+                output.push(row);
+            }
         }
     }
+    output.extend(ranked.into_values().rev());
     Ok(output)
 }
 
