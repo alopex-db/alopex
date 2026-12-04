@@ -497,3 +497,40 @@ fn registered_analyzer_used_by_sql_index_and_highlight() {
     .rows;
     assert_eq!(rows, vec![vec![SqlValue::Text("<b>東</b>京都".into())]]);
 }
+
+#[test]
+fn japanese_inflected_verb_matches_lemma() {
+    let (mut executor, catalog) = setup();
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE TABLE diary(id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO diary VALUES (1,'昨日走った'),(2,'昨日歩いた')",
+    )
+    .unwrap();
+    for indexed in [false, true] {
+        if indexed {
+            run(
+                &mut executor,
+                &catalog,
+                "CREATE INDEX ix ON diary(body) USING FTS WITH (config = japanese)",
+            )
+            .unwrap();
+        }
+        let rows = run(
+            &mut executor,
+            &catalog,
+            "SELECT id, headline FROM FTS_SEARCH('diary','body','走る','japanese')",
+        )
+        .unwrap()
+        .unwrap()
+        .rows;
+        assert_eq!(
+            rows,
+            vec![vec![
+                SqlValue::Integer(1),
+                SqlValue::Text("昨日<b>走っ</b>た".into())
+            ]]
+        );
+    }
+}

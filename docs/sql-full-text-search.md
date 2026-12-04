@@ -33,10 +33,9 @@ index with the same configuration and otherwise performs an equivalent scan.
   supported as deterministic Unicode runs; v0.8.10 does not claim dictionary
   segmentation or morphological analysis.
 - `english` adds deterministic ASCII suffix reduction.
-- `japanese` uses ICU4X word segmentation with a compiled dictionary. It
-  operates on the original UTF-8 text, preserving byte ranges for highlighting.
-  Matching uses lowercase surface forms; conjugation-to-lemma conversion and
-  width folding are not provided. Select the same configuration for indexing
+- `japanese` uses Lindera with embedded IPADIC morphological analysis.
+  Known words are matched by dictionary form; unknown words use their surface.
+  Highlighting uses byte ranges in the original UTF-8 document. Select the same configuration for indexing
   and querying:
 
   ```sql

@@ -71,7 +71,7 @@ const ANALYZERS: &[Analyzer] = &[
     },
     Analyzer {
         name: "japanese",
-        version: "icu4x-2.1.2-data-2.1.1-v1",
+        version: "lindera-0.43.3-ipadic-lemma-v1",
         tokens: japanese_words,
     },
 ];
@@ -131,18 +131,46 @@ pub(crate) fn analyzer_version(config: &str) -> Result<&'static str, String> {
     Ok(analyzer(config)?.version)
 }
 
-fn japanese_words(config: &str, input: &str) -> Result<Vec<Token>, String> {
-    let segmenter = icu_segmenter::WordSegmenter::new_dictionary(Default::default());
+fn japanese_words(_: &str, input: &str) -> Result<Vec<Token>, String> {
+    use lindera::{
+        dictionary::{DictionaryKind, load_dictionary_from_kind},
+        mode::Mode,
+        segmenter::Segmenter,
+    };
+    static SEGMENTER: std::sync::LazyLock<Result<Segmenter, String>> =
+        std::sync::LazyLock::new(|| {
+            load_dictionary_from_kind(DictionaryKind::IPADIC)
+                .map(|dictionary| Segmenter::new(Mode::Normal, dictionary, None))
+                .map_err(|error| error.to_string())
+        });
+    let segmenter = SEGMENTER.as_ref().map_err(Clone::clone)?;
+    let mut words = segmenter
+        .segment(std::borrow::Cow::Borrowed(input))
+        .map_err(|error| error.to_string())?;
     let mut output = Vec::new();
-    let mut start = 0;
-    for end in segmenter.segment_str(input) {
-        if input[start..end]
-            .chars()
-            .any(|ch| ch.is_alphanumeric() || ch == '_')
-        {
-            push_token(config, input, start, end, &mut output)?;
+    for word in &mut words {
+        let start = word.byte_start;
+        let end = word.byte_end;
+        let surface = &input[start..end];
+        if !surface.chars().any(|ch| ch.is_alphanumeric() || ch == '_') {
+            continue;
         }
-        start = end;
+        if output.len() == MAX_TOKENS {
+            return Err("document exceeds 65536 tokens".into());
+        }
+        // IPADIC column 6 is the dictionary form; unknown words use the surface.
+        let details = word.details();
+        let lemma = details
+            .get(6)
+            .copied()
+            .filter(|value| *value != "*")
+            .unwrap_or(surface);
+        output.push(Token {
+            text: lemma.to_lowercase(),
+            position: output.len() + 1,
+            start,
+            end,
+        });
     }
     Ok(output)
 }
