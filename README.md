@@ -198,8 +198,7 @@ what you need can still change them.
 
 A commercial feature package built on this OSS foundation — security suite,
 unified query model with enterprise search, SLO-based observability, and
-platform infrastructure services. It is **in architecture design**, not
-generally available, and it is not a support tier.
+platform infrastructure services. It is **in architecture design**.
 [Discuss a use case](https://asopi.tech/en/services/alopex-enterprise).
 
 ## Contributing
@@ -226,9 +225,6 @@ and related tools — and higher tiers let you follow the work before it is publ
 | **$3 / month** | OSS Support — back ongoing development, updates, and releases |
 | **$12 / month** | Early Access — experiments, design drafts, internal notes, and prototypes long before they are public |
 | **$99 / month** | Enterprise-focused Early Access — pre-release capabilities aimed at security and deployment across the asopitech ecosystem |
-
-Sponsorship is not an Alopex Enterprise license, SLA, or commercial support
-contract; current benefits are defined on the Sponsors page.
 
 <p align="center">
   <a href="https://github.com/sponsors/asopitech?metadata_source=alopex_readme&metadata_campaign=sponsor_early_access&metadata_content=readme_sponsor_section"><img alt="Sponsor @asopitech on GitHub Sponsors" src="https://img.shields.io/badge/GitHub%20Sponsors-%E2%9D%A4%20Sponsor%20%40asopitech-db61a2?logo=githubsponsors&logoColor=white&style=for-the-badge"></a>
