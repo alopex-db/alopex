@@ -388,3 +388,112 @@ fn bounded_fts_still_validates_later_matches() {
         );
     }
 }
+
+#[test]
+fn japanese_raw_text_search_preserves_offsets_and_index_results() {
+    let (mut executor, catalog) = setup();
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE TABLE articles (id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO articles VALUES (1, '東京都の交通政策'), (2, '東京都の天気')",
+    )
+    .unwrap();
+    let sql = "SELECT id, headline FROM FTS_SEARCH('articles','body','交通','japanese')";
+    let expected = vec![vec![
+        SqlValue::Integer(1),
+        SqlValue::Text("東京都の<b>交通</b>政策".into()),
+    ]];
+    assert_eq!(
+        run(&mut executor, &catalog, sql).unwrap().unwrap().rows,
+        expected
+    );
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE INDEX articles_fts ON articles(body) USING FTS WITH (config = japanese)",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut executor, &catalog, sql).unwrap().unwrap().rows,
+        expected
+    );
+    run(
+        &mut executor,
+        &catalog,
+        "UPDATE articles SET body = '東京都の天気' WHERE id = 1",
+    )
+    .unwrap();
+    assert!(
+        run(&mut executor, &catalog, sql)
+            .unwrap()
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn japanese_frequent_term_keeps_late_best_match() {
+    let (mut executor, catalog) = setup();
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE TABLE docs(body TEXT);
+        INSERT INTO docs SELECT '東京都の交通政策' FROM GENERATE_SERIES(1,100000) AS g(n);
+        INSERT INTO docs VALUES ('交通')",
+    )
+    .unwrap();
+    for indexed in [false, true] {
+        if indexed {
+            run(
+                &mut executor,
+                &catalog,
+                "CREATE INDEX ix ON docs(body) USING FTS WITH (config = japanese)",
+            )
+            .unwrap();
+        }
+        let rows=run(&mut executor,&catalog,"SELECT row_id, rank FROM FTS_SEARCH('docs','body','交通','japanese') ORDER BY rank DESC LIMIT 10").unwrap().unwrap().rows;
+        assert_eq!(rows.len(), 10);
+        assert_eq!(
+            rows[0],
+            vec![SqlValue::BigInt(100001), SqlValue::Double(1.0)]
+        );
+    }
+}
+
+#[test]
+fn registered_analyzer_used_by_sql_index_and_highlight() {
+    use alopex_sql::fts::{Token, register_analyzer};
+    register_analyzer("firstchar", "test-v1", |_, text| {
+        Ok(text
+            .char_indices()
+            .take(1)
+            .map(|(start, ch)| Token {
+                text: ch.to_string(),
+                position: 1,
+                start,
+                end: start + ch.len_utf8(),
+            })
+            .collect())
+    })
+    .unwrap();
+    let (mut executor, catalog) = setup();
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE TABLE docs(body TEXT);
+        INSERT INTO docs VALUES ('東京都'), ('大阪府');
+        CREATE INDEX ix ON docs(body) USING FTS WITH (config = firstchar)",
+    )
+    .unwrap();
+    let rows = run(
+        &mut executor,
+        &catalog,
+        "SELECT headline FROM FTS_SEARCH('docs','body','東京','firstchar')",
+    )
+    .unwrap()
+    .unwrap()
+    .rows;
+    assert_eq!(rows, vec![vec![SqlValue::Text("<b>東</b>京都".into())]]);
+}

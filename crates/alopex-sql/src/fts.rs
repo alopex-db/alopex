@@ -26,10 +26,128 @@ pub enum Query {
 }
 
 pub fn tokenize(config: &str, input: &str) -> Result<Vec<Token>, String> {
-    validate_config(config)?;
+    let analyzer = analyzer(config)?;
     if input.len() > MAX_DOCUMENT_BYTES {
         return Err("document exceeds 1048576 bytes".into());
     }
+    let tokens = (analyzer.tokens)(analyzer.name, input)?;
+    if tokens.len() > MAX_TOKENS {
+        return Err("document exceeds 65536 tokens".into());
+    }
+    let mut end = 0;
+    for (i, token) in tokens.iter().enumerate() {
+        if token.position != i + 1
+            || token.text.is_empty()
+            || token.start < end
+            || token.start >= token.end
+            || input.get(token.start..token.end).is_none()
+        {
+            return Err(format!("invalid token from analyzer '{}'", analyzer.name));
+        }
+        end = token.end;
+    }
+    Ok(tokens)
+}
+
+type TokenizeFn = fn(&str, &str) -> Result<Vec<Token>, String>;
+
+#[derive(Clone, Copy)]
+struct Analyzer {
+    version: &'static str,
+    name: &'static str,
+    tokens: TokenizeFn,
+}
+
+const ANALYZERS: &[Analyzer] = &[
+    Analyzer {
+        name: "simple",
+        version: "1",
+        tokens: unicode_runs,
+    },
+    Analyzer {
+        name: "english",
+        version: "1",
+        tokens: unicode_runs,
+    },
+    Analyzer {
+        name: "japanese",
+        version: "icu4x-2.1.2-data-2.1.1-v1",
+        tokens: japanese_words,
+    },
+];
+
+static EXTENSIONS: std::sync::RwLock<BTreeMap<&'static str, Analyzer>> =
+    std::sync::RwLock::new(BTreeMap::new());
+
+/// Register a deterministic, versioned analyzer for the lifetime of this process.
+/// Names are lowercase ASCII identifiers and cannot replace an existing analyzer.
+/// Token positions start at one; offsets refer to non-overlapping original UTF-8 spans.
+pub fn register_analyzer(
+    name: &'static str,
+    version: &'static str,
+    tokens: fn(&str, &str) -> Result<Vec<Token>, String>,
+) -> Result<(), String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        || version.is_empty()
+    {
+        return Err("invalid analyzer name or version".into());
+    }
+    let mut extensions = EXTENSIONS
+        .write()
+        .map_err(|_| "analyzer registry unavailable")?;
+    if ANALYZERS.iter().any(|a| a.name == name) || extensions.contains_key(name) {
+        return Err(format!("analyzer '{name}' is already registered"));
+    }
+    extensions.insert(
+        name,
+        Analyzer {
+            name,
+            version,
+            tokens,
+        },
+    );
+    Ok(())
+}
+
+fn analyzer(config: &str) -> Result<Analyzer, String> {
+    if let Some(analyzer) = ANALYZERS
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(config))
+    {
+        return Ok(*analyzer);
+    }
+    EXTENSIONS
+        .read()
+        .map_err(|_| "analyzer registry unavailable")?
+        .get(config.to_ascii_lowercase().as_str())
+        .copied()
+        .ok_or_else(|| format!("unsupported text search configuration '{config}'"))
+}
+
+pub(crate) fn analyzer_version(config: &str) -> Result<&'static str, String> {
+    Ok(analyzer(config)?.version)
+}
+
+fn japanese_words(config: &str, input: &str) -> Result<Vec<Token>, String> {
+    let segmenter = icu_segmenter::WordSegmenter::new_dictionary(Default::default());
+    let mut output = Vec::new();
+    let mut start = 0;
+    for end in segmenter.segment_str(input) {
+        if input[start..end]
+            .chars()
+            .any(|ch| ch.is_alphanumeric() || ch == '_')
+        {
+            push_token(config, input, start, end, &mut output)?;
+        }
+        start = end;
+    }
+    Ok(output)
+}
+
+fn unicode_runs(config: &str, input: &str) -> Result<Vec<Token>, String> {
     let mut output = Vec::new();
     let mut start = None;
     for (offset, ch) in input.char_indices() {
@@ -65,11 +183,7 @@ fn push_token(
 }
 
 fn validate_config(config: &str) -> Result<(), String> {
-    if matches!(config.to_ascii_lowercase().as_str(), "simple" | "english") {
-        Ok(())
-    } else {
-        Err(format!("unsupported text search configuration '{config}'"))
-    }
+    analyzer(config).map(|_| ())
 }
 
 fn normalize(config: &str, token: &str) -> String {
@@ -310,10 +424,24 @@ fn lex_query(config: &str, input: &str) -> Result<Vec<QueryToken>, String> {
                 if prefix {
                     index += 2;
                 }
-                output.push(QueryToken::Term(
-                    normalize(config, &input[start..end]),
-                    prefix,
-                ));
+                let terms = tokenize(config, &input[start..end])?;
+                if terms.is_empty() {
+                    return Err("TSQUERY contains an empty term".into());
+                }
+                let grouped = terms.len() > 1;
+                if grouped {
+                    output.push(QueryToken::Left);
+                }
+                let count = terms.len();
+                for (i, term) in terms.into_iter().enumerate() {
+                    if i > 0 {
+                        output.push(QueryToken::And);
+                    }
+                    output.push(QueryToken::Term(term.text, prefix && i + 1 == count));
+                }
+                if grouped {
+                    output.push(QueryToken::Right);
+                }
                 continue;
             }
             _ => return Err(format!("TSQUERY contains unsupported character '{ch}'")),

@@ -11,6 +11,13 @@ pub(crate) struct FtsBridge;
 
 impl FtsBridge {
     pub(crate) fn prepare(index: &mut IndexMetadata) -> Result<()> {
+        let version = fts::analyzer_version(config(index)).map_err(invalid)?;
+        if index.get_option("fts_analyzer_version").is_none() {
+            index
+                .options
+                .push(("fts_analyzer_version".into(), version.into()));
+        }
+        validate_analyzer(index)?;
         match index.get_option("fts_format_version") {
             Some(crate::fts::INDEX_FORMAT_VERSION) => Ok(()),
             Some(version) => Err(ExecutorError::InvalidOperation {
@@ -96,6 +103,7 @@ pub(crate) fn lookup_query<'txn, S: KVStore + 'txn>(
     index: &IndexMetadata,
     query: &fts::Query,
 ) -> Result<Option<BTreeSet<u64>>> {
+    validate_analyzer(index)?;
     let mut terms = BTreeSet::new();
     if !fts::index_terms(query, &mut terms) {
         return Ok(None);
@@ -109,6 +117,20 @@ pub(crate) fn lookup_query<'txn, S: KVStore + 'txn>(
     Ok(Some(ids))
 }
 
+pub(crate) fn validate_analyzer(index: &IndexMetadata) -> Result<()> {
+    let name = config(index);
+    let expected = fts::analyzer_version(name).map_err(invalid)?;
+    let stored = index.get_option("fts_analyzer_version");
+    let legacy = stored.is_none()
+        && (name.eq_ignore_ascii_case("simple") || name.eq_ignore_ascii_case("english"));
+    if !legacy && stored != Some(expected) {
+        return Err(invalid(format!(
+            "incompatible analyzer '{name}'; rebuild the FTS index"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn config(index: &IndexMetadata) -> &str {
     index
         .options
@@ -118,6 +140,7 @@ pub(crate) fn config(index: &IndexMetadata) -> &str {
 }
 
 fn row_terms(index: &IndexMetadata, row: &[SqlValue]) -> Result<BTreeSet<String>> {
+    validate_analyzer(index)?;
     if index.get_option("fts_format_version") != Some(fts::INDEX_FORMAT_VERSION) {
         return Err(invalid(
             "unsupported or missing FTS index format version".into(),

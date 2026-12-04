@@ -32,8 +32,22 @@ index with the same configuration and otherwise performs an equivalent scan.
 - `simple` lowercases Unicode alphanumeric/underscore runs. CJK text is
   supported as deterministic Unicode runs; v0.8.10 does not claim dictionary
   segmentation or morphological analysis.
-- `english` adds deterministic ASCII suffix reduction. The supported
-  configurations are deliberately closed to `simple` and `english`.
+- `english` adds deterministic ASCII suffix reduction.
+- `japanese` uses ICU4X word segmentation with a compiled dictionary. It
+  operates on the original UTF-8 text, preserving byte ranges for highlighting.
+  Matching uses lowercase surface forms; conjugation-to-lemma conversion and
+  width folding are not provided. Select the same configuration for indexing
+  and querying:
+
+  ```sql
+  CREATE INDEX articles_body ON articles(body) USING FTS WITH (config = japanese);
+  SELECT headline FROM FTS_SEARCH('articles', 'body', '交通', 'japanese');
+  ```
+
+  Rust hosts may register an additional versioned tokenizer with
+  `alopex_sql::fts::register_analyzer` before opening its indexes. Register the
+  same implementation on each startup. Existing format-1 simple/english indexes
+  remain readable. Rebuild an index after changing analyzer or dictionary version.
 - `TO_TSQUERY` supports `&`, `|`, `!`, `<->`, parentheses, and the `:*`
   prefix suffix. `PLAINTO_TSQUERY` joins words with `&`.
   `WEBSEARCH_TO_TSQUERY` supports quoted phrases, `-term`, and `OR`.
