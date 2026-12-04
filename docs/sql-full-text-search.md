@@ -34,7 +34,11 @@ index with the same configuration and otherwise performs an equivalent scan.
   segmentation or morphological analysis.
 - `english` adds deterministic ASCII suffix reduction.
 - `japanese` uses Lindera with an externally installed, compiled IPADIC dictionary.
-  Set `ALOPEX_FTS_IPADIC_DIR` before starting the process to enable Japanese queries.
+  Install the separately built `alopex-fts-japanese` shared library. Set
+  `ALOPEX_FTS_PLUGIN_PATHS` to its absolute path and `ALOPEX_FTS_IPADIC_DIR`
+  to the compiled dictionary directory, then restart the process. Multiple module
+  paths use the platform path-list separator. Removing a path and restarting
+  disables that module. A query cannot select a library by filesystem path.
   The server ships without a Japanese dictionary.
   Known words are matched by dictionary form; unknown words use their surface.
   Highlighting uses byte ranges in the original UTF-8 document. Select the same configuration for indexing

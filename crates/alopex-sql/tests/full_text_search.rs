@@ -547,7 +547,7 @@ fn unconfigured_install_serves_simple_and_reports_missing_japanese_dictionary() 
                 "--exact",
                 "unconfigured_install_serves_simple_and_reports_missing_japanese_dictionary",
             ])
-            .env_remove("ALOPEX_FTS_IPADIC_DIR")
+            .env_remove("ALOPEX_FTS_PLUGIN_PATHS")
             .env(CHILD, "1")
             .status()
             .unwrap();
@@ -561,7 +561,10 @@ fn unconfigured_install_serves_simple_and_reports_missing_japanese_dictionary() 
         "SELECT TO_TSVECTOR('japanese','東京')",
     )
     .unwrap_err();
-    assert!(err.contains("ALOPEX_FTS_IPADIC_DIR"), "{err}");
+    assert!(
+        err.contains("unsupported text search configuration"),
+        "{err}"
+    );
     assert!(
         run(
             &mut executor,
@@ -570,4 +573,19 @@ fn unconfigured_install_serves_simple_and_reports_missing_japanese_dictionary() 
         )
         .is_ok()
     );
+}
+
+#[test]
+#[ignore = "requires the external whole-token plugin fixture"]
+fn independently_built_plugin_uses_sql_analyzer_contract() {
+    let (mut executor, catalog) = setup();
+    let rows = run(
+        &mut executor,
+        &catalog,
+        "SELECT TO_TSVECTOR('whole','one two')",
+    )
+    .unwrap()
+    .unwrap()
+    .rows;
+    assert_eq!(rows, vec![vec![SqlValue::Text("'one two':1".into())]]);
 }

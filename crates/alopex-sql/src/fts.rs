@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+mod plugin;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
@@ -69,11 +71,6 @@ const ANALYZERS: &[Analyzer] = &[
         version: "1",
         tokens: unicode_runs,
     },
-    Analyzer {
-        name: "japanese",
-        version: "lindera-0.43.3-ipadic-lemma-v1",
-        tokens: japanese_words,
-    },
 ];
 
 static EXTENSIONS: std::sync::RwLock<BTreeMap<&'static str, Analyzer>> =
@@ -119,6 +116,10 @@ fn analyzer(config: &str) -> Result<Analyzer, String> {
     {
         return Ok(*analyzer);
     }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(analyzer) = plugin::find(config)? {
+        return Ok(analyzer);
+    }
     EXTENSIONS
         .read()
         .map_err(|_| "analyzer registry unavailable")?
@@ -129,49 +130,6 @@ fn analyzer(config: &str) -> Result<Analyzer, String> {
 
 pub(crate) fn analyzer_version(config: &str) -> Result<&'static str, String> {
     Ok(analyzer(config)?.version)
-}
-
-fn japanese_words(_: &str, input: &str) -> Result<Vec<Token>, String> {
-    use lindera::{dictionary::load_dictionary_from_path, mode::Mode, segmenter::Segmenter};
-    static SEGMENTER: std::sync::LazyLock<Result<Segmenter, String>> =
-        std::sync::LazyLock::new(|| {
-            let path = std::env::var_os("ALOPEX_FTS_IPADIC_DIR").ok_or(
-                "Japanese analyzer requires an external IPADIC dictionary (ALOPEX_FTS_IPADIC_DIR)",
-            )?;
-            load_dictionary_from_path(std::path::Path::new(&path))
-                .map(|dictionary| Segmenter::new(Mode::Normal, dictionary, None))
-                .map_err(|error| error.to_string())
-        });
-    let segmenter = SEGMENTER.as_ref().map_err(Clone::clone)?;
-    let mut words = segmenter
-        .segment(std::borrow::Cow::Borrowed(input))
-        .map_err(|error| error.to_string())?;
-    let mut output = Vec::new();
-    for word in &mut words {
-        let start = word.byte_start;
-        let end = word.byte_end;
-        let surface = &input[start..end];
-        if !surface.chars().any(|ch| ch.is_alphanumeric() || ch == '_') {
-            continue;
-        }
-        if output.len() == MAX_TOKENS {
-            return Err("document exceeds 65536 tokens".into());
-        }
-        // IPADIC column 6 is the dictionary form; unknown words use the surface.
-        let details = word.details();
-        let lemma = details
-            .get(6)
-            .copied()
-            .filter(|value| *value != "*")
-            .unwrap_or(surface);
-        output.push(Token {
-            text: lemma.to_lowercase(),
-            position: output.len() + 1,
-            start,
-            end,
-        });
-    }
-    Ok(output)
 }
 
 fn unicode_runs(config: &str, input: &str) -> Result<Vec<Token>, String> {
