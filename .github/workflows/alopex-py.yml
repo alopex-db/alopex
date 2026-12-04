@@ -14,6 +14,7 @@ on:
       - "scripts/reference_tests/hnsw_public_inventory.py"
       - "scripts/reference_tests/test_hnsw_public_inventory.py"
       - "docs/parity/hnsw-v0.8.11.json"
+      - "plugins/**"
       - "crates/alopex-py/**"
       - "crates/alopex-embedded/**"
       - "crates/alopex-core/**"
@@ -34,6 +35,7 @@ on:
       - "scripts/reference_tests/hnsw_public_inventory.py"
       - "scripts/reference_tests/test_hnsw_public_inventory.py"
       - "docs/parity/hnsw-v0.8.11.json"
+      - "plugins/**"
       - "crates/alopex-py/**"
       - "crates/alopex-embedded/**"
       - "crates/alopex-core/**"
@@ -246,6 +248,20 @@ jobs:
       - name: Maturin develop
         if: ${{ !env.ACT || (matrix.os == 'ubuntu-latest' && matrix.python == '3.11') }}
         run: maturin develop -m crates/alopex-py/Cargo.toml
+      - name: Japanese SQL search with external IPADIC
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.11' && matrix.numpy_runtime == 'with-numpy'
+        run: |
+          dict_dir=$(mktemp -d)
+          archive="$dict_dir/ipadic.tar.gz"
+          curl --fail --location --retry 2 https://lindera.dev/mecab-ipadic-2.7.0-20070801.tar.gz -o "$archive"
+          echo "099e46e80d55e7c0d6906783aff713748e1ae90f46c5ef96ec153bbf09bf5550  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$dict_dir"
+          export ALOPEX_FTS_IPADIC_DIR="$dict_dir/compiled"
+          cargo run --locked -p alopex-fts-japanese --example build_test_dictionary -- "$dict_dir/mecab-ipadic-2.7.0-20070801" "$ALOPEX_FTS_IPADIC_DIR"
+          cargo build --locked -p alopex-fts-japanese --lib
+          target=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
+          export ALOPEX_FTS_PLUGIN_PATHS="$target/debug/libalopex_fts_japanese.so"
+          python plugins/tests/japanese_corpus.py
       - name: Run pytest
         if: ${{ !env.ACT || (matrix.os == 'ubuntu-latest' && matrix.python == '3.11') }}
         run: |
