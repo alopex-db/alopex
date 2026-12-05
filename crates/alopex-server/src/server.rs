@@ -388,7 +388,15 @@ impl ServerState {
         &self,
         effects: Vec<CatalogRollbackEffect>,
     ) -> Result<()> {
-        if effects.is_empty() {
+        self.rollback_catalog(effects, false)
+    }
+
+    pub(crate) fn rollback_catalog(
+        &self,
+        effects: Vec<CatalogRollbackEffect>,
+        bookkeeping_failed: bool,
+    ) -> Result<()> {
+        if effects.is_empty() && !bookkeeping_failed {
             return Ok(());
         }
         let restoring_bookkeeping_snapshot = effects.iter().any(|effect| {
@@ -565,7 +573,7 @@ impl ServerState {
             }
             result = result.and(effect_result);
         }
-        if restoring_bookkeeping_snapshot && result.is_ok() {
+        if (bookkeeping_failed || restoring_bookkeeping_snapshot) && result.is_ok() {
             self.catalog.clear_poison();
         }
         result
