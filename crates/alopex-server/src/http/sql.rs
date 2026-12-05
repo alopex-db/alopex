@@ -4075,10 +4075,15 @@ mod tests {
         ] {
             let (_temp_dir, state) = catalog_guard_test_server();
             let timeout = Duration::from_secs(2);
-            if !setup.is_empty() {
-                execute_non_session_statements_with_routing(state.clone(), setup, "setup", timeout)
-                    .await
-                    .expect("prepare DDL state");
+            for prerequisite in setup.split("; ").filter(|sql| !sql.is_empty()) {
+                execute_non_session_statements_with_routing(
+                    state.clone(),
+                    prerequisite,
+                    "setup",
+                    timeout,
+                )
+                .await
+                .expect("prepare DDL state");
             }
             POISON_BEFORE_EFFECT_COLLECTION.with(|flag| flag.set(true));
             let error = execute_non_session_statements_with_routing(
