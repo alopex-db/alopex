@@ -368,13 +368,45 @@ fn make_trace_span<B>(request: &axum::http::Request<B>) -> Span {
 
 pub fn json_response<T: Serialize>(value: T, max_size: usize, ctx: &RequestContext) -> Response {
     match serde_json::to_vec(&value) {
-        Ok(bytes) if bytes.len() <= max_size => (StatusCode::OK, Json(value)).into_response(),
+        Ok(bytes) if bytes.len() <= max_size => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            bytes,
+        )
+            .into_response(),
         Ok(_) => error_response(
             ServerError::PayloadTooLarge("response size exceeds limit".into()),
             ctx,
         ),
         Err(err) => error_response(ServerError::Internal(err.to_string()), ctx),
     }
+}
+
+pub fn json_response_with_output_limit<T: Serialize>(
+    value: T,
+    max_size: usize,
+    memory_policy: &crate::ops::memory::MemoryControlPolicy,
+    ctx: &RequestContext,
+) -> Response {
+    let bytes = match serde_json::to_vec(&value) {
+        Ok(bytes) => bytes,
+        Err(err) => return error_response(ServerError::Internal(err.to_string()), ctx),
+    };
+    if let Err(err) = memory_policy.enforce_output_bytes(bytes.len() as u64) {
+        return error_response(err, ctx);
+    }
+    if bytes.len() > max_size {
+        return error_response(
+            ServerError::PayloadTooLarge("response size exceeds limit".into()),
+            ctx,
+        );
+    }
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        bytes,
+    )
+        .into_response()
 }
 
 fn extract_correlation_id(headers: &axum::http::HeaderMap) -> Option<String> {

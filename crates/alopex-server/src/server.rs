@@ -65,6 +65,7 @@ pub struct ServerState {
     pub admission_waiters: AtomicUsize,
     pub(crate) catalog_ddl_order_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) catalog_txn_gate: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) memory_policy_override: Arc<RwLock<Option<MemoryControlPolicy>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -123,11 +124,13 @@ impl Server {
             RemoteReadWorkerAuthorizer::new(auth.local_read_authorization_recheck());
         let distributed_read_registry = DistributedReadRegistry::new();
 
+        let memory_policy_override = Arc::new(RwLock::new(None));
         let txn_factory = build_txn_factory(
             async_store.clone(),
             catalog.clone(),
             metrics.clone(),
             config.copy_security_config()?,
+            memory_policy_override.clone(),
         );
         let session_manager = Arc::new(SessionManager::new(
             SessionConfig {
@@ -176,6 +179,7 @@ impl Server {
             admission_waiters: AtomicUsize::new(0),
             catalog_ddl_order_gate: Arc::new(tokio::sync::Mutex::new(())),
             catalog_txn_gate: Arc::new(tokio::sync::RwLock::new(())),
+            memory_policy_override,
         });
         let weak_state = Arc::downgrade(&state);
         state
@@ -579,13 +583,31 @@ impl ServerState {
         result
     }
 
+    pub fn set_memory_policy(&self, policy: Option<MemoryControlPolicy>) {
+        if let Ok(mut guard) = self.memory_policy_override.write() {
+            *guard = policy;
+        }
+    }
+
+    pub fn effective_memory_policy(&self) -> MemoryControlPolicy {
+        if let Some(policy) = self
+            .memory_policy_override
+            .read()
+            .ok()
+            .and_then(|policy| policy.clone())
+        {
+            return policy.with_metrics(self.metrics.clone());
+        }
+        MemoryControlPolicy::from_env_with_metrics(self.metrics.clone())
+    }
+
     pub async fn begin_sql_txn(
         &self,
     ) -> Result<AsyncTxnBridge<'static, AsyncKVTransactionAdapter>> {
         let txn = self.async_store.begin_async().await?;
         let mut bridge =
             AsyncTxnBridge::with_catalog(txn, TxnMode::ReadWrite, self.catalog.clone());
-        let policy = MemoryControlPolicy::from_env_with_metrics(self.metrics.clone()).sql_policy();
+        let policy = self.effective_memory_policy().sql_policy();
         bridge.set_memory_policy(policy);
         bridge.set_copy_security(self.config.copy_security_config()?);
         Ok(bridge)
@@ -652,17 +674,25 @@ fn build_txn_factory(
     catalog: Arc<RwLock<dyn Catalog + Send + Sync>>,
     metrics: Metrics,
     copy_security: CopySecurityConfig,
+    memory_policy_override: Arc<RwLock<Option<MemoryControlPolicy>>>,
 ) -> TransactionFactory {
     Arc::new(move || {
         let store = store.clone();
         let catalog = catalog.clone();
         let metrics = metrics.clone();
         let copy_security = copy_security.clone();
+        let memory_policy_override = memory_policy_override.clone();
         Box::pin(async move {
             let txn = store.begin_async().await?;
             let mut bridge: AsyncTxnBridge<'static, AsyncKVTransactionAdapter> =
                 AsyncTxnBridge::with_catalog(txn, TxnMode::ReadWrite, catalog);
-            let policy = MemoryControlPolicy::from_env_with_metrics(metrics).sql_policy();
+            let policy = {
+                let guard = memory_policy_override.read().ok();
+                match guard.and_then(|g| g.clone()) {
+                    Some(policy) => policy.with_metrics(metrics).sql_policy(),
+                    None => MemoryControlPolicy::from_env_with_metrics(metrics).sql_policy(),
+                }
+            };
             bridge.set_memory_policy(policy);
             bridge.set_copy_security(copy_security);
             Ok(Box::new(bridge) as Box<dyn ErasedAsyncSqlTransaction>)

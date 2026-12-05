@@ -1,3 +1,5 @@
+#[cfg(not(target_family = "wasm"))]
+mod plugin;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_DOCUMENT_BYTES: usize = 1024 * 1024;
@@ -12,6 +14,7 @@ pub const INDEX_FORMAT_VERSION: &str = "1";
 pub struct Token {
     pub text: String,
     pub position: usize,
+    pub position_length: usize,
     pub start: usize,
     pub end: usize,
 }
@@ -25,11 +28,164 @@ pub enum Query {
     Phrase(Box<Query>, Box<Query>),
 }
 
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenizePurpose {
+    Document = 1,
+    Query = 2,
+    Prefix = 3,
+    Highlight = 4,
+}
+
 pub fn tokenize(config: &str, input: &str) -> Result<Vec<Token>, String> {
-    validate_config(config)?;
+    tokenize_for(config, input, TokenizePurpose::Document)
+}
+
+pub fn tokenize_for(
+    config: &str,
+    input: &str,
+    purpose: TokenizePurpose,
+) -> Result<Vec<Token>, String> {
+    let analyzer = analyzer(config)?;
     if input.len() > MAX_DOCUMENT_BYTES {
         return Err("document exceeds 1048576 bytes".into());
     }
+    let tokens = match analyzer.tokens {
+        AnalyzerFn::Legacy(tokens) => tokens(analyzer.name, input)?,
+        AnalyzerFn::WithPurpose(tokens) => tokens(analyzer.name, input, purpose)?,
+    };
+    if tokens.len() > MAX_TOKENS {
+        return Err("document exceeds 65536 tokens".into());
+    }
+    let mut previous = 0usize;
+    for token in &tokens {
+        let invalid_query_position =
+            matches!(purpose, TokenizePurpose::Query | TokenizePurpose::Prefix)
+                && (token.position_length != 1 || token.position > previous.saturating_add(1));
+        if token.position == 0
+            || token.position < previous
+            || token.position_length == 0
+            || token.position.checked_add(token.position_length).is_none()
+            || invalid_query_position
+            || token.text.is_empty()
+            || token.start >= token.end
+            || input.get(token.start..token.end).is_none()
+        {
+            return Err(format!("invalid token from analyzer '{}'", analyzer.name));
+        }
+        previous = token.position;
+    }
+    Ok(tokens)
+}
+
+type TokenizeFn = fn(&str, &str) -> Result<Vec<Token>, String>;
+
+#[derive(Clone, Copy)]
+enum AnalyzerFn {
+    Legacy(TokenizeFn),
+    WithPurpose(fn(&str, &str, TokenizePurpose) -> Result<Vec<Token>, String>),
+}
+
+#[derive(Clone, Copy)]
+struct Analyzer {
+    version: &'static str,
+    name: &'static str,
+    tokens: AnalyzerFn,
+}
+
+const ANALYZERS: &[Analyzer] = &[
+    Analyzer {
+        name: "simple",
+        version: "1",
+        tokens: AnalyzerFn::Legacy(unicode_runs),
+    },
+    Analyzer {
+        name: "english",
+        version: "1",
+        tokens: AnalyzerFn::Legacy(unicode_runs),
+    },
+];
+
+static EXTENSIONS: std::sync::RwLock<BTreeMap<&'static str, Analyzer>> =
+    std::sync::RwLock::new(BTreeMap::new());
+
+/// Register a deterministic, versioned analyzer for the lifetime of this process.
+/// Names are lowercase ASCII identifiers and cannot replace an existing analyzer.
+/// Token positions start at one and are emitted in nondecreasing order.
+/// Offsets refer to original UTF-8 spans and may overlap.
+/// Analyzers with compound expansions should use purpose-specific registration.
+pub fn register_analyzer(
+    name: &'static str,
+    version: &'static str,
+    tokens: fn(&str, &str) -> Result<Vec<Token>, String>,
+) -> Result<(), String> {
+    register(name, version, AnalyzerFn::Legacy(tokens))
+}
+
+/// Register an analyzer that distinguishes indexing, query terms, prefixes and highlights.
+/// Query and prefix output use consecutive unit-length positions with optional alternatives.
+/// Document and highlight output may use longer edges and must describe the same spans.
+pub fn register_analyzer_with_purpose(
+    name: &'static str,
+    version: &'static str,
+    tokens: fn(&str, &str, TokenizePurpose) -> Result<Vec<Token>, String>,
+) -> Result<(), String> {
+    register(name, version, AnalyzerFn::WithPurpose(tokens))
+}
+
+fn register(name: &'static str, version: &'static str, tokens: AnalyzerFn) -> Result<(), String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        || version.is_empty()
+    {
+        return Err("invalid analyzer name or version".into());
+    }
+    let mut extensions = EXTENSIONS
+        .write()
+        .map_err(|_| "analyzer registry unavailable")?;
+    if ANALYZERS.iter().any(|a| a.name == name) || extensions.contains_key(name) {
+        return Err(format!("analyzer '{name}' is already registered"));
+    }
+    extensions.insert(
+        name,
+        Analyzer {
+            name,
+            version,
+            tokens,
+        },
+    );
+    Ok(())
+}
+
+fn analyzer(config: &str) -> Result<Analyzer, String> {
+    if let Some(analyzer) = ANALYZERS
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(config))
+    {
+        return Ok(*analyzer);
+    }
+    if let Some(analyzer) = EXTENSIONS
+        .read()
+        .map_err(|_| "analyzer registry unavailable")?
+        .get(config.to_ascii_lowercase().as_str())
+        .copied()
+    {
+        return Ok(analyzer);
+    }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(analyzer) = plugin::find(config)? {
+        return Ok(analyzer);
+    }
+    Err(format!("unsupported text search configuration '{config}'"))
+}
+
+pub(crate) fn analyzer_version(config: &str) -> Result<&'static str, String> {
+    Ok(analyzer(config)?.version)
+}
+
+fn unicode_runs(config: &str, input: &str) -> Result<Vec<Token>, String> {
     let mut output = Vec::new();
     let mut start = None;
     for (offset, ch) in input.char_indices() {
@@ -58,6 +214,7 @@ fn push_token(
     output.push(Token {
         text: normalize(config, &input[start..end]),
         position: output.len() + 1,
+        position_length: 1,
         start,
         end,
     });
@@ -65,11 +222,7 @@ fn push_token(
 }
 
 fn validate_config(config: &str) -> Result<(), String> {
-    if matches!(config.to_ascii_lowercase().as_str(), "simple" | "english") {
-        Ok(())
-    } else {
-        Err(format!("unsupported text search configuration '{config}'"))
-    }
+    analyzer(config).map(|_| ())
 }
 
 fn normalize(config: &str, token: &str) -> String {
@@ -88,6 +241,9 @@ fn normalize(config: &str, token: &str) -> String {
 pub fn to_tsvector(config: &str, document: &str) -> Result<String, String> {
     let mut terms = BTreeMap::<String, Vec<usize>>::new();
     for token in tokenize(config, document)? {
+        if token.position_length != 1 {
+            return Err("TSVECTOR cannot represent tokens spanning multiple positions".into());
+        }
         terms.entry(token.text).or_default().push(token.position);
     }
     Ok(terms
@@ -127,16 +283,36 @@ pub fn parse_tsquery(config: &str, input: &str) -> Result<Query, String> {
     if parser.index != parser.tokens.len() {
         return Err("TSQUERY contains an unexpected token".into());
     }
+    validate_phrase_operands(&query, false)?;
     Ok(query)
+}
+
+fn validate_phrase_operands(query: &Query, in_phrase: bool) -> Result<(), String> {
+    match query {
+        Query::And(..) | Query::Not(_) if in_phrase => {
+            return Err("TSQUERY phrase operands cannot contain AND or NOT".into());
+        }
+        Query::Phrase(left, right) => {
+            validate_phrase_operands(left, true)?;
+            validate_phrase_operands(right, true)?;
+        }
+        Query::And(left, right) | Query::Or(left, right) => {
+            validate_phrase_operands(left, in_phrase)?;
+            validate_phrase_operands(right, in_phrase)?;
+        }
+        Query::Not(inner) => validate_phrase_operands(inner, in_phrase)?,
+        Query::Term { .. } => {}
+    }
+    Ok(())
 }
 
 pub fn plainto_tsquery(config: &str, input: &str) -> Result<Query, String> {
     validate_query_input(input)?;
-    let tokens = tokenize(config, input)?;
+    let tokens = tokenize_for(config, input, TokenizePurpose::Query)?;
     if tokens.len() > MAX_QUERY_TERMS {
         return Err("TSQUERY exceeds 1024 terms".into());
     }
-    terms_to_and(tokens.into_iter().map(|token| token.text))
+    position_queries(&tokens, false)
 }
 
 pub fn websearch_to_tsquery(config: &str, input: &str) -> Result<Query, String> {
@@ -183,8 +359,8 @@ pub fn websearch_to_tsquery(config: &str, input: &str) -> Result<Query, String> 
                 }
             }
             let end = end.ok_or_else(|| "TSQUERY has an unterminated quote".to_string())?;
-            let terms = tokenize(config, &input[start..end])?;
-            terms_to_phrase(terms.into_iter().map(|token| token.text))?
+            let terms = tokenize_for(config, &input[start..end], TokenizePurpose::Query)?;
+            position_queries(&terms, true)?
         } else {
             let start = first.0;
             let mut end = input.len();
@@ -195,8 +371,8 @@ pub fn websearch_to_tsquery(config: &str, input: &str) -> Result<Query, String> 
                 }
                 chars.next();
             }
-            let terms = tokenize(config, &input[start..end])?;
-            terms_to_and(terms.into_iter().map(|token| token.text))?
+            let terms = tokenize_for(config, &input[start..end], TokenizePurpose::Query)?;
+            position_queries(&terms, false)?
         };
         current.push(if negated {
             Query::Not(Box::new(query))
@@ -241,22 +417,30 @@ fn query_term_count(query: &Query) -> usize {
     }
 }
 
-fn terms_to_and(terms: impl IntoIterator<Item = String>) -> Result<Query, String> {
-    and_queries(terms.into_iter().map(|text| Query::Term {
-        text,
-        prefix: false,
-    }))
-}
-
-fn terms_to_phrase(terms: impl IntoIterator<Item = String>) -> Result<Query, String> {
-    terms
-        .into_iter()
-        .map(|text| Query::Term {
-            text,
-            prefix: false,
+fn position_queries(tokens: &[Token], phrase: bool) -> Result<Query, String> {
+    if tokens.len() > MAX_QUERY_TERMS {
+        return Err("TSQUERY exceeds 1024 terms".into());
+    }
+    tokens
+        .chunk_by(|a, b| a.position == b.position)
+        .map(|group| {
+            group
+                .iter()
+                .map(|t| Query::Term {
+                    text: t.text.clone(),
+                    prefix: false,
+                })
+                .reduce(|a, b| Query::Or(Box::new(a), Box::new(b)))
+                .unwrap()
         })
-        .reduce(|left, right| Query::Phrase(Box::new(left), Box::new(right)))
-        .ok_or_else(|| "TSQUERY phrase is empty".into())
+        .reduce(|a, b| {
+            if phrase {
+                Query::Phrase(Box::new(a), Box::new(b))
+            } else {
+                Query::And(Box::new(a), Box::new(b))
+            }
+        })
+        .ok_or_else(|| "TSQUERY is empty".into())
 }
 
 fn and_queries(queries: impl Iterator<Item = Query>) -> Result<Query, String> {
@@ -310,10 +494,46 @@ fn lex_query(config: &str, input: &str) -> Result<Vec<QueryToken>, String> {
                 if prefix {
                     index += 2;
                 }
-                output.push(QueryToken::Term(
-                    normalize(config, &input[start..end]),
-                    prefix,
-                ));
+                let terms = tokenize_for(
+                    config,
+                    &input[start..end],
+                    if prefix {
+                        TokenizePurpose::Prefix
+                    } else {
+                        TokenizePurpose::Query
+                    },
+                )?;
+                if terms.is_empty() {
+                    return Err("TSQUERY contains an empty term".into());
+                }
+                let grouped = terms.len() > 1;
+                if grouped {
+                    output.push(QueryToken::Left);
+                }
+                let last_position = terms.last().unwrap().position;
+                for (i, group) in terms.chunk_by(|a, b| a.position == b.position).enumerate() {
+                    if i > 0 {
+                        output.push(QueryToken::Phrase);
+                    }
+                    if group.len() > 1 {
+                        output.push(QueryToken::Left);
+                    }
+                    for (j, term) in group.iter().enumerate() {
+                        if j > 0 {
+                            output.push(QueryToken::Or);
+                        }
+                        output.push(QueryToken::Term(
+                            term.text.clone(),
+                            prefix && term.position == last_position,
+                        ));
+                    }
+                    if group.len() > 1 {
+                        output.push(QueryToken::Right);
+                    }
+                }
+                if grouped {
+                    output.push(QueryToken::Right);
+                }
                 continue;
             }
             _ => return Err(format!("TSQUERY contains unsupported character '{ch}'")),
@@ -432,7 +652,7 @@ pub fn matches_query(tokens: &[Token], query: &Query) -> bool {
     !positions(tokens, query).is_empty()
 }
 
-fn positions(tokens: &[Token], query: &Query) -> BTreeSet<usize> {
+fn positions(tokens: &[Token], query: &Query) -> BTreeSet<(usize, usize)> {
     match query {
         Query::Term { text, prefix } => tokens
             .iter()
@@ -443,11 +663,11 @@ fn positions(tokens: &[Token], query: &Query) -> BTreeSet<usize> {
                     token.text == *text
                 }
             })
-            .map(|token| token.position)
+            .map(|token| (token.position, token.position + (token.position_length - 1)))
             .collect(),
         Query::Not(query) => positions(tokens, query)
             .is_empty()
-            .then_some(0)
+            .then_some((0, 0))
             .into_iter()
             .collect(),
         Query::And(left, right) => {
@@ -463,15 +683,16 @@ fn positions(tokens: &[Token], query: &Query) -> BTreeSet<usize> {
             .copied()
             .collect(),
         Query::Phrase(left, right) => {
-            let left = positions(tokens, left);
-            positions(tokens, right)
-                .into_iter()
-                .filter(|position| {
-                    position
-                        .checked_sub(1)
-                        .is_some_and(|previous| left.contains(&previous))
-                })
-                .collect()
+            let right = positions(tokens, right);
+            let mut spans = BTreeSet::new();
+            for (start, end) in positions(tokens, left) {
+                if let Some(next) = end.checked_add(1) {
+                    for &(_, last) in right.range((next, 0)..=(next, usize::MAX)) {
+                        spans.insert((start, last));
+                    }
+                }
+            }
+            spans
         }
     }
 }
@@ -496,11 +717,26 @@ pub fn rank(tokens: &[Token], query: &Query) -> f64 {
     if !matches_query(tokens, query) || tokens.is_empty() {
         return 0.0;
     }
-    let matched = tokens
-        .iter()
-        .filter(|token| positive_token_match(query, &token.text))
-        .count();
-    matched as f64 / tokens.len() as f64
+    let covered = covered_positions(tokens.iter());
+    let matched = covered_positions(
+        tokens
+            .iter()
+            .filter(|token| positive_token_match(query, &token.text)),
+    );
+    matched as f64 / covered as f64
+}
+
+fn covered_positions<'a>(tokens: impl Iterator<Item = &'a Token>) -> u128 {
+    let mut covered = 0;
+    let mut end = 0;
+    for token in tokens {
+        // The exclusive end can be one past usize::MAX for an existing TSVECTOR.
+        let start = token.position as u128;
+        let next_end = start + token.position_length as u128;
+        covered += next_end.saturating_sub(end.max(start));
+        end = end.max(next_end);
+    }
+    covered
 }
 
 fn positive_token_match(query: &Query, token: &str) -> bool {
@@ -519,26 +755,60 @@ fn positive_token_match(query: &Query, token: &str) -> bool {
     }
 }
 
-pub fn headline(config: &str, document: &str, query: &Query) -> Result<String, String> {
-    let tokens = tokenize(config, document)?;
-    let mut output = String::with_capacity(document.len());
-    let mut cursor = 0;
-    for token in tokens {
-        output.push_str(&document[cursor..token.start]);
-        if positive_token_match(query, &token.text) {
-            output.push_str("<b>");
-            output.push_str(&document[token.start..token.end]);
-            output.push_str("</b>");
+fn merged_highlight_spans(document: &str, tokens: &[Token], query: &Query) -> Vec<(usize, usize)> {
+    let mut raw = tokens
+        .iter()
+        .filter(|token| {
+            token.start < token.end
+                && token.end <= document.len()
+                && document.is_char_boundary(token.start)
+                && document.is_char_boundary(token.end)
+                && positive_token_match(query, &token.text)
+        })
+        .map(|token| (token.start, token.end))
+        .collect::<Vec<_>>();
+    raw.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    for (start, end) in raw {
+        if let Some((_, prev_end)) = merged.last_mut()
+            && start < *prev_end
+        {
+            *prev_end = (*prev_end).max(end);
+        } else if merged.last().is_some_and(|&(s, e)| s == start && e == end) {
+            continue;
         } else {
-            output.push_str(&document[token.start..token.end]);
+            merged.push((start, end));
         }
-        cursor = token.end;
     }
-    output.push_str(&document[cursor..]);
-    if output.len() > MAX_DOCUMENT_BYTES {
+    merged
+}
+
+pub(crate) fn headline_from_tokens(
+    document: &str,
+    tokens: &[Token],
+    query: &Query,
+) -> Result<String, String> {
+    let spans = merged_highlight_spans(document, tokens, query);
+    let expected_len = document.len().saturating_add(spans.len().saturating_mul(7));
+    if expected_len > MAX_DOCUMENT_BYTES {
         return Err("headline exceeds 1048576 bytes".into());
     }
+    let mut output = String::with_capacity(expected_len);
+    let mut cursor = 0;
+    for (start, end) in spans {
+        output.push_str(&document[cursor..start]);
+        output.push_str("<b>");
+        output.push_str(&document[start..end]);
+        output.push_str("</b>");
+        cursor = end;
+    }
+    output.push_str(&document[cursor..]);
     Ok(output)
+}
+
+pub fn headline(config: &str, document: &str, query: &Query) -> Result<String, String> {
+    let tokens = tokenize_for(config, document, TokenizePurpose::Highlight)?;
+    headline_from_tokens(document, &tokens, query)
 }
 
 pub fn parse_tsvector(input: &str) -> Result<Vec<Token>, String> {
@@ -565,6 +835,7 @@ pub fn parse_tsvector(input: &str) -> Result<Vec<Token>, String> {
             tokens.push(Token {
                 text: term.clone(),
                 position,
+                position_length: 1,
                 start: 0,
                 end: 0,
             });
@@ -577,6 +848,70 @@ pub fn parse_tsvector(input: &str) -> Result<Vec<Token>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compound_edge_preserves_phrase_adjacency() {
+        let mut tokens = tokenize("simple", "new york station").unwrap();
+        tokens.insert(
+            0,
+            Token {
+                text: "nyc".into(),
+                position: 1,
+                position_length: 2,
+                start: 0,
+                end: 8,
+            },
+        );
+        for (input, expected) in [
+            ("nyc <-> station", true),
+            ("new <-> york <-> station", true),
+            ("new <-> station", false),
+            ("nyc <-> york", false),
+        ] {
+            let query = parse_tsquery("simple", input).unwrap();
+            assert_eq!(matches_query(&tokens, &query), expected, "{input}");
+        }
+        let query = parse_tsquery("simple", "nyc | new").unwrap();
+        assert_eq!(rank(&tokens, &query), 2.0 / 3.0);
+    }
+
+    #[test]
+    fn rank_preserves_largest_legacy_vector_position() {
+        let vector = format!("'x':{}", usize::MAX);
+        let tokens = parse_tsvector(&vector).unwrap();
+        let query = parse_tsquery("simple", "x").unwrap();
+        assert_eq!(rank(&tokens, &query), 1.0);
+    }
+
+    #[test]
+    fn rank_counts_same_position_alternatives_once() {
+        let mut tokens = tokenize("simple", "tokyo station").unwrap();
+        let mut alternative = tokens[0].clone();
+        alternative.text = "capital".into();
+        tokens.insert(1, alternative);
+
+        for text in ["tokyo", "capital", "tokyo | capital"] {
+            let query = parse_tsquery("simple", text).unwrap();
+            assert_eq!(rank(&tokens, &query), 0.5, "{text}");
+        }
+    }
+
+    #[test]
+    fn phrase_rejects_boolean_operands_without_positions() {
+        for input in ["(a & b) <-> c", "a <-> (!b | c)", "!a <-> b"] {
+            assert_eq!(
+                parse_tsquery("simple", input).unwrap_err(),
+                "TSQUERY phrase operands cannot contain AND or NOT",
+                "{input}"
+            );
+        }
+
+        let tokens = tokenize("simple", "a b c").unwrap();
+        for input in ["(a | x) <-> b <-> c", "a <-> b & !x"] {
+            let query = parse_tsquery("simple", input).unwrap();
+            assert!(matches_query(&tokens, &query), "{input}");
+        }
+    }
 
     #[test]
     fn phrase_tracks_the_rightmost_position() {

@@ -78,14 +78,20 @@ where
     Ok(Some(rows))
 }
 
-/// Resolve a row-storage `TO_TSVECTOR(column) @@ tsquery` predicate through
-/// a matching FTS index. Callers retain the predicate for exact evaluation.
-pub(crate) fn lookup_fts_match<'txn, S, C, T>(
-    txn: &mut T,
+/// Candidate FTS index lookup metadata resolved for a `TO_TSVECTOR(...) @@ query` predicate.
+pub(crate) struct PreparedFtsMatchLookup {
+    pub(crate) index: crate::catalog::IndexMetadata,
+    pub(crate) terms: Vec<String>,
+}
+
+/// Resolve a row-storage `TO_TSVECTOR(column) @@ tsquery` predicate into streaming
+/// FTS index cursor terms. Callers retain the predicate for exact evaluation.
+pub(crate) fn prepare_fts_match_lookup<'txn, S, C, T>(
+    _txn: &mut T,
     catalog: &C,
     table: &TableMetadata,
     predicate: &TypedExpr,
-) -> Result<Option<Vec<Row>>>
+) -> Result<Option<PreparedFtsMatchLookup>>
 where
     S: KVStore + 'txn,
     C: Catalog + ?Sized,
@@ -113,23 +119,23 @@ where
         return Ok(None);
     };
     let SqlValue::Text(query_value) = query_value else {
-        return Ok(Some(Vec::new()));
+        crate::executor::fts_bridge::validate_analyzer(index)?;
+        return Ok(Some(PreparedFtsMatchLookup {
+            index: index.clone(),
+            terms: Vec::new(),
+        }));
     };
     let query = match crate::fts::parse_tsquery("simple", &query_value) {
         Ok(query) => query,
         Err(_) => return Ok(None),
     };
-    let Some(row_ids) = crate::executor::fts_bridge::lookup_query(txn, index, &query)? else {
+    let Some(terms) = crate::executor::fts_bridge::index_candidate_terms(index, &query)? else {
         return Ok(None);
     };
-    let mut storage = txn.table_storage(table);
-    let mut rows = Vec::with_capacity(row_ids.len());
-    for row_id in row_ids {
-        if let Some(values) = storage.get(row_id)? {
-            rows.push(Row::new(row_id, values));
-        }
-    }
-    Ok(Some(rows))
+    Ok(Some(PreparedFtsMatchLookup {
+        index: index.clone(),
+        terms,
+    }))
 }
 
 /// Read the first `max_rows` entries at or above a single-column PRIMARY KEY.

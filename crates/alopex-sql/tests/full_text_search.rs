@@ -322,10 +322,13 @@ fn frequent_term_fts_returns_exact_bounded_windows() {
             )
             .unwrap();
         }
-        assert!(
+        assert_eq!(
             run(&mut executor, &catalog, &all)
-                .unwrap_err()
-                .contains("exceeds 100000")
+                .unwrap()
+                .unwrap()
+                .rows
+                .len(),
+            100_001
         );
         let first = run(&mut executor, &catalog, &format!("{all} LIMIT 10"))
             .unwrap()
@@ -351,40 +354,316 @@ fn frequent_term_fts_returns_exact_bounded_windows() {
         .unwrap()
         .unwrap();
         assert_eq!(offset.rows, first.rows[..3]);
-        // A filter between LIMIT and the function changes which rows qualify.
-        // The direct-window optimization must not cross this boundary.
+        // A filter over all 100,001 matches streams cleanly without any 100k cap.
         let filtered = format!("{all} WHERE rank = 1.0 LIMIT 1");
-        assert!(
-            run(&mut executor, &catalog, &filtered)
-                .unwrap_err()
-                .contains("exceeds 100000")
+        let filtered_res = run(&mut executor, &catalog, &filtered).unwrap().unwrap();
+        assert_eq!(filtered_res.rows.len(), 1);
+    }
+}
+
+#[test]
+fn headline_limit_respects_lazy_projection_and_early_limit_on_general_path() {
+    let (mut executor, catalog) = setup();
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+    )
+    .unwrap();
+    run(
+        &mut executor,
+        &catalog,
+        "INSERT INTO docs(id, body) VALUES (1, 'match')",
+    )
+    .unwrap();
+    // Control 1-row query succeeds before inserting the 1048576-byte second row.
+    let source = "FROM FTS_SEARCH('docs','body','match','simple')";
+    assert_eq!(
+        run(
+            &mut executor,
+            &catalog,
+            &format!("SELECT row_id {source} LIMIT 1")
+        )
+        .unwrap()
+        .unwrap()
+        .rows,
+        vec![vec![SqlValue::BigInt(1)]]
+    );
+
+    // 1048576-byte document (`'match'` + spaces): valid document length (1 MiB),
+    // while highlighting wraps `<b>match</b>` (+7 bytes -> > 1 MiB).
+    let long_doc = format!("match{}", " ".repeat(524_288 - 5));
+    run(
+        &mut executor,
+        &catalog,
+        &format!("INSERT INTO docs(id, body) VALUES (2, '{long_doc}')"),
+    )
+    .unwrap();
+
+    run(
+        &mut executor,
+        &catalog,
+        &format!(
+            "UPDATE docs SET body = body || '{}' WHERE id = 2",
+            " ".repeat(524_288)
+        ),
+    )
+    .unwrap();
+
+    for indexed in [false, true] {
+        if indexed {
+            run(
+                &mut executor,
+                &catalog,
+                "CREATE INDEX text_idx ON docs(body) USING FTS WITH (config = simple)",
+            )
+            .unwrap();
+        }
+        // 1. row_id with LIMIT 1: succeeds with [{row_id: 1}] (no unneeded headline validation).
+        assert_eq!(
+            run(
+                &mut executor,
+                &catalog,
+                &format!("SELECT row_id {source} LIMIT 1")
+            )
+            .unwrap()
+            .unwrap()
+            .rows,
+            vec![vec![SqlValue::BigInt(1)]]
+        );
+        // 2. row_id without LIMIT: succeeds with both rows (proves lazy projection, not LIMIT special-case).
+        assert_eq!(
+            run(&mut executor, &catalog, &format!("SELECT row_id {source}"))
+                .unwrap()
+                .unwrap()
+                .rows,
+            vec![vec![SqlValue::BigInt(1)], vec![SqlValue::BigInt(2)]]
+        );
+        // 3. headline with LIMIT 1 & wrapped subquery: stops at row 1 without raising row 2's error.
+        for q in [
+            format!("SELECT row_id, headline {source} LIMIT 1"),
+            format!("SELECT * FROM (SELECT row_id, headline {source}) AS s LIMIT 1"),
+        ] {
+            assert_eq!(
+                run(&mut executor, &catalog, &q).unwrap().unwrap().rows,
+                vec![vec![
+                    SqlValue::BigInt(1),
+                    SqlValue::Text("<b>match</b>".into()),
+                ]]
+            );
+        }
+        // 4. headline when actually requested on row 2 still enforces the 1 MiB headline bound.
+        for q in [
+            format!("SELECT row_id, headline {source}"),
+            format!("SELECT row_id, headline {source} WHERE row_id = 2"),
+        ] {
+            let err = run(&mut executor, &catalog, &q).unwrap_err();
+            assert!(
+                err.contains("headline exceeds 1048576 bytes"),
+                "expected headline size limit error for `{q}`, got: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires an external compiled IPADIC at ALOPEX_FTS_IPADIC_DIR"]
+fn japanese_raw_text_search_preserves_offsets_and_index_results() {
+    let (mut executor, catalog) = setup();
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE TABLE articles (id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO articles VALUES (1, '東京都の交通政策'), (2, '東京都の天気')",
+    )
+    .unwrap();
+    let sql = "SELECT id, headline FROM FTS_SEARCH('articles','body','交通','japanese')";
+    let expected = vec![vec![
+        SqlValue::Integer(1),
+        SqlValue::Text("東京都の<b>交通</b>政策".into()),
+    ]];
+    assert_eq!(
+        run(&mut executor, &catalog, sql).unwrap().unwrap().rows,
+        expected
+    );
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE INDEX articles_fts ON articles(body) USING FTS WITH (config = japanese)",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&mut executor, &catalog, sql).unwrap().unwrap().rows,
+        expected
+    );
+    run(
+        &mut executor,
+        &catalog,
+        "UPDATE articles SET body = '東京都の天気' WHERE id = 1",
+    )
+    .unwrap();
+    assert!(
+        run(&mut executor, &catalog, sql)
+            .unwrap()
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+#[ignore = "requires an external compiled IPADIC at ALOPEX_FTS_IPADIC_DIR"]
+fn japanese_frequent_term_keeps_late_best_match() {
+    let (mut executor, catalog) = setup();
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE TABLE docs(body TEXT);
+        INSERT INTO docs SELECT '東京都の交通政策' FROM GENERATE_SERIES(1,100000) AS g(n);
+        INSERT INTO docs VALUES ('交通')",
+    )
+    .unwrap();
+    for indexed in [false, true] {
+        if indexed {
+            run(
+                &mut executor,
+                &catalog,
+                "CREATE INDEX ix ON docs(body) USING FTS WITH (config = japanese)",
+            )
+            .unwrap();
+        }
+        let rows=run(&mut executor,&catalog,"SELECT row_id, rank FROM FTS_SEARCH('docs','body','交通','japanese') ORDER BY rank DESC LIMIT 10").unwrap().unwrap().rows;
+        assert_eq!(rows.len(), 10);
+        assert_eq!(
+            rows[0],
+            vec![SqlValue::BigInt(100001), SqlValue::Double(1.0)]
         );
     }
 }
 
 #[test]
-fn bounded_fts_still_validates_later_matches() {
+fn registered_analyzer_used_by_sql_index_and_highlight() {
+    use alopex_sql::fts::{Token, register_analyzer};
+    register_analyzer("firstchar", "test-v1", |_, text| {
+        Ok(text
+            .char_indices()
+            .take(1)
+            .map(|(start, ch)| Token {
+                text: ch.to_string(),
+                position: 1,
+                position_length: 1,
+                start,
+                end: start + ch.len_utf8(),
+            })
+            .collect())
+    })
+    .unwrap();
     let (mut executor, catalog) = setup();
     run(
         &mut executor,
         &catalog,
-        "CREATE TABLE docs(body TEXT); INSERT INTO docs VALUES ('token')",
+        "CREATE TABLE docs(body TEXT);
+        INSERT INTO docs VALUES ('東京都'), ('大阪府');
+        CREATE INDEX ix ON docs(body) USING FTS WITH (config = firstchar)",
     )
     .unwrap();
-    // The input is within the document limit; the added highlight tags exceed it.
-    let document = format!("{}{}", "token ".repeat(60000), " ".repeat(350000));
+    let rows = run(
+        &mut executor,
+        &catalog,
+        "SELECT headline FROM FTS_SEARCH('docs','body','東京','firstchar')",
+    )
+    .unwrap()
+    .unwrap()
+    .rows;
+    assert_eq!(rows, vec![vec![SqlValue::Text("<b>東</b>京都".into())]]);
+}
+
+#[test]
+#[ignore = "requires an external compiled IPADIC at ALOPEX_FTS_IPADIC_DIR"]
+fn japanese_inflected_verb_matches_lemma() {
+    let (mut executor, catalog) = setup();
     run(
         &mut executor,
         &catalog,
-        &format!("INSERT INTO docs VALUES ('{document}')"),
+        "CREATE TABLE diary(id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO diary VALUES (1,'昨日走った'),(2,'昨日歩いた')",
     )
     .unwrap();
-    for tail in ["LIMIT 1", "ORDER BY rank DESC LIMIT 1"] {
-        let query = format!("SELECT row_id FROM FTS_SEARCH('docs','body','token') {tail}");
-        assert!(
-            run(&mut executor, &catalog, &query)
-                .unwrap_err()
-                .contains("headline exceeds")
+    for indexed in [false, true] {
+        if indexed {
+            run(
+                &mut executor,
+                &catalog,
+                "CREATE INDEX ix ON diary(body) USING FTS WITH (config = japanese)",
+            )
+            .unwrap();
+        }
+        let rows = run(
+            &mut executor,
+            &catalog,
+            "SELECT id, headline FROM FTS_SEARCH('diary','body','走る','japanese')",
+        )
+        .unwrap()
+        .unwrap()
+        .rows;
+        assert_eq!(
+            rows,
+            vec![vec![
+                SqlValue::Integer(1),
+                SqlValue::Text("昨日<b>走っ</b>た".into())
+            ]]
         );
     }
+}
+
+#[test]
+fn unconfigured_install_serves_simple_and_reports_missing_japanese_dictionary() {
+    const CHILD: &str = "ALOPEX_TEST_EXTERNAL_DICTIONARY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "unconfigured_install_serves_simple_and_reports_missing_japanese_dictionary",
+            ])
+            .env_remove("ALOPEX_FTS_PLUGIN_PATHS")
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let (mut executor, catalog) = setup();
+    let err = run(
+        &mut executor,
+        &catalog,
+        "SELECT TO_TSVECTOR('japanese','東京')",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("unsupported text search configuration"),
+        "{err}"
+    );
+    assert!(
+        run(
+            &mut executor,
+            &catalog,
+            "SELECT TO_TSVECTOR('simple','Tokyo')"
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+#[ignore = "requires the external whole-token plugin fixture"]
+fn independently_built_plugin_uses_sql_analyzer_contract() {
+    let (mut executor, catalog) = setup();
+    let rows = run(
+        &mut executor,
+        &catalog,
+        "SELECT TO_TSVECTOR('whole','one two')",
+    )
+    .unwrap()
+    .unwrap()
+    .rows;
+    assert_eq!(rows, vec![vec![SqlValue::Text("'one two':1".into())]]);
 }

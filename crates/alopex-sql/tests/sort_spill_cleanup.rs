@@ -31,14 +31,17 @@ fn sort_input_error_after_first_spill_removes_run() {
     struct ErrorAfterRun {
         schema: Vec<ColumnMetadata>,
         directory: PathBuf,
-        yielded: bool,
+        yielded: usize,
         observed_run: Rc<Cell<bool>>,
     }
     impl RowIterator for ErrorAfterRun {
         fn next_row(&mut self) -> Option<Result<Row>> {
-            if !self.yielded {
-                self.yielded = true;
-                return Some(Ok(Row::new(1, vec![SqlValue::Integer(1)])));
+            if self.yielded < 3 {
+                self.yielded += 1;
+                return Some(Ok(Row::new(
+                    self.yielded as u64,
+                    vec![SqlValue::Integer(self.yielded as i32)],
+                )));
             }
             assert_eq!(std::fs::read_dir(&self.directory).unwrap().count(), 1);
             self.observed_run.set(true);
@@ -56,11 +59,11 @@ fn sort_input_error_after_first_spill_removes_run() {
     let input = ErrorAfterRun {
         schema: vec![ColumnMetadata::new("id", ResolvedType::Integer)],
         directory: dir.path().to_path_buf(),
-        yielded: false,
+        yielded: 0,
         observed_run: observed.clone(),
     };
     let policy = MemoryPolicy::new(
-        Some(1),
+        Some(128),
         SpillPolicy::SpillToDisk {
             directory: dir.path().to_path_buf(),
         },
@@ -84,13 +87,14 @@ fn sort_spill_success_preserves_order_and_removes_runs() {
     let dir = tempfile::tempdir().unwrap();
     let input = VecIterator::new(
         vec![
-            Row::new(2, vec![SqlValue::Integer(2)]),
+            Row::new(3, vec![SqlValue::Integer(3)]),
             Row::new(1, vec![SqlValue::Integer(1)]),
+            Row::new(2, vec![SqlValue::Integer(2)]),
         ],
         vec![ColumnMetadata::new("id", ResolvedType::Integer)],
     );
     let policy = MemoryPolicy::new(
-        Some(1),
+        Some(128),
         SpillPolicy::SpillToDisk {
             directory: dir.path().to_path_buf(),
         },
@@ -104,6 +108,10 @@ fn sort_spill_success_preserves_order_and_removes_runs() {
     assert_eq!(
         sorted.next_row().unwrap().unwrap().values,
         vec![SqlValue::Integer(2)]
+    );
+    assert_eq!(
+        sorted.next_row().unwrap().unwrap().values,
+        vec![SqlValue::Integer(3)]
     );
     assert!(sorted.next_row().is_none());
     drop(sorted);
@@ -121,18 +129,20 @@ fn sort_merge_initialization_error_removes_all_runs() {
     }
     impl RowIterator for CorruptLaterRun {
         fn next_row(&mut self) -> Option<Result<Row>> {
-            if self.yielded > 0 {
-                let new_paths: Vec<_> = std::fs::read_dir(&self.directory)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path())
-                    .filter(|path| !self.runs.contains(path))
-                    .collect();
-                assert_eq!(new_paths.len(), 1, "each row must create one real run");
-                self.runs.push(new_paths[0].clone());
+            for entry in std::fs::read_dir(&self.directory).unwrap() {
+                let path = entry.unwrap().path();
+                if !self.runs.contains(&path) {
+                    self.runs.push(path);
+                }
             }
-            if self.yielded == 3 {
-                // The first reader opens successfully, the second fails after its
-                // row-id header, and the third run has no reader owner yet.
+            if self.yielded == 5 {
+                assert_eq!(
+                    self.runs.len(),
+                    2,
+                    "expected 2 spill runs before truncation"
+                );
+                // Corrupt the second run while another run remains on disk so merge cleanup
+                // removes every run (opened, failed, and unmerged tail).
                 let file = std::fs::OpenOptions::new()
                     .write(true)
                     .open(&self.runs[1])
@@ -163,7 +173,7 @@ fn sort_merge_initialization_error_removes_all_runs() {
         corrupted: corrupted.clone(),
     };
     let policy = MemoryPolicy::new(
-        Some(1),
+        Some(128),
         SpillPolicy::SpillToDisk {
             directory: dir.path().to_path_buf(),
         },
@@ -185,25 +195,27 @@ fn sort_merge_early_drop_removes_all_runs() {
     let dir = tempfile::tempdir().unwrap();
     let input = VecIterator::new(
         vec![
+            Row::new(5, vec![SqlValue::Integer(5)]),
             Row::new(3, vec![SqlValue::Integer(3)]),
             Row::new(1, vec![SqlValue::Integer(1)]),
+            Row::new(4, vec![SqlValue::Integer(4)]),
             Row::new(2, vec![SqlValue::Integer(2)]),
         ],
         vec![ColumnMetadata::new("id", ResolvedType::Integer)],
     );
     let policy = MemoryPolicy::new(
-        Some(1),
+        Some(128),
         SpillPolicy::SpillToDisk {
             directory: dir.path().to_path_buf(),
         },
     );
     let mut sorted = SortIterator::new_with_policy(input, &[sort_key()], Some(policy)).unwrap();
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     assert_eq!(
         sorted.next_row().unwrap().unwrap().values,
         vec![SqlValue::Integer(1)]
     );
-    // Two rows remain unread: cleanup must not depend on reaching EOF.
+    // Four rows remain unread across active spill runs: cleanup must not depend on reaching EOF.
     drop(sorted);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
