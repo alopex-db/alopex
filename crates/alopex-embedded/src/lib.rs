@@ -2815,6 +2815,35 @@ mod tests {
     }
 
     #[test]
+    fn configured_disk_open_reads_rows_and_rejects_corrupt_catalog_metadata() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("configured-db");
+        let open = || Database::open_with_config(crate::EmbeddedConfig::disk(path.clone()));
+        let db = open().unwrap();
+        db.execute_sql("CREATE TABLE saved (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        db.execute_sql("INSERT INTO saved VALUES (7)").unwrap();
+        db.close().unwrap();
+        drop(db);
+
+        let reopened = open().unwrap();
+        let alopex_sql::ExecutionResult::Query(result) =
+            reopened.execute_sql("SELECT id FROM saved").unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(result.rows, vec![vec![alopex_sql::SqlValue::Integer(7)]]);
+
+        let mut txn = reopened.begin(TxnMode::ReadWrite).unwrap();
+        txn.put(alopex_sql::catalog::persistent::META_KEY, &[0xff])
+            .unwrap();
+        txn.commit().unwrap();
+        reopened.close().unwrap();
+        drop(reopened);
+        assert!(matches!(open(), Err(Error::Sql(_))));
+    }
+
+    #[test]
     fn owned_rollback_reuses_unmodified_cold_hnsw_load() {
         let db = Arc::new(Database::new());
         db.execute_sql(
