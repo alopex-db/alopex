@@ -66,7 +66,9 @@ index with the same configuration and otherwise performs an equivalent scan.
   words. Query and prefix analysis use consecutive positions with unit
   lengths. Alternatives at one query position are joined by OR.
   Japanese document analysis includes both lemma and surface forms at the
-  same position. Prefix input is analyzed in its surface form. Rank counts
+  same position. Prefix input is analyzed in its surface form. Fullwidth Latin
+  letters are folded before analysis. Digits retain their original width, and
+  highlight byte offsets always reference the original text. Rank counts
   covered positions once, and headline merges overlapping byte ranges.
   `TO_TSVECTOR` returns an error if the position lengths cannot be represented
   in its current format. Existing simple and English indexes remain readable.
@@ -78,16 +80,16 @@ index with the same configuration and otherwise performs an equivalent scan.
   and row. The tokenizer and version are part of the persisted-index contract.
 
 Documents are limited to 1 MiB and 65,536 tokens, including alternatives.
-Queries are limited to
-4 KiB, 1,024 terms, and nesting depth 64. `FTS_SEARCH` returns at most 100,000
-rows. Without a limit, a 100,001st match is an error. A plain finite
-`LIMIT` directly on the search, optionally with `ORDER BY rank DESC`,
-can select a window of up to 100,000 rows (including any `OFFSET`)
-even when more documents match. Ranked searches consider every match
-before selecting the best rows. This applies to both scan and index paths.
-If a filter, join, other sort order or `WITH TIES` intervenes, the function
-still materializes its matches subject to the original cap. Malformed queries and limit violations fail before partial results are
-returned.
+Queries are limited to 4 KiB, 1,024 terms, and nesting depth 64.
+`FTS_SEARCH` streams matches on both the scan and index paths. An unordered
+query can stop once it has produced the requested rows. Ranking or sorting may
+need to inspect all matches before returning the requested rows. `LIMIT`,
+`OFFSET`, filters, joins, and `WITH TIES` use the normal SQL execution rules.
+
+A configured `MemoryPolicy` can reject an operation that cannot fit its budget
+or spill supported operations to disk. HTTP response size and output limits
+apply independently. A streaming response can report an error after emitting
+rows.
 
 ## Compatibility and distribution
 
