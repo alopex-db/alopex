@@ -1,6 +1,8 @@
+use std::mem::size_of;
+
 use alopex_core::sql::stream::ByteSized;
 
-use crate::executor::ExecutorError;
+use crate::executor::{ExecutorError, Result, Row};
 use crate::storage::SqlValue;
 
 pub use alopex_core::sql::stream::{
@@ -10,12 +12,153 @@ pub use alopex_core::sql::stream::{
 pub(crate) fn map_core_memory_error(err: alopex_core::Error) -> ExecutorError {
     match err {
         alopex_core::Error::MemoryLimitExceeded { limit, requested } => {
-            ExecutorError::ResourceExhausted {
-                message: format!("query memory limit exceeded: {requested} bytes (limit {limit})"),
-            }
+            memory_limit_exceeded(requested as u64, limit as u64)
         }
         other => ExecutorError::Core(other),
     }
+}
+
+pub(crate) fn memory_limit_exceeded(requested: u64, limit: u64) -> ExecutorError {
+    ExecutorError::ResourceExhausted {
+        message: format!("query memory limit exceeded: {requested} bytes (limit {limit})"),
+    }
+}
+
+fn checked_add_bytes(lhs: u64, rhs: u64, limit: Option<u64>) -> Result<u64> {
+    lhs.checked_add(rhs).ok_or_else(|| match limit {
+        Some(limit) => memory_limit_exceeded(u64::MAX, limit),
+        None => ExecutorError::ResourceExhausted {
+            message: "query memory limit exceeded: byte size overflow".into(),
+        },
+    })
+}
+
+pub(crate) fn values_payload_bytes(values: &[SqlValue]) -> Result<u64> {
+    let mut total = 0u64;
+    for value in values {
+        total = checked_add_bytes(total, value.estimated_bytes(), None)?;
+    }
+    Ok(total)
+}
+
+pub(crate) fn row_accounted_bytes(row: &Row) -> Result<u64> {
+    let header = size_of::<Row>() as u64;
+    let payload = values_payload_bytes(&row.values)?;
+    checked_add_bytes(header, payload, None)
+}
+
+pub(crate) fn keys_accounted_bytes(keys: &[SqlValue]) -> Result<u64> {
+    let header = size_of::<Vec<SqlValue>>() as u64;
+    let payload = values_payload_bytes(keys)?;
+    checked_add_bytes(header, payload, None)
+}
+
+pub(crate) fn sort_entry_bytes(row: &Row, keys: &[SqlValue]) -> Result<u64> {
+    checked_add_bytes(row_accounted_bytes(row)?, keys_accounted_bytes(keys)?, None)
+}
+
+/// Checked memory budget tracker enforcing `None` (unlimited), `Some(0)` (zero-byte),
+/// and exact `limit_bytes` boundaries with checked arithmetic.
+#[derive(Clone, Debug)]
+pub(crate) struct CheckedMemoryBudget {
+    policy: Option<MemoryPolicy>,
+    used_bytes: u64,
+}
+
+impl CheckedMemoryBudget {
+    pub(crate) fn new(policy: Option<MemoryPolicy>) -> Self {
+        Self {
+            policy,
+            used_bytes: 0,
+        }
+    }
+
+    pub(crate) fn limit_bytes(&self) -> Option<u64> {
+        self.policy.as_ref().and_then(MemoryPolicy::limit_bytes)
+    }
+
+    pub(crate) fn allow_spill(&self) -> bool {
+        self.policy
+            .as_ref()
+            .and_then(MemoryPolicy::spill_directory)
+            .is_some()
+    }
+
+    pub(crate) fn used_bytes(&self) -> u64 {
+        self.used_bytes
+    }
+
+    pub(crate) fn check_single(&self, bytes: u64) -> Result<()> {
+        if let Some(limit) = self.limit_bytes()
+            && bytes > limit
+        {
+            return Err(memory_limit_exceeded(bytes, limit));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fits(&self, additional: u64) -> Result<bool> {
+        let next = checked_add_bytes(self.used_bytes, additional, self.limit_bytes())?;
+        Ok(match self.limit_bytes() {
+            Some(limit) => next <= limit,
+            None => true,
+        })
+    }
+
+    pub(crate) fn try_reserve(&mut self, additional: u64) -> Result<()> {
+        let next = checked_add_bytes(self.used_bytes, additional, self.limit_bytes())?;
+        if let Some(limit) = self.limit_bytes()
+            && next > limit
+        {
+            return Err(memory_limit_exceeded(next, limit));
+        }
+        self.used_bytes = next;
+        Ok(())
+    }
+
+    pub(crate) fn release(&mut self, bytes: u64) -> Result<()> {
+        self.used_bytes =
+            self.used_bytes
+                .checked_sub(bytes)
+                .ok_or_else(|| ExecutorError::InvalidOperation {
+                    operation: "memory accounting".into(),
+                    reason: format!(
+                        "memory budget underflow releasing {bytes} bytes from {}",
+                        self.used_bytes
+                    ),
+                })?;
+        Ok(())
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.used_bytes = 0;
+    }
+}
+
+/// Reserve at most `desired_count` fixed-size items, shrinking the count down to 1 before failing.
+pub(crate) fn max_fitting_batch_len(
+    budget: &CheckedMemoryBudget,
+    item_bytes: u64,
+    desired_count: usize,
+) -> Result<usize> {
+    if desired_count == 0 {
+        return Ok(0);
+    }
+    let Some(limit) = budget.limit_bytes() else {
+        return Ok(desired_count);
+    };
+    let remaining = limit
+        .checked_sub(budget.used_bytes())
+        .ok_or_else(|| memory_limit_exceeded(budget.used_bytes(), limit))?;
+    if item_bytes == 0 {
+        return Ok(desired_count);
+    }
+    let fitting = (remaining / item_bytes) as usize;
+    if fitting == 0 {
+        let requested = checked_add_bytes(budget.used_bytes(), item_bytes, Some(limit))?;
+        return Err(memory_limit_exceeded(requested, limit));
+    }
+    Ok(desired_count.min(fitting))
 }
 
 impl ByteSized for SqlValue {

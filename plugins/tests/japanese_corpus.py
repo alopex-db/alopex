@@ -12,6 +12,11 @@ from alopex import Database
 # (description, query, matching document, expected headline, nonmatching document)
 CASES = [
     ("compound constituent", "交通", "東京都の交通政策", "東京都の<b>交通</b>政策", "東京都の天気"),
+    ("contiguous compound", "交通政策", "東京交通政策と京都", "東京<b>交通</b><b>政策</b>と京都",
+     "交通の安全と経済政策"),
+    ("adjacent multi-token operands", "東京都 <-> 交通政策", "東京都交通政策",
+     "<b>東京</b><b>都</b><b>交通</b><b>政策</b>", "東京交通政策と京都"),
+    ("surface prefix on inflection", "行っ:*", "昨日行った", "昨日<b>行っ</b>た", "昨日歩いた"),
     ("proper noun", "東京", "東京で会う", "<b>東京</b>で会う", "京都で会う"),
     ("unknown ASCII identifier", "qzxv", "型番QZXVです", "型番<b>QZXV</b>です", "型番QZXYです"),
     ("mixed scripts and digits", "42", "東京42号", "東京<b>42</b>号", "東京24号"),
@@ -27,9 +32,30 @@ CASES = [
 
 
 class JapaneseCorpus(unittest.TestCase):
+    def test_real_compound_graph(self):
+        db = Database.open_in_memory()
+        db.execute_sql("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        db.execute_sql("INSERT INTO docs VALUES (1, '志賀高原 駅')")
+        for indexed in (False, True):
+            if indexed:
+                db.execute_sql("CREATE INDEX ix ON docs(body) USING FTS WITH (config=japanese)")
+            for query, rank, headline in (
+                ("志賀高原 <-> 駅", 1.0, "<b>志賀高原</b> <b>駅</b>"),
+                ("志賀 <-> 高原 <-> 駅", 1.0, "<b>志賀</b><b>高原</b> <b>駅</b>"),
+                ("志賀高原 | 志賀", 2 / 3, "<b>志賀高原</b> 駅"),
+                ("志賀 <-> 駅", None, None),
+            ):
+                with self.subTest(indexed=indexed, query=query):
+                    rows = db.execute_sql(
+                        f"SELECT id, rank, headline FROM FTS_SEARCH('docs','body','{query}','japanese')"
+                    )
+                    expected = [] if rank is None else [{"id": 1, "rank": rank, "headline": headline}]
+                    self.assertEqual(rows, expected)
+        with self.assertRaisesRegex(Exception, "cannot represent tokens spanning multiple positions"):
+            db.execute_sql("SELECT to_tsvector('japanese', '志賀高原 駅')")
+
     def test_raw_documents(self):
-        for setting in ("ALOPEX_FTS_PLUGIN_PATHS", "ALOPEX_FTS_IPADIC_DIR"):
-            self.assertTrue(os.environ.get(setting), f"required setting: {setting}")
+        self.assertTrue(os.environ.get("ALOPEX_FTS_PLUGIN_PATHS"), "Japanese plugin path required")
         for name, query, document, headline, negative in CASES:
             db = Database.open_in_memory()
             try:

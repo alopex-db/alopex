@@ -272,6 +272,9 @@ pub struct Executor<S: KVStore, C: Catalog> {
 
     /// Catalog for metadata operations.
     catalog: Arc<RwLock<C>>,
+
+    /// Default query operator memory policy.
+    memory_policy: Option<MemoryPolicy>,
 }
 
 /// Executes plans inside an HNSW batch owned by [`Executor`].
@@ -321,7 +324,19 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
         Self {
             bridge: TxnBridge::new(store),
             catalog,
+            memory_policy: None,
         }
+    }
+
+    /// Configure the default query operator memory policy for this executor.
+    pub fn with_memory_policy(mut self, policy: MemoryPolicy) -> Self {
+        self.memory_policy = Some(policy);
+        self
+    }
+
+    /// Set or clear the query operator memory policy for this executor.
+    pub fn set_memory_policy(&mut self, policy: Option<MemoryPolicy>) {
+        self.memory_policy = policy;
     }
 
     /// Stream CSV from an application-owned reader into `table` atomically.
@@ -670,6 +685,7 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
             .into_iter()
             .map(str::to_owned)
             .collect();
+        let memory_policy = self.memory_policy.clone();
         let mut catalog = self.catalog.write().expect("catalog lock poisoned");
         self.run_in_write_txn(|txn| {
             if catalog.table_exists(&table_name) {
@@ -680,7 +696,8 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
                 };
             }
             ddl::create_table::validate_ctas_storage(&with_options)?;
-            let ExecutionResult::Query(result) = query::execute_query(txn, &*catalog, source)?
+            let ExecutionResult::Query(result) =
+                query::execute_query_with_policy(txn, &*catalog, source, memory_policy.as_ref())?
             else {
                 return Err(ExecutorError::InvalidOperation {
                     operation: "CREATE TABLE AS".into(),
@@ -798,9 +815,11 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
         conflict: Option<crate::planner::OnConflictPlan>,
         returning: Option<crate::planner::typed_expr::Projection>,
     ) -> Result<ExecutionResult> {
+        let memory_policy = self.memory_policy.clone();
         let catalog = self.catalog.read().expect("catalog lock poisoned");
         self.run_in_write_txn(|txn| {
-            let ExecutionResult::Query(result) = query::execute_query(txn, &*catalog, source)?
+            let ExecutionResult::Query(result) =
+                query::execute_query_with_policy(txn, &*catalog, source, memory_policy.as_ref())?
             else {
                 return Err(ExecutorError::InvalidOperation {
                     operation: "INSERT ... SELECT".into(),
@@ -880,8 +899,11 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
         if let Some(result) = system::try_execute(&self.bridge, &plan)? {
             return Ok(result);
         }
+        let memory_policy = self.memory_policy.clone();
         let catalog = self.catalog.read().expect("catalog lock poisoned");
-        self.run_in_write_txn(|txn| query::execute_query(txn, &*catalog, plan))
+        self.run_in_write_txn(|txn| {
+            query::execute_query_with_policy(txn, &*catalog, plan, memory_policy.as_ref())
+        })
     }
 }
 
@@ -1066,8 +1088,12 @@ impl<S: KVStore> Executor<S, PersistentCatalog<S>> {
                 ddl::create_table::validate_ctas_storage(&with_options)?;
                 let result = {
                     let view = TxnCatalogView::new(&*catalog, &*overlay);
-                    let ExecutionResult::Query(result) =
-                        query::execute_query(&mut sql_txn, &view, *source)?
+                    let ExecutionResult::Query(result) = query::execute_query_with_policy(
+                        &mut sql_txn,
+                        &view,
+                        *source,
+                        self.memory_policy.as_ref(),
+                    )?
                     else {
                         return Err(ExecutorError::InvalidOperation {
                             operation: "CREATE TABLE AS".into(),
@@ -1194,8 +1220,12 @@ impl<S: KVStore> Executor<S, PersistentCatalog<S>> {
                         && option.value.eq_ignore_ascii_case("true")
                 });
                 let view = TxnCatalogView::new(&*catalog, &*overlay);
-                let ExecutionResult::Query(result) =
-                    query::execute_query(&mut sql_txn, &view, *query)?
+                let ExecutionResult::Query(result) = query::execute_query_with_policy(
+                    &mut sql_txn,
+                    &view,
+                    *query,
+                    self.memory_policy.as_ref(),
+                )?
                 else {
                     return Err(ExecutorError::InvalidOperation {
                         operation: "COPY TO".into(),
@@ -1271,8 +1301,12 @@ impl<S: KVStore> Executor<S, PersistentCatalog<S>> {
                 returning,
             } => {
                 let view = TxnCatalogView::new(&*catalog, &*overlay);
-                let ExecutionResult::Query(result) =
-                    query::execute_query(&mut sql_txn, &view, *source)?
+                let ExecutionResult::Query(result) = query::execute_query_with_policy(
+                    &mut sql_txn,
+                    &view,
+                    *source,
+                    self.memory_policy.as_ref(),
+                )?
                 else {
                     return Err(ExecutorError::InvalidOperation {
                         operation: "INSERT ... SELECT".into(),
@@ -1351,7 +1385,12 @@ impl<S: KVStore> Executor<S, PersistentCatalog<S>> {
                 if let Some(result) = system::execute_sequence(&mut sql_txn, &plan)? {
                     Ok(ExecutionResult::Query(result))
                 } else {
-                    query::execute_query(&mut sql_txn, &view, plan)
+                    query::execute_query_with_policy(
+                        &mut sql_txn,
+                        &view,
+                        plan,
+                        self.memory_policy.as_ref(),
+                    )
                 }
             }
         };

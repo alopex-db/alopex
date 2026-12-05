@@ -704,6 +704,61 @@ where
                 (txn, hnsw)
             };
 
+            // Execute against the transaction already held by the KV worker. Routing
+            // individual index reads back through the async adapter repeatedly scans
+            // and filters the keyspace on backends without a native async range scan.
+            if txn.supports_worker_tasks() {
+                let mut txn = txn;
+                let response = txn
+                    .async_worker_task(Box::new(move |raw| {
+                        let mut worker = WorkerSqlTransaction::<WorkerStore<'_>>::from_inner(
+                            WorkerTransaction { raw },
+                            mode,
+                            hnsw_indices,
+                            memory_policy,
+                        );
+                        let completed = catch_unwind(AssertUnwindSafe(|| {
+                            stream_query_blocking(
+                                &mut worker,
+                                &catalog,
+                                &sql,
+                                sender,
+                                read_security.as_ref(),
+                            );
+                        }))
+                        .is_ok();
+                        Box::new((completed, worker.hnsw_indices))
+                    }))
+                    .await;
+                let result = response
+                    .map_err(|err| ExecutorError::Storage(err.into()))
+                    .and_then(|value| {
+                        value
+                            .downcast::<(bool, HashMap<String, HnswTxnEntry>)>()
+                            .map_err(|_| ExecutorError::InvalidOperation {
+                                operation: "async_query".into(),
+                                reason: "invalid transaction worker response".into(),
+                            })
+                    });
+                let error = match result {
+                    Ok(value) => {
+                        let (completed, indices) = *value;
+                        let mut guard = state.lock().await;
+                        guard.txn = Some(txn);
+                        guard.hnsw_indices = indices;
+                        (!completed).then(|| ExecutorError::InvalidOperation {
+                            operation: "async_query".into(),
+                            reason: "query worker panicked".into(),
+                        })
+                    }
+                    Err(error) => Some(error),
+                };
+                if let Some(error) = error {
+                    let _ = sender_for_task.send(Err(error)).await;
+                }
+                return;
+            }
+
             let handle = tokio::runtime::Handle::current();
             let sender_blocking = sender.clone();
             let join = tokio::task::spawn_blocking(move || {
@@ -1349,7 +1404,7 @@ fn stream_query_blocking<'ctx, S: KVStore + 'ctx>(
 
     let guard = catalog.read().expect("catalog lock poisoned");
     let policy = txn.memory_policy().cloned();
-    let mut iter = match query::execute_query_streaming_with_policy_and_copy_security(
+    let mut iter = match query::execute_query_streaming_borrowed_with_policy_and_copy_security(
         txn,
         &*guard,
         plan,

@@ -18,8 +18,12 @@ pub enum SpillPolicy {
 pub struct MemoryControlPolicy {
     limit_bytes: Option<u64>,
     spill_policy: SpillPolicy,
+    output_limit_bytes: Option<u64>,
+    stream_queue_max_bytes: usize,
     metrics: Option<Metrics>,
 }
+
+const DEFAULT_STREAM_QUEUE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 impl MemoryControlPolicy {
     pub fn from_env() -> Self {
@@ -40,9 +44,21 @@ impl MemoryControlPolicy {
             _ => SpillPolicy::FailFast,
         };
 
+        let output_limit_bytes = env::var("ALOPEX_OUTPUT_LIMIT_BYTES")
+            .ok()
+            .and_then(|val| val.parse::<u64>().ok());
+
+        let stream_queue_max_bytes = env::var("ALOPEX_STREAM_QUEUE_MAX_BYTES")
+            .ok()
+            .and_then(|val| val.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_STREAM_QUEUE_MAX_BYTES)
+            .max(1);
+
         Self {
             limit_bytes: Some(limit_bytes),
             spill_policy,
+            output_limit_bytes,
+            stream_queue_max_bytes,
             metrics: None,
         }
     }
@@ -56,12 +72,40 @@ impl MemoryControlPolicy {
         self
     }
 
+    pub fn with_limit_bytes(mut self, limit_bytes: Option<u64>) -> Self {
+        self.limit_bytes = limit_bytes;
+        self
+    }
+
+    pub fn with_spill_policy(mut self, spill_policy: SpillPolicy) -> Self {
+        self.spill_policy = spill_policy;
+        self
+    }
+
+    pub fn with_output_limit_bytes(mut self, output_limit_bytes: Option<u64>) -> Self {
+        self.output_limit_bytes = output_limit_bytes;
+        self
+    }
+
+    pub fn with_stream_queue_max_bytes(mut self, stream_queue_max_bytes: usize) -> Self {
+        self.stream_queue_max_bytes = stream_queue_max_bytes.max(1);
+        self
+    }
+
     pub fn limit_bytes(&self) -> Option<u64> {
         self.limit_bytes
     }
 
     pub fn spill_policy(&self) -> &SpillPolicy {
         &self.spill_policy
+    }
+
+    pub fn output_limit_bytes(&self) -> Option<u64> {
+        self.output_limit_bytes
+    }
+
+    pub fn stream_queue_max_bytes(&self) -> usize {
+        self.stream_queue_max_bytes
     }
 
     pub fn sql_policy(&self) -> Option<MemoryPolicy> {
@@ -82,24 +126,15 @@ impl MemoryControlPolicy {
     }
 
     pub fn enforce_output_bytes(&self, bytes: u64) -> Result<()> {
-        let Some(limit) = self.limit_bytes else {
+        let Some(limit) = self.output_limit_bytes else {
             return Ok(());
         };
         if bytes <= limit {
             return Ok(());
         }
-        self.enforce_limit(limit, bytes)
-    }
-
-    fn enforce_limit(&self, limit: u64, bytes: u64) -> Result<()> {
-        match &self.spill_policy {
-            SpillPolicy::FailFast => Err(ServerError::PayloadTooLarge(format!(
-                "query memory limit exceeded: {bytes} bytes (limit {limit})"
-            ))),
-            SpillPolicy::SpillToDisk { .. } => Err(ServerError::PayloadTooLarge(format!(
-                "query output exceeds memory limit: {bytes} bytes (limit {limit})"
-            ))),
-        }
+        Err(ServerError::PayloadTooLarge(format!(
+            "query output exceeds memory limit: {bytes} bytes (limit {limit})"
+        )))
     }
 }
 
@@ -108,6 +143,8 @@ impl std::fmt::Debug for MemoryControlPolicy {
         f.debug_struct("MemoryControlPolicy")
             .field("limit_bytes", &self.limit_bytes)
             .field("spill_policy", &self.spill_policy)
+            .field("output_limit_bytes", &self.output_limit_bytes)
+            .field("stream_queue_max_bytes", &self.stream_queue_max_bytes)
             .finish()
     }
 }
@@ -172,5 +209,32 @@ mod tests {
         let policy = MemoryControlPolicy::from_env();
 
         assert_eq!(policy.limit_bytes(), Some(DEFAULT_SPILL_THRESHOLD_BYTES));
+        assert_eq!(policy.output_limit_bytes(), None);
+    }
+
+    #[test]
+    fn operator_limit_and_output_limit_are_enforced_independently() {
+        let policy = MemoryControlPolicy::from_env()
+            .with_limit_bytes(Some(1_024))
+            .with_output_limit_bytes(Some(2_048))
+            .with_stream_queue_max_bytes(4_096);
+
+        assert_eq!(policy.sql_policy().unwrap().limit_bytes(), Some(1_024));
+        assert_eq!(policy.stream_queue_max_bytes(), 4_096);
+        assert!(policy.enforce_output_bytes(1_500).is_ok());
+        assert!(policy.enforce_output_bytes(2_048).is_ok());
+        assert!(matches!(
+            policy.enforce_output_bytes(2_049),
+            Err(ServerError::PayloadTooLarge(_))
+        ));
+
+        let unbounded_out = policy.with_output_limit_bytes(None);
+        assert!(unbounded_out.enforce_output_bytes(10_000_000).is_ok());
+        assert_eq!(
+            unbounded_out
+                .with_stream_queue_max_bytes(0)
+                .stream_queue_max_bytes(),
+            1
+        );
     }
 }

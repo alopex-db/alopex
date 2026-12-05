@@ -1,19 +1,106 @@
-use std::ffi::{c_char, c_void};
+use lindera::{dictionary::load_dictionary_from_path, mode::Mode, segmenter::Segmenter};
+use std::borrow::Cow;
+use std::ffi::{c_char, c_void, CString};
+use std::sync::OnceLock;
+
+static ANALYZER: OnceLock<JapaneseAnalyzer> = OnceLock::new();
+
+struct JapaneseAnalyzer {
+    normal: Segmenter,
+    decompose: Segmenter,
+    identity: CString,
+}
+
+type Emit = extern "C" fn(*mut c_void, *const u8, usize, usize, usize, usize, usize) -> bool;
+type Diagnostic = extern "C" fn(*mut c_void, *const u8, usize);
+
+#[repr(C)]
+pub struct Descriptor {
+    abi_version: u32,
+    struct_size: usize,
+    name: extern "C" fn() -> *const c_char,
+    identity: extern "C" fn() -> *const c_char,
+    init: extern "C" fn(*const u8, usize, *mut c_void, Diagnostic) -> i32,
+    analyze: extern "C" fn(u32, *const u8, usize, *mut c_void, Emit, Diagnostic) -> i32,
+}
 
 #[no_mangle]
-pub extern "C" fn alopex_fts_name_v1() -> *const c_char {
+pub extern "C" fn alopex_fts_descriptor_v2() -> *const Descriptor {
+    static DESCRIPTOR: Descriptor = Descriptor {
+        abi_version: 2,
+        struct_size: size_of::<Descriptor>(),
+        name,
+        identity,
+        init,
+        analyze,
+    };
+    &DESCRIPTOR
+}
+
+extern "C" fn name() -> *const c_char {
     c"japanese".as_ptr()
 }
-#[no_mangle]
-pub extern "C" fn alopex_fts_version_v1() -> *const c_char {
-    static ID: std::sync::LazyLock<Option<std::ffi::CString>> =
-        std::sync::LazyLock::new(|| dictionary_identity().ok());
-    ID.as_ref().map_or(std::ptr::null(), |s| s.as_ptr())
+
+extern "C" fn identity() -> *const c_char {
+    ANALYZER
+        .get()
+        .map_or(std::ptr::null(), |analyzer| analyzer.identity.as_ptr())
 }
 
-fn dictionary_identity() -> std::io::Result<std::ffi::CString> {
+fn ffi_result(
+    context: *mut c_void,
+    diagnostic: Diagnostic,
+    operation: impl FnOnce() -> Result<(), &'static str> + std::panic::UnwindSafe,
+) -> i32 {
+    let error = match std::panic::catch_unwind(operation) {
+        Ok(Ok(())) => return 0,
+        Ok(Err(error)) => error,
+        Err(_) => "Japanese analyzer panicked",
+    };
+    diagnostic(context, error.as_ptr(), error.len());
+    1
+}
+
+extern "C" fn init(
+    data: *const u8,
+    len: usize,
+    context: *mut c_void,
+    diagnostic: Diagnostic,
+) -> i32 {
+    ffi_result(context, diagnostic, || {
+        if data.is_null() {
+            return Err("missing Japanese analyzer module directory");
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        let dir =
+            std::str::from_utf8(bytes).map_err(|_| "invalid Japanese analyzer module directory")?;
+        let path = std::env::var_os("ALOPEX_FTS_IPADIC_DIR").map_or_else(
+            || std::path::Path::new(dir).join("ipadic"),
+            std::path::PathBuf::from,
+        );
+        let identity = dictionary_identity(&path).map_err(|_| "Japanese analyzer requires a readable external IPADIC dictionary; set ALOPEX_FTS_IPADIC_DIR or install ipadic alongside the module")?;
+        if let Some(analyzer) = ANALYZER.get() {
+            return if analyzer.identity == identity {
+                Ok(())
+            } else {
+                Err("Japanese analyzer already initialized with a different dictionary")
+            };
+        }
+        let dictionary = load_dictionary_from_path(&path).map_err(|_| {
+            "could not load external IPADIC dictionary; verify compiled dictionary files"
+        })?;
+        ANALYZER
+            .set(JapaneseAnalyzer {
+                normal: Segmenter::new(Mode::Normal, dictionary.clone(), None),
+                decompose: Segmenter::new(Mode::Decompose(Default::default()), dictionary, None),
+                identity,
+            })
+            .map_err(|_| "Japanese analyzer was initialized concurrently")
+    })
+}
+
+fn dictionary_identity(dir: &std::path::Path) -> std::io::Result<std::ffi::CString> {
     use sha2::{Digest, Sha256};
-    let dir = std::env::var_os("ALOPEX_FTS_IPADIC_DIR").ok_or(std::io::ErrorKind::NotFound)?;
     let mut digest = Sha256::new();
     for file in [
         "char_def.bin",
@@ -24,76 +111,148 @@ fn dictionary_identity() -> std::io::Result<std::ffi::CString> {
         "matrix.mtx",
         "unk.bin",
     ] {
-        let mut input = std::fs::File::open(std::path::Path::new(&dir).join(file))?;
+        let mut input = std::fs::File::open(dir.join(file))?;
         let mut part = Sha256::new();
         std::io::copy(&mut input, &mut part)?;
         digest.update(part.finalize());
     }
     Ok(std::ffi::CString::new(format!(
-        "lindera-0.43.3-ipadic-lemma-v1-{:x}",
+        "lindera-0.43.3-ipadic-graph-v1-{:x}",
         digest.finalize()
     ))
     .unwrap())
 }
 
-type Emit = extern "C" fn(*mut c_void, *const u8, usize, usize, usize) -> bool;
-
-/// # Safety
-/// The host supplies a valid UTF-8 buffer and synchronous callback for this invocation.
-#[no_mangle]
-pub unsafe extern "C" fn alopex_fts_tokenize_v1(
+extern "C" fn analyze(
+    purpose: u32,
     input: *const u8,
     len: usize,
     context: *mut c_void,
     emit: Emit,
+    diagnostic: Diagnostic,
 ) -> i32 {
-    let result = std::panic::catch_unwind(|| {
-        let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(input, len) })
-            .map_err(|e| e.to_string())?;
-        tokenize(text, context, emit)
-    });
-    if matches!(result, Ok(Ok(()))) {
-        0
-    } else {
-        1
+    ffi_result(context, diagnostic, || {
+        if input.is_null() || !(1..=4).contains(&purpose) {
+            return Err("invalid Japanese analyzer input or purpose");
+        }
+        let input = unsafe { std::slice::from_raw_parts(input, len) };
+        let input =
+            std::str::from_utf8(input).map_err(|_| "Japanese analyzer input is not UTF-8")?;
+        let analyzer = ANALYZER
+            .get()
+            .ok_or("Japanese analyzer is not initialized")?;
+        let normal = words(&analyzer.normal, input)?;
+        let document = matches!(purpose, 1 | 4);
+        let decomposed = if document {
+            words(&analyzer.decompose, input)?
+        } else {
+            Vec::new()
+        };
+
+        let mut position = 1;
+        let mut cursor = 0;
+        for word in &normal {
+            // Only admit a decomposition whose subwords cover the whole original word.
+            while decomposed
+                .get(cursor)
+                .is_some_and(|part| part.start < word.start)
+            {
+                cursor += 1;
+            }
+            let start = cursor;
+            while decomposed
+                .get(cursor)
+                .is_some_and(|part| part.end <= word.end)
+            {
+                cursor += 1;
+            }
+            let parts = &decomposed[start..cursor];
+            let refinements = parts.len() > 1
+                && parts.first().is_some_and(|part| part.start == word.start)
+                && parts.last().is_some_and(|part| part.end == word.end)
+                && parts.windows(2).all(|pair| pair[0].end == pair[1].start);
+            let length = if refinements { parts.len() } else { 1 };
+            word.emit(context, emit, position, length, purpose)?;
+            if refinements {
+                for (offset, part) in parts.iter().enumerate() {
+                    part.emit(context, emit, position + offset, 1, purpose)?;
+                }
+            }
+            position += length;
+        }
+        Ok(())
+    })
+}
+
+struct Word {
+    start: usize,
+    end: usize,
+    lemma: String,
+    surface: String,
+}
+
+impl Word {
+    fn emit(
+        &self,
+        context: *mut c_void,
+        emit: Emit,
+        position: usize,
+        length: usize,
+        purpose: u32,
+    ) -> Result<(), &'static str> {
+        let send = |term: &str| {
+            if emit(
+                context,
+                term.as_ptr(),
+                term.len(),
+                self.start,
+                self.end,
+                position,
+                length,
+            ) {
+                Ok(())
+            } else {
+                Err("host rejected Japanese token")
+            }
+        };
+        if purpose == 3 {
+            return send(&self.surface);
+        }
+        send(&self.lemma)?;
+        if matches!(purpose, 1 | 4) && self.surface != self.lemma {
+            send(&self.surface)?;
+        }
+        Ok(())
     }
 }
 
-fn tokenize(input: &str, context: *mut c_void, emit: Emit) -> Result<(), String> {
-    use lindera::{dictionary::load_dictionary_from_path, mode::Mode, segmenter::Segmenter};
-    static SEGMENTER: std::sync::LazyLock<Result<Segmenter, String>> =
-        std::sync::LazyLock::new(|| {
-            let path = std::env::var_os("ALOPEX_FTS_IPADIC_DIR").ok_or(
-                "Japanese analyzer requires an external IPADIC dictionary (ALOPEX_FTS_IPADIC_DIR)",
-            )?;
-            load_dictionary_from_path(std::path::Path::new(&path))
-                .map(|dictionary| Segmenter::new(Mode::Normal, dictionary, None))
-                .map_err(|error| error.to_string())
-        });
-    let segmenter = SEGMENTER.as_ref().map_err(Clone::clone)?;
-    let mut words = segmenter
-        .segment(std::borrow::Cow::Borrowed(input))
-        .map_err(|error| error.to_string())?;
-
-    for word in &mut words {
-        let start = word.byte_start;
-        let end = word.byte_end;
-        let surface = &input[start..end];
+fn words(segmenter: &Segmenter, input: &str) -> Result<Vec<Word>, &'static str> {
+    let mut tokens = segmenter
+        .segment(Cow::Borrowed(input))
+        .map_err(|_| "Japanese segmentation failed")?;
+    let mut words = Vec::new();
+    for token in &mut tokens {
+        let start = token.byte_start;
+        let end = token.byte_end;
+        let surface = input
+            .get(start..end)
+            .ok_or("Japanese tokenizer returned invalid UTF-8 offsets")?;
         if !surface.chars().any(|ch| ch.is_alphanumeric() || ch == '_') {
             continue;
         }
-
-        // IPADIC column 6 is the dictionary form; unknown words use the surface.
-        let details = word.details();
-        let lemma = details
+        // IPADIC column 6 is the dictionary form.
+        let lemma = token
+            .details()
             .get(6)
             .copied()
-            .filter(|value| *value != "*")
+            .filter(|value| *value != "*" && !value.is_empty())
             .unwrap_or(surface);
-        let term = lemma.to_lowercase();
-        if !emit(context, term.as_ptr(), term.len(), start, end) {
-            return Err("rejected token".into());
-        }
+        words.push(Word {
+            start,
+            end,
+            lemma: lemma.to_lowercase(),
+            surface: surface.to_lowercase(),
+        });
     }
-    Ok(())
+    Ok(words)
 }

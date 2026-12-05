@@ -1,7 +1,7 @@
 //! Generic external-sort spill primitives.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -80,6 +80,68 @@ where
     entries.clear();
 
     Ok(path)
+}
+
+/// Write an already-sorted stream of `(T, K)` entries directly to a spill run file without
+/// buffering the full run in memory.
+pub fn write_sorted_spill_run<T, K, R, EK, ER, I>(
+    entries: I,
+    policy: &MemoryPolicy,
+    prefix: &str,
+    row_id: R,
+    encode_key: EK,
+    encode_row: ER,
+) -> Result<(PathBuf, u64)>
+where
+    I: Iterator<Item = Result<(T, K)>>,
+    R: Fn(&T) -> u64,
+    EK: Fn(&K) -> Vec<u8>,
+    ER: Fn(&T) -> Vec<u8>,
+{
+    let directory = policy.spill_directory().ok_or_else(|| Error::SpillFailed {
+        reason: "sort spill: spill directory not configured".into(),
+    })?;
+    let mut count = 0u64;
+    let (path, bytes_written) = write_spill_file(directory, prefix, |writer| {
+        let mut bytes_written = 0u64;
+        for item in entries {
+            let (row, keys) = item?;
+            let key_bytes = encode_key(&keys);
+            let row_bytes = encode_row(&row);
+            let key_len = u32::try_from(key_bytes.len()).map_err(|_| Error::SpillFailed {
+                reason: "sort spill: sort key size exceeds u32::MAX".into(),
+            })?;
+            let row_len = u32::try_from(row_bytes.len()).map_err(|_| Error::SpillFailed {
+                reason: "sort spill: row size exceeds u32::MAX".into(),
+            })?;
+
+            writer
+                .write_all(&row_id(&row).to_le_bytes())
+                .map_err(|err| spill_io_error("sort spill", err))?;
+            writer
+                .write_all(&key_len.to_le_bytes())
+                .map_err(|err| spill_io_error("sort spill", err))?;
+            writer
+                .write_all(&row_len.to_le_bytes())
+                .map_err(|err| spill_io_error("sort spill", err))?;
+            writer
+                .write_all(&key_bytes)
+                .map_err(|err| spill_io_error("sort spill", err))?;
+            writer
+                .write_all(&row_bytes)
+                .map_err(|err| spill_io_error("sort spill", err))?;
+            bytes_written = bytes_written
+                .saturating_add(8)
+                .saturating_add(4)
+                .saturating_add(4)
+                .saturating_add(key_bytes.len() as u64)
+                .saturating_add(row_bytes.len() as u64);
+            count = count.saturating_add(1);
+        }
+        Ok(bytes_written)
+    })?;
+    policy.record_spill(bytes_written, 1);
+    Ok((path, count))
 }
 
 // Own a newly created run until all writes and flush succeed.
@@ -252,10 +314,26 @@ impl<T, K> SpillMergeIterator<T, K> {
         let row_id: Arc<RowId<T>> = Arc::new(row_id);
         let decode_key: Arc<KeyDecoder<K>> = Arc::new(decode_key);
         let decode_row: Arc<RowDecoder<T>> = Arc::new(decode_row);
-        let mut readers = Vec::with_capacity(runs.len());
+        struct RemainingRunsCleanup(VecDeque<PathBuf>);
+        impl Drop for RemainingRunsCleanup {
+            fn drop(&mut self) {
+                for path in self.0.drain(..) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+
+        let mut remaining = RemainingRunsCleanup(runs.into_iter().collect());
+        let total_runs = remaining.0.len();
+        let mut readers = Vec::with_capacity(total_runs);
         let mut heap = BinaryHeap::new();
 
-        for (idx, path) in runs.into_iter().enumerate() {
+        for idx in 0..total_runs {
+            let path = remaining
+                .0
+                .front()
+                .expect("remaining run list matches loop length")
+                .clone();
             let mut reader = SpillRunReader::open_with_decoders(
                 path,
                 Arc::clone(&decode_key),
@@ -271,6 +349,7 @@ impl<T, K> SpillMergeIterator<T, K> {
                 });
             }
             readers.push(reader);
+            remaining.0.pop_front();
         }
 
         Ok(Self {
@@ -281,10 +360,11 @@ impl<T, K> SpillMergeIterator<T, K> {
         })
     }
 
-    /// Return the next globally sorted row from the spill runs.
-    pub fn next_item(&mut self) -> Option<Result<T>> {
+    /// Return the next globally sorted `(row, keys)` entry from the spill runs.
+    pub fn next_entry(&mut self) -> Option<Result<SpillEntry<T, K>>> {
         let item = self.heap.pop()?;
         let row = item.row;
+        let keys = item.keys;
         let run_idx = item.run_idx;
 
         match self.readers[run_idx].next_entry() {
@@ -301,7 +381,12 @@ impl<T, K> SpillMergeIterator<T, K> {
             Err(err) => return Some(Err(err)),
         }
 
-        Some(Ok(row))
+        Some(Ok(SpillEntry { row, keys }))
+    }
+
+    /// Return the next globally sorted row from the spill runs.
+    pub fn next_item(&mut self) -> Option<Result<T>> {
+        self.next_entry().map(|res| res.map(|entry| entry.row))
     }
 }
 

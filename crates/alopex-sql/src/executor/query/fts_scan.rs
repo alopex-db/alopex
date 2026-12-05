@@ -1,0 +1,1097 @@
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
+use std::marker::PhantomData;
+use std::mem::size_of;
+use std::rc::Rc;
+
+use alopex_core::kv::KVStore;
+
+use crate::catalog::{Catalog, ColumnMetadata, IndexMetadata, TableMetadata};
+use crate::executor::fts_bridge;
+use crate::executor::memory::{
+    CheckedMemoryBudget, MemoryPolicy, max_fitting_batch_len, row_accounted_bytes,
+};
+use crate::executor::{ExecutorError, Result, Row};
+use crate::fts;
+use crate::planner::ResolvedType;
+use crate::storage::{SqlTxn, SqlValue};
+
+use super::iterator::RowIterator;
+
+/// Shared mutable reference to the query's transaction snapshot.
+///
+/// Operators acquire `RefMut` strictly inside storage reads (never across `next_row()` yields or
+/// nested `input.next_row()` pulls) so leaf scans and late-materialization lookups share one
+/// transaction snapshot safely without re-entrancy conflicts.
+pub(crate) type SharedTxn<'a, T> = Rc<RefCell<&'a mut T>>;
+
+const DEFAULT_SCAN_BATCH_ROWS: usize = 256;
+const DEFAULT_POSTING_BATCH: usize = 256;
+
+/// Mask of payload columns required eagerly before late materialization in [`FtsSearchIterator`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FtsNeededColumns {
+    pub(crate) document: bool,
+    pub(crate) headline: bool,
+    pub(crate) primary_keys: Vec<bool>,
+}
+
+impl FtsNeededColumns {
+    pub(crate) fn all(pk_len: usize) -> Self {
+        Self {
+            document: true,
+            headline: true,
+            primary_keys: vec![true; pk_len],
+        }
+    }
+}
+
+struct TermPostingCursor {
+    term: String,
+    buffer: VecDeque<u64>,
+    next_row_id: u64,
+    exhausted: bool,
+    needs_refill: bool,
+}
+
+enum FtsMode {
+    Scan {
+        next_row_id: u64,
+        exhausted: bool,
+    },
+    Index {
+        index: Box<IndexMetadata>,
+        cursors: Vec<TermPostingCursor>,
+        heap: BinaryHeap<Reverse<(u64, usize)>>,
+        postings_batch: usize,
+        stashed_row_id: Option<u64>,
+    },
+}
+
+/// Streaming iterator executing `FTS_SEARCH(table, column, query [, config])` without fixed row
+/// limits, yielding matching rows strictly in ascending `row_id` order.
+pub(crate) struct FtsSearchIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    txn: SharedTxn<'a, T>,
+    table: TableMetadata,
+    column: usize,
+    primary_key_indices: Vec<usize>,
+    config: String,
+    query: fts::Query,
+    schema: Vec<ColumnMetadata>,
+    needed: FtsNeededColumns,
+    mode: FtsMode,
+    row_buffer: VecDeque<Row>,
+    pending_error: Option<ExecutorError>,
+    batch_cap: usize,
+    budget: CheckedMemoryBudget,
+    _marker: PhantomData<&'txn S>,
+}
+
+impl<'a, 'txn, S, T> FtsSearchIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    pub(crate) fn new<C: Catalog + ?Sized>(
+        txn: SharedTxn<'a, T>,
+        catalog: &C,
+        args: &[SqlValue],
+        schema: Vec<ColumnMetadata>,
+        needed: Option<FtsNeededColumns>,
+        memory: Option<&MemoryPolicy>,
+    ) -> Result<Self> {
+        let argument = |index: usize| match args.get(index) {
+            Some(SqlValue::Text(value)) => Ok(value.as_str()),
+            Some(value) => Err(ExecutorError::InvalidOperation {
+                operation: "FTS_SEARCH".into(),
+                reason: format!("expected TEXT, found {}", value.type_name()),
+            }),
+            None => Err(ExecutorError::InvalidOperation {
+                operation: "FTS_SEARCH".into(),
+                reason: "missing argument".into(),
+            }),
+        };
+        let table_name = argument(0)?;
+        let column_name = argument(1)?;
+        let query_text = argument(2)?;
+        let config = if args.len() == 4 {
+            argument(3)?
+        } else {
+            "simple"
+        };
+
+        let table = catalog
+            .get_table(table_name)
+            .cloned()
+            .ok_or_else(|| ExecutorError::TableNotFound(table_name.into()))?;
+        let column = table
+            .get_column_index(column_name)
+            .ok_or_else(|| ExecutorError::ColumnNotFound(column_name.into()))?;
+        if table.columns[column].data_type != ResolvedType::Text {
+            return Err(ExecutorError::InvalidOperation {
+                operation: "FTS_SEARCH".into(),
+                reason: "the searched column must be TEXT".into(),
+            });
+        }
+        let primary_key_indices = table
+            .primary_key
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|name| {
+                table
+                    .get_column_index(name)
+                    .ok_or_else(|| ExecutorError::InvalidOperation {
+                        operation: "FTS_SEARCH".into(),
+                        reason: format!("unknown primary key column '{name}'"),
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let index = catalog
+            .get_indexes_for_table(table_name)
+            .into_iter()
+            .find(|index| {
+                matches!(index.method, Some(crate::ast::ddl::IndexMethod::Fts))
+                    && index.column_indices == [column]
+                    && fts_bridge::config(index).eq_ignore_ascii_case(config)
+            })
+            .cloned();
+
+        if index.as_ref().is_some_and(|index| {
+            index.get_option("fts_format_version") != Some(fts::INDEX_FORMAT_VERSION)
+        }) {
+            return Err(ExecutorError::InvalidOperation {
+                operation: "FTS_SEARCH".into(),
+                reason: "unsupported or missing FTS index format version".into(),
+            });
+        }
+
+        // Fail fast on missing/broken analyzers even if the query or table is empty.
+        fts::tokenize(config, "").map_err(|reason| ExecutorError::InvalidOperation {
+            operation: "FTS_SEARCH".into(),
+            reason,
+        })?;
+        let query = fts::parse_tsquery(config, query_text).map_err(|reason| {
+            ExecutorError::InvalidOperation {
+                operation: "FTS_SEARCH".into(),
+                reason,
+            }
+        })?;
+
+        let budget = CheckedMemoryBudget::new(memory.cloned());
+        let mode = match index {
+            Some(index) => match fts_bridge::index_candidate_terms(&index, &query)? {
+                Some(terms) => {
+                    let postings_batch = posting_batch_for_budget(&budget, terms.len());
+                    let cursors = terms
+                        .into_iter()
+                        .map(|term| TermPostingCursor {
+                            term,
+                            buffer: VecDeque::new(),
+                            next_row_id: 0,
+                            exhausted: false,
+                            needs_refill: true,
+                        })
+                        .collect();
+                    FtsMode::Index {
+                        index: Box::new(index),
+                        cursors,
+                        heap: BinaryHeap::new(),
+                        postings_batch,
+                        stashed_row_id: None,
+                    }
+                }
+                None => FtsMode::Scan {
+                    next_row_id: 0,
+                    exhausted: false,
+                },
+            },
+            None => FtsMode::Scan {
+                next_row_id: 0,
+                exhausted: false,
+            },
+        };
+
+        let mut needed = needed.unwrap_or_else(|| FtsNeededColumns::all(primary_key_indices.len()));
+        needed.primary_keys.resize(primary_key_indices.len(), false);
+
+        Ok(Self {
+            txn,
+            table,
+            column,
+            primary_key_indices,
+            config: config.to_owned(),
+            query,
+            schema,
+            needed,
+            mode,
+            row_buffer: VecDeque::new(),
+            pending_error: None,
+            batch_cap: DEFAULT_SCAN_BATCH_ROWS,
+            budget,
+            _marker: PhantomData,
+        })
+    }
+
+    pub(crate) fn table_meta(&self) -> &TableMetadata {
+        &self.table
+    }
+
+    pub(crate) fn text_column(&self) -> usize {
+        self.column
+    }
+
+    pub(crate) fn primary_key_indices(&self) -> &[usize] {
+        &self.primary_key_indices
+    }
+
+    pub(crate) fn config(&self) -> &str {
+        &self.config
+    }
+
+    pub(crate) fn query(&self) -> &fts::Query {
+        &self.query
+    }
+
+    fn refill(&mut self) -> Result<bool> {
+        match &mut self.mode {
+            FtsMode::Scan {
+                next_row_id,
+                exhausted,
+            } => {
+                if *exhausted {
+                    return Ok(false);
+                }
+                let mut txn_ref = self.txn.borrow_mut();
+                let mut storage = (**txn_ref).table_storage(&self.table);
+                let mut scanned = 0usize;
+                let max_scan = self.batch_cap.max(1);
+                let mut hit_eof = true;
+                let mut range_iter = match storage.range_scan(*next_row_id, u64::MAX) {
+                    Ok(iter) => iter,
+                    Err(err) => {
+                        if !self.row_buffer.is_empty() {
+                            self.pending_error = Some(err.into());
+                            return Ok(true);
+                        }
+                        return Err(err.into());
+                    }
+                };
+                for entry in &mut range_iter {
+                    let (row_id, table_row) = match entry {
+                        Ok(item) => item,
+                        Err(err) => {
+                            if !self.row_buffer.is_empty() {
+                                self.pending_error = Some(err.into());
+                                hit_eof = false;
+                                break;
+                            }
+                            return Err(err.into());
+                        }
+                    };
+                    scanned += 1;
+                    let maybe_row = match Self::evaluate_row_fields(
+                        &self.config,
+                        &self.query,
+                        self.column,
+                        &self.primary_key_indices,
+                        &self.needed,
+                        row_id,
+                        &table_row,
+                    ) {
+                        Ok(row) => row,
+                        Err(err) => {
+                            if !self.row_buffer.is_empty() {
+                                self.pending_error = Some(err);
+                                hit_eof = false;
+                                break;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    if let Some(out_row) = maybe_row {
+                        let out_bytes = match row_accounted_bytes(&out_row) {
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                if !self.row_buffer.is_empty() {
+                                    self.pending_error = Some(err);
+                                    hit_eof = false;
+                                    break;
+                                }
+                                return Err(err);
+                            }
+                        };
+                        if !self.budget.fits(out_bytes)? {
+                            if self.row_buffer.is_empty() {
+                                self.budget.try_reserve(out_bytes)?;
+                            }
+                            *next_row_id = row_id;
+                            self.batch_cap = self.row_buffer.len().max(1);
+                            hit_eof = false;
+                            break;
+                        }
+                        self.budget.try_reserve(out_bytes)?;
+                        self.row_buffer.push_back(out_row);
+                    }
+                    match row_id.checked_add(1) {
+                        Some(next) => *next_row_id = next,
+                        None => {
+                            *exhausted = true;
+                            hit_eof = true;
+                            break;
+                        }
+                    }
+                    if self.row_buffer.len() >= self.batch_cap || scanned >= max_scan {
+                        hit_eof = false;
+                        break;
+                    }
+                }
+                if hit_eof {
+                    *exhausted = true;
+                }
+                Ok(!self.row_buffer.is_empty() || !*exhausted)
+            }
+            FtsMode::Index {
+                index,
+                cursors,
+                heap,
+                postings_batch,
+                stashed_row_id,
+            } => {
+                let mut txn_ref = self.txn.borrow_mut();
+                let batch_limit = self.batch_cap.max(1);
+                let mut index_eof = false;
+                while self.row_buffer.len() < batch_limit {
+                    let candidate = if let Some(row_id) = stashed_row_id.take() {
+                        Some(row_id)
+                    } else {
+                        match next_dedup_posting(
+                            &mut **txn_ref,
+                            index,
+                            cursors,
+                            heap,
+                            *postings_batch,
+                            &mut self.budget,
+                        ) {
+                            Ok(candidate) => candidate,
+                            Err(err) => {
+                                if !self.row_buffer.is_empty() {
+                                    self.pending_error = Some(err);
+                                    index_eof = false;
+                                    break;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    };
+                    let Some(row_id) = candidate else {
+                        index_eof = true;
+                        break;
+                    };
+                    let table_row = {
+                        let mut storage = (**txn_ref).table_storage(&self.table);
+                        match storage.get(row_id) {
+                            Ok(row) => row,
+                            Err(err) => {
+                                if !self.row_buffer.is_empty() {
+                                    let _ = self.budget.release(size_of::<u64>() as u64);
+                                    self.pending_error = Some(err.into());
+                                    index_eof = false;
+                                    break;
+                                }
+                                return Err(err.into());
+                            }
+                        }
+                    };
+                    let Some(table_row) = table_row else {
+                        self.budget.release(size_of::<u64>() as u64)?;
+                        continue;
+                    };
+                    let maybe_row = match Self::evaluate_row_fields(
+                        &self.config,
+                        &self.query,
+                        self.column,
+                        &self.primary_key_indices,
+                        &self.needed,
+                        row_id,
+                        &table_row,
+                    ) {
+                        Ok(row) => row,
+                        Err(err) => {
+                            let _ = self.budget.release(size_of::<u64>() as u64);
+                            if !self.row_buffer.is_empty() {
+                                self.pending_error = Some(err);
+                                index_eof = false;
+                                break;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let Some(out_row) = maybe_row else {
+                        self.budget.release(size_of::<u64>() as u64)?;
+                        continue;
+                    };
+                    let out_bytes = match row_accounted_bytes(&out_row) {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            let _ = self.budget.release(size_of::<u64>() as u64);
+                            if !self.row_buffer.is_empty() {
+                                self.pending_error = Some(err);
+                                index_eof = false;
+                                break;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    let posting_bytes = size_of::<u64>() as u64;
+                    // Swap the 8-byte candidate id for the output Row footprint if it fits.
+                    self.budget.release(posting_bytes)?;
+                    if !self.budget.fits(out_bytes)? {
+                        if self.row_buffer.is_empty() {
+                            self.budget.try_reserve(out_bytes)?;
+                        }
+                        self.budget.try_reserve(posting_bytes)?;
+                        *stashed_row_id = Some(row_id);
+                        self.batch_cap = self.row_buffer.len().max(1);
+                        break;
+                    }
+                    self.budget.try_reserve(out_bytes)?;
+                    self.row_buffer.push_back(out_row);
+                }
+                Ok(!self.row_buffer.is_empty() || !index_eof)
+            }
+        }
+    }
+
+    fn evaluate_row_fields(
+        config: &str,
+        query: &fts::Query,
+        column: usize,
+        primary_key_indices: &[usize],
+        needed: &FtsNeededColumns,
+        row_id: u64,
+        table_row: &[SqlValue],
+    ) -> Result<Option<Row>> {
+        let SqlValue::Text(document) = &table_row[column] else {
+            return Ok(None);
+        };
+        let tokens =
+            fts::tokenize(config, document).map_err(|reason| ExecutorError::InvalidOperation {
+                operation: "FTS_SEARCH".into(),
+                reason,
+            })?;
+        if !fts::matches_query(&tokens, query) {
+            return Ok(None);
+        }
+        let signed_row_id = i64::try_from(row_id).map_err(|_| ExecutorError::InvalidOperation {
+            operation: "FTS_SEARCH".into(),
+            reason: "row id exceeds BIGINT".into(),
+        })?;
+        let headline_val = if needed.headline {
+            let text = fts::headline(config, document, query).map_err(|reason| {
+                ExecutorError::InvalidOperation {
+                    operation: "FTS_SEARCH".into(),
+                    reason,
+                }
+            })?;
+            SqlValue::Text(text)
+        } else {
+            SqlValue::Null
+        };
+        let score = fts::rank(&tokens, query);
+        let doc_val = if needed.document {
+            SqlValue::Text(document.clone())
+        } else {
+            SqlValue::Null
+        };
+        let mut values = Vec::with_capacity(4 + primary_key_indices.len());
+        values.push(SqlValue::BigInt(signed_row_id));
+        values.push(doc_val);
+        values.push(SqlValue::Double(score));
+        values.push(headline_val);
+        for (i, &pk_idx) in primary_key_indices.iter().enumerate() {
+            if needed.primary_keys.get(i).copied().unwrap_or(false) {
+                values.push(table_row[pk_idx].clone());
+            } else {
+                values.push(SqlValue::Null);
+            }
+        }
+        Ok(Some(Row::new(row_id, values)))
+    }
+}
+
+impl<'a, 'txn, S, T> RowIterator for FtsSearchIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    fn next_row(&mut self) -> Option<Result<Row>> {
+        while self.row_buffer.is_empty() {
+            if let Some(err) = self.pending_error.take() {
+                return Some(Err(err));
+            }
+            match self.refill() {
+                Ok(true) => continue,
+                Ok(false) => return None,
+                Err(err) => return Some(Err(err)),
+            }
+        }
+        let row = self.row_buffer.pop_front()?;
+        match row_accounted_bytes(&row).and_then(|bytes| self.budget.release(bytes)) {
+            Ok(()) => Some(Ok(row)),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    fn schema(&self) -> &[ColumnMetadata] {
+        &self.schema
+    }
+}
+
+/// Streaming index candidate iterator for `TO_TSVECTOR(column) @@ tsquery` predicates.
+pub(crate) struct FtsIndexMatchIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    txn: SharedTxn<'a, T>,
+    table: TableMetadata,
+    index: IndexMetadata,
+    cursors: Vec<TermPostingCursor>,
+    heap: BinaryHeap<Reverse<(u64, usize)>>,
+    postings_batch: usize,
+    stashed_row_id: Option<u64>,
+    needed_columns: Option<Vec<bool>>,
+    row_buffer: VecDeque<Row>,
+    pending_error: Option<ExecutorError>,
+    batch_cap: usize,
+    budget: CheckedMemoryBudget,
+    _marker: PhantomData<&'txn S>,
+}
+
+impl<'a, 'txn, S, T> FtsIndexMatchIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    pub(crate) fn new(
+        txn: SharedTxn<'a, T>,
+        table: TableMetadata,
+        index: IndexMetadata,
+        terms: Vec<String>,
+        needed_columns: Option<Vec<bool>>,
+        memory: Option<&MemoryPolicy>,
+    ) -> Self {
+        let budget = CheckedMemoryBudget::new(memory.cloned());
+        let postings_batch = posting_batch_for_budget(&budget, terms.len());
+        let cursors = terms
+            .into_iter()
+            .map(|term| TermPostingCursor {
+                term,
+                buffer: VecDeque::new(),
+                next_row_id: 0,
+                exhausted: false,
+                needs_refill: true,
+            })
+            .collect();
+        Self {
+            txn,
+            table,
+            index,
+            cursors,
+            heap: BinaryHeap::new(),
+            postings_batch,
+            stashed_row_id: None,
+            needed_columns,
+            row_buffer: VecDeque::new(),
+            pending_error: None,
+            batch_cap: DEFAULT_SCAN_BATCH_ROWS,
+            budget,
+            _marker: PhantomData,
+        }
+    }
+
+    fn refill(&mut self) -> Result<bool> {
+        let mut txn_ref = self.txn.borrow_mut();
+        let batch_limit = self.batch_cap.max(1);
+        let posting_bytes = size_of::<u64>() as u64;
+        let mut index_eof = false;
+        while self.row_buffer.len() < batch_limit {
+            let candidate = if let Some(row_id) = self.stashed_row_id.take() {
+                Some(row_id)
+            } else {
+                match next_dedup_posting(
+                    &mut **txn_ref,
+                    &self.index,
+                    &mut self.cursors,
+                    &mut self.heap,
+                    self.postings_batch,
+                    &mut self.budget,
+                ) {
+                    Ok(candidate) => candidate,
+                    Err(err) => {
+                        if !self.row_buffer.is_empty() {
+                            self.pending_error = Some(err);
+                            index_eof = false;
+                            break;
+                        }
+                        return Err(err);
+                    }
+                }
+            };
+            let Some(row_id) = candidate else {
+                index_eof = true;
+                break;
+            };
+            let table_row = {
+                let mut storage = (**txn_ref).table_storage(&self.table);
+                match storage.get(row_id) {
+                    Ok(row) => row,
+                    Err(err) => {
+                        if !self.row_buffer.is_empty() {
+                            let _ = self.budget.release(posting_bytes);
+                            self.pending_error = Some(err.into());
+                            index_eof = false;
+                            break;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            };
+            self.budget.release(posting_bytes)?;
+            let Some(mut values) = table_row else {
+                continue;
+            };
+            prune_row_values(&mut values, self.needed_columns.as_deref());
+            let row = Row::new(row_id, values);
+            let out_bytes = row_accounted_bytes(&row)?;
+            if !self.budget.fits(out_bytes)? {
+                if self.row_buffer.is_empty() {
+                    self.budget.try_reserve(out_bytes)?;
+                }
+                self.budget.try_reserve(posting_bytes)?;
+                self.stashed_row_id = Some(row_id);
+                self.batch_cap = self.row_buffer.len().max(1);
+                break;
+            }
+            self.budget.try_reserve(out_bytes)?;
+            self.row_buffer.push_back(row);
+        }
+        Ok(!self.row_buffer.is_empty() || !index_eof)
+    }
+}
+
+impl<'a, 'txn, S, T> RowIterator for FtsIndexMatchIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    fn next_row(&mut self) -> Option<Result<Row>> {
+        while self.row_buffer.is_empty() {
+            if let Some(err) = self.pending_error.take() {
+                return Some(Err(err));
+            }
+            match self.refill() {
+                Ok(true) => continue,
+                Ok(false) => return None,
+                Err(err) => return Some(Err(err)),
+            }
+        }
+        let row = self.row_buffer.pop_front()?;
+        match row_accounted_bytes(&row).and_then(|bytes| self.budget.release(bytes)) {
+            Ok(()) => Some(Ok(row)),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    fn schema(&self) -> &[ColumnMetadata] {
+        &self.table.columns
+    }
+}
+
+/// Snapshot-consistent batched row-table scan iterator with optional column pruning and
+/// `CheckedMemoryBudget` batch shrinking.
+pub(crate) struct BatchedTableScanIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    txn: SharedTxn<'a, T>,
+    table: TableMetadata,
+    needed_columns: Option<Vec<bool>>,
+    next_row_id: u64,
+    exhausted: bool,
+    row_buffer: VecDeque<Row>,
+    batch_cap: usize,
+    budget: CheckedMemoryBudget,
+    _marker: PhantomData<&'txn S>,
+}
+
+impl<'a, 'txn, S, T> BatchedTableScanIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    pub(crate) fn new(
+        txn: SharedTxn<'a, T>,
+        table: TableMetadata,
+        needed_columns: Option<Vec<bool>>,
+        memory: Option<&MemoryPolicy>,
+    ) -> Self {
+        Self {
+            txn,
+            table,
+            needed_columns,
+            next_row_id: 0,
+            exhausted: false,
+            row_buffer: VecDeque::new(),
+            batch_cap: DEFAULT_SCAN_BATCH_ROWS,
+            budget: CheckedMemoryBudget::new(memory.cloned()),
+            _marker: PhantomData,
+        }
+    }
+
+    fn refill(&mut self) -> Result<bool> {
+        if self.exhausted {
+            return Ok(false);
+        }
+        let mut txn_ref = self.txn.borrow_mut();
+        let mut storage = (**txn_ref).table_storage(&self.table);
+        let mut hit_eof = true;
+        let max_batch = self.batch_cap.max(1);
+        for entry in storage.range_scan(self.next_row_id, u64::MAX)? {
+            let (row_id, mut values) = entry?;
+            prune_row_values(&mut values, self.needed_columns.as_deref());
+            let row = Row::new(row_id, values);
+            let bytes = row_accounted_bytes(&row)?;
+            if !self.budget.fits(bytes)? {
+                if self.row_buffer.is_empty() {
+                    self.budget.try_reserve(bytes)?;
+                }
+                self.next_row_id = row_id;
+                self.batch_cap = self.row_buffer.len().max(1);
+                hit_eof = false;
+                break;
+            }
+            self.budget.try_reserve(bytes)?;
+            self.row_buffer.push_back(row);
+            match row_id.checked_add(1) {
+                Some(next) => self.next_row_id = next,
+                None => {
+                    self.exhausted = true;
+                    hit_eof = true;
+                    break;
+                }
+            }
+            if self.row_buffer.len() >= max_batch {
+                hit_eof = false;
+                break;
+            }
+        }
+        if hit_eof {
+            self.exhausted = true;
+        }
+        Ok(!self.row_buffer.is_empty() || !self.exhausted)
+    }
+}
+
+impl<'a, 'txn, S, T> RowIterator for BatchedTableScanIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    fn next_row(&mut self) -> Option<Result<Row>> {
+        while self.row_buffer.is_empty() {
+            match self.refill() {
+                Ok(true) => continue,
+                Ok(false) => return None,
+                Err(err) => return Some(Err(err)),
+            }
+        }
+        let row = self.row_buffer.pop_front()?;
+        match row_accounted_bytes(&row).and_then(|bytes| self.budget.release(bytes)) {
+            Ok(()) => Some(Ok(row)),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    fn schema(&self) -> &[ColumnMetadata] {
+        &self.table.columns
+    }
+}
+
+/// Source description for hydrating deferred payload columns after sorting/top-k/windowing.
+pub(crate) enum LateMaterializeSource {
+    Table {
+        table: TableMetadata,
+        deferred_indices: Vec<usize>,
+    },
+    Fts {
+        table: TableMetadata,
+        text_column: usize,
+        primary_key_indices: Vec<usize>,
+        config: String,
+        query: fts::Query,
+        hydrate_document: bool,
+        hydrate_headline: bool,
+        hydrate_pks: Vec<usize>,
+    },
+}
+
+/// Hydrates deferred columns by `row_id` from the same transaction snapshot after
+/// reducing/reordering operators (e.g. `Sort`, `TopN`, `Limit`, `Window`).
+pub(crate) struct LateMaterializeIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    input: Box<dyn RowIterator + 'a>,
+    txn: SharedTxn<'a, T>,
+    source: LateMaterializeSource,
+    schema: Vec<ColumnMetadata>,
+    _marker: PhantomData<&'txn S>,
+}
+
+impl<'a, 'txn, S, T> LateMaterializeIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    pub(crate) fn new(
+        input: Box<dyn RowIterator + 'a>,
+        txn: SharedTxn<'a, T>,
+        source: LateMaterializeSource,
+    ) -> Self {
+        let schema = input.schema().to_vec();
+        Self {
+            input,
+            txn,
+            source,
+            schema,
+            _marker: PhantomData,
+        }
+    }
+
+    fn hydrate_row(&mut self, mut row: Row) -> Result<Row> {
+        let table = match &self.source {
+            LateMaterializeSource::Table { table, .. }
+            | LateMaterializeSource::Fts { table, .. } => table,
+        };
+        let fetched = {
+            let mut txn_ref = self.txn.borrow_mut();
+            let mut storage = (**txn_ref).table_storage(table);
+            storage.get(row.row_id)?
+        };
+        let full_row = fetched.ok_or_else(|| ExecutorError::InvalidOperation {
+            operation: "late materialization".into(),
+            reason: format!(
+                "missing snapshot row {} in table '{}'",
+                row.row_id, table.name
+            ),
+        })?;
+        match &self.source {
+            LateMaterializeSource::Table {
+                deferred_indices, ..
+            } => {
+                for &idx in deferred_indices {
+                    row.values[idx] = full_row[idx].clone();
+                }
+            }
+            LateMaterializeSource::Fts {
+                text_column,
+                primary_key_indices,
+                config,
+                query,
+                hydrate_document,
+                hydrate_headline,
+                hydrate_pks,
+                ..
+            } => {
+                let SqlValue::Text(document) = &full_row[*text_column] else {
+                    return Err(ExecutorError::InvalidOperation {
+                        operation: "late materialization".into(),
+                        reason: "FTS document column is not TEXT".into(),
+                    });
+                };
+                if *hydrate_document {
+                    row.values[1] = SqlValue::Text(document.clone());
+                }
+                if *hydrate_headline {
+                    let headline = fts::headline(config, document, query).map_err(|reason| {
+                        ExecutorError::InvalidOperation {
+                            operation: "FTS_SEARCH".into(),
+                            reason,
+                        }
+                    })?;
+                    row.values[3] = SqlValue::Text(headline);
+                }
+                for &pk_pos in hydrate_pks {
+                    let col_idx = primary_key_indices[pk_pos];
+                    row.values[4 + pk_pos] = full_row[col_idx].clone();
+                }
+            }
+        }
+        Ok(row)
+    }
+}
+
+impl<'a, 'txn, S, T> RowIterator for LateMaterializeIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    fn next_row(&mut self) -> Option<Result<Row>> {
+        let row = match self.input.next_row()? {
+            Ok(row) => row,
+            Err(err) => return Some(Err(err)),
+        };
+        Some(self.hydrate_row(row))
+    }
+
+    fn schema(&self) -> &[ColumnMetadata] {
+        &self.schema
+    }
+}
+
+fn prune_row_values(values: &mut [SqlValue], needed_columns: Option<&[bool]>) {
+    let Some(mask) = needed_columns else {
+        return;
+    };
+    for (idx, value) in values.iter_mut().enumerate() {
+        if !mask.get(idx).copied().unwrap_or(true) {
+            *value = SqlValue::Null;
+        }
+    }
+}
+
+fn posting_batch_for_budget(budget: &CheckedMemoryBudget, term_count: usize) -> usize {
+    if term_count == 0 {
+        return DEFAULT_POSTING_BATCH;
+    }
+    let Some(limit) = budget.limit_bytes() else {
+        return DEFAULT_POSTING_BATCH;
+    };
+    if limit == 0 {
+        return 1;
+    }
+    // Keep cursor buffers to at most 1 posting per cursor when tight so single-row fits at L.
+    let half_budget = limit / 2;
+    let per_term_bytes = half_budget / (term_count as u64).max(1);
+    let cap = (per_term_bytes / (size_of::<u64>() as u64)).clamp(1, DEFAULT_POSTING_BATCH as u64);
+    cap as usize
+}
+
+fn refill_cursor<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
+    txn: &mut T,
+    index: &IndexMetadata,
+    cursor: &mut TermPostingCursor,
+    postings_batch: usize,
+    budget: &mut CheckedMemoryBudget,
+) -> Result<bool> {
+    if cursor.exhausted {
+        return Ok(false);
+    }
+    let fetch_cap = match budget.limit_bytes() {
+        Some(0) => 1,
+        Some(_) => {
+            let max_fit = max_fitting_batch_len(budget, size_of::<u64>() as u64, postings_batch);
+            match max_fit {
+                Ok(n) => n.max(1),
+                Err(_) => 1,
+            }
+        }
+        None => postings_batch.max(1),
+    };
+    let batch = fts_bridge::lookup_term_postings_from(
+        txn,
+        index,
+        &cursor.term,
+        cursor.next_row_id,
+        fetch_cap,
+    )?;
+    if batch.is_empty() {
+        cursor.exhausted = true;
+        return Ok(false);
+    }
+    let batch_bytes = (batch.len() as u64).saturating_mul(size_of::<u64>() as u64);
+    budget.try_reserve(batch_bytes)?;
+    cursor.next_row_id = match batch.last().copied().and_then(|last| last.checked_add(1)) {
+        Some(next) => {
+            if batch.len() < fetch_cap {
+                cursor.exhausted = true;
+            }
+            next
+        }
+        None => {
+            cursor.exhausted = true;
+            u64::MAX
+        }
+    };
+    cursor.buffer.extend(batch);
+    Ok(true)
+}
+
+fn replenish_dirty_cursors<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
+    txn: &mut T,
+    index: &IndexMetadata,
+    cursors: &mut [TermPostingCursor],
+    heap: &mut BinaryHeap<Reverse<(u64, usize)>>,
+    postings_batch: usize,
+    budget: &mut CheckedMemoryBudget,
+) -> Result<()> {
+    for (idx, cursor) in cursors.iter_mut().enumerate() {
+        if cursor.needs_refill {
+            cursor.needs_refill = false;
+            if refill_cursor(txn, index, cursor, postings_batch, budget)?
+                && let Some(id) = cursor.buffer.pop_front()
+            {
+                heap.push(Reverse((id, idx)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn schedule_cursor_next(
+    cursors: &mut [TermPostingCursor],
+    idx: usize,
+    heap: &mut BinaryHeap<Reverse<(u64, usize)>>,
+) {
+    let cursor = &mut cursors[idx];
+    if let Some(next_id) = cursor.buffer.pop_front() {
+        heap.push(Reverse((next_id, idx)));
+    } else if !cursor.exhausted {
+        cursor.needs_refill = true;
+    }
+}
+
+fn next_dedup_posting<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
+    txn: &mut T,
+    index: &IndexMetadata,
+    cursors: &mut [TermPostingCursor],
+    heap: &mut BinaryHeap<Reverse<(u64, usize)>>,
+    postings_batch: usize,
+    budget: &mut CheckedMemoryBudget,
+) -> Result<Option<u64>> {
+    replenish_dirty_cursors(txn, index, cursors, heap, postings_batch, budget)?;
+    let Some(Reverse((row_id, idx))) = heap.pop() else {
+        return Ok(None);
+    };
+    schedule_cursor_next(cursors, idx, heap);
+    // Deduplicate identical row_ids across terms, releasing duplicate 8-byte charges.
+    while heap
+        .peek()
+        .is_some_and(|Reverse((top_id, _))| *top_id == row_id)
+    {
+        let Reverse((_, dup_idx)) = heap.pop().expect("peeked duplicate");
+        budget.release(size_of::<u64>() as u64)?;
+        schedule_cursor_next(cursors, dup_idx, heap);
+    }
+    Ok(Some(row_id))
+}

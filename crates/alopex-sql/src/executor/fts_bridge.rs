@@ -98,23 +98,29 @@ impl FtsBridge {
     }
 }
 
-pub(crate) fn lookup_query<'txn, S: KVStore + 'txn>(
-    txn: &mut impl SqlTxn<'txn, S>,
+pub(crate) fn index_candidate_terms(
     index: &IndexMetadata,
     query: &fts::Query,
-) -> Result<Option<BTreeSet<u64>>> {
+) -> Result<Option<Vec<String>>> {
     validate_analyzer(index)?;
     let mut terms = BTreeSet::new();
     if !fts::index_terms(query, &mut terms) {
         return Ok(None);
     }
+    Ok(Some(terms.into_iter().collect()))
+}
+
+pub(crate) fn lookup_term_postings_from<'txn, S: KVStore + 'txn>(
+    txn: &mut impl SqlTxn<'txn, S>,
+    index: &IndexMetadata,
+    term: &str,
+    start_row_id: u64,
+    limit: usize,
+) -> Result<Vec<u64>> {
+    validate_analyzer(index)?;
     let column = index.column_indices[0];
-    let mut ids = BTreeSet::new();
     let mut storage = txn.index_storage(index.index_id, false, vec![column]);
-    for term in terms {
-        ids.extend(storage.lookup(&SqlValue::Text(term))?);
-    }
-    Ok(Some(ids))
+    Ok(storage.lookup_from(&SqlValue::Text(term.to_owned()), start_row_id, limit)?)
 }
 
 pub(crate) fn validate_analyzer(index: &IndexMetadata) -> Result<()> {

@@ -1,0 +1,434 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use alopex_server::config::ServerConfig;
+use alopex_server::http;
+use alopex_server::ops::memory::{MemoryControlPolicy, SpillPolicy};
+use alopex_server::server::ServerState;
+use alopex_server::Server;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tower::ServiceExt;
+
+fn test_state(max_response_size: usize) -> (Arc<ServerState>, tempfile::TempDir) {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let config = ServerConfig {
+        data_dir: temp_dir.path().join("data"),
+        max_response_size,
+        audit_log_enabled: false,
+        tracing_enabled: false,
+        metrics_enabled: false,
+        ..ServerConfig::default()
+    };
+    let server = Server::new(config).expect("server");
+    (server.state.clone(), temp_dir)
+}
+
+async fn post_sql(app: &axum::Router, uri: &str, payload: Value) -> (StatusCode, Vec<u8>) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(payload.to_string()))
+        .expect("request");
+    let resp = app.clone().oneshot(req).await.expect("response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    (status, bytes.to_vec())
+}
+
+async fn execute_fixture(app: &axum::Router, uri: &str, statements: &str) {
+    for sql in statements
+        .split(';')
+        .map(str::trim)
+        .filter(|sql| !sql.is_empty())
+    {
+        let (status, body) = post_sql(app, uri, json!({"sql":sql})).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "fixture: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+}
+
+fn parse_jsonl(bytes: &[u8]) -> Vec<Value> {
+    let text = std::str::from_utf8(bytes).expect("valid utf8");
+    assert!(
+        text.ends_with('\n'),
+        "JSONL body must end with newline: {text:?}"
+    );
+    text.lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid json line"))
+        .collect()
+}
+
+#[tokio::test]
+async fn rest_json_and_jsonl_enforce_exact_max_response_size_boundaries() {
+    let (state, _dir) = test_state(1024 * 1024);
+    let app = http::router(Arc::clone(&state));
+
+    for endpoint in ["/sql", "/api/sql/query"] {
+        // Measure exact JSON response byte length L
+        let (st, json_bytes) = post_sql(
+            &app,
+            endpoint,
+            json!({ "sql": "SELECT g.n FROM GENERATE_SERIES(1, 2) AS g(n) ORDER BY g.n", "streaming": false }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let l_json = json_bytes.len();
+
+        // Measure exact JSONL response byte length L (incl. \n and done frame)
+        let (st_s, jsonl_bytes) = post_sql(
+            &app,
+            endpoint,
+            json!({ "sql": "SELECT g.n FROM GENERATE_SERIES(1, 2) AS g(n) ORDER BY g.n", "streaming": true }),
+        )
+        .await;
+        assert_eq!(st_s, StatusCode::OK);
+        let l_jsonl = jsonl_bytes.len();
+        let frames = parse_jsonl(&jsonl_bytes);
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[2]["done"], Value::Bool(true));
+
+        // Test L - 1, L, L + 1 on fresh servers with exact max_response_size
+        for (limit, expect_ok) in [(l_json - 1, false), (l_json, true), (l_json + 1, true)] {
+            let (s2, _d2) = test_state(limit);
+            let r2 = http::router(s2);
+            let (code, body) = post_sql(
+                &r2,
+                endpoint,
+                json!({ "sql": "SELECT g.n FROM GENERATE_SERIES(1, 2) AS g(n) ORDER BY g.n", "streaming": false }),
+            )
+            .await;
+            if expect_ok {
+                assert_eq!(code, StatusCode::OK, "JSON limit={limit} failed");
+                assert_eq!(body.len(), l_json);
+            } else {
+                assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE, "JSON L-1 must reject");
+            }
+        }
+
+        for (limit, expect_ok) in [(l_jsonl - 1, false), (l_jsonl, true), (l_jsonl + 1, true)] {
+            let (s2, _d2) = test_state(limit);
+            let r2 = http::router(s2);
+            let (code, body) = post_sql(
+                &r2,
+                endpoint,
+                json!({ "sql": "SELECT g.n FROM GENERATE_SERIES(1, 2) AS g(n) ORDER BY g.n", "streaming": true }),
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK);
+            let items = parse_jsonl(&body);
+            if expect_ok {
+                assert_eq!(body.len(), l_jsonl);
+                assert_eq!(items.last().unwrap()["done"], Value::Bool(true));
+                assert!(items.iter().all(|v| v["error"].is_null()));
+            } else {
+                let err_idx = items
+                    .iter()
+                    .position(|v| !v["error"].is_null())
+                    .expect("JSONL L-1 must emit error frame");
+                assert_eq!(items[err_idx]["error"]["code"], "PAYLOAD_TOO_LARGE");
+                assert_eq!(items[err_idx]["done"], Value::Bool(false));
+                assert!(
+                    items.iter().all(|v| v["done"] != Value::Bool(true)),
+                    "must NOT emit done:true after error: {items:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn rest_sql_memory_policy_output_limit_and_max_response_are_independent() {
+    let (state, dir) = test_state(1024 * 1024);
+    let app = http::router(Arc::clone(&state));
+    let _ = post_sql(
+        &app,
+        "/sql",
+        json!({ "sql": "CREATE TABLE docs(id INT PRIMARY KEY, body TEXT);" }),
+    )
+    .await;
+    for i in 1..=30 {
+        let _ = post_sql(
+            &app,
+            "/sql",
+            json!({ "sql": format!("INSERT INTO docs VALUES ({i}, 'token {}')", "x".repeat(40)) }),
+        )
+        .await;
+    }
+
+    // 1. Tight SQL FailFast limit (300 B): pure streaming query (larger total response!) succeeds;
+    //    SORT fails cleanly with zero done:true; SpillToDisk makes SORT succeed cleanly.
+    let spill_dir = dir.path().join("spill");
+    state.set_memory_policy(Some(
+        MemoryControlPolicy::from_env()
+            .with_limit_bytes(Some(300))
+            .with_output_limit_bytes(None),
+    ));
+
+    let (st, body) = post_sql(
+        &app,
+        "/api/sql/query",
+        json!({ "sql": "SELECT row_id FROM FTS_SEARCH('docs','body','token')", "streaming": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let items = parse_jsonl(&body);
+    assert!(
+        body.len() > 300,
+        "cumulative stream response exceeds operator limit"
+    );
+    assert_eq!(items.len(), 31);
+    assert_eq!(items.last().unwrap()["done"], Value::Bool(true));
+
+    let (st_sort_fail, sort_fail_body) = post_sql(
+        &app,
+        "/api/sql/query",
+        json!({ "sql": "SELECT id FROM FTS_SEARCH('docs','body','token') ORDER BY id DESC", "streaming": true }),
+    )
+    .await;
+    assert_eq!(st_sort_fail, StatusCode::OK);
+    let fail_items = parse_jsonl(&sort_fail_body);
+    assert!(!fail_items[0]["error"].is_null());
+    assert!(fail_items.iter().all(|v| v["done"] != Value::Bool(true)));
+
+    state.set_memory_policy(Some(
+        MemoryControlPolicy::from_env()
+            .with_limit_bytes(Some(300))
+            .with_spill_policy(SpillPolicy::SpillToDisk {
+                directory: spill_dir.clone(),
+            })
+            .with_output_limit_bytes(None),
+    ));
+    let (st_spill_ok, spill_body) = post_sql(
+        &app,
+        "/api/sql/query",
+        json!({ "sql": "SELECT id FROM FTS_SEARCH('docs','body','token') ORDER BY id DESC", "streaming": true }),
+    )
+    .await;
+    assert_eq!(st_spill_ok, StatusCode::OK);
+    let ok_items = parse_jsonl(&spill_body);
+    assert_eq!(ok_items.len(), 31);
+    assert_eq!(ok_items[0]["row"][0], json!({"Integer":30}));
+    assert_eq!(ok_items.last().unwrap()["done"], Value::Bool(true));
+    assert_eq!(std::fs::read_dir(&spill_dir).unwrap().count(), 0);
+
+    // 2. Tight output_limit_bytes rejects even when SQL limit and max_response_size are large.
+    state.set_memory_policy(Some(
+        MemoryControlPolicy::from_env()
+            .with_limit_bytes(Some(1024 * 1024))
+            .with_output_limit_bytes(Some(128)),
+    ));
+    let (st_json_rej, _) = post_sql(
+        &app,
+        "/sql",
+        json!({ "sql": "SELECT row_id FROM FTS_SEARCH('docs','body','token')", "streaming": false }),
+    )
+    .await;
+    assert_eq!(st_json_rej, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let (st_jsonl_rej, jsonl_rej) = post_sql(
+        &app,
+        "/sql",
+        json!({ "sql": "SELECT row_id FROM FTS_SEARCH('docs','body','token')", "streaming": true }),
+    )
+    .await;
+    assert_eq!(st_jsonl_rej, StatusCode::OK);
+    let rej_items = parse_jsonl(&jsonl_rej);
+    assert!(rej_items
+        .iter()
+        .any(|v| v["error"]["code"] == "PAYLOAD_TOO_LARGE"));
+    assert!(rej_items.iter().all(|v| v["done"] != Value::Bool(true)));
+}
+
+#[tokio::test]
+async fn rest_late_top_rank_and_100001_hits_json_and_jsonl() {
+    verify_large_search("simple", "token", "token other", "token token").await;
+}
+
+#[tokio::test]
+#[ignore = "requires the Japanese analyzer plugin and compiled IPADIC"]
+async fn japanese_rest_late_top_rank_and_100001_hits_json_and_jsonl() {
+    verify_large_search("japanese", "交通", "東京都の交通政策", "交通").await;
+}
+
+async fn verify_large_search(config: &str, term: &str, ordinary: &str, winner: &str) {
+    let source = format!("FTS_SEARCH('docs','body','{term}','{config}')");
+    let (state, _dir) = test_state(64 * 1024 * 1024);
+    let app = http::router(Arc::clone(&state));
+    execute_fixture(&app, "/sql", &format!("CREATE TABLE docs(id INT PRIMARY KEY, body TEXT);
+                    INSERT INTO docs SELECT g.n, '{ordinary}' FROM GENERATE_SERIES(1, 100000) AS g(n);
+                    INSERT INTO docs VALUES (100001, '{winner}');
+                    CREATE INDEX docs_fts ON docs(body) USING FTS WITH (config={config});")).await;
+
+    // Count JSON via /sql
+    let (st_cnt, cnt_body) = post_sql(
+        &app,
+        "/sql",
+        json!({ "sql": format!("SELECT COUNT(*) FROM {source}") }),
+    )
+    .await;
+    assert_eq!(st_cnt, StatusCode::OK);
+    let cnt_json: Value = serde_json::from_slice(&cnt_body).unwrap();
+    assert_eq!(cnt_json["rows"][0][0], json!({"BigInt":100_001}));
+
+    // Late top rank JSONL via /api/sql/query
+    let (st_top, top_body) = post_sql(
+        &app,
+        "/api/sql/query",
+        json!({
+            "sql": format!("SELECT id, document FROM {source} ORDER BY rank DESC LIMIT 2"),
+            "streaming": true
+        }),
+    )
+    .await;
+    assert_eq!(st_top, StatusCode::OK);
+    let top_frames = parse_jsonl(&top_body);
+    assert_eq!(top_frames.len(), 3, "ranked response: {top_frames:?}");
+    assert_eq!(top_frames[0]["row"][0], json!({"Integer":100_001}));
+    assert_eq!(top_frames[2]["done"], Value::Bool(true));
+
+    // Full 100,001 streaming hits via /api/sql/query
+    let (st_all, all_body) = post_sql(
+        &app,
+        "/api/sql/query",
+        json!({
+            "sql": format!("SELECT row_id FROM {source}"),
+            "streaming": true
+        }),
+    )
+    .await;
+    assert_eq!(st_all, StatusCode::OK);
+    let all_frames = parse_jsonl(&all_body);
+    assert_eq!(all_frames.len(), 100_002);
+    assert_eq!(all_frames.last().unwrap()["done"], Value::Bool(true));
+}
+
+#[tokio::test]
+async fn rest_byte_bounded_queue_backpressure_and_disconnect_cleanup() {
+    let (state, _dir) = test_state(64 * 1024 * 1024);
+    // Tiny 128-byte stream queue forces backpressure even on a few rows.
+    state.set_memory_policy(Some(
+        MemoryControlPolicy::from_env().with_stream_queue_max_bytes(128),
+    ));
+    let app = http::router(Arc::clone(&state));
+    execute_fixture(&app, "/sql", "CREATE TABLE big(id INT PRIMARY KEY, body TEXT);
+                    INSERT INTO big SELECT g.n, 'token_padding_value_here_0123456789abcdef' FROM GENERATE_SERIES(1, 50) AS g(n);").await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_app = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, server_app).await;
+    });
+
+    // Connect, send streaming request, read just headers (without draining body), wait briefly so producer
+    // blocks on queue bytes and increments backpressure, then disconnect cleanly.
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body = serde_json::to_string(&json!({
+        "sql": "SELECT id, body FROM big ORDER BY id",
+        "streaming": true
+    }))
+    .unwrap();
+    let req = format!(
+        "POST /sql HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut buf = [0u8; 256];
+    let n = stream.read(&mut buf).await.unwrap();
+    assert!(n > 0);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    drop(stream);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let metrics_text = state.metrics.expose_prometheus().unwrap();
+    let backpressure_line = metrics_text
+        .lines()
+        .find(|line| line.starts_with("stream_backpressure "))
+        .expect("stream_backpressure metric present");
+    let count: u64 = backpressure_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        count >= 1,
+        "expected backpressure >= 1, got: {metrics_text}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the Japanese analyzer plugin and compiled IPADIC"]
+async fn japanese_compounds_match_through_json_and_jsonl() {
+    let (state, _dir) = test_state(1024 * 1024);
+    let app = http::router(state);
+    execute_fixture(&app, "/sql", "CREATE TABLE docs(id INT PRIMARY KEY, body TEXT);
+        INSERT INTO docs VALUES (1,'東京都交通政策'),(2,'交通の安全と経済政策'),(3,'東京交通政策と京都'),(4,'昨日行った'),(5,'志賀高原 駅');").await;
+    for indexed in [false, true] {
+        if indexed {
+            execute_fixture(
+                &app,
+                "/sql",
+                "CREATE INDEX ix ON docs(body) USING FTS WITH (config=japanese)",
+            )
+            .await;
+        }
+        for (query, ids) in [
+            ("交通政策", vec![1, 3]),
+            ("東京都 <-> 交通政策", vec![1]),
+            ("行っ:*", vec![4]),
+            ("志賀高原 <-> 駅", vec![5]),
+            ("志賀 <-> 高原 <-> 駅", vec![5]),
+            ("志賀 <-> 駅", vec![]),
+        ] {
+            let (projection, expected) = if query == "志賀高原 <-> 駅" {
+                (
+                    "id, rank, headline",
+                    vec![
+                        json!([{"Integer":5},{"Double":1.0},{"Text":"<b>志賀高原</b> <b>駅</b>"}]),
+                    ],
+                )
+            } else {
+                ("id", ids.iter().map(|id| json!([{"Integer":id}])).collect())
+            };
+            let sql = format!(
+                "SELECT {projection} FROM FTS_SEARCH('docs','body','{query}','japanese') ORDER BY id"
+            );
+            let (status, body) = post_sql(&app, "/sql", json!({"sql":sql})).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["rows"],
+                json!(expected)
+            );
+            let (status, body) =
+                post_sql(&app, "/api/sql/query", json!({"sql":sql,"streaming":true})).await;
+            assert_eq!(status, StatusCode::OK);
+            let frames = parse_jsonl(&body);
+            assert_eq!(frames.last().unwrap()["done"], true, "{frames:?}");
+            assert!(
+                frames.iter().all(|frame| frame["error"].is_null()),
+                "{frames:?}"
+            );
+            assert_eq!(
+                frames[..frames.len() - 1]
+                    .iter()
+                    .map(|frame| frame["row"].clone())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+}

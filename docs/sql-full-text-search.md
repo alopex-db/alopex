@@ -35,8 +35,11 @@ index with the same configuration and otherwise performs an equivalent scan.
 - `english` adds deterministic ASCII suffix reduction.
 - `japanese` uses Lindera with an externally installed, compiled IPADIC dictionary.
   Install the separately built `alopex-fts-japanese` shared library. Set
-  `ALOPEX_FTS_PLUGIN_PATHS` to its absolute path and `ALOPEX_FTS_IPADIC_DIR`
-  to the compiled dictionary directory, then restart the process. Multiple module
+  `ALOPEX_FTS_PLUGIN_PATHS` to its absolute path and restart the process. The module reads the compiled dictionary
+  from the adjacent `ipadic/` directory. An explicit `ALOPEX_FTS_IPADIC_DIR`
+  overrides that directory. To prepare the separate offline installation archive,
+  run `python3 plugins/alopex-fts-japanese/package_offline.py LIBRARY COMPILED_IPADIC ARCHIVE`
+  and extract it on a compatible OS and architecture. Multiple module
   paths use the platform path-list separator. Removing a path and restarting
   disables that module. A query cannot select a library by filesystem path.
   The server ships without a Japanese dictionary.
@@ -51,15 +54,31 @@ index with the same configuration and otherwise performs an equivalent scan.
 
   Rust hosts may register an additional versioned tokenizer with
   `alopex_sql::fts::register_analyzer` before opening its indexes. Register the
-  same implementation on each startup. Existing format-1 simple/english indexes
-  remain readable. Rebuild an index after changing analyzer or dictionary version.
+  same implementation on each startup. Native modules can use the
+  versioned descriptor in `plugins/include/alopex_fts_v2.h`. The host reads
+  the analyzer identity after initialization and accepts older v1 modules
+  through a compatibility adapter. The identity covers the analysis rules
+  and effective dictionary. Rebuild an index after changing that identity.
+
+  Document and highlight analysis share the same output. A token carries a
+  one-based position, a positive position length and its original UTF-8 byte
+  range. Overlapping ranges can represent both a compound and its constituent
+  words. Query and prefix analysis use consecutive positions with unit
+  lengths. Alternatives at one query position are joined by OR.
+  Japanese document analysis includes both lemma and surface forms at the
+  same position. Prefix input is analyzed in its surface form. Rank counts
+  covered positions once, and headline merges overlapping byte ranges.
+  `TO_TSVECTOR` returns an error if the position lengths cannot be represented
+  in its current format. Existing simple and English indexes remain readable.
 - `TO_TSQUERY` supports `&`, `|`, `!`, `<->`, parentheses, and the `:*`
-  prefix suffix. `PLAINTO_TSQUERY` joins words with `&`.
+  prefix suffix. Phrase operands containing `AND` or `NOT` are rejected.
+  `PLAINTO_TSQUERY` joins distinct positions with `&`.
   `WEBSEARCH_TO_TSQUERY` supports quoted phrases, `-term`, and `OR`.
 - FTS index format version `1` stores one posting per distinct normalized term
   and row. The tokenizer and version are part of the persisted-index contract.
 
-Documents are limited to 1 MiB and 65,536 tokens. Queries are limited to
+Documents are limited to 1 MiB and 65,536 tokens, including alternatives.
+Queries are limited to
 4 KiB, 1,024 terms, and nesting depth 64. `FTS_SEARCH` returns at most 100,000
 rows. Without a limit, a 100,001st match is an error. A plain finite
 `LIMIT` directly on the search, optionally with `ORDER BY rank DESC`,

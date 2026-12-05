@@ -322,10 +322,13 @@ fn frequent_term_fts_returns_exact_bounded_windows() {
             )
             .unwrap();
         }
-        assert!(
+        assert_eq!(
             run(&mut executor, &catalog, &all)
-                .unwrap_err()
-                .contains("exceeds 100000")
+                .unwrap()
+                .unwrap()
+                .rows
+                .len(),
+            100_001
         );
         let first = run(&mut executor, &catalog, &format!("{all} LIMIT 10"))
             .unwrap()
@@ -351,41 +354,115 @@ fn frequent_term_fts_returns_exact_bounded_windows() {
         .unwrap()
         .unwrap();
         assert_eq!(offset.rows, first.rows[..3]);
-        // A filter between LIMIT and the function changes which rows qualify.
-        // The direct-window optimization must not cross this boundary.
+        // A filter over all 100,001 matches streams cleanly without any 100k cap.
         let filtered = format!("{all} WHERE rank = 1.0 LIMIT 1");
-        assert!(
-            run(&mut executor, &catalog, &filtered)
-                .unwrap_err()
-                .contains("exceeds 100000")
-        );
+        let filtered_res = run(&mut executor, &catalog, &filtered).unwrap().unwrap();
+        assert_eq!(filtered_res.rows.len(), 1);
     }
 }
 
 #[test]
-fn bounded_fts_still_validates_later_matches() {
+fn headline_limit_respects_lazy_projection_and_early_limit_on_general_path() {
     let (mut executor, catalog) = setup();
     run(
         &mut executor,
         &catalog,
-        "CREATE TABLE docs(body TEXT); INSERT INTO docs VALUES ('token')",
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
     )
     .unwrap();
-    // The input is within the document limit; the added highlight tags exceed it.
-    let document = format!("{}{}", "token ".repeat(60000), " ".repeat(350000));
     run(
         &mut executor,
         &catalog,
-        &format!("INSERT INTO docs VALUES ('{document}')"),
+        "INSERT INTO docs(id, body) VALUES (1, 'match')",
     )
     .unwrap();
-    for tail in ["LIMIT 1", "ORDER BY rank DESC LIMIT 1"] {
-        let query = format!("SELECT row_id FROM FTS_SEARCH('docs','body','token') {tail}");
-        assert!(
-            run(&mut executor, &catalog, &query)
-                .unwrap_err()
-                .contains("headline exceeds")
+    // Control 1-row query succeeds before inserting the 1048576-byte second row.
+    let source = "FROM FTS_SEARCH('docs','body','match','simple')";
+    assert_eq!(
+        run(
+            &mut executor,
+            &catalog,
+            &format!("SELECT row_id {source} LIMIT 1")
+        )
+        .unwrap()
+        .unwrap()
+        .rows,
+        vec![vec![SqlValue::BigInt(1)]]
+    );
+
+    // 1048576-byte document (`'match'` + spaces): valid document length (1 MiB),
+    // while highlighting wraps `<b>match</b>` (+7 bytes -> > 1 MiB).
+    let long_doc = format!("match{}", " ".repeat(524_288 - 5));
+    run(
+        &mut executor,
+        &catalog,
+        &format!("INSERT INTO docs(id, body) VALUES (2, '{long_doc}')"),
+    )
+    .unwrap();
+
+    run(
+        &mut executor,
+        &catalog,
+        &format!(
+            "UPDATE docs SET body = body || '{}' WHERE id = 2",
+            " ".repeat(524_288)
+        ),
+    )
+    .unwrap();
+
+    for indexed in [false, true] {
+        if indexed {
+            run(
+                &mut executor,
+                &catalog,
+                "CREATE INDEX text_idx ON docs(body) USING FTS WITH (config = simple)",
+            )
+            .unwrap();
+        }
+        // 1. row_id with LIMIT 1: succeeds with [{row_id: 1}] (no unneeded headline validation).
+        assert_eq!(
+            run(
+                &mut executor,
+                &catalog,
+                &format!("SELECT row_id {source} LIMIT 1")
+            )
+            .unwrap()
+            .unwrap()
+            .rows,
+            vec![vec![SqlValue::BigInt(1)]]
         );
+        // 2. row_id without LIMIT: succeeds with both rows (proves lazy projection, not LIMIT special-case).
+        assert_eq!(
+            run(&mut executor, &catalog, &format!("SELECT row_id {source}"))
+                .unwrap()
+                .unwrap()
+                .rows,
+            vec![vec![SqlValue::BigInt(1)], vec![SqlValue::BigInt(2)]]
+        );
+        // 3. headline with LIMIT 1 & wrapped subquery: stops at row 1 without raising row 2's error.
+        for q in [
+            format!("SELECT row_id, headline {source} LIMIT 1"),
+            format!("SELECT * FROM (SELECT row_id, headline {source}) AS s LIMIT 1"),
+        ] {
+            assert_eq!(
+                run(&mut executor, &catalog, &q).unwrap().unwrap().rows,
+                vec![vec![
+                    SqlValue::BigInt(1),
+                    SqlValue::Text("<b>match</b>".into()),
+                ]]
+            );
+        }
+        // 4. headline when actually requested on row 2 still enforces the 1 MiB headline bound.
+        for q in [
+            format!("SELECT row_id, headline {source}"),
+            format!("SELECT row_id, headline {source} WHERE row_id = 2"),
+        ] {
+            let err = run(&mut executor, &catalog, &q).unwrap_err();
+            assert!(
+                err.contains("headline exceeds 1048576 bytes"),
+                "expected headline size limit error for `{q}`, got: {err}"
+            );
+        }
     }
 }
 
@@ -474,6 +551,7 @@ fn registered_analyzer_used_by_sql_index_and_highlight() {
             .map(|(start, ch)| Token {
                 text: ch.to_string(),
                 position: 1,
+                position_length: 1,
                 start,
                 end: start + ch.len_utf8(),
             })

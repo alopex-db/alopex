@@ -261,7 +261,18 @@ jobs:
           cargo build --locked -p alopex-fts-japanese --lib
           target=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
           export ALOPEX_FTS_PLUGIN_PATHS="$target/debug/libalopex_fts_japanese.so"
+          python plugins/alopex-fts-japanese/package_offline.py "$ALOPEX_FTS_PLUGIN_PATHS" "$ALOPEX_FTS_IPADIC_DIR" "$dict_dir/plugin.tgz"
+          mkdir "$dict_dir/installed"
+          tar -xzf "$dict_dir/plugin.tgz" -C "$dict_dir/installed"
+          unset ALOPEX_FTS_IPADIC_DIR
+          export ALOPEX_FTS_PLUGIN_PATHS="$dict_dir/installed/libalopex_fts_japanese.so"
           python plugins/tests/japanese_corpus.py
+          cc -shared -fPIC -Iplugins/include plugins/tests/purpose.c -o "$dict_dir/purpose.so"
+          ALOPEX_FTS_PLUGIN_PATHS="$dict_dir/purpose.so" python plugins/tests/purpose_contract.py
+          cc -shared -fPIC -Iplugins/include plugins/tests/positions.c -o "$dict_dir/positions.so"
+          ALOPEX_FTS_PLUGIN_PATHS="$dict_dir/positions.so" python plugins/tests/positions.py
+          cc -shared -fPIC -Iplugins/include plugins/tests/graph.c -o "$dict_dir/graph.so"
+          ALOPEX_FTS_PLUGIN_PATHS="$dict_dir/graph.so" python plugins/tests/graph.py
       - name: Run pytest
         if: ${{ !env.ACT || (matrix.os == 'ubuntu-latest' && matrix.python == '3.11') }}
         run: |
