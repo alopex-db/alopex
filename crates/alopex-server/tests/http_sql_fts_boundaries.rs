@@ -432,3 +432,74 @@ async fn japanese_compounds_match_through_json_and_jsonl() {
         }
     }
 }
+
+#[tokio::test]
+async fn rest_sorted_fts_policy_format_matrix_recovers_and_cleans_spills() {
+    let (state, dir) = test_state(1024 * 1024);
+    let app = http::router(Arc::clone(&state));
+    execute_fixture(
+        &app,
+        "/sql",
+        "CREATE TABLE docs(id INT PRIMARY KEY, body TEXT)",
+    )
+    .await;
+    for id in 1..=30 {
+        execute_fixture(
+            &app,
+            "/sql",
+            &format!("INSERT INTO docs VALUES ({id}, 'token')"),
+        )
+        .await;
+    }
+    let spill_dir = dir.path().join("matrix-spill");
+    for endpoint in ["/sql", "/api/sql/query"] {
+        for streaming in [false, true] {
+            for spill in [false, true] {
+                let mut policy = MemoryControlPolicy::from_env()
+                    .with_limit_bytes(Some(300))
+                    .with_output_limit_bytes(None);
+                if spill {
+                    policy = policy.with_spill_policy(SpillPolicy::SpillToDisk {
+                        directory: spill_dir.clone(),
+                    });
+                }
+                state.set_memory_policy(Some(policy));
+                let (status, body) = post_sql(&app, endpoint, json!({"sql":"SELECT id FROM FTS_SEARCH('docs','body','token') ORDER BY id DESC", "streaming":streaming})).await;
+                if spill {
+                    assert_eq!(status, StatusCode::OK);
+                    let rows = if streaming {
+                        let frames = parse_jsonl(&body);
+                        assert_eq!(frames.last().unwrap()["done"], true);
+                        assert!(frames.iter().all(|f| f["error"].is_null()));
+                        frames
+                            .into_iter()
+                            .filter_map(|f| f.get("row").filter(|row| !row.is_null()).cloned())
+                            .collect::<Vec<_>>()
+                    } else {
+                        serde_json::from_slice::<Value>(&body).unwrap()["rows"]
+                            .as_array()
+                            .unwrap()
+                            .clone()
+                    };
+                    assert_eq!(
+                        rows,
+                        (1..=30)
+                            .rev()
+                            .map(|id| json!([{"Integer":id}]))
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(std::fs::read_dir(&spill_dir).unwrap().count(), 0);
+                } else if streaming {
+                    assert_eq!(status, StatusCode::OK);
+                    let frames = parse_jsonl(&body);
+                    assert!(frames.iter().any(|f| !f["error"].is_null()));
+                    assert!(frames.iter().all(|f| f["done"] != true));
+                } else {
+                    assert!(status.is_client_error() || status.is_server_error());
+                }
+                let (recovery, _) = post_sql(&app, endpoint, json!({"sql":"SELECT 1"})).await;
+                assert_eq!(recovery, StatusCode::OK);
+            }
+        }
+    }
+}

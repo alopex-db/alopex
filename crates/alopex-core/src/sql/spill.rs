@@ -248,11 +248,17 @@ impl<T, K> SpillRunReader<T, K> {
     /// Read the next spill entry, or `None` at end of run.
     pub fn next_entry(&mut self) -> Result<Option<SpillEntry<T, K>>> {
         let mut row_id_buf = [0u8; 8];
-        match self.reader.read_exact(&mut row_id_buf) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(err) => return Err(spill_io_error("sort spill", err)),
+        loop {
+            match self.reader.read(&mut row_id_buf[..1]) {
+                Ok(0) => return Ok(None),
+                Ok(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(spill_io_error("sort spill", err)),
+            }
         }
+        self.reader
+            .read_exact(&mut row_id_buf[1..])
+            .map_err(|err| spill_io_error("sort spill", err))?;
         let row_id = u64::from_le_bytes(row_id_buf);
         let key_len = self.read_u32()?;
         let row_len = self.read_u32()?;
@@ -468,6 +474,23 @@ mod tests {
             row_id,
             value: decode_i64(bytes)?,
         })
+    }
+
+    #[test]
+    fn truncated_sort_spill_row_id_is_an_error() {
+        for len in 1..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("truncated.bin");
+            std::fs::write(&path, vec![0; len]).unwrap();
+            let mut reader =
+                super::SpillRunReader::open(path.clone(), decode_i64, decode_row).unwrap();
+            assert!(
+                matches!(reader.next_entry(), Err(Error::SpillFailed { .. })),
+                "length {len}"
+            );
+            drop(reader);
+            assert!(!path.exists());
+        }
     }
 
     #[test]
