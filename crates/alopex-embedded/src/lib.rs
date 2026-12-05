@@ -2806,6 +2806,56 @@ mod tests {
     }
 
     #[test]
+    fn open_with_config_restores_persistent_sql_catalog() {
+        use alopex_sql::catalog::{Catalog, PersistentCatalog, TableMetadata};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("configured-db");
+        let db = Database::open_with_config(crate::EmbeddedConfig::disk(path.clone())).unwrap();
+        let mut persistent = PersistentCatalog::new(db.store.clone());
+        let table = TableMetadata::new("persisted", Vec::new());
+        let mut txn = db.store.begin(TxnMode::ReadWrite).unwrap();
+        persistent.persist_create_table(&mut txn, &table).unwrap();
+        txn.commit_self().unwrap();
+        drop(persistent);
+        db.close().unwrap();
+        drop(db);
+
+        let reopened = Database::open_with_config(crate::EmbeddedConfig::disk(path)).unwrap();
+        let catalog = reopened.sql_catalog.read().unwrap();
+        assert!(catalog.get_table("persisted").is_some());
+    }
+
+    #[test]
+    fn configured_disk_open_reads_rows_and_rejects_corrupt_catalog_metadata() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("configured-db");
+        let open = || Database::open_with_config(crate::EmbeddedConfig::disk(path.clone()));
+        let db = open().unwrap();
+        db.execute_sql("CREATE TABLE saved (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        db.execute_sql("INSERT INTO saved VALUES (7)").unwrap();
+        db.close().unwrap();
+        drop(db);
+
+        let reopened = open().unwrap();
+        let alopex_sql::ExecutionResult::Query(result) =
+            reopened.execute_sql("SELECT id FROM saved").unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(result.rows, vec![vec![alopex_sql::SqlValue::Integer(7)]]);
+
+        let mut txn = reopened.begin(TxnMode::ReadWrite).unwrap();
+        txn.put(alopex_sql::catalog::persistent::META_KEY, &[0xff])
+            .unwrap();
+        txn.commit().unwrap();
+        reopened.close().unwrap();
+        drop(reopened);
+        assert!(matches!(open(), Err(Error::Sql(_))));
+    }
+
+    #[test]
     fn owned_rollback_reuses_unmodified_cold_hnsw_load() {
         let db = Arc::new(Database::new());
         db.execute_sql(
