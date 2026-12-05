@@ -1794,12 +1794,7 @@ impl<'a> RowIterator for SlidingLagStage<'a> {
                     self.budget.borrow_mut().try_reserve(rb)?;
                     self.mem_ring_bytes += rb;
                     self.mem_ring.push_back((row.clone(), rb));
-                } else if let Some(dir) = self
-                    .budget
-                    .borrow()
-                    .spill_directory()
-                    .map(Path::to_path_buf)
-                {
+                } else if let Some(dir) = owned_spill_directory(&self.budget) {
                     self.budget
                         .borrow_mut()
                         .release_slot(&mut self.mem_ring_bytes);
@@ -1818,12 +1813,7 @@ impl<'a> RowIterator for SlidingLagStage<'a> {
                     self.budget.borrow_mut().try_reserve(rb)?;
                     self.mem_ring_bytes += rb;
                     self.mem_ring.push_back((row.clone(), rb));
-                } else if let Some(dir) = self
-                    .budget
-                    .borrow()
-                    .spill_directory()
-                    .map(Path::to_path_buf)
-                {
+                } else if let Some(dir) = owned_spill_directory(&self.budget) {
                     self.budget
                         .borrow_mut()
                         .release_slot(&mut self.mem_ring_bytes);
@@ -2067,11 +2057,7 @@ impl<'a> RowIterator for SlidingLeadStage<'a> {
                     self.budget.borrow().check_single(rb)?;
                     if !self.pending.is_empty()
                         && !self.budget.borrow().fits(rb)?
-                        && let Some(dir) = self
-                            .budget
-                            .borrow()
-                            .spill_directory()
-                            .map(Path::to_path_buf)
+                        && let Some(dir) = owned_spill_directory(&self.budget)
                     {
                         let mut writer = PartitionSpillWriter::new(&dir, "win_lead", false)?;
                         while let Some((p, pb)) = self.pending.pop_front() {
@@ -2129,12 +2115,7 @@ impl<'a> RowIterator for SlidingLeadStage<'a> {
                         let out = self.eval_lead_row(curr, Some(&row))?;
                         self.pending.push_back((row, rb));
                         return Ok(Some(out));
-                    } else if let Some(dir) = self
-                        .budget
-                        .borrow()
-                        .spill_directory()
-                        .map(Path::to_path_buf)
-                    {
+                    } else if let Some(dir) = owned_spill_directory(&self.budget) {
                         let mut writer = PartitionSpillWriter::new(&dir, "win_lead", false)?;
                         writer.push_row(&curr)?;
                         while let Some((p, pb)) = self.pending.pop_front() {
@@ -2158,12 +2139,7 @@ impl<'a> RowIterator for SlidingLeadStage<'a> {
                         self.budget.borrow_mut().try_reserve(rb)?;
                         self.pending_bytes += rb;
                         self.pending.push_back((row, rb));
-                    } else if let Some(dir) = self
-                        .budget
-                        .borrow()
-                        .spill_directory()
-                        .map(Path::to_path_buf)
-                    {
+                    } else if let Some(dir) = owned_spill_directory(&self.budget) {
                         let mut writer = PartitionSpillWriter::new(&dir, "win_lead", false)?;
                         while let Some((p, pb)) = self.pending.pop_front() {
                             writer.push_row(&p)?;
@@ -2583,11 +2559,7 @@ impl<'a> RowIterator for SlidingRowsStage<'a> {
                     if self.spilling_writer.is_none()
                         && !self.deque.is_empty()
                         && !self.budget.borrow().fits(rb)?
-                        && let Some(dir) = self
-                            .budget
-                            .borrow()
-                            .spill_directory()
-                            .map(Path::to_path_buf)
+                        && let Some(dir) = owned_spill_directory(&self.budget)
                     {
                         let base_pos = self
                             .deque
@@ -2643,12 +2615,7 @@ impl<'a> RowIterator for SlidingRowsStage<'a> {
                     let idx = self.next_input_pos;
                     self.next_input_pos += 1;
                     self.deque.push_back((idx, row, rb));
-                } else if let Some(dir) = self
-                    .budget
-                    .borrow()
-                    .spill_directory()
-                    .map(Path::to_path_buf)
-                {
+                } else if let Some(dir) = owned_spill_directory(&self.budget) {
                     let base_pos = self
                         .deque
                         .front()
@@ -2821,7 +2788,7 @@ impl<'a> PartitionBufferedStage<'a> {
                     .ok_or_else(window_memory_overflow)?;
                 let mut win_mem = WindowMemory::from_shared(Rc::clone(&budget));
                 if !budget.borrow().fits(values_slots_bytes)?
-                    && let Some(dir) = budget.borrow().spill_directory().map(Path::to_path_buf)
+                    && let Some(dir) = owned_spill_directory(&budget)
                 {
                     let mut writer = PartitionSpillWriter::new(
                         &dir,
@@ -3618,6 +3585,11 @@ fn key_accounted_bytes(values: &[SqlValue]) -> Result<u64> {
     header
         .checked_add(values_payload_bytes(values)?)
         .ok_or_else(window_memory_overflow)
+}
+
+// Release the read guard before spill branches update the budget.
+fn owned_spill_directory(budget: &RefCell<WindowBudget>) -> Option<PathBuf> {
+    budget.borrow().spill_directory().map(Path::to_path_buf)
 }
 
 fn window_memory_overflow() -> ExecutorError {
