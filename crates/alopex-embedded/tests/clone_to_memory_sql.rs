@@ -139,6 +139,42 @@ fn clone_to_memory_handles_empty_and_kv_only_databases() {
     }
 }
 
+#[test]
+fn concurrent_clone_observes_one_kv_and_columnar_instant() {
+    let db = Database::open_in_memory().unwrap();
+    let mut setup = db.begin(TxnMode::ReadWrite).unwrap();
+    setup.put(b"published", &0_u64.to_be_bytes()).unwrap();
+    for i in 0_u64..1024 {
+        setup.put(&i.to_be_bytes(), &[1; 32]).unwrap();
+    }
+    setup.commit().unwrap();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            start.wait();
+            for n in 1_u64..=64 {
+                let mut txn = db.begin(TxnMode::ReadWrite).unwrap();
+                txn.put(b"published", &n.to_be_bytes()).unwrap();
+                txn.commit().unwrap();
+                db.write_columnar_segment("events", make_columnar_batch(vec![n as i64], vec![1]))
+                    .unwrap();
+            }
+        });
+        start.wait();
+        for _ in 0..32 {
+            let cloned = db.clone_to_memory().unwrap();
+            let mut txn = cloned.begin(TxnMode::ReadOnly).unwrap();
+            let published =
+                u64::from_be_bytes(txn.get(b"published").unwrap().unwrap().try_into().unwrap());
+            let segments = cloned.list_columnar_segments().unwrap().len() as u64;
+            assert!(
+                (segments..=segments + 1).contains(&published),
+                "observed {segments} segments and KV marker {published}"
+            );
+        }
+    });
+}
+
 fn make_columnar_batch(ids: Vec<i64>, vals: Vec<i64>) -> RecordBatch {
     let schema = Schema {
         columns: vec![
