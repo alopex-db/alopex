@@ -20,6 +20,7 @@ CASES = [
     ("proper noun", "東京", "東京で会う", "<b>東京</b>で会う", "京都で会う"),
     ("unknown ASCII identifier", "qzxv", "型番QZXVです", "型番<b>QZXV</b>です", "型番QZXYです"),
     ("mixed scripts and digits", "42", "東京42号", "東京<b>42</b>号", "東京24号"),
+    ("fullwidth Latin in compound", "AI技術", "ＡＩ技術の導入", "<b>ＡＩ</b><b>技術</b>の導入", "IT技術の導入"),
     ("width is significant", "42", "番号42", "番号<b>42</b>", "番号４２"),
     ("particle retained", "を", "本を読む", "本<b>を</b>読む", "本がある"),
     ("punctuation and repeated lemmas", "走る", "昨日走った。今日も走る！",

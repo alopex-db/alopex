@@ -117,7 +117,7 @@ fn dictionary_identity(dir: &std::path::Path) -> std::io::Result<std::ffi::CStri
         digest.update(part.finalize());
     }
     Ok(std::ffi::CString::new(format!(
-        "lindera-0.43.3-ipadic-graph-v1-{:x}",
+        "lindera-0.43.3-ipadic-graph-v2-{:x}",
         digest.finalize()
     ))
     .unwrap())
@@ -141,10 +141,11 @@ extern "C" fn analyze(
         let analyzer = ANALYZER
             .get()
             .ok_or("Japanese analyzer is not initialized")?;
-        let normal = words(&analyzer.normal, input)?;
+        let (folded, shifts) = fold_latin_width(input);
+        let normal = words(&analyzer.normal, &folded, &shifts)?;
         let document = matches!(purpose, 1 | 4);
         let decomposed = if document {
-            words(&analyzer.decompose, input)?
+            words(&analyzer.decompose, &folded, &shifts)?
         } else {
             Vec::new()
         };
@@ -226,7 +227,32 @@ impl Word {
     }
 }
 
-fn words(segmenter: &Segmenter, input: &str) -> Result<Vec<Word>, &'static str> {
+// Segment the folded text, but emit byte spans into the original document.
+fn fold_latin_width(input: &str) -> (Cow<'_, str>, Vec<(usize, usize)>) {
+    if !input
+        .chars()
+        .any(|ch| matches!(ch, 'Ａ'..='Ｚ' | 'ａ'..='ｚ'))
+    {
+        return (Cow::Borrowed(input), Vec::new());
+    }
+    let mut folded = String::with_capacity(input.len());
+    let mut shifts = Vec::new();
+    for (offset, ch) in input.char_indices() {
+        if matches!(ch, 'Ａ'..='Ｚ' | 'ａ'..='ｚ') {
+            folded.push(char::from_u32(ch as u32 - 0xfee0).unwrap());
+            shifts.push((folded.len(), offset + ch.len_utf8() - folded.len()));
+        } else {
+            folded.push(ch);
+        }
+    }
+    (Cow::Owned(folded), shifts)
+}
+
+fn words(
+    segmenter: &Segmenter,
+    input: &str,
+    shifts: &[(usize, usize)],
+) -> Result<Vec<Word>, &'static str> {
     let mut tokens = segmenter
         .segment(Cow::Borrowed(input))
         .map_err(|_| "Japanese segmentation failed")?;
@@ -247,9 +273,13 @@ fn words(segmenter: &Segmenter, input: &str) -> Result<Vec<Word>, &'static str> 
             .copied()
             .filter(|value| *value != "*" && !value.is_empty())
             .unwrap_or(surface);
+        let original = |offset| {
+            let i = shifts.partition_point(|&(boundary, _)| boundary <= offset);
+            offset + i.checked_sub(1).map_or(0, |j| shifts[j].1)
+        };
         words.push(Word {
-            start,
-            end,
+            start: original(start),
+            end: original(end),
             lemma: lemma.to_lowercase(),
             surface: surface.to_lowercase(),
         });
