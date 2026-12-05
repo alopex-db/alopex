@@ -353,7 +353,7 @@ fn merge_runs_with_budget(
         let two_way_min = runs.0[0]
             .max_entry_bytes
             .checked_add(runs.0[1].max_entry_bytes);
-        if !two_way_min.is_some_and(|sum| sum <= lim) {
+        if two_way_min.is_none_or(|sum| sum > lim) {
             return Err(memory_limit_exceeded(two_way_min.unwrap_or(u64::MAX), lim));
         }
 
