@@ -1571,6 +1571,14 @@ where
     Ok((iter, projection, schema))
 }
 
+fn is_identity_projection(
+    projection: &Projection,
+    schema: &[crate::catalog::ColumnMetadata],
+) -> bool {
+    matches!(projection, Projection::All(names) if names.iter().map(String::as_str)
+        .eq(schema.iter().map(|column| column.name.as_str())))
+}
+
 type PipelineNode<'a> = (
     Box<dyn RowIterator + 'a>,
     Projection,
@@ -1941,7 +1949,7 @@ where
         LogicalPlan::Project { input, projection } => {
             if outer.is_none() && !projection_contains_subquery(&projection) {
                 let child_prune = analyze_linear_prune(&input, Some(&projection), catalog);
-                let (mut input_iter, _in_proj, in_schema, _in_ord, deferred_leaf) =
+                let (mut input_iter, in_proj, in_schema, _in_ord, deferred_leaf) =
                     build_pipeline_node(
                         Rc::clone(&txn),
                         catalog,
@@ -1952,21 +1960,35 @@ where
                         child_prune.as_ref(),
                     )?;
                 if let Some(source) = deferred_leaf {
-                    input_iter = Box::new(LateMaterializeIterator::new(input_iter, txn, source));
-                }
-                if let Projection::All(names) = &projection
-                    && names
-                        .iter()
-                        .map(String::as_str)
-                        .eq(in_schema.iter().map(|col| col.name.as_str()))
-                {
-                    return Ok((
+                    input_iter = Box::new(LateMaterializeIterator::new(
                         input_iter,
-                        projection,
-                        in_schema,
-                        PhysicalOrdering::None,
-                        None,
+                        Rc::clone(&txn),
+                        source,
                     ));
+                }
+                // A leaf can carry a projection that has not run yet. CTEs and
+                // derived tables expose its output, including computed columns.
+                if !is_identity_projection(&in_proj, &in_schema) {
+                    if projection_contains_subquery(&in_proj) {
+                        let rows = drain_rows(input_iter)?;
+                        let result = execute_project_with_subqueries(
+                            &mut **txn.borrow_mut(),
+                            catalog,
+                            rows,
+                            &in_proj,
+                            &in_schema,
+                            None,
+                            context,
+                        )?;
+                        (input_iter, _, _) = materialize_query_result(result);
+                    } else {
+                        input_iter = Box::new(ProjectIterator::new(input_iter, in_proj)?);
+                    }
+                }
+                let in_schema = input_iter.schema();
+                if is_identity_projection(&projection, in_schema) {
+                    let schema = in_schema.to_vec();
+                    return Ok((input_iter, projection, schema, PhysicalOrdering::None, None));
                 }
                 let proj_iter = ProjectIterator::new(input_iter, projection)?;
                 let out_schema = proj_iter.schema().to_vec();
@@ -1980,23 +2002,15 @@ where
                     None,
                 ));
             }
-            let (input_iter, _in_proj, schema, _ordering, deferred_leaf) = build_pipeline_node(
-                Rc::clone(&txn),
+            let result = execute_query_result_with_context(
+                &mut **txn.borrow_mut(),
                 catalog,
                 *input,
-                memory,
                 outer,
+                memory,
                 context,
-                None,
             )?;
-            let mut input_iter = input_iter;
-            if let Some(source) = deferred_leaf {
-                input_iter = Box::new(LateMaterializeIterator::new(
-                    input_iter,
-                    Rc::clone(&txn),
-                    source,
-                ));
-            }
+            let (input_iter, _, schema) = materialize_query_result(result);
             let rows = drain_rows(input_iter)?;
             let projected = {
                 let mut txn_ref = txn.borrow_mut();
