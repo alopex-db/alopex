@@ -711,11 +711,17 @@ impl IndexedSpillReader {
 
 fn read_spill_record<R: Read>(reader: &mut R) -> Result<Option<Row>> {
     let mut id_buf = [0u8; 8];
-    match reader.read_exact(&mut id_buf) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(err) => return Err(map_window_spill_io_error("read spill row_id", err)),
+    loop {
+        match reader.read(&mut id_buf[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(map_window_spill_io_error("read spill row_id", err)),
+        }
     }
+    reader
+        .read_exact(&mut id_buf[1..])
+        .map_err(|e| map_window_spill_io_error("read spill row_id", e))?;
     let mut len_buf = [0u8; 8];
     reader
         .read_exact(&mut len_buf)
@@ -5258,5 +5264,59 @@ mod frame_tests {
                 SqlValue::BigInt(30)
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod spill_eof_regression {
+    use super::*;
+    #[test]
+    fn interrupted_short_reads_and_normal_eof() {
+        struct Reader {
+            bytes: std::io::Cursor<Vec<u8>>,
+            interrupt: bool,
+        }
+        impl Read for Reader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupt {
+                    self.interrupt = false;
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let n = buf.len().min(1);
+                self.bytes.read(&mut buf[..n])
+            }
+        }
+        let payload = RowCodec::encode(&[SqlValue::Integer(42)]);
+        let mut bytes = 7u64.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        for interrupt in [false, true] {
+            let mut reader = Reader {
+                bytes: std::io::Cursor::new(bytes.clone()),
+                interrupt,
+            };
+            let row = read_spill_record(&mut reader).unwrap().unwrap();
+            assert_eq!(row.row_id, 7);
+            assert_eq!(row.values, vec![SqlValue::Integer(42)]);
+            assert!(read_spill_record(&mut reader).unwrap().is_none());
+        }
+    }
+    #[test]
+    fn rejects_every_truncated_record_prefix() {
+        assert!(read_spill_record(&mut &[][..]).unwrap().is_none());
+        for n in 1..16 {
+            let bytes = vec![0u8; n];
+            assert!(
+                read_spill_record(&mut bytes.as_slice()).is_err(),
+                "prefix {n}"
+            );
+        }
+        let mut bytes = vec![0u8; 8];
+        bytes.extend_from_slice(&4u64.to_le_bytes());
+        for n in 0..4 {
+            let mut truncated = bytes.clone();
+            truncated.extend(vec![0u8; n]);
+            assert!(read_spill_record(&mut truncated.as_slice()).is_err());
+        }
     }
 }
