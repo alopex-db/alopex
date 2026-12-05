@@ -323,6 +323,22 @@ fn memory_policy_boundaries_and_fail_fast_vs_spill_to_disk() {
         "expected InvalidOperation on spill I/O error, got {io_err:?}"
     );
     assert_eq!(std::fs::read_dir(spill_dir.path()).unwrap().count(), 1);
+    std::fs::remove_file(spill_dir.path().join("file_not_dir")).unwrap();
+    exec.set_memory_policy(Some(MemoryPolicy::new(
+        Some(256),
+        SpillPolicy::SpillToDisk {
+            directory: spill_dir.path().to_path_buf(),
+        },
+    )));
+    let recovered = run(
+        &mut exec,
+        &catalog,
+        "SELECT id FROM FTS_SEARCH('items','body','token') ORDER BY id DESC",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(recovered.rows, expected.rows);
+    assert_eq!(std::fs::read_dir(spill_dir.path()).unwrap().count(), 0);
 }
 
 #[test]

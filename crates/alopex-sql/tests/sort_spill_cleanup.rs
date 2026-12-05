@@ -2,13 +2,13 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use alopex_sql::Span;
 use alopex_sql::catalog::ColumnMetadata;
 use alopex_sql::executor::query::iterator::{RowIterator, SortIterator, VecIterator};
 use alopex_sql::executor::{ExecutorError, MemoryPolicy, Result, Row, SpillPolicy};
 use alopex_sql::planner::typed_expr::{SortExpr, TypedExpr, TypedExprKind};
 use alopex_sql::planner::types::ResolvedType;
 use alopex_sql::storage::SqlValue;
+use alopex_sql::Span;
 
 fn sort_key() -> SortExpr {
     SortExpr {
@@ -216,6 +216,104 @@ fn sort_merge_early_drop_removes_all_runs() {
         vec![SqlValue::Integer(1)]
     );
     // Four rows remain unread across active spill runs: cleanup must not depend on reaching EOF.
+    drop(sorted);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn sort_reopen_error_removes_remaining_runs_and_directory_is_reusable() {
+    struct CorruptLaterRun {
+        schema: Vec<ColumnMetadata>,
+        directory: PathBuf,
+        runs: Vec<PathBuf>,
+        yielded: usize,
+        corrupted: Rc<Cell<bool>>,
+    }
+    impl RowIterator for CorruptLaterRun {
+        fn next_row(&mut self) -> Option<Result<Row>> {
+            for entry in std::fs::read_dir(&self.directory).unwrap() {
+                let path = entry.unwrap().path();
+                if !self.runs.contains(&path) {
+                    self.runs.push(path);
+                }
+            }
+            if self.yielded == 5 {
+                assert_eq!(
+                    self.runs.len(),
+                    2,
+                    "expected 2 spill runs before truncation"
+                );
+                // Corrupt the second run while another run remains on disk so merge cleanup
+                // removes every run (opened, failed, and unmerged tail).
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&self.runs[1])
+                    .unwrap();
+                file.set_len(8).unwrap();
+                drop(file);
+                std::fs::remove_file(&self.runs[1]).unwrap();
+                self.corrupted.set(true);
+                return None;
+            }
+            self.yielded += 1;
+            Some(Ok(Row::new(
+                self.yielded as u64,
+                vec![SqlValue::Integer(self.yielded as i32)],
+            )))
+        }
+        fn schema(&self) -> &[ColumnMetadata] {
+            &self.schema
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let corrupted = Rc::new(Cell::new(false));
+    let input = CorruptLaterRun {
+        schema: vec![ColumnMetadata::new("id", ResolvedType::Integer)],
+        directory: dir.path().to_path_buf(),
+        runs: Vec::new(),
+        yielded: 0,
+        corrupted: corrupted.clone(),
+    };
+    let policy = MemoryPolicy::new(
+        Some(128),
+        SpillPolicy::SpillToDisk {
+            directory: dir.path().to_path_buf(),
+        },
+    );
+    let error = match SortIterator::new_with_policy(input, &[sort_key()], Some(policy)) {
+        Ok(_) => panic!("expected the missing run to fail reopening"),
+        Err(error) => error,
+    };
+    assert!(corrupted.get());
+    assert!(
+        matches!(&error, ExecutorError::InvalidOperation { operation, .. } if operation == "sort spill"),
+        "{error:?}"
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let input = VecIterator::new(
+        (0..6)
+            .rev()
+            .map(|id| Row::new(id, vec![SqlValue::Integer(id as i32)]))
+            .collect(),
+        vec![ColumnMetadata::new("id", ResolvedType::Integer)],
+    );
+    let policy = MemoryPolicy::new(
+        Some(128),
+        SpillPolicy::SpillToDisk {
+            directory: dir.path().to_path_buf(),
+        },
+    );
+    let mut sorted = SortIterator::new_with_policy(input, &[sort_key()], Some(policy)).unwrap();
+    let mut ids = Vec::new();
+    while let Some(row) = sorted.next_row() {
+        ids.push(row.unwrap().values.clone());
+    }
+    assert_eq!(
+        ids,
+        (0..6)
+            .map(|id| vec![SqlValue::Integer(id)])
+            .collect::<Vec<_>>()
+    );
     drop(sorted);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
