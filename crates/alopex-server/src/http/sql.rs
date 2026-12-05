@@ -856,7 +856,7 @@ pub(crate) async fn execute_session_statements_with_routing(
                     .transaction
                     .map_err(|err| ServerError::Sql(err.into()));
                 let catalog_rollback =
-                    state.apply_catalog_rollback_effects(rollback.catalog_rollback_effects);
+                    state.rollback_catalog(rollback.catalog_rollback_effects, true);
                 drop(handle.take_catalog_txn_guard(&operation).await);
                 match (transaction_rollback, catalog_rollback) {
                     (Ok(()), Ok(())) => Err(effect_error),
@@ -1116,7 +1116,8 @@ async fn execute_non_session_statements_with_routing_inner(
                 .async_rollback()
                 .await
                 .map_err(|err| ServerError::Sql(err.into()));
-            let catalog_rollback = state.apply_catalog_rollback_effects(catalog_rollback_effects);
+            let catalog_rollback =
+                state.rollback_catalog(catalog_rollback_effects, bookkeeping_error.is_some());
             if transaction_rollback.is_err() || catalog_rollback.is_err() {
                 tracing::error!(
                     execution = %execution_status,
@@ -1169,8 +1170,7 @@ async fn execute_non_session_statements_with_routing_inner(
                         .async_rollback()
                         .await
                         .map_err(|err| ServerError::Sql(err.into()));
-                    let catalog_rollback =
-                        state.apply_catalog_rollback_effects(catalog_rollback_effects);
+                    let catalog_rollback = state.rollback_catalog(catalog_rollback_effects, true);
                     match (transaction_rollback, catalog_rollback) {
                         (Ok(()), Ok(())) => Err(effect_error),
                         (transaction, catalog) => Err(ServerError::Internal(format!(
@@ -1182,12 +1182,15 @@ async fn execute_non_session_statements_with_routing_inner(
                 }
             },
             Err(execution_error) => {
-                let catalog_rollback_effects =
+                let (catalog_rollback_effects, bookkeeping_failed) =
                     match statement_effects_after_execution(&state, &lifecycle_candidates) {
-                        Ok((_, effects)) => effects,
-                        Err(_) => catalog_rollback_effects_after_bookkeeping_failure(
-                            &state,
-                            &lifecycle_candidates,
+                        Ok((_, effects)) => (effects, false),
+                        Err(_) => (
+                            catalog_rollback_effects_after_bookkeeping_failure(
+                                &state,
+                                &lifecycle_candidates,
+                            ),
+                            true,
                         ),
                     };
                 let transaction_rollback = txn
@@ -1195,7 +1198,7 @@ async fn execute_non_session_statements_with_routing_inner(
                     .await
                     .map_err(|err| ServerError::Sql(err.into()));
                 let catalog_rollback =
-                    state.apply_catalog_rollback_effects(catalog_rollback_effects);
+                    state.rollback_catalog(catalog_rollback_effects, bookkeeping_failed);
                 match (transaction_rollback, catalog_rollback) {
                     (Ok(()), Ok(())) => Err(ServerError::Sql(execution_error.into())),
                     (transaction, catalog) => Err(ServerError::Internal(format!(
@@ -4050,6 +4053,69 @@ mod tests {
         assert_eq!(actual.unique, expected.unique);
         assert_eq!(actual.method, expected.method);
         assert_eq!(actual.options, expected.options);
+    }
+
+    #[tokio::test]
+    async fn standalone_ddl_bookkeeping_failure_restores_usable_catalog() {
+        for (setup, statement, expected_table, expected_index) in [
+            ("", "CREATE TABLE t (id INTEGER)", false, false),
+            ("CREATE TABLE t (id INTEGER)", "DROP TABLE t", true, false),
+            (
+                "CREATE TABLE t (id INTEGER)",
+                "CREATE INDEX idx ON t (id)",
+                true,
+                false,
+            ),
+            (
+                "CREATE TABLE t (id INTEGER); CREATE INDEX idx ON t (id)",
+                "DROP INDEX idx",
+                true,
+                true,
+            ),
+        ] {
+            let (_temp_dir, state) = catalog_guard_test_server();
+            let timeout = Duration::from_secs(2);
+            for prerequisite in setup.split("; ").filter(|sql| !sql.is_empty()) {
+                execute_non_session_statements_with_routing(
+                    state.clone(),
+                    prerequisite,
+                    "setup",
+                    timeout,
+                )
+                .await
+                .expect("prepare DDL state");
+            }
+            POISON_BEFORE_EFFECT_COLLECTION.with(|flag| flag.set(true));
+            let error = execute_non_session_statements_with_routing(
+                state.clone(),
+                statement,
+                "fault",
+                timeout,
+            )
+            .await
+            .expect_err(statement);
+            assert!(
+                error.to_string().contains("catalog lock poisoned"),
+                "{statement}: {error}"
+            );
+            {
+                let catalog = state.catalog.read().expect("catalog usable after rollback");
+                assert_eq!(catalog.table_exists("t"), expected_table, "{statement}");
+                assert_eq!(
+                    catalog.get_index("idx").is_some(),
+                    expected_index,
+                    "{statement}"
+                );
+            }
+            execute_non_session_statements_with_routing(
+                state.clone(),
+                "CREATE TABLE follow_up (id INTEGER)",
+                "recovery",
+                timeout,
+            )
+            .await
+            .expect("subsequent DDL succeeds");
+        }
     }
 
     #[tokio::test]
