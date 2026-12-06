@@ -778,3 +778,50 @@ fn literal_sql_entry_aggregate_and_window_owners() {
         assert_eq!(own.iter().map(|e| e.3).max(), Some(peak));
     }
 }
+
+#[test]
+fn adaptive_postings_rewind_preserves_or_predicates_and_variable_width() {
+    let (_store, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+    )
+    .unwrap();
+    for id in 1..=40 {
+        let payload = "x".repeat(if id % 3 == 0 { 250 } else { 8 });
+        run(
+            &mut exec,
+            &catalog,
+            &format!("INSERT INTO docs VALUES ({id}, 'alpha beta {payload}')"),
+        )
+        .unwrap();
+    }
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE INDEX docs_fts ON docs(body) USING FTS",
+    )
+    .unwrap();
+    let sql =
+        "SELECT row_id, document FROM FTS_SEARCH('docs','body','alpha | beta') WHERE row_id > 5";
+    let expected = run(&mut exec, &catalog, sql).unwrap().unwrap().rows;
+    assert_eq!(expected.len(), 35);
+    let spill_dir = tempfile::tempdir().unwrap();
+    for policy in [
+        SpillPolicy::FailFast,
+        SpillPolicy::SpillToDisk {
+            directory: spill_dir.path().to_path_buf(),
+        },
+    ] {
+        exec.set_memory_policy(Some(MemoryPolicy::new(Some(1024), policy)));
+        assert_eq!(
+            run(&mut exec, &catalog, sql).unwrap().unwrap().rows,
+            expected
+        );
+        assert_eq!(
+            run(&mut exec, &catalog, sql).unwrap().unwrap().rows,
+            expected
+        );
+    }
+}

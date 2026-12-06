@@ -460,6 +460,9 @@ where
                     // Swap the 8-byte candidate id for the output Row footprint if it fits.
                     self.budget.release(posting_bytes)?;
                     if !self.budget.fits(out_bytes)? {
+                        rewind_posting_buffers(cursors, &mut self.budget)?;
+                    }
+                    if !self.budget.fits(out_bytes)? {
                         if self.row_buffer.is_empty() {
                             self.budget.try_reserve(out_bytes)?;
                         }
@@ -706,6 +709,9 @@ where
             prune_row_values(&mut values, self.needed_columns.as_deref());
             let row = Row::new(row_id, values);
             let out_bytes = row_accounted_bytes(&row)?;
+            if !self.budget.fits(out_bytes)? {
+                rewind_posting_buffers(&mut self.cursors, &mut self.budget)?;
+            }
             if !self.budget.fits(out_bytes)? {
                 if self.row_buffer.is_empty() {
                     self.budget.try_reserve(out_bytes)?;
@@ -1055,11 +1061,11 @@ fn refill_cursor<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     let old_bytes = (cursor.buffer.capacity() * size_of::<u64>()) as u64;
     cursor.buffer = VecDeque::new();
     budget.release(old_bytes)?;
-    // A bounded source fetches one candidate at a time. The output width is only
-    // known after hydration/pruning; speculatively filling the remaining budget
-    // with postings would starve that row, even when its minimum working set fits.
+    // Use at most half the available headroom for a bounded fetch. Actual output
+    // width is reconciled after hydration by rewinding unconsumed posting tails.
     let fetch_cap = if budget.limit_bytes().is_some() {
-        max_fitting_batch_len(budget, size_of::<u64>() as u64, 1).unwrap_or(1)
+        max_fitting_batch_len(budget, 2 * size_of::<u64>() as u64, postings_batch.max(1))
+            .unwrap_or(1)
     } else {
         postings_batch.max(1)
     };
@@ -1095,6 +1101,29 @@ fn refill_cursor<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     };
     cursor.buffer = batch.into();
     Ok(true)
+}
+
+// Heap heads remain owned and ordered. Re-read only the unconsumed tail;
+// even a previously exhausted cursor must resume when its tail was discarded.
+fn rewind_posting_buffers(
+    cursors: &mut [TermPostingCursor],
+    budget: &mut CheckedMemoryBudget,
+) -> Result<()> {
+    for cursor in cursors {
+        if let Some(first) = cursor.buffer.front().copied() {
+            cursor.next_row_id = first;
+            cursor.exhausted = false;
+        }
+        let bytes = (cursor.buffer.capacity() * size_of::<u64>()) as u64;
+        let minimum_bytes = (4 * size_of::<u64>()) as u64;
+        if bytes > minimum_bytes {
+            cursor.buffer = VecDeque::with_capacity(4);
+            budget.release(bytes - minimum_bytes)?;
+        } else {
+            cursor.buffer.clear();
+        }
+    }
+    Ok(())
 }
 
 fn replenish_dirty_cursors<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
