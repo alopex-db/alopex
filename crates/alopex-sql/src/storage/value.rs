@@ -209,6 +209,33 @@ pub enum SqlValue {
 }
 
 impl SqlValue {
+    /// Heap capacity retained beyond the inline SqlValue. Includes nested containers.
+    pub(crate) fn owned_heap_bytes(&self) -> usize {
+        match self {
+            Self::Text(v) => v.capacity(),
+            Self::Json(v) => v.0.capacity(),
+            Self::Blob(v) => v.capacity(),
+            Self::Vector(v) => v.capacity() * size_of::<f32>(),
+            Self::Array(v) => {
+                v.capacity() * size_of::<SqlValue>()
+                    + v.iter().map(Self::owned_heap_bytes).sum::<usize>()
+            }
+            Self::Map(v) => {
+                v.capacity() * size_of::<(SqlValue, SqlValue)>()
+                    + v.iter()
+                        .map(|(k, v)| k.owned_heap_bytes() + v.owned_heap_bytes())
+                        .sum::<usize>()
+            }
+            Self::Struct(v) => {
+                v.capacity() * size_of::<(String, SqlValue)>()
+                    + v.iter()
+                        .map(|(k, v)| k.capacity() + v.owned_heap_bytes())
+                        .sum::<usize>()
+            }
+            _ => 0,
+        }
+    }
+
     /// Canonical JSON mapping used by public surfaces for nested values.
     pub fn nested_json_text(&self) -> Option<String> {
         matches!(self, Self::Array(_) | Self::Map(_) | Self::Struct(_))

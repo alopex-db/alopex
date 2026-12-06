@@ -116,42 +116,69 @@ pub fn tokenize_builtin_in(
     _purpose: TokenizePurpose,
     workspace: &Workspace,
 ) -> Result<OwnedTokens, BuiltinAnalyzerError> {
-    if !["simple", "english"]
-        .iter()
-        .any(|name| config.eq_ignore_ascii_case(name))
-    {
-        return Err(BuiltinAnalyzerError::Unsupported);
-    }
-    if input.len() > MAX_DOCUMENT_BYTES {
-        return Err(BuiltinAnalyzerError::DocumentLimit);
-    }
-    let mut count = 0usize;
-    let mut bytes = 0usize;
-    for (_, run) in run_spans(input) {
-        count += 1;
-        if count > MAX_TOKENS {
-            return Err(BuiltinAnalyzerError::TokenLimit);
+    let plan = BuiltinTokenPlan::new(config, input)?;
+    allocate_tokens(workspace, plan.bytes(), || plan.allocate())
+}
+
+/// Borrows the exact input used to size the allocation.
+pub(crate) struct BuiltinTokenPlan<'a> {
+    config: &'a str,
+    input: &'a str,
+    count: usize,
+    bytes: u64,
+}
+
+impl<'a> BuiltinTokenPlan<'a> {
+    pub(crate) fn new(config: &'a str, input: &'a str) -> Result<Self, BuiltinAnalyzerError> {
+        if !["simple", "english"]
+            .iter()
+            .any(|name| config.eq_ignore_ascii_case(name))
+        {
+            return Err(BuiltinAnalyzerError::Unsupported);
         }
-        // At most three scalar outputs per input scalar, on <= 1 MiB input.
-        bytes += normalized_len(run);
-    }
-    allocate_tokens(
-        workspace,
-        (bytes + count * size_of::<Token>()) as u64,
-        || {
-            let mut tokens = Vec::with_capacity(count);
-            for (start, run) in run_spans(input) {
-                tokens.push(Token {
-                    text: stem(config, admitted_lowercase(run)),
-                    position: tokens.len() + 1,
-                    position_length: 1,
-                    start,
-                    end: start + run.len(),
-                });
+        if input.len() > MAX_DOCUMENT_BYTES {
+            return Err(BuiltinAnalyzerError::DocumentLimit);
+        }
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for (_, run) in run_spans(input) {
+            count += 1;
+            if count > MAX_TOKENS {
+                return Err(BuiltinAnalyzerError::TokenLimit);
             }
-            tokens
-        },
-    )
+            // At most three scalar outputs per input scalar, on <= 1 MiB input.
+            bytes += normalized_len(run);
+        }
+        Ok(Self {
+            config,
+            input,
+            count,
+            bytes: (bytes + count * size_of::<Token>()) as u64,
+        })
+    }
+
+    pub(crate) fn match_scratch_bytes(&self, query: &Query) -> usize {
+        (self.count + 2) * boolean_layers(query)
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Caller must hold a reservation for bytes() before invoking this method.
+    pub(crate) fn allocate(self) -> Vec<Token> {
+        let mut tokens = Vec::with_capacity(self.count);
+        for (start, run) in run_spans(self.input) {
+            tokens.push(Token {
+                text: stem(self.config, admitted_lowercase(run)),
+                position: tokens.len() + 1,
+                position_length: 1,
+                start,
+                end: start + run.len(),
+            });
+        }
+        tokens
+    }
 }
 
 fn allocate_tokens(
@@ -779,6 +806,95 @@ fn format_query_precedence(query: &Query, parent: u8) -> String {
     } else {
         value
     }
+}
+
+// A phrase maps possible start positions to exclusive ends. A byte per position
+// collapses duplicate paths from OR without materializing all matching spans.
+fn phrase_layers(query: &Query) -> usize {
+    match query {
+        Query::Term { .. } => 0,
+        Query::Not(inner) => boolean_layers(inner),
+        Query::And(left, right) => phrase_layers(left).max(boolean_layers(right)),
+        Query::Or(left, right) => 1 + phrase_layers(left).max(phrase_layers(right)),
+        Query::Phrase(left, right) => phrase_layers(left).max(phrase_layers(right)),
+    }
+}
+
+fn boolean_layers(query: &Query) -> usize {
+    match query {
+        Query::Term { .. } => 0,
+        Query::Not(inner) => boolean_layers(inner),
+        Query::And(left, right) | Query::Or(left, right) => {
+            boolean_layers(left).max(boolean_layers(right))
+        }
+        Query::Phrase(..) => 1 + phrase_layers(query),
+    }
+}
+
+fn phrase_ends(tokens: &[Token], query: &Query, positions: &mut [u8], scratch: &mut [u8]) {
+    match query {
+        Query::Term { .. } => {
+            for (i, token) in tokens.iter().enumerate().rev() {
+                positions[i + 2] =
+                    positions[i + 1] & u8::from(positive_token_match(query, &token.text));
+            }
+            positions[..2].fill(0);
+        }
+        Query::Not(inner) => {
+            let matched = positions[0] != 0 && !builtin_matches(tokens, inner, scratch);
+            positions.fill(0);
+            positions[1] = u8::from(matched);
+        }
+        Query::And(left, right) => {
+            if builtin_matches(tokens, right, scratch) {
+                phrase_ends(tokens, left, positions, scratch);
+            } else {
+                positions.fill(0);
+            }
+        }
+        Query::Or(left, right) => {
+            let (other, rest) = scratch.split_at_mut(positions.len());
+            other.copy_from_slice(positions);
+            phrase_ends(tokens, left, positions, rest);
+            phrase_ends(tokens, right, other, rest);
+            for (a, b) in positions.iter_mut().zip(other) {
+                *a |= *b;
+            }
+        }
+        Query::Phrase(left, right) => {
+            phrase_ends(tokens, left, positions, scratch);
+            phrase_ends(tokens, right, positions, scratch);
+        }
+    }
+}
+
+fn builtin_matches(tokens: &[Token], query: &Query, scratch: &mut [u8]) -> bool {
+    match query {
+        Query::And(left, right) => {
+            builtin_matches(tokens, left, scratch) && builtin_matches(tokens, right, scratch)
+        }
+        Query::Or(left, right) => {
+            builtin_matches(tokens, left, scratch) || builtin_matches(tokens, right, scratch)
+        }
+        Query::Not(inner) => !builtin_matches(tokens, inner, scratch),
+        Query::Term { .. } => tokens.iter().any(|t| positive_token_match(query, &t.text)),
+        Query::Phrase(..) => {
+            let (positions, rest) = scratch.split_at_mut(tokens.len() + 2);
+            positions.fill(1);
+            phrase_ends(tokens, query, positions, rest);
+            positions.contains(&1)
+        }
+    }
+}
+
+pub(crate) fn builtin_score(tokens: &[Token], query: &Query, scratch: &mut [u8]) -> Option<f64> {
+    builtin_matches(tokens, query, scratch).then(|| {
+        let matched = tokens
+            .iter()
+            .filter(|token| positive_token_match(query, &token.text))
+            .count();
+        matched as f64 / tokens.len().max(1) as f64
+    })
 }
 
 pub fn matches_query(tokens: &[Token], query: &Query) -> bool {

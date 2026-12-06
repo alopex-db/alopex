@@ -168,12 +168,12 @@ async fn rest_sql_memory_policy_output_limit_and_max_response_are_independent() 
         .await;
     }
 
-    // 1. Tight SQL FailFast limit (300 B): pure streaming query (larger total response!) succeeds;
+    // 1. Tight SQL FailFast limit (414 B): pure streaming query (larger total response!) succeeds;
     //    SORT fails cleanly with zero done:true; SpillToDisk makes SORT succeed cleanly.
     let spill_dir = dir.path().join("spill");
     state.set_memory_policy(Some(
         MemoryControlPolicy::from_env()
-            .with_limit_bytes(Some(300))
+            .with_limit_bytes(Some(414))
             .with_output_limit_bytes(None),
     ));
 
@@ -186,7 +186,7 @@ async fn rest_sql_memory_policy_output_limit_and_max_response_are_independent() 
     assert_eq!(st, StatusCode::OK);
     let items = parse_jsonl(&body);
     assert!(
-        body.len() > 300,
+        body.len() > 414,
         "cumulative stream response exceeds operator limit"
     );
     assert_eq!(items.len(), 31);
@@ -205,7 +205,7 @@ async fn rest_sql_memory_policy_output_limit_and_max_response_are_independent() 
 
     state.set_memory_policy(Some(
         MemoryControlPolicy::from_env()
-            .with_limit_bytes(Some(300))
+            .with_limit_bytes(Some(414))
             .with_spill_policy(SpillPolicy::SpillToDisk {
                 directory: spill_dir.clone(),
             })
@@ -457,7 +457,7 @@ async fn rest_sorted_fts_policy_format_matrix_recovers_and_cleans_spills() {
         for streaming in [false, true] {
             for spill in [false, true] {
                 let mut policy = MemoryControlPolicy::from_env()
-                    .with_limit_bytes(Some(300))
+                    .with_limit_bytes(Some(373))
                     .with_output_limit_bytes(None);
                 if spill {
                     policy = policy.with_spill_policy(SpillPolicy::SpillToDisk {

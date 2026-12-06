@@ -66,7 +66,6 @@ enum FtsMode {
         cursors: Box<[TermPostingCursor]>,
         heap: BinaryHeap<Reverse<(u64, usize)>>,
         postings_batch: usize,
-        stashed_row_id: Option<u64>,
     },
 }
 
@@ -185,11 +184,13 @@ where
             }
         })?;
 
-        let budget = CheckedMemoryBudget::new(memory.cloned()).with_stage("source");
+        let mut budget = CheckedMemoryBudget::new(memory.cloned()).with_stage("source");
         let mode = match index {
             Some(index) => match fts_bridge::index_candidate_terms(&index, &query)? {
                 Some(terms) => {
                     let postings_batch = posting_batch_for_budget(&budget, terms.len());
+                    let count = terms.len();
+                    budget.try_reserve(cursor_owner_bytes(terms.iter())?)?;
                     let cursors = terms
                         .into_iter()
                         .map(|term| TermPostingCursor {
@@ -198,16 +199,15 @@ where
                             next_row_id: 0,
                             exhausted: false,
                             needs_refill: true,
-                            owner_accounted: false,
+                            owner_accounted: true,
                         })
                         .collect::<Vec<_>>()
                         .into_boxed_slice();
                     FtsMode::Index {
                         index: Box::new(index),
                         cursors,
-                        heap: BinaryHeap::new(),
+                        heap: BinaryHeap::with_capacity(count),
                         postings_batch,
-                        stashed_row_id: None,
                     }
                 }
                 None => FtsMode::Scan {
@@ -287,7 +287,7 @@ where
                     }
                 };
                 for entry in &mut range_iter {
-                    let (row_id, table_row) = match entry {
+                    let (row_id, mut table_row) = match entry {
                         Ok(item) => item,
                         Err(err) => {
                             if !self.row_buffer.is_empty() {
@@ -299,16 +299,26 @@ where
                         }
                     };
                     scanned += 1;
-                    let maybe_row = match Self::evaluate_row_fields(
+                    match Self::evaluate_row_fields(
+                        &mut self.budget,
+                        &mut self.row_buffer,
                         &self.config,
                         &self.query,
                         self.column,
                         &self.primary_key_indices,
                         &self.needed,
                         row_id,
-                        &table_row,
+                        &mut table_row,
                     ) {
-                        Ok(row) => row,
+                        Ok(()) => (),
+                        Err(ExecutorError::ResourceExhausted { .. })
+                            if !self.row_buffer.is_empty() =>
+                        {
+                            *next_row_id = row_id;
+                            self.batch_cap = self.row_buffer.len();
+                            hit_eof = false;
+                            break;
+                        }
                         Err(err) => {
                             if !self.row_buffer.is_empty() {
                                 self.pending_error = Some(err);
@@ -318,30 +328,6 @@ where
                             return Err(err);
                         }
                     };
-                    if let Some(out_row) = maybe_row {
-                        let out_bytes = match row_accounted_bytes(&out_row) {
-                            Ok(bytes) => bytes,
-                            Err(err) => {
-                                if !self.row_buffer.is_empty() {
-                                    self.pending_error = Some(err);
-                                    hit_eof = false;
-                                    break;
-                                }
-                                return Err(err);
-                            }
-                        };
-                        if !self.budget.fits(out_bytes)? {
-                            if self.row_buffer.is_empty() {
-                                self.budget.try_reserve(out_bytes)?;
-                            }
-                            *next_row_id = row_id;
-                            self.batch_cap = self.row_buffer.len().max(1);
-                            hit_eof = false;
-                            break;
-                        }
-                        self.budget.try_reserve(out_bytes)?;
-                        self.row_buffer.push_back(out_row);
-                    }
                     match row_id.checked_add(1) {
                         Some(next) => *next_row_id = next,
                         None => {
@@ -365,7 +351,6 @@ where
                 cursors,
                 heap,
                 postings_batch,
-                stashed_row_id,
             } => {
                 let mut txn_ref = self.txn.borrow_mut();
                 let batch_limit = if self.budget.limit_bytes().is_some() {
@@ -375,26 +360,22 @@ where
                 };
                 let mut index_eof = false;
                 while self.row_buffer.len() < batch_limit {
-                    let candidate = if let Some(row_id) = stashed_row_id.take() {
-                        Some(row_id)
-                    } else {
-                        match next_dedup_posting(
-                            &mut **txn_ref,
-                            index,
-                            cursors,
-                            heap,
-                            *postings_batch,
-                            &mut self.budget,
-                        ) {
-                            Ok(candidate) => candidate,
-                            Err(err) => {
-                                if !self.row_buffer.is_empty() {
-                                    self.pending_error = Some(err);
-                                    index_eof = false;
-                                    break;
-                                }
-                                return Err(err);
+                    let candidate = match next_dedup_posting(
+                        &mut **txn_ref,
+                        index,
+                        cursors,
+                        heap,
+                        *postings_batch,
+                        &mut self.budget,
+                    ) {
+                        Ok(candidate) => candidate,
+                        Err(err) => {
+                            if !self.row_buffer.is_empty() {
+                                self.pending_error = Some(err);
+                                index_eof = false;
+                                break;
                             }
+                            return Err(err);
                         }
                     };
                     let Some(row_id) = candidate else {
@@ -416,63 +397,42 @@ where
                             }
                         }
                     };
-                    let Some(table_row) = table_row else {
+                    let Some(mut table_row) = table_row else {
                         self.budget.release(size_of::<u64>() as u64)?;
                         continue;
                     };
-                    let maybe_row = match Self::evaluate_row_fields(
-                        &self.config,
-                        &self.query,
-                        self.column,
-                        &self.primary_key_indices,
-                        &self.needed,
-                        row_id,
-                        &table_row,
-                    ) {
-                        Ok(row) => row,
-                        Err(err) => {
-                            let _ = self.budget.release(size_of::<u64>() as u64);
-                            if !self.row_buffer.is_empty() {
-                                self.pending_error = Some(err);
-                                index_eof = false;
-                                break;
-                            }
-                            return Err(err);
-                        }
+                    let mut evaluate = |budget: &mut CheckedMemoryBudget| {
+                        Self::evaluate_row_fields(
+                            budget,
+                            &mut self.row_buffer,
+                            &self.config,
+                            &self.query,
+                            self.column,
+                            &self.primary_key_indices,
+                            &self.needed,
+                            row_id,
+                            &mut table_row,
+                        )
                     };
-                    let Some(out_row) = maybe_row else {
-                        self.budget.release(size_of::<u64>() as u64)?;
-                        continue;
-                    };
-                    let out_bytes = match row_accounted_bytes(&out_row) {
-                        Ok(bytes) => bytes,
-                        Err(err) => {
-                            let _ = self.budget.release(size_of::<u64>() as u64);
-                            if !self.row_buffer.is_empty() {
-                                self.pending_error = Some(err);
-                                index_eof = false;
-                                break;
-                            }
-                            return Err(err);
-                        }
-                    };
-                    let posting_bytes = size_of::<u64>() as u64;
-                    // Swap the 8-byte candidate id for the output Row footprint if it fits.
-                    self.budget.release(posting_bytes)?;
-                    if !self.budget.fits(out_bytes)? {
+                    let mut result = evaluate(&mut self.budget);
+                    if matches!(result, Err(ExecutorError::ResourceExhausted { .. }))
+                        && cursors.iter().any(|c| c.buffer.capacity() > 4)
+                    {
                         rewind_posting_buffers(cursors, &mut self.budget)?;
+                        result = evaluate(&mut self.budget);
                     }
-                    if !self.budget.fits(out_bytes)? {
-                        if self.row_buffer.is_empty() {
-                            self.budget.try_reserve(out_bytes)?;
+                    match result {
+                        Ok(()) => self.budget.release(size_of::<u64>() as u64)?,
+                        Err(err) => {
+                            let _ = self.budget.release(size_of::<u64>() as u64);
+                            if !self.row_buffer.is_empty() {
+                                self.pending_error = Some(err);
+                                index_eof = false;
+                                break;
+                            }
+                            return Err(err);
                         }
-                        self.budget.try_reserve(posting_bytes)?;
-                        *stashed_row_id = Some(row_id);
-                        self.batch_cap = self.row_buffer.len().max(1);
-                        break;
-                    }
-                    self.budget.try_reserve(out_bytes)?;
-                    self.row_buffer.push_back(out_row);
+                    };
                 }
                 Ok(!self.row_buffer.is_empty() || !index_eof)
             }
@@ -480,59 +440,154 @@ where
     }
 
     fn evaluate_row_fields(
+        budget: &mut CheckedMemoryBudget,
+        buffer: &mut VecDeque<Row>,
         config: &str,
         query: &fts::Query,
         column: usize,
         primary_key_indices: &[usize],
         needed: &FtsNeededColumns,
         row_id: u64,
-        table_row: &[SqlValue],
-    ) -> Result<Option<Row>> {
-        let SqlValue::Text(document) = &table_row[column] else {
-            return Ok(None);
+        table_row: &mut Vec<SqlValue>,
+    ) -> Result<()> {
+        // Storage has already decoded the row. Charge its full returned capacity before
+        // allocating any analyzer or projection state alongside it.
+        let decoded = table_row.capacity() * size_of::<SqlValue>()
+            + table_row
+                .iter()
+                .map(SqlValue::owned_heap_bytes)
+                .sum::<usize>();
+        budget.try_reserve(decoded as u64)?;
+        let result = (|| {
+            let SqlValue::Text(document) = &table_row[column] else {
+                return Ok(0);
+            };
+            let score = document_score(budget, config, document, query)?;
+            let Some(score) = score else { return Ok(0) };
+            let signed_row_id =
+                i64::try_from(row_id).map_err(|_| ExecutorError::InvalidOperation {
+                    operation: "FTS_SEARCH".into(),
+                    reason: "row id exceeds BIGINT".into(),
+                })?;
+            let headline_val = if needed.headline {
+                let text = fts::headline(config, document, query).map_err(|reason| {
+                    ExecutorError::InvalidOperation {
+                        operation: "FTS_SEARCH".into(),
+                        reason,
+                    }
+                })?;
+                SqlValue::Text(text)
+            } else {
+                SqlValue::Null
+            };
+            let value_count = 4 + primary_key_indices.len();
+            let mut payload = value_count * size_of::<SqlValue>() + headline_val.owned_heap_bytes();
+            // Transfer selected storage allocations. Only a primary key also projected as the
+            // document needs a second copy.
+            let mut transferred = 0;
+            if needed.document {
+                transferred += document.capacity();
+            }
+            for (i, &idx) in primary_key_indices.iter().enumerate() {
+                if needed.primary_keys[i] {
+                    if idx == column && needed.document {
+                        payload += document.len();
+                    } else {
+                        transferred += table_row[idx].owned_heap_bytes();
+                    }
+                }
+            }
+            let old_cap = buffer.capacity();
+            let new_cap = if buffer.len() == old_cap {
+                old_cap.max(1) + old_cap
+            } else {
+                0
+            };
+            // Keep the old queue reservation through replacement. append moves the retained rows.
+            budget.try_reserve((payload + new_cap * size_of::<Row>()) as u64)?;
+            if new_cap != 0 {
+                let mut replacement = VecDeque::with_capacity(new_cap);
+                replacement.append(buffer);
+                *buffer = replacement;
+                budget.release((old_cap * size_of::<Row>()) as u64)?;
+            }
+            let mut values = Vec::with_capacity(value_count);
+            values.push(SqlValue::BigInt(signed_row_id));
+            values.push(SqlValue::Null);
+            values.push(SqlValue::Double(score));
+            values.push(headline_val);
+            for (i, &idx) in primary_key_indices.iter().enumerate() {
+                values.push(if !needed.primary_keys[i] {
+                    SqlValue::Null
+                } else if idx == column && needed.document {
+                    table_row[idx].clone()
+                } else {
+                    std::mem::replace(&mut table_row[idx], SqlValue::Null)
+                });
+            }
+            if needed.document {
+                values[1] = std::mem::replace(&mut table_row[column], SqlValue::Null);
+            }
+            buffer.push_back(Row::new(row_id, values));
+            Ok(transferred)
+        })();
+        // On failure the storage row remains intact for an adaptive posting retry.
+        let transferred = match result {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                budget.release(decoded as u64)?;
+                return Err(err);
+            }
         };
-        let tokens =
+        *table_row = Vec::new();
+        budget.release((decoded - transferred) as u64)
+    }
+}
+
+fn document_score(
+    budget: &mut CheckedMemoryBudget,
+    config: &str,
+    document: &str,
+    query: &fts::Query,
+) -> Result<Option<f64>> {
+    let score = if config.eq_ignore_ascii_case("simple") || config.eq_ignore_ascii_case("english") {
+        let plan = fts::BuiltinTokenPlan::new(config, document).map_err(|err| {
+            ExecutorError::InvalidOperation {
+                operation: "FTS_SEARCH".into(),
+                reason: err.to_string(),
+            }
+        })?;
+        let scratch = plan.match_scratch_bytes(query);
+        let bytes = plan.bytes() + scratch as u64;
+        budget.try_reserve(bytes)?;
+        let score = fts::builtin_score(&plan.allocate(), query, &mut vec![0; scratch]);
+        budget.release(bytes)?;
+        score
+    } else {
+        let plugin =
             fts::tokenize(config, document).map_err(|reason| ExecutorError::InvalidOperation {
                 operation: "FTS_SEARCH".into(),
                 reason,
             })?;
-        if !fts::matches_query(&tokens, query) {
-            return Ok(None);
-        }
-        let signed_row_id = i64::try_from(row_id).map_err(|_| ExecutorError::InvalidOperation {
-            operation: "FTS_SEARCH".into(),
-            reason: "row id exceeds BIGINT".into(),
-        })?;
-        let headline_val = if needed.headline {
-            let text = fts::headline(config, document, query).map_err(|reason| {
-                ExecutorError::InvalidOperation {
-                    operation: "FTS_SEARCH".into(),
-                    reason,
-                }
-            })?;
-            SqlValue::Text(text)
-        } else {
-            SqlValue::Null
+        fts::matches_query(&plugin, query).then(|| fts::rank(&plugin, query))
+    };
+    Ok(score)
+}
+
+impl<'a, 'txn, S, T> Drop for FtsSearchIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    fn drop(&mut self) {
+        self.mode = FtsMode::Scan {
+            next_row_id: 0,
+            exhausted: true,
         };
-        let score = fts::rank(&tokens, query);
-        let doc_val = if needed.document {
-            SqlValue::Text(document.clone())
-        } else {
-            SqlValue::Null
-        };
-        let mut values = Vec::with_capacity(4 + primary_key_indices.len());
-        values.push(SqlValue::BigInt(signed_row_id));
-        values.push(doc_val);
-        values.push(SqlValue::Double(score));
-        values.push(headline_val);
-        for (i, &pk_idx) in primary_key_indices.iter().enumerate() {
-            if needed.primary_keys.get(i).copied().unwrap_or(false) {
-                values.push(table_row[pk_idx].clone());
-            } else {
-                values.push(SqlValue::Null);
-            }
+        self.row_buffer = VecDeque::new();
+        if !std::thread::panicking() {
+            self.budget.reset();
         }
-        Ok(Some(Row::new(row_id, values)))
     }
 }
 
@@ -575,7 +630,17 @@ where
             }
         }
         let row = self.row_buffer.pop_front()?;
-        match row_accounted_bytes(&row).and_then(|bytes| self.budget.release(bytes)) {
+        let mut bytes = row.values.capacity() * size_of::<SqlValue>()
+            + row
+                .values
+                .iter()
+                .map(SqlValue::owned_heap_bytes)
+                .sum::<usize>();
+        if self.row_buffer.is_empty() {
+            bytes += self.row_buffer.capacity() * size_of::<Row>();
+            self.row_buffer = VecDeque::new();
+        }
+        match self.budget.release(bytes as u64) {
             Ok(()) => Some(Ok(row)),
             Err(err) => Some(Err(err)),
         }
@@ -1117,8 +1182,9 @@ fn rewind_posting_buffers(
         let bytes = (cursor.buffer.capacity() * size_of::<u64>()) as u64;
         let minimum_bytes = (4 * size_of::<u64>()) as u64;
         if bytes > minimum_bytes {
-            cursor.buffer = VecDeque::with_capacity(4);
+            cursor.buffer = VecDeque::new();
             budget.release(bytes - minimum_bytes)?;
+            cursor.buffer = VecDeque::with_capacity(4);
         } else {
             cursor.buffer.clear();
         }
@@ -1172,7 +1238,7 @@ fn next_dedup_posting<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
         .first()
         .is_some_and(|cursor| !cursor.owner_accounted)
     {
-        let bytes = cursor_owner_bytes(cursors)?;
+        let bytes = cursor_owner_bytes(cursors.iter().map(|c| &c.term))?;
         budget.try_reserve(bytes)?;
         // Heap entries are retained even after pop. Allocate once, before reading postings.
         *heap = BinaryHeap::with_capacity(cursors.len());
@@ -1197,15 +1263,13 @@ fn next_dedup_posting<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     Ok(Some(row_id))
 }
 
-// Catalog metadata and the transaction snapshot are shared inputs, not posting-owner storage.
-fn cursor_owner_bytes(cursors: &[TermPostingCursor]) -> Result<u64> {
-    let fixed = cursors
+fn cursor_owner_bytes<'a>(terms: impl ExactSizeIterator<Item = &'a String>) -> Result<u64> {
+    let fixed = terms
         .len()
         .checked_mul(size_of::<TermPostingCursor>() + size_of::<Reverse<(u64, usize)>>());
-    cursors
-        .iter()
-        .fold(fixed, |total, cursor| {
-            total.and_then(|bytes| bytes.checked_add(cursor.term.capacity()))
+    terms
+        .fold(fixed, |total, term| {
+            total.and_then(|bytes| bytes.checked_add(term.capacity()))
         })
         .map(|bytes| bytes as u64)
         .ok_or_else(|| ExecutorError::InvalidOperation {
@@ -1233,6 +1297,9 @@ mod source_owner_tests {
         // 64-bit layout: String 24 + deque 32 + id 8 + three flags/padding 8;
         // heap pair 16 and retained term allocation 40.
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(cursor_owner_bytes(&cursors).unwrap(), 128);
+        assert_eq!(
+            cursor_owner_bytes(cursors.iter().map(|c| &c.term)).unwrap(),
+            128
+        );
     }
 }
