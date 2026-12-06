@@ -2,13 +2,13 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use alopex_sql::Span;
 use alopex_sql::catalog::ColumnMetadata;
 use alopex_sql::executor::query::iterator::{RowIterator, SortIterator, VecIterator};
 use alopex_sql::executor::{ExecutorError, MemoryPolicy, Result, Row, SpillPolicy};
 use alopex_sql::planner::typed_expr::{SortExpr, TypedExpr, TypedExprKind};
 use alopex_sql::planner::types::ResolvedType;
 use alopex_sql::storage::SqlValue;
-use alopex_sql::Span;
 
 fn sort_key() -> SortExpr {
     SortExpr {
@@ -316,4 +316,38 @@ fn sort_reopen_error_removes_remaining_runs_and_directory_is_reusable() {
     );
     drop(sorted);
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn sort_literal_owned_peak_edges() {
+    use alopex_core::sql::stream::SpillMetricsSink;
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<(&'static str, u64, u64)>>);
+    impl SpillMetricsSink for Sink {
+        fn record_spill(&self, _: u64, _: u64) {}
+        fn record_memory(&self, stage: &'static str, _: u64, used: u64, peak: u64) {
+            self.0.lock().unwrap().push((stage, used, peak));
+        }
+    }
+    // Row header 32 + integer 4 + key vector header 24 + integer key 4.
+    for limit in [63, 64, 65] {
+        let sink = Arc::new(Sink::default());
+        let input = VecIterator::new(
+            vec![Row::new(1, vec![SqlValue::Integer(1)])],
+            vec![ColumnMetadata::new("id", ResolvedType::Integer)],
+        );
+        let result = SortIterator::new_with_policy(
+            input,
+            &[sort_key()],
+            Some(MemoryPolicy::new(Some(limit), SpillPolicy::FailFast).with_metrics(sink.clone())),
+        );
+        assert_eq!(result.is_ok(), limit >= 64);
+        let events = sink.0.lock().unwrap();
+        if limit >= 64 {
+            assert!(events.contains(&("sort", 64, 64)));
+        } else {
+            assert!(events.is_empty());
+        }
+    }
 }

@@ -202,7 +202,7 @@ impl<I: RowIterator> SortIterator<I> {
         policy: Option<MemoryPolicy>,
     ) -> Result<Self> {
         let schema = input.schema().to_vec();
-        let mut budget = CheckedMemoryBudget::new(policy.clone());
+        let mut budget = CheckedMemoryBudget::new(policy.clone()).with_stage("sort");
 
         if order_by.is_empty() {
             let mut rows = Vec::new();
@@ -507,7 +507,7 @@ impl<I: RowIterator> TopNIterator<I> {
         let target_k = usize::try_from(limit.saturating_add(offset)).unwrap_or(usize::MAX);
         let shared_order: Arc<[SortExpr]> = Arc::from(order_by.to_vec());
         let mut heap: BinaryHeap<TopNHeapItem> = BinaryHeap::with_capacity(target_k.min(4096));
-        let mut budget = CheckedMemoryBudget::new(policy.clone());
+        let mut budget = CheckedMemoryBudget::new(policy.clone()).with_stage("topn");
         let mut runs = PendingSortRuns::default();
         let mut keyed: Vec<(Row, Vec<SqlValue>)> = Vec::new();
         let mut run_max_bytes = 0u64;
@@ -1031,7 +1031,7 @@ impl<I: RowIterator> LimitIterator<I> {
             tie_keys,
             boundary: None,
             boundary_bytes: 0,
-            budget: CheckedMemoryBudget::new(policy),
+            budget: CheckedMemoryBudget::new(policy).with_stage("limit_ties"),
             done: false,
         }
     }

@@ -100,7 +100,7 @@ struct WindowBudget {
 impl WindowBudget {
     fn new(policy: Option<&MemoryPolicy>) -> Self {
         Self {
-            budget: CheckedMemoryBudget::new(policy.cloned()),
+            budget: CheckedMemoryBudget::new(policy.cloned()).with_stage("window"),
             policy: policy.cloned(),
         }
     }

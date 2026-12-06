@@ -63,6 +63,7 @@ pub(crate) fn sort_entry_bytes(row: &Row, keys: &[SqlValue]) -> Result<u64> {
 pub(crate) struct CheckedMemoryBudget {
     policy: Option<MemoryPolicy>,
     used_bytes: u64,
+    observation: alopex_core::sql::stream::MemoryObservation,
 }
 
 impl CheckedMemoryBudget {
@@ -70,6 +71,18 @@ impl CheckedMemoryBudget {
         Self {
             policy,
             used_bytes: 0,
+            observation: alopex_core::sql::stream::MemoryObservation::new("unspecified"),
+        }
+    }
+
+    pub(crate) fn with_stage(mut self, stage: &'static str) -> Self {
+        self.observation = alopex_core::sql::stream::MemoryObservation::new(stage);
+        self
+    }
+
+    fn observe(&mut self) {
+        if let Some(policy) = &self.policy {
+            self.observation.observe(policy, self.used_bytes);
         }
     }
 
@@ -113,6 +126,7 @@ impl CheckedMemoryBudget {
             return Err(memory_limit_exceeded(next, limit));
         }
         self.used_bytes = next;
+        self.observe();
         Ok(())
     }
 
@@ -127,11 +141,13 @@ impl CheckedMemoryBudget {
                         self.used_bytes
                     ),
                 })?;
+        self.observe();
         Ok(())
     }
 
     pub(crate) fn reset(&mut self) {
         self.used_bytes = 0;
+        self.observe();
     }
 }
 
@@ -188,6 +204,40 @@ impl ByteSized for SqlValue {
                 .iter()
                 .map(|(name, value)| name.len() as u64 + value.estimated_bytes())
                 .sum(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod observation_regression {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<(u64, u64)>>);
+    impl SpillMetricsSink for Sink {
+        fn record_spill(&self, _: u64, _: u64) {}
+        fn record_memory(&self, _: &'static str, _: u64, used: u64, peak: u64) {
+            self.0.lock().unwrap().push((used, peak));
+        }
+    }
+    #[test]
+    fn literal_reservation_edges() {
+        for stage in ["source", "aggregate", "sort", "topn", "window"] {
+            for limit in [7, 8, 9] {
+                let sink = Arc::new(Sink::default());
+                let p = MemoryPolicy::new(Some(limit), SpillPolicy::FailFast)
+                    .with_metrics(sink.clone());
+                let mut b = CheckedMemoryBudget::new(Some(p)).with_stage(stage);
+                let result = b.try_reserve(8);
+                assert_eq!(result.is_ok(), limit >= 8);
+                assert_eq!(b.used_bytes(), if limit >= 8 { 8 } else { 0 });
+                if limit >= 8 {
+                    b.reset();
+                    assert_eq!(*sink.0.lock().unwrap(), vec![(8, 8), (0, 8)]);
+                } else {
+                    assert!(sink.0.lock().unwrap().is_empty());
+                }
+            }
         }
     }
 }

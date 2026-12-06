@@ -2403,7 +2403,7 @@ impl<'a> AggregateIterator<'a> {
 
     /// Attach a memory policy for enforcing in-flight aggregation limits.
     pub fn with_memory_policy(mut self, policy: Option<MemoryPolicy>) -> Self {
-        self.memory_tracker = policy.map(MemoryTracker::new);
+        self.memory_tracker = policy.map(|p| MemoryTracker::new(p).with_stage("aggregate"));
         self
     }
 
@@ -2771,13 +2771,13 @@ impl<'a> StreamingAggregateIterator<'a> {
             finished: false,
             next_row_id: 0,
             saw_row: false,
-            budget: CheckedMemoryBudget::new(None),
+            budget: CheckedMemoryBudget::new(None).with_stage("aggregate"),
             charged_bytes: 0,
         }
     }
 
     pub fn with_memory_policy(mut self, policy: Option<MemoryPolicy>) -> Self {
-        self.budget = CheckedMemoryBudget::new(policy);
+        self.budget = CheckedMemoryBudget::new(policy).with_stage("aggregate");
         self
     }
 

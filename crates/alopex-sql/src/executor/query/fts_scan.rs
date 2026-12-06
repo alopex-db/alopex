@@ -184,7 +184,7 @@ where
             }
         })?;
 
-        let budget = CheckedMemoryBudget::new(memory.cloned());
+        let budget = CheckedMemoryBudget::new(memory.cloned()).with_stage("source");
         let mode = match index {
             Some(index) => match fts_bridge::index_candidate_terms(&index, &query)? {
                 Some(terms) => {
@@ -588,7 +588,7 @@ where
         needed_columns: Option<Vec<bool>>,
         memory: Option<&MemoryPolicy>,
     ) -> Self {
-        let budget = CheckedMemoryBudget::new(memory.cloned());
+        let budget = CheckedMemoryBudget::new(memory.cloned()).with_stage("source");
         let postings_batch = posting_batch_for_budget(&budget, terms.len());
         let cursors = terms
             .into_iter()
@@ -752,7 +752,7 @@ where
             exhausted: false,
             row_buffer: VecDeque::new(),
             batch_cap: DEFAULT_SCAN_BATCH_ROWS,
-            budget: CheckedMemoryBudget::new(memory.cloned()),
+            budget: CheckedMemoryBudget::new(memory.cloned()).with_stage("source"),
             _marker: PhantomData,
         }
     }
