@@ -820,6 +820,7 @@ fn check_denial_and_limit(sql: &str, expected: SqlValue) {
                 "{err:?}"
             );
             assert_eq!(sink.0.lock().unwrap().last().unwrap().2, 0);
+            sink.0.lock().unwrap().clear();
             assert_eq!(
                 run(&mut exec, &catalog, &format!("{sql} LIMIT 1"))
                     .unwrap()
@@ -827,6 +828,8 @@ fn check_denial_and_limit(sql: &str, expected: SqlValue) {
                     .rows,
                 vec![vec![expected.clone()]]
             );
+            // Charging the unread second row alone would exceed 8192 bytes.
+            assert!(sink.0.lock().unwrap().iter().all(|e| e.2 < 8192));
             assert_eq!(sink.0.lock().unwrap().last().unwrap().2, 0);
         }
     }
@@ -838,6 +841,131 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
         "SELECT row_id FROM FTS_SEARCH('docs','body','token')",
         SqlValue::BigInt(1),
         373,
+    );
+}
+
+#[test]
+fn builtin_headline_output_is_admitted_with_live_tokens() {
+    let (_, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+    )
+    .unwrap();
+    let body = "a ".repeat(2048);
+    run(
+        &mut exec,
+        &catalog,
+        &format!("INSERT INTO docs VALUES(1, '{body}')"),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for spill in [
+        SpillPolicy::FailFast,
+        SpillPolicy::SpillToDisk {
+            directory: dir.path().into(),
+        },
+    ] {
+        // decoded 4192, tokens 116736, output 18432. Hydration also owns a 272-byte row.
+        for (suffix, peak) in [("", 139360), (" ORDER BY rank DESC LIMIT 1", 139632)] {
+            let sql = format!("SELECT headline FROM FTS_SEARCH('docs','body','a'){suffix}");
+            if !suffix.is_empty() {
+                // Scoring fits at 120928. Late Highlight needs the incoming 272-byte row too.
+                exec.set_memory_policy(Some(MemoryPolicy::new(Some(121199), spill.clone())));
+                let error = run(&mut exec, &catalog, &sql).unwrap_err();
+                assert!(matches!(error, ExecutorError::ResourceExhausted { message }
+                    if message == "query memory limit exceeded: 121200 bytes (limit 121199)"));
+                let unselected =
+                    format!("SELECT row_id FROM FTS_SEARCH('docs','body','a'){suffix}");
+                assert_eq!(
+                    run(&mut exec, &catalog, &unselected).unwrap().unwrap().rows,
+                    vec![vec![SqlValue::BigInt(1)]]
+                );
+            }
+            for limit in [Some(0), Some(peak - 1), Some(peak), Some(peak + 1), None] {
+                let sink = Arc::new(LiteralOwners::default());
+                exec.set_memory_policy(Some(
+                    MemoryPolicy::new(limit, spill.clone()).with_metrics(sink.clone()),
+                ));
+                let result = run(&mut exec, &catalog, &sql);
+                if limit.is_some_and(|v| v < peak) {
+                    let error = result.unwrap_err();
+                    assert!(
+                        matches!(error, ExecutorError::ResourceExhausted { .. }),
+                        "{error:?}"
+                    );
+                    if limit == Some(peak - 1) {
+                        assert!(
+                            error.to_string().contains(&format!("{peak} bytes")),
+                            "{error}"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        result.unwrap().unwrap().rows,
+                        vec![vec![SqlValue::Text("<b>a</b> ".repeat(2048))]]
+                    );
+                }
+                if limit != Some(0) {
+                    let stage = if suffix.is_empty() {
+                        "source"
+                    } else {
+                        "hydrate"
+                    };
+                    let events = sink.0.lock().unwrap();
+                    let mut observations = events.iter().filter(|e| e.0 == stage);
+                    let first = observations.next().unwrap();
+                    assert!(observations.all(|e| e.1 == first.1));
+                    assert_eq!(events.iter().rfind(|e| e.0 == stage).unwrap().2, 0);
+                    let expected_peak = if limit == Some(peak - 1) {
+                        peak - 18432
+                    } else {
+                        peak
+                    };
+                    assert_eq!(
+                        events.iter().filter(|e| e.0 == stage).map(|e| e.3).max(),
+                        Some(expected_peak)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn joined_english_headline_preserves_original_offsets() {
+    let (_, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO docs VALUES (1,'ΟΣ''s cats & Cats')",
+    )
+    .unwrap();
+    let sql = "SELECT f.headline FROM FTS_SEARCH('docs','body','cat','english') AS f(row_id,document,rank,headline) JOIN docs AS d ON f.id=d.id";
+    for limit in [None, Some(8192)] {
+        exec.set_memory_policy(Some(MemoryPolicy::new(limit, SpillPolicy::FailFast)));
+        assert_eq!(
+            run(&mut exec, &catalog, sql).unwrap().unwrap().rows,
+            vec![vec![SqlValue::Text(
+                "ΟΣ's <b>cats</b> & <b>Cats</b>".into()
+            )]]
+        );
+    }
+}
+
+#[test]
+fn literal_headline_source() {
+    check_literal_source_boundaries(
+        "SELECT headline FROM FTS_SEARCH('docs','body','token')",
+        SqlValue::Text("<b>token</b>".into()),
+        385,
     );
 }
 

@@ -988,7 +988,7 @@ fn covered_positions<'a>(tokens: impl Iterator<Item = &'a Token>) -> u128 {
     covered
 }
 
-fn positive_token_match(query: &Query, token: &str) -> bool {
+pub(crate) fn positive_token_match(query: &Query, token: &str) -> bool {
     match query {
         Query::Term { text, prefix } => {
             if *prefix {
@@ -1038,10 +1038,23 @@ pub(crate) fn headline_from_tokens(
     query: &Query,
 ) -> Result<String, String> {
     let spans = merged_highlight_spans(document, tokens, query);
-    let expected_len = document.len().saturating_add(spans.len().saturating_mul(7));
-    if expected_len > MAX_DOCUMENT_BYTES {
-        return Err("headline exceeds 1048576 bytes".into());
-    }
+    let len = headline_len(document, spans.len())?;
+    Ok(build_headline(document, spans, len))
+}
+
+pub(crate) fn headline_len(document: &str, spans: usize) -> Result<usize, String> {
+    spans
+        .checked_mul(7)
+        .and_then(|tags| document.len().checked_add(tags))
+        .filter(|&len| len <= MAX_DOCUMENT_BYTES)
+        .ok_or_else(|| "headline exceeds 1048576 bytes".to_owned())
+}
+
+pub(crate) fn build_headline(
+    document: &str,
+    spans: impl IntoIterator<Item = (usize, usize)>,
+    expected_len: usize,
+) -> String {
     let mut output = String::with_capacity(expected_len);
     let mut cursor = 0;
     for (start, end) in spans {
@@ -1052,7 +1065,7 @@ pub(crate) fn headline_from_tokens(
         cursor = end;
     }
     output.push_str(&document[cursor..]);
-    Ok(output)
+    output
 }
 
 pub fn headline(config: &str, document: &str, query: &Query) -> Result<String, String> {

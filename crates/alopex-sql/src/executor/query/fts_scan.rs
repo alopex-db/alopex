@@ -230,6 +230,10 @@ where
         })
     }
 
+    pub(crate) fn disable_lookahead(&mut self) {
+        self.batch_cap = 1;
+    }
+
     pub(crate) fn table_meta(&self) -> &TableMetadata {
         &self.table
     }
@@ -341,12 +345,12 @@ where
                 postings_batch,
             } => {
                 let mut txn_ref = self.txn.borrow_mut();
+                let mut index_eof = false;
                 let batch_limit = if self.budget.limit_bytes().is_some() {
                     1
                 } else {
-                    self.batch_cap.max(1)
+                    self.batch_cap
                 };
-                let mut index_eof = false;
                 while self.row_buffer.len() < batch_limit {
                     let candidate = match next_dedup_posting(
                         &mut **txn_ref,
@@ -458,18 +462,13 @@ where
                     reason: "row id exceeds BIGINT".into(),
                 })?;
             let headline_val = if needed.headline {
-                let text = fts::headline(config, document, query).map_err(|reason| {
-                    ExecutorError::InvalidOperation {
-                        operation: "FTS_SEARCH".into(),
-                        reason,
-                    }
-                })?;
+                let text = admitted_headline(budget, config, document, query)?;
                 SqlValue::Text(text)
             } else {
                 SqlValue::Null
             };
             let value_count = 4 + primary_key_indices.len();
-            let mut payload = value_count * size_of::<SqlValue>() + headline_val.owned_heap_bytes();
+            let mut payload = value_count * size_of::<SqlValue>();
             // Transfer selected storage allocations. Only a primary key also projected as the
             // document needs a second copy.
             let mut transferred = 0;
@@ -492,7 +491,10 @@ where
                 0
             };
             // Keep the old queue reservation through replacement. append moves the retained rows.
-            budget.try_reserve((payload + new_cap * size_of::<Row>()) as u64)?;
+            if let Err(e) = budget.try_reserve((payload + new_cap * size_of::<Row>()) as u64) {
+                budget.release(headline_val.owned_heap_bytes() as u64)?;
+                return Err(e);
+            }
             if new_cap != 0 {
                 let mut replacement = VecDeque::with_capacity(new_cap);
                 replacement.append(buffer);
@@ -911,6 +913,42 @@ where
     }
 }
 
+// Returns a string whose capacity remains charged to the caller.
+fn admitted_headline(
+    budget: &mut CheckedMemoryBudget,
+    config: &str,
+    document: &str,
+    query: &fts::Query,
+) -> Result<String> {
+    let invalid = |reason: String| ExecutorError::InvalidOperation {
+        operation: "FTS_SEARCH".into(),
+        reason,
+    };
+    if !(config.eq_ignore_ascii_case("simple") || config.eq_ignore_ascii_case("english")) {
+        let output = fts::headline(config, document, query).map_err(invalid)?;
+        budget.try_reserve(output.capacity() as u64)?;
+        return Ok(output);
+    }
+    let plan = fts::BuiltinTokenPlan::new(config, document).map_err(|e| invalid(e.to_string()))?;
+    let bytes = plan.bytes();
+    budget.try_reserve(bytes)?;
+    let result = (|| {
+        let tokens = plan.allocate();
+        // Builtin tokens are disjoint original source runs in byte order.
+        let spans = || {
+            tokens
+                .iter()
+                .filter(|t| fts::positive_token_match(query, &t.text))
+                .map(|t| (t.start, t.end))
+        };
+        let len = fts::headline_len(document, spans().count()).map_err(invalid)?;
+        budget.try_reserve(len as u64)?;
+        Ok(fts::build_headline(document, spans(), len))
+    })();
+    budget.release(bytes)?;
+    result
+}
+
 /// Source description for hydrating deferred payload columns after sorting/top-k/windowing.
 pub(crate) enum LateMaterializeSource {
     Table {
@@ -940,6 +978,7 @@ where
     txn: SharedTxn<'a, T>,
     source: LateMaterializeSource,
     schema: Vec<ColumnMetadata>,
+    budget: CheckedMemoryBudget,
     _marker: PhantomData<&'txn S>,
 }
 
@@ -952,6 +991,7 @@ where
         input: Box<dyn RowIterator + 'a>,
         txn: SharedTxn<'a, T>,
         source: LateMaterializeSource,
+        memory: Option<&MemoryPolicy>,
     ) -> Self {
         let schema = input.schema().to_vec();
         Self {
@@ -959,6 +999,7 @@ where
             txn,
             source,
             schema,
+            budget: CheckedMemoryBudget::new(memory.cloned()).with_stage("hydrate"),
             _marker: PhantomData,
         }
     }
@@ -973,7 +1014,7 @@ where
             let mut storage = (**txn_ref).table_storage(table);
             storage.get(row.row_id)?
         };
-        let full_row = fetched.ok_or_else(|| ExecutorError::InvalidOperation {
+        let mut full_row = fetched.ok_or_else(|| ExecutorError::InvalidOperation {
             operation: "late materialization".into(),
             reason: format!(
                 "missing snapshot row {} in table '{}'",
@@ -1004,21 +1045,35 @@ where
                         reason: "FTS document column is not TEXT".into(),
                     });
                 };
-                if *hydrate_document {
-                    row.values[1] = SqlValue::Text(document.clone());
-                }
+                let budget = &mut self.budget;
+                let decoded = full_row.capacity() * size_of::<SqlValue>()
+                    + full_row
+                        .iter()
+                        .map(SqlValue::owned_heap_bytes)
+                        .sum::<usize>();
+                let projected = size_of::<Row>()
+                    + row.values.capacity() * size_of::<SqlValue>()
+                    + row
+                        .values
+                        .iter()
+                        .map(SqlValue::owned_heap_bytes)
+                        .sum::<usize>();
+                budget.try_reserve((decoded + projected) as u64)?;
                 if *hydrate_headline {
-                    let headline = fts::headline(config, document, query).map_err(|reason| {
-                        ExecutorError::InvalidOperation {
-                            operation: "FTS_SEARCH".into(),
-                            reason,
-                        }
-                    })?;
-                    row.values[3] = SqlValue::Text(headline);
+                    row.values[3] =
+                        SqlValue::Text(admitted_headline(budget, config, document, query)?);
                 }
                 for &pk_pos in hydrate_pks {
-                    let col_idx = primary_key_indices[pk_pos];
-                    row.values[4 + pk_pos] = full_row[col_idx].clone();
+                    let idx = primary_key_indices[pk_pos];
+                    row.values[4 + pk_pos] = if *hydrate_document && idx == *text_column {
+                        budget.try_reserve(full_row[idx].owned_heap_bytes() as u64)?;
+                        full_row[idx].clone()
+                    } else {
+                        std::mem::replace(&mut full_row[idx], SqlValue::Null)
+                    };
+                }
+                if *hydrate_document {
+                    row.values[1] = std::mem::replace(&mut full_row[*text_column], SqlValue::Null);
                 }
             }
         }
@@ -1036,7 +1091,11 @@ where
             Ok(row) => row,
             Err(err) => return Some(Err(err)),
         };
-        Some(self.hydrate_row(row))
+        let result = self.hydrate_row(row);
+        if matches!(self.source, LateMaterializeSource::Fts { .. }) {
+            self.budget.reset();
+        }
+        Some(result)
     }
 
     fn schema(&self) -> &[ColumnMetadata] {

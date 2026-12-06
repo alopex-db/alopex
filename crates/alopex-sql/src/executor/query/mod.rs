@@ -1270,6 +1270,7 @@ fn collect_window_cols(window: &WindowExpr, cols: &mut BTreeSet<usize>) {
 
 #[derive(Clone, Debug)]
 struct LeafPruneHint {
+    has_limit: bool,
     early_mask: Vec<bool>,
     deferred_mask: Vec<bool>,
 }
@@ -1311,6 +1312,7 @@ fn analyze_linear_prune<C: Catalog + ?Sized>(
     }
     let mut early_cols = BTreeSet::new();
     let mut has_boundary = false;
+    let mut has_limit = false;
     let mut curr = plan;
     loop {
         match curr {
@@ -1338,6 +1340,7 @@ fn analyze_linear_prune<C: Catalog + ?Sized>(
                 curr = input;
             }
             LogicalPlan::Limit { input, ties, .. } => {
+                has_limit = true;
                 has_boundary = true;
                 if let Some(tie_keys) = ties {
                     for sort in tie_keys {
@@ -1391,6 +1394,7 @@ fn analyze_linear_prune<C: Catalog + ?Sized>(
                     leaf_schema.len(),
                     false,
                     has_boundary,
+                    has_limit,
                     &early_cols,
                     &final_cols,
                 );
@@ -1415,6 +1419,7 @@ fn analyze_linear_prune<C: Catalog + ?Sized>(
                     schema.len(),
                     true,
                     has_boundary,
+                    has_limit,
                     &early_cols,
                     &final_cols,
                 );
@@ -1428,6 +1433,7 @@ fn finalize_prune_hint(
     leaf_width: usize,
     is_fts: bool,
     has_boundary: bool,
+    has_limit: bool,
     early_cols: &BTreeSet<usize>,
     final_cols: &BTreeSet<usize>,
 ) -> Option<LeafPruneHint> {
@@ -1463,6 +1469,7 @@ fn finalize_prune_hint(
         return None;
     }
     Some(LeafPruneHint {
+        has_limit,
         early_mask,
         deferred_mask,
     })
@@ -1563,7 +1570,7 @@ where
         root_prune.as_ref(),
     )?;
     if let Some(source) = deferred_leaf {
-        iter = Box::new(LateMaterializeIterator::new(iter, txn, source));
+        iter = Box::new(LateMaterializeIterator::new(iter, txn, source, memory));
     }
     Ok((iter, projection, schema))
 }
@@ -1983,6 +1990,7 @@ where
                         input_iter,
                         Rc::clone(&txn),
                         source,
+                        memory,
                     ));
                 }
                 // A leaf can carry a projection that has not run yet. CTEs and
@@ -2182,7 +2190,7 @@ where
                 let schema = schema.clone();
                 let projection =
                     Projection::All(schema.iter().map(|column| column.name.clone()).collect());
-                let fts_iter = FtsSearchIterator::new(
+                let mut fts_iter = FtsSearchIterator::new(
                     txn,
                     catalog,
                     &eval_values,
@@ -2190,6 +2198,9 @@ where
                     needed,
                     memory,
                 )?;
+                if prune_hint.is_none_or(|hint| hint.has_limit) {
+                    fts_iter.disable_lookahead();
+                }
                 let deferred_source = make_fts_deferred_source(&fts_iter, prune_hint);
                 return Ok((
                     Box::new(fts_iter),
