@@ -680,6 +680,61 @@ async fn literal_jsonl_payload_boundaries_both_policies() {
     }
 }
 
+#[tokio::test]
+async fn literal_json_payload_boundaries_both_policies() {
+    for (text, escaped, count) in [
+        ("é\"", "é\\\"", 1),
+        ("巨大", "巨大", 32768),
+        ("small", "small", 300),
+    ] {
+        // Literal protocol grammar, independent of the server serializer/counting code.
+        let payload = if count == 32768 {
+            escaped.repeat(count)
+        } else {
+            escaped.to_owned()
+        };
+        let rows = std::iter::repeat(format!("[{{\"Text\":\"{payload}\"}}]"))
+            .take(if count == 32768 { 1 } else { count })
+            .collect::<Vec<_>>()
+            .join(",");
+        let result = format!("\"columns\":[{{\"name\":\"payload\",\"data_type\":\"TEXT\"}}],\"rows\":[{rows}],\"affected_rows\":null");
+        let wire = format!("{{{result},\"results\":[{{{result}}}]}}");
+        for spill in [false, true] {
+            for delta in [-1isize, 0, 1] {
+                let limit = wire.len().checked_add_signed(delta).unwrap();
+                let (state, dir) = test_state(limit);
+                let mut policy = MemoryControlPolicy::from_env()
+                    .with_limit_bytes(Some(16 * 1024 * 1024))
+                    .with_output_limit_bytes(None);
+                if spill {
+                    policy = policy.with_spill_policy(SpillPolicy::SpillToDisk {
+                        directory: dir.path().join("spill"),
+                    });
+                }
+                state.set_memory_policy(Some(policy));
+                let app = http::router(state);
+                let sql = if count == 32768 {
+                    format!("SELECT '{}' AS payload", text.repeat(count))
+                } else {
+                    format!("SELECT '{text}' AS payload FROM GENERATE_SERIES(1, {count}) AS g(n)")
+                };
+                for endpoint in ["/sql", "/api/sql/query"] {
+                    let (status, body) =
+                        post_sql(&app, endpoint, json!({"sql":sql,"streaming":false})).await;
+                    if delta >= 0 {
+                        assert_eq!(status, StatusCode::OK);
+                        assert_eq!(body, wire.as_bytes());
+                    } else {
+                        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+                        let error: Value = serde_json::from_slice(&body).unwrap();
+                        assert!(error.get("rows").is_none());
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sorted_fts_tcp_disconnect_cleans_forced_spills_and_recovers() {
     let (state, dir) = test_state(64 * 1024 * 1024);

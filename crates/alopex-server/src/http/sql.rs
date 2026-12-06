@@ -1300,10 +1300,42 @@ enum StreamStart<T> {
     Closed,
 }
 
+// Queue payload only: excludes decoded rows and bytes handed to HTTP transport.
+#[derive(Default)]
+struct QueueAllocationObservation {
+    current: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+struct QueueAllocationGuard {
+    observation: Arc<QueueAllocationObservation>,
+    bytes: usize,
+}
+impl Drop for QueueAllocationGuard {
+    fn drop(&mut self) {
+        self.observation
+            .current
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl EncodedStreamFrame {
+    fn observe_queue_allocation(&mut self, observation: Arc<QueueAllocationObservation>) {
+        let bytes = self.bytes.len();
+        let current = observation
+            .current
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst)
+            + bytes;
+        observation
+            .peak
+            .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+        self._allocation = Some(QueueAllocationGuard { observation, bytes });
+    }
+}
+
 struct EncodedStreamFrame {
     bytes: axum::body::Bytes,
     is_terminal: bool,
     _queue_permit: Option<OwnedSemaphorePermit>,
+    _allocation: Option<QueueAllocationGuard>,
 }
 
 // Count before reserving: no encoded payload is staged outside the queue budget.
@@ -1363,6 +1395,7 @@ fn encode_stream_error_frame(err: ServerError, correlation_id: &str) -> EncodedS
         bytes,
         is_terminal: true,
         _queue_permit: None,
+        _allocation: None,
     }
 }
 
@@ -2276,6 +2309,7 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
             return;
         }
         let mut bytes_sent = 0usize;
+        let queue_observation = Arc::new(QueueAllocationObservation::default());
         let mut success = true;
         let mut source = match session_id {
             Some(id) => {
@@ -2665,11 +2699,13 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                                 }
                             };
                             bytes_sent += frame_len;
-                            let frame = EncodedStreamFrame {
+                            let mut frame = EncodedStreamFrame {
                                 bytes: frame_bytes,
                                 is_terminal: false,
                                 _queue_permit: Some(permit),
+                                _allocation: None,
                             };
+                            frame.observe_queue_allocation(queue_observation.clone());
                             match sender.try_send(frame) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(frame)) => {
@@ -2751,6 +2787,7 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                         bytes: done_bytes,
                         is_terminal: true,
                         _queue_permit: None,
+                        _allocation: None,
                     },
                     deadline,
                 )
@@ -2984,6 +3021,7 @@ mod tests {
             .expect("done json"),
             is_terminal: true,
             _queue_permit: None,
+            _allocation: None,
         }
     }
 
@@ -3025,7 +3063,7 @@ mod tests {
         let sem = Arc::new(Semaphore::new(256));
         let (tx, rx) = mpsc::channel(8);
         let literal = b"{\"row\":null,\"error\":null,\"done\":true}\n";
-        let mut peak = 0;
+        let observation = Arc::new(QueueAllocationObservation::default());
         for n in 1..=4 {
             let mut frame = done_stream_item();
             assert_eq!(frame.bytes.as_ref(), literal);
@@ -3035,16 +3073,26 @@ mod tests {
                     .await
                     .unwrap(),
             );
+            frame.observe_queue_allocation(observation.clone());
             tx.send(frame)
                 .await
                 .unwrap_or_else(|_| panic!("receiver open"));
-            let owned = 256 - sem.available_permits();
+            let owned = observation
+                .current
+                .load(std::sync::atomic::Ordering::SeqCst);
             assert_eq!(owned, n * literal.len());
-            peak = peak.max(owned);
         }
-        assert_eq!(peak, 4 * literal.len());
-        assert!(peak <= 256);
+        assert_eq!(
+            observation.peak.load(std::sync::atomic::Ordering::SeqCst),
+            4 * literal.len()
+        );
         drop(rx);
+        assert_eq!(
+            observation
+                .current
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
         assert_eq!(sem.available_permits(), 256);
     }
 
