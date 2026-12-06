@@ -3714,10 +3714,10 @@ mod tests {
                 self.0.lock().unwrap().push((stage, owner, used, peak));
             }
         }
-        // No accumulators: the hash path owns the four-byte INTEGER key;
+        // No accumulators: hash owns the four-byte INTEGER key plus its output clone;
         // streaming additionally accounts the 24-byte key Vec header.
         // Literal ABI contract is for the supported 64-bit target.
-        for (streaming, required) in [(false, 4u64), (true, 28u64)] {
+        for (streaming, required) in [(false, 8u64), (true, 28u64)] {
             for limit in [required - 1, required, required + 1] {
                 let sink = Arc::new(Sink::default());
                 let policy = MemoryPolicy::new(Some(limit), SpillPolicy::FailFast)
@@ -3745,7 +3745,13 @@ mod tests {
                         matches!(result, Err(ExecutorError::ResourceExhausted { message })
                         if message == format!("query memory limit exceeded: {required} bytes (limit {limit})"))
                     );
-                    assert!(sink.0.lock().unwrap().is_empty());
+                    let events = sink.0.lock().unwrap();
+                    if streaming {
+                        assert!(events.is_empty());
+                    } else {
+                        assert_eq!(events.len(), 1);
+                        assert_eq!((events[0].0, events[0].2, events[0].3), ("aggregate", 4, 4));
+                    }
                 } else {
                     assert_eq!(result.unwrap().values, vec![SqlValue::Integer(7)]);
                     assert!(iter.next_row().is_none());

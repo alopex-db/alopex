@@ -638,3 +638,115 @@ fn final_text_projection_width_does_not_change_topk_spill_bytes() {
         );
     }
 }
+
+#[derive(Default)]
+struct LiteralOwners(std::sync::Mutex<Vec<(&'static str, u64, u64, u64)>>);
+impl alopex_sql::executor::memory::SpillMetricsSink for LiteralOwners {
+    fn record_spill(&self, _: u64, _: u64) {
+        panic!("fixed fixture must not spill");
+    }
+    fn record_memory(&self, stage: &'static str, owner: u64, used: u64, peak: u64) {
+        self.0.lock().unwrap().push((stage, owner, used, peak));
+    }
+}
+
+#[test]
+fn literal_fts_source_scan_posting_sql_boundaries() {
+    // Independent 64-bit fixture arithmetic: Row header 32, BIGINT row_id 8,
+    // DOUBLE rank 8. Unneeded payload and PK are NULL. One posting ID is 8
+    // bytes and is released before the 48-byte output row is reserved.
+    for indexed in [false, true] {
+        let (_store, catalog, mut exec) = setup();
+        run(&mut exec, &catalog, "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO docs VALUES(1, 'token')").unwrap();
+        if indexed {
+            run(
+                &mut exec,
+                &catalog,
+                "CREATE INDEX docs_fts ON docs(body) USING FTS",
+            )
+            .unwrap();
+        }
+        for spill in [SpillPolicy::FailFast, SpillPolicy::SpillToDisk] {
+            for limit in [Some(0), Some(47), Some(48), Some(49), None] {
+                let sink = Arc::new(LiteralOwners::default());
+                exec.set_memory_policy(Some(
+                    MemoryPolicy::new(limit, spill.clone()).with_metrics(sink.clone()),
+                ));
+                let result = run(
+                    &mut exec,
+                    &catalog,
+                    "SELECT row_id FROM FTS_SEARCH('docs','body','token')",
+                );
+                if matches!(limit, Some(0 | 47)) {
+                    let requested = if indexed && limit == Some(0) { 8 } else { 48 };
+                    assert!(
+                        matches!(result, Err(ExecutorError::ResourceExhausted { message }) if message == format!("query memory limit exceeded: {requested} bytes (limit {})", limit.unwrap()))
+                    );
+                } else {
+                    assert_eq!(
+                        result.unwrap().unwrap().rows,
+                        vec![vec![SqlValue::BigInt(1)]]
+                    );
+                    let events = sink.0.lock().unwrap();
+                    let owner = events.iter().find(|e| e.0 == "source").unwrap().1;
+                    assert!(events.iter().all(|e| e.0 == "source" && e.1 == owner));
+                    assert_eq!(events.iter().map(|e| e.3).max(), Some(48));
+                    assert_eq!(events.last().unwrap().2, 0);
+                }
+                exec.set_memory_policy(None);
+                assert_eq!(
+                    run(
+                        &mut exec,
+                        &catalog,
+                        "SELECT row_id FROM FTS_SEARCH('docs','body','token')"
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .rows,
+                    vec![vec![SqlValue::BigInt(1)]]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn literal_sql_entry_aggregate_and_window_owners() {
+    let (_store, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE ints(k INTEGER); INSERT INTO ints VALUES(7)",
+    )
+    .unwrap();
+    // Hash group key4 plus output key4/count8 =16. Window partition
+    // Vec header24 plus INTEGER4 =28; ROW_NUMBER has no ordering key.
+    for (sql, stage, peak, expected) in [
+        (
+            "SELECT k, COUNT(*) FROM ints GROUP BY k",
+            "aggregate",
+            16,
+            vec![SqlValue::Integer(7), SqlValue::BigInt(1)],
+        ),
+        (
+            "SELECT k, ROW_NUMBER() OVER (PARTITION BY k) FROM ints",
+            "window",
+            28,
+            vec![SqlValue::Integer(7), SqlValue::BigInt(1)],
+        ),
+    ] {
+        let sink = Arc::new(LiteralOwners::default());
+        exec.set_memory_policy(Some(
+            MemoryPolicy::new(Some(4096), SpillPolicy::FailFast).with_metrics(sink.clone()),
+        ));
+        assert_eq!(
+            run(&mut exec, &catalog, sql).unwrap().unwrap().rows,
+            vec![expected]
+        );
+        let events = sink.0.lock().unwrap();
+        let own: Vec<_> = events.iter().filter(|e| e.0 == stage).collect();
+        assert!(!own.is_empty(), "SQL did not connect {stage}");
+        assert!(own.iter().all(|e| e.1 == own[0].1));
+        assert_eq!(own.iter().map(|e| e.3).max(), Some(peak));
+    }
+}
