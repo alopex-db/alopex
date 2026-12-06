@@ -3020,6 +3020,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fixed_queue_allocation_peak_and_release() {
+        // Exact boxed storage has no spare capacity; only queue-owned payload is measured.
+        let sem = Arc::new(Semaphore::new(256));
+        let (tx, rx) = mpsc::channel(8);
+        let literal = b"{\"row\":null,\"error\":null,\"done\":true}\n";
+        let mut peak = 0;
+        for n in 1..=4 {
+            let mut frame = done_stream_item();
+            assert_eq!(frame.bytes.as_ref(), literal);
+            frame._queue_permit = Some(
+                sem.clone()
+                    .acquire_many_owned(literal.len() as u32)
+                    .await
+                    .unwrap(),
+            );
+            tx.send(frame)
+                .await
+                .unwrap_or_else(|_| panic!("receiver open"));
+            let owned = 256 - sem.available_permits();
+            assert_eq!(owned, n * literal.len());
+            peak = peak.max(owned);
+        }
+        assert_eq!(peak, 4 * literal.len());
+        assert!(peak <= 256);
+        drop(rx);
+        assert_eq!(sem.available_permits(), 256);
+    }
+
+    #[tokio::test]
     async fn queue_retained_bytes_release_and_blocked_wait_termination() {
         let sem = Arc::new(Semaphore::new(128));
         let (sender, receiver) = mpsc::channel(2);
