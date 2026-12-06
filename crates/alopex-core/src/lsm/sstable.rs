@@ -320,7 +320,7 @@ fn encode_u64(out: &mut Vec<u8>, v: u64) {
 }
 
 fn decode_u32(input: &[u8], cursor: &mut usize) -> Result<u32> {
-    if input.len() < *cursor + 4 {
+    if input.len().saturating_sub(*cursor) < 4 {
         return Err(Error::InvalidFormat("SSTable block/index truncated".into()));
     }
     let v = u32::from_le_bytes(
@@ -333,7 +333,7 @@ fn decode_u32(input: &[u8], cursor: &mut usize) -> Result<u32> {
 }
 
 fn decode_u64(input: &[u8], cursor: &mut usize) -> Result<u64> {
-    if input.len() < *cursor + 8 {
+    if input.len().saturating_sub(*cursor) < 8 {
         return Err(Error::InvalidFormat("SSTable block/index truncated".into()));
     }
     let v = u64::from_le_bytes(
@@ -825,6 +825,280 @@ impl SSTableWriter {
     }
 }
 
+fn validated_file(path: &Path) -> Result<(File, SSTableHeader, SSTableFooter, CompressionType)> {
+    let mut file = OpenOptions::new().read(true).open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < (HEADER_SIZE + FOOTER_SIZE) as u64 {
+        return Err(Error::InvalidFormat("SSTable file too small".into()));
+    }
+    let data_end = file_len - (FOOTER_SIZE as u64);
+
+    let mut header_bytes = [0u8; HEADER_SIZE];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut header_bytes)?;
+    let header = SSTableHeader::from_bytes(&header_bytes)?;
+
+    let mut footer_bytes = [0u8; FOOTER_SIZE];
+    file.seek(SeekFrom::Start(file_len - (FOOTER_SIZE as u64)))?;
+    file.read_exact(&mut footer_bytes)?;
+    let footer = SSTableFooter::from_bytes(&footer_bytes)?;
+
+    let header_bloom_present = (header.flags & FLAG_BLOOM_PRESENT) != 0;
+    let footer_bloom_present = footer.bloom_size > 0;
+    if header_bloom_present != footer_bloom_present {
+        return Err(Error::InvalidFormat(
+            "SSTable bloom presence mismatch between header flag and footer size".into(),
+        ));
+    }
+
+    // Validate footer ranges early to avoid OOM / invalid seeks on corrupted files.
+    let index_end = footer
+        .index_offset
+        .checked_add(footer.index_size as u64)
+        .ok_or_else(|| Error::InvalidFormat("SSTable index range overflow".into()))?;
+    if footer.index_offset < HEADER_SIZE as u64 || index_end > data_end {
+        return Err(Error::InvalidFormat(
+            "SSTable index range is out of bounds".into(),
+        ));
+    }
+
+    let has_bloom = footer_bloom_present;
+    let bloom_end = footer
+        .bloom_offset
+        .checked_add(footer.bloom_size as u64)
+        .ok_or_else(|| Error::InvalidFormat("SSTable bloom range overflow".into()))?;
+    if has_bloom {
+        if footer.bloom_offset < HEADER_SIZE as u64 || bloom_end > data_end {
+            return Err(Error::InvalidFormat(
+                "SSTable bloom range is out of bounds".into(),
+            ));
+        }
+        let index_range = (footer.index_offset, index_end);
+        let bloom_range = (footer.bloom_offset, bloom_end);
+        let overlaps = index_range.0 < bloom_range.1 && bloom_range.0 < index_range.1;
+        if overlaps {
+            return Err(Error::InvalidFormat(
+                "SSTable index and bloom ranges overlap".into(),
+            ));
+        }
+    }
+
+    // Validate file CRC.
+    file.seek(SeekFrom::Start(0))?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut remaining = data_end;
+    let mut buf = [0u8; 8192];
+    while remaining > 0 {
+        let chunk = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..chunk])?;
+        hasher.update(&buf[..chunk]);
+        remaining -= chunk as u64;
+    }
+    let computed = hasher.finalize();
+    if computed != footer.file_crc32 {
+        return Err(Error::ChecksumMismatch);
+    }
+
+    // Decode compression from header flags/reserved.
+    let compression_flag = (header.flags & FLAG_COMPRESSION_MASK) >> 1;
+    let zstd_level = ((header.reserved >> 8) & 0x00FF) as i32;
+    let compression = compression_from_flag(compression_flag, zstd_level)?;
+    Ok((file, header, footer, compression))
+}
+
+#[cfg(test)]
+std::thread_local! { static ADMITTED_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn admitted_bytes<L>(n: usize, admit: &impl Fn(usize) -> Result<L>) -> Result<(Vec<u8>, L)> {
+    let lease = admit(n)?;
+    #[cfg(test)]
+    ADMITTED_ALLOCATIONS.with(|c| c.set(c.get() + 1));
+    Ok((vec![0; n], lease))
+}
+
+/// Cold reader retaining just the serialized index and its caller-owned lease.
+pub struct AdmittedSSTableReader<L> {
+    file: File,
+    index: Vec<u8>,
+    _index_lease: L,
+    compression: CompressionV2,
+}
+
+fn index_key<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
+    let len = decode_u32(bytes, pos)? as usize;
+    let key = bytes
+        .get(*pos..)
+        .and_then(|tail| tail.get(..len))
+        .ok_or_else(|| Error::InvalidFormat("SSTable index key truncated".into()))?;
+    *pos += len;
+    Ok(key)
+}
+
+fn index_record<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<(u64, u32, &'a [u8], &'a [u8])> {
+    Ok((
+        decode_u64(bytes, pos)?,
+        decode_u32(bytes, pos)?,
+        index_key(bytes, pos)?,
+        index_key(bytes, pos)?,
+    ))
+}
+
+impl<L> AdmittedSSTableReader<L> {
+    /// Validate the file and retain an admitted serialized index. Bloom bits stay on disk.
+    pub fn open(path: &Path, admit: impl Fn(usize) -> Result<L>) -> Result<Self> {
+        let (mut file, _, footer, compression) = validated_file(path)?;
+        let compression = compression_to_v2(compression);
+        if !compression.is_available() {
+            return Err(Error::InvalidFormat("SSTable codec unavailable".into()));
+        }
+        if footer.bloom_size > 0 {
+            if footer.bloom_size < 8 {
+                return Err(Error::InvalidFormat("SSTable bloom truncated".into()));
+            }
+            file.seek(SeekFrom::Start(footer.bloom_offset + 4))?;
+            let mut n = [0; 4];
+            file.read_exact(&mut n)?;
+            if u32::from_le_bytes(n) != footer.bloom_size - 8 {
+                return Err(Error::InvalidFormat("SSTable bloom length mismatch".into()));
+            }
+        }
+        let size = footer.index_size as usize;
+        let mut retained = admitted_bytes(size, &admit)?;
+        let index = &mut retained.0;
+        file.seek(SeekFrom::Start(footer.index_offset))?;
+        file.read_exact(index)?;
+        let mut pos = 0;
+        let count = decode_u32(&index, &mut pos)?;
+        for _ in 0..count {
+            let (off, n, first, last) = index_record(&index, &mut pos)?;
+            if first > last
+                || n < 12
+                || off < HEADER_SIZE as u64
+                || off.checked_add(n.into()).is_none_or(|end| {
+                    end > footer.index_offset
+                        || (footer.bloom_size > 0 && end > footer.bloom_offset)
+                })
+            {
+                return Err(Error::InvalidFormat("SSTable block range invalid".into()));
+            }
+        }
+        if pos != size {
+            return Err(Error::InvalidFormat("SSTable index trailing bytes".into()));
+        }
+        Ok(Self {
+            file,
+            index: retained.0,
+            _index_lease: retained.1,
+            compression,
+        })
+    }
+
+    /// Visit visible keys in ascending order, including tombstones. False stops the scan.
+    pub fn visit_range<B>(
+        &mut self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        ts: u64,
+        admit: impl Fn(usize) -> Result<B>,
+        visit: impl FnMut(&[u8], Option<&[u8]>, u64, u64) -> Result<bool>,
+    ) -> Result<()> {
+        self.visit(start, end, false, ts, admit, visit)
+    }
+
+    /// Visit the first visible version of one key.
+    pub fn visit_point<B>(
+        &mut self,
+        key: &[u8],
+        ts: u64,
+        admit: impl Fn(usize) -> Result<B>,
+        visit: impl FnMut(&[u8], Option<&[u8]>, u64, u64) -> Result<bool>,
+    ) -> Result<()> {
+        self.visit(key, None, true, ts, admit, visit)
+    }
+
+    fn visit<B>(
+        &mut self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        point: bool,
+        ts: u64,
+        admit: impl Fn(usize) -> Result<B>,
+        mut visit: impl FnMut(&[u8], Option<&[u8]>, u64, u64) -> Result<bool>,
+    ) -> Result<()> {
+        let mut pos = 4;
+        let mut previous_tail = None;
+        while pos < self.index.len() {
+            let (off, n, first, last) = index_record(&self.index, &mut pos)?;
+            if last < start {
+                continue;
+            }
+            if end.is_some_and(|e| first >= e) || (point && first > start) {
+                break;
+            }
+            let mut physical = admitted_bytes(n as usize, &admit)?;
+            let block = &mut physical.0;
+            self.file.seek(SeekFrom::Start(off))?;
+            self.file.read_exact(block)?;
+            let crc_pos = block.len() - 4;
+            if crc32(&block[..crc_pos]) != u32::from_le_bytes(block[crc_pos..].try_into().unwrap())
+            {
+                return Err(Error::ChecksumMismatch);
+            }
+            let mut head = 0;
+            let count = decode_u32(&block, &mut head)? as usize;
+            let len = decode_u32(&block, &mut head)? as usize;
+            let input = &block[head..crc_pos];
+            let mut decoded;
+            let invalid =
+                || Error::InvalidFormat("SSTable decompressed length or payload invalid".into());
+            let payload = if self.compression == CompressionV2::None {
+                if input.len() != len {
+                    return Err(invalid());
+                }
+                input
+            } else {
+                decoded = admitted_bytes(len, &admit)?;
+                let output = &mut decoded.0;
+                let written: usize = match self.compression {
+                    #[cfg(feature = "compression-lz4")]
+                    CompressionV2::Lz4 => lz4::block::decompress_to_buffer(input, None, output)
+                        .map_err(|_| invalid())?,
+                    #[cfg(feature = "compression-zstd")]
+                    CompressionV2::Zstd { .. } => {
+                        zstd::bulk::decompress_to_buffer(input, &mut output[..])
+                            .map_err(|_| invalid())?
+                    }
+                    _ => return Err(invalid()),
+                };
+                if written != len {
+                    return Err(invalid());
+                }
+                &output[..]
+            };
+            let mut previous = previous_tail;
+            let mut running = Ok(true);
+            visit_entries(payload, count, |key, value, t, seq| {
+                if !matches!(running, Ok(true))
+                    || t > ts
+                    || previous == Some(key)
+                    || key < start
+                    || end.is_some_and(|e| key >= e)
+                    || (point && key != start)
+                {
+                    return;
+                }
+                previous = Some(key);
+                running = visit(key, value, t, seq).map(|more| more && !point);
+            })?;
+            if !running? {
+                break;
+            }
+            previous_tail = (previous == Some(last)).then_some(last);
+        }
+        Ok(())
+    }
+}
+
 /// Reader for SSTable files.
 pub struct SSTableReader {
     file: File,
@@ -839,83 +1113,8 @@ pub struct SSTableReader {
 impl SSTableReader {
     /// Open and validate an SSTable file.
     pub fn open(path: &Path) -> Result<Self> {
-        let mut file = OpenOptions::new().read(true).open(path)?;
-        let file_len = file.metadata()?.len();
-        if file_len < (HEADER_SIZE + FOOTER_SIZE) as u64 {
-            return Err(Error::InvalidFormat("SSTable file too small".into()));
-        }
-        let data_end = file_len - (FOOTER_SIZE as u64);
-
-        let mut header_bytes = [0u8; HEADER_SIZE];
-        file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut header_bytes)?;
-        let header = SSTableHeader::from_bytes(&header_bytes)?;
-
-        let mut footer_bytes = [0u8; FOOTER_SIZE];
-        file.seek(SeekFrom::Start(file_len - (FOOTER_SIZE as u64)))?;
-        file.read_exact(&mut footer_bytes)?;
-        let footer = SSTableFooter::from_bytes(&footer_bytes)?;
-
-        let header_bloom_present = (header.flags & FLAG_BLOOM_PRESENT) != 0;
+        let (mut file, header, footer, compression) = validated_file(path)?;
         let footer_bloom_present = footer.bloom_size > 0;
-        if header_bloom_present != footer_bloom_present {
-            return Err(Error::InvalidFormat(
-                "SSTable bloom presence mismatch between header flag and footer size".into(),
-            ));
-        }
-
-        // Validate footer ranges early to avoid OOM / invalid seeks on corrupted files.
-        let index_end = footer
-            .index_offset
-            .checked_add(footer.index_size as u64)
-            .ok_or_else(|| Error::InvalidFormat("SSTable index range overflow".into()))?;
-        if footer.index_offset < HEADER_SIZE as u64 || index_end > data_end {
-            return Err(Error::InvalidFormat(
-                "SSTable index range is out of bounds".into(),
-            ));
-        }
-
-        let has_bloom = footer_bloom_present;
-        let bloom_end = footer
-            .bloom_offset
-            .checked_add(footer.bloom_size as u64)
-            .ok_or_else(|| Error::InvalidFormat("SSTable bloom range overflow".into()))?;
-        if has_bloom {
-            if footer.bloom_offset < HEADER_SIZE as u64 || bloom_end > data_end {
-                return Err(Error::InvalidFormat(
-                    "SSTable bloom range is out of bounds".into(),
-                ));
-            }
-            let index_range = (footer.index_offset, index_end);
-            let bloom_range = (footer.bloom_offset, bloom_end);
-            let overlaps = index_range.0 < bloom_range.1 && bloom_range.0 < index_range.1;
-            if overlaps {
-                return Err(Error::InvalidFormat(
-                    "SSTable index and bloom ranges overlap".into(),
-                ));
-            }
-        }
-
-        // Validate file CRC.
-        file.seek(SeekFrom::Start(0))?;
-        let mut hasher = crc32fast::Hasher::new();
-        let mut remaining = data_end;
-        let mut buf = vec![0u8; 64 * 1024];
-        while remaining > 0 {
-            let chunk = (remaining as usize).min(buf.len());
-            file.read_exact(&mut buf[..chunk])?;
-            hasher.update(&buf[..chunk]);
-            remaining -= chunk as u64;
-        }
-        let computed = hasher.finalize();
-        if computed != footer.file_crc32 {
-            return Err(Error::ChecksumMismatch);
-        }
-
-        // Decode compression from header flags/reserved.
-        let compression_flag = (header.flags & FLAG_COMPRESSION_MASK) >> 1;
-        let zstd_level = ((header.reserved >> 8) & 0x00FF) as i32;
-        let compression = compression_from_flag(compression_flag, zstd_level)?;
         let compressor = create_compressor(compression_to_v2(compression))
             .map_err(|e| Error::InvalidFormat(format!("SSTable compression unavailable: {e:?}")))?;
 
@@ -1357,10 +1556,10 @@ fn decode_entries(bytes: &[u8], expected_count: usize) -> Result<Vec<SSTableEntr
 /// Validate the entire decompressed block while borrowing its keys/values. Point
 /// lookups need to own only the selected entry; even after a match, malformed
 /// trailing entries and count mismatches must still be reported.
-fn visit_entries(
-    bytes: &[u8],
+fn visit_entries<'a>(
+    bytes: &'a [u8],
     expected_count: usize,
-    mut visit: impl FnMut(&[u8], Option<&[u8]>, u64, u64),
+    mut visit: impl FnMut(&'a [u8], Option<&'a [u8]>, u64, u64),
 ) -> Result<()> {
     let mut cursor = 0usize;
     let mut count = 0usize;
@@ -1475,6 +1674,137 @@ mod tests {
         }
         writer.finish().unwrap();
         SSTableReader::open(path).unwrap()
+    }
+
+    #[test]
+    fn admitted_visits_and_capacity_edges() {
+        use std::cell::Cell;
+        struct Charge<'a>(&'a Cell<usize>, usize);
+        impl Drop for Charge<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - self.1)
+            }
+        }
+        for codec in [
+            CompressionType::None,
+            #[cfg(feature = "compression-lz4")]
+            CompressionType::Lz4,
+            #[cfg(feature = "compression-zstd")]
+            CompressionType::Zstd { level: 1 },
+        ] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("cold.sst");
+            let entries = (0u32..4096)
+                .map(|i| SSTableEntry {
+                    key: i.to_be_bytes().to_vec(),
+                    value: Some(if i == 0 { vec![9; 4096] } else { vec![1] }),
+                    timestamp: 5,
+                    sequence: 1,
+                })
+                .collect::<Vec<_>>();
+            drop(point_fixture(&path, &entries, codec, 256));
+            let used = Cell::new(0usize);
+            let limit = Cell::new(usize::MAX);
+            let peak = Cell::new(0usize);
+            let admit = |n| {
+                let next = used.get().checked_add(n).unwrap();
+                if next > limit.get() {
+                    return Err(Error::InvalidFormat("test capacity exceeded".into()));
+                }
+                used.set(next);
+                peak.set(peak.get().max(next));
+                Ok(Charge(&used, n))
+            };
+            limit.set(0);
+            let count = || ADMITTED_ALLOCATIONS.with(|c| c.get());
+            let before = count();
+            assert!(AdmittedSSTableReader::open(&path, admit).is_err());
+            assert_eq!(before, count());
+            limit.set(usize::MAX);
+            let mut r = AdmittedSSTableReader::open(&path, admit).unwrap();
+            let retained = used.get();
+            let first = 0u32.to_be_bytes();
+            let mut calls = 0;
+            r.visit_range(&first, None, 5, admit, |k, _, _, _| {
+                assert_eq!(k, first);
+                calls += 1;
+                Ok(false)
+            })
+            .unwrap();
+            assert_eq!(calls, 1);
+            let b = peak.get();
+            assert!(b >= retained + 4096);
+            for cap in [b - 1, b, b + 1] {
+                limit.set(cap);
+                let mut hits = 0;
+                let result = r.visit_point(&first, 5, admit, |_, v, _, _| {
+                    assert_eq!(v.unwrap().len(), 4096);
+                    hits += 1;
+                    Ok(true)
+                });
+                assert_eq!(result.is_ok(), cap >= b);
+                assert_eq!(hits, usize::from(cap >= b));
+                assert_eq!(used.get(), retained);
+            }
+            drop(r);
+            assert_eq!(used.get(), 0);
+        }
+    }
+
+    #[test]
+    fn admitted_corrupt_length_crc_and_index_bounds() {
+        for codec in [
+            CompressionType::None,
+            #[cfg(feature = "compression-lz4")]
+            CompressionType::Lz4,
+            #[cfg(feature = "compression-zstd")]
+            CompressionType::Zstd { level: 1 },
+        ] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("bad.sst");
+            let original = point_fixture(
+                &path,
+                &[SSTableEntry {
+                    key: b"a".to_vec(),
+                    value: Some(vec![3; 64]),
+                    timestamp: 2,
+                    sequence: 1,
+                }],
+                codec,
+                256,
+            );
+            let begin = original.index[0].offset as usize;
+            let crc_pos = begin + original.index[0].size as usize - 4;
+            let index = original.footer.index_offset as usize;
+            drop(original);
+            let good = std::fs::read(&path).unwrap();
+            let mut r = AdmittedSSTableReader::open(&path, |_| Ok(())).unwrap();
+            let probe = |r: &mut AdmittedSSTableReader<()>| {
+                r.visit_point(b"a", 2, |_| Ok(()), |_, _, _, _| Ok(false))
+            };
+            let mut bad = good.clone();
+            bad[begin + 4..begin + 8].copy_from_slice(&1u32.to_le_bytes());
+            std::fs::write(&path, &bad).unwrap();
+            assert!(matches!(probe(&mut r), Err(Error::ChecksumMismatch)));
+            let crc = crc32(&bad[begin..crc_pos]);
+            bad[crc_pos..crc_pos + 4].copy_from_slice(&crc.to_le_bytes());
+            std::fs::write(&path, &bad).unwrap();
+            assert!(matches!(probe(&mut r), Err(Error::InvalidFormat(_))));
+            std::fs::write(&path, &good).unwrap();
+            probe(&mut r).unwrap();
+            let mut bad = good;
+            bad[index + 4..index + 12].copy_from_slice(&u64::MAX.to_le_bytes());
+            let footer_start = bad.len() - FOOTER_SIZE;
+            let mut footer =
+                SSTableFooter::from_bytes(bad[footer_start..].try_into().unwrap()).unwrap();
+            footer.file_crc32 = crc32(&bad[..footer_start]);
+            bad[footer_start..].copy_from_slice(&footer.to_bytes());
+            std::fs::write(&path, bad).unwrap();
+            assert!(matches!(
+                AdmittedSSTableReader::open(&path, |_| Ok(())),
+                Err(Error::InvalidFormat(_))
+            ));
+        }
     }
 
     fn check_point_versions(compression: CompressionType) {
