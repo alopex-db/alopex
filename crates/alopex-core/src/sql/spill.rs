@@ -24,6 +24,8 @@ static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub enum SpillIoFault {
     /// Reopen a newly created run read-only so its actual write fails.
     Write,
+    /// Remove a completed run before its actual reader reopens it.
+    Reopen,
     /// Truncate a run before its actual reader opens it.
     Read,
 }
@@ -273,6 +275,11 @@ impl<T, K> SpillRunReader<T, K> {
                 .open(&path)
                 .and_then(|file| file.set_len(8))
                 .map_err(|err| spill_io_error("sort spill", err))?;
+        }
+        #[cfg(feature = "test-utils")]
+        if SPILL_IO_FAULT.with(|slot| matches!(slot.get(), Some(SpillIoFault::Reopen))) {
+            set_spill_io_fault(None);
+            fs::remove_file(&path).map_err(|err| spill_io_error("sort spill", err))?;
         }
         let file = File::open(&path).map_err(|err| spill_io_error("sort spill", err))?;
         Ok(Self {

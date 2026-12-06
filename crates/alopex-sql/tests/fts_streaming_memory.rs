@@ -447,7 +447,7 @@ fn upper_sql_spill_io_errors_clean_up_and_executor_recovers() {
             directory: directory.path().to_path_buf(),
         },
     )));
-    for fault in [SpillIoFault::Write, SpillIoFault::Read] {
+    for fault in [SpillIoFault::Write, SpillIoFault::Reopen, SpillIoFault::Read] {
         set_spill_io_fault(Some(fault));
         let error = run(&mut exec, &catalog, sql).unwrap_err();
         set_spill_io_fault(None);
