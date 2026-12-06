@@ -62,7 +62,9 @@ impl Workspace {
     fn observe(&self) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let current = s.current;
-        s.observation.observe(&self.policy, current);
+        let event = s.observation.event(current);
+        drop(s);
+        self.policy.record_memory_event(event);
     }
     /// Current and peak admitted estimated bytes.
     pub fn usage(&self) -> (u64, u64) {
@@ -139,6 +141,31 @@ mod tests {
         Workspace::new(MemoryPolicy::new(limit, SpillPolicy::FailFast), "workspace")
     }
     #[test]
+    fn observer_runs_outside_workspace_lock() {
+        struct Sink(Mutex<std::sync::Weak<Mutex<State>>>);
+        impl super::super::stream::SpillMetricsSink for Sink {
+            fn record_spill(&self, _: u64, _: u64) {}
+            fn record_memory(&self, _: &'static str, _: u64, _: u64, _: u64) {
+                let state = self.0.lock().unwrap().upgrade().unwrap();
+                assert!(
+                    state.try_lock().is_ok(),
+                    "observer must be able to inspect workspace"
+                );
+            }
+        }
+        let sink = Arc::new(Sink(Mutex::new(std::sync::Weak::new())));
+        let w = Workspace::new(
+            MemoryPolicy::new(Some(8), SpillPolicy::FailFast).with_metrics(sink.clone()),
+            "workspace",
+        );
+        *sink.0.lock().unwrap() = Arc::downgrade(&w.state);
+        let lease = w.reserve(8).unwrap();
+        assert_eq!(w.usage(), (8, 8));
+        drop(lease);
+        assert_eq!(w.usage(), (0, 8));
+    }
+
+    #[test]
     fn literal_boundaries() {
         for (limit, success) in [(7, false), (8, true), (9, true)] {
             let w = workspace(Some(limit));
@@ -184,12 +211,13 @@ mod tests {
         }
         assert_eq!(w.usage().0, 4);
         let mut called = false;
-        assert!(w
-            .buffer(5, |_| {
+        assert!(
+            w.buffer(5, |_| {
                 called = true;
                 Ok(())
             })
-            .is_err());
+            .is_err()
+        );
         assert!(!called);
         assert!(w.buffer(4, |_| Err(w.denied(9))).is_err());
         assert_eq!(w.usage().0, 4);

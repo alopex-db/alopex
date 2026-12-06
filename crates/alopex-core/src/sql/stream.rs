@@ -83,6 +83,12 @@ impl MemoryPolicy {
         }
     }
 
+    pub(crate) fn record_memory_event(&self, event: (&'static str, u64, u64, u64)) {
+        if let Some(sink) = &self.metrics {
+            sink.record_memory(event.0, event.1, event.2, event.3);
+        }
+    }
+
     /// Return whether `used_bytes` exceeds the configured limit.
     pub fn over_limit(&self, used_bytes: u64) -> bool {
         self.limit_bytes
@@ -142,10 +148,12 @@ impl MemoryObservation {
     }
     /// Observe successfully retained bytes.
     pub fn observe(&mut self, policy: &MemoryPolicy, used: u64) {
+        policy.record_memory_event(self.event(used));
+    }
+
+    pub(crate) fn event(&mut self, used: u64) -> (&'static str, u64, u64, u64) {
         self.peak = self.peak.max(used);
-        if let Some(sink) = &policy.metrics {
-            sink.record_memory(self.stage, self.owner, used, self.peak);
-        }
+        (self.stage, self.owner, used, self.peak)
     }
 }
 
