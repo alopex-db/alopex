@@ -13,6 +13,12 @@ pub fn eval_binary_op(
     result_type: &crate::planner::ResolvedType,
     ctx: &super::EvalContext<'_>,
 ) -> Result<SqlValue> {
+    if matches!(op, BinaryOp::TsMatch)
+        && let Some(source) = &ctx.source
+        && let Some((column, config)) = crate::executor::evaluator::fts::builtin_vector_column(left)
+    {
+        return super::fts::eval_builtin_match(column, config, right, ctx, source);
+    }
     let l = evaluate(left, ctx)?;
     let r = evaluate(right, ctx)?;
     eval_binary_values_with_type(op, l, r, Some(result_type))

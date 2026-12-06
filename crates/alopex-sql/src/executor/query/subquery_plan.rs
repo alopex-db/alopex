@@ -6,7 +6,7 @@ use crate::planner::aggregate_expr::AggregateExpr;
 use crate::planner::logical_plan::{LogicalPlan, ValueWindowFunction, WindowExpr, WindowFunction};
 use crate::planner::typed_expr::{Projection, TypedExpr, TypedExprKind};
 
-fn expr_children(expr: &TypedExpr) -> Vec<&TypedExpr> {
+pub(super) fn expr_children(expr: &TypedExpr) -> Vec<&TypedExpr> {
     match &expr.kind {
         TypedExprKind::BinaryOp { left, right, .. } => vec![left, right],
         TypedExprKind::UnaryOp { operand, .. } => vec![operand],

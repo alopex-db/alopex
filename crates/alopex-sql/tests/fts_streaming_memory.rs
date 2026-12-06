@@ -99,6 +99,17 @@ fn fts_streaming_handles_99999_100000_and_100001_hits_scan_and_index() {
             .unwrap();
         }
 
+        let late = run(&mut exec, &catalog,
+            "SELECT id FROM docs WHERE (TO_TSVECTOR(body) @@ TO_TSQUERY('token | other')) AND id > 100000").unwrap().unwrap();
+        assert_eq!(late.rows, vec![vec![SqlValue::Integer(100001)]]);
+        let hits = run(
+            &mut exec,
+            &catalog,
+            "SELECT COUNT(*) FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('token | other')",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(hits.rows, vec![vec![SqlValue::BigInt(100001)]]);
         // COUNT(*)
         assert_eq!(
             run(&mut exec, &catalog, count_sql).unwrap().unwrap().rows,
@@ -677,23 +688,31 @@ fn phrase_scratch_is_admitted_with_live_token_and_cursor_capacity() {
         // Decoded 96+40, token slots/text 20*(56+1), two 22-byte position arrays.
         // Indexed: two cursors/heap slots/terms, one live four-ID buffer, one candidate.
         let peak = 136 + 1140 + 44 + if indexed { 2 * 89 + 32 + 8 } else { 0 };
-        let sql = "SELECT row_id FROM FTS_SEARCH('docs','body','(a | b) <-> a')";
-        for limit in [peak - 1, peak] {
-            let sink = Arc::new(LiteralOwners::default());
-            exec.set_memory_policy(Some(
-                MemoryPolicy::new(Some(limit), SpillPolicy::FailFast).with_metrics(sink.clone()),
-            ));
-            let result = run(&mut exec, &catalog, sql);
-            if limit == peak {
-                assert_eq!(
-                    result.unwrap().unwrap().rows,
-                    vec![vec![SqlValue::BigInt(1)]]
-                );
-                assert_eq!(sink.0.lock().unwrap().iter().map(|e| e.3).max(), Some(peak));
-            } else {
-                assert!(
-                    matches!(result,Err(ExecutorError::ResourceExhausted { message }) if message == format!("query memory limit exceeded: {peak} bytes (limit {limit})"))
-                );
+        for (sql, expected) in [
+            (
+                "SELECT row_id FROM FTS_SEARCH('docs','body','(a | b) <-> a')",
+                SqlValue::BigInt(1),
+            ),
+            (
+                "SELECT id FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('(a | b) <-> a')",
+                SqlValue::Integer(1),
+            ),
+        ] {
+            for limit in [peak - 1, peak] {
+                let sink = Arc::new(LiteralOwners::default());
+                exec.set_memory_policy(Some(
+                    MemoryPolicy::new(Some(limit), SpillPolicy::FailFast)
+                        .with_metrics(sink.clone()),
+                ));
+                let result = run(&mut exec, &catalog, sql);
+                if limit == peak {
+                    assert_eq!(result.unwrap().unwrap().rows, vec![vec![expected.clone()]]);
+                    assert_eq!(sink.0.lock().unwrap().iter().map(|e| e.3).max(), Some(peak));
+                } else {
+                    assert!(
+                        matches!(result,Err(ExecutorError::ResourceExhausted { message }) if message == format!("query memory limit exceeded: {peak} bytes (limit {limit})"))
+                    );
+                }
             }
         }
     }
@@ -745,6 +764,21 @@ fn builtin_phrase_union_preserves_positions_rank_and_highlight() {
 
 #[test]
 fn builtin_analysis_denial_and_limit_release_the_source_owner() {
+    check_denial_and_limit(
+        "SELECT row_id FROM FTS_SEARCH('docs','body','a')",
+        SqlValue::BigInt(1),
+    );
+}
+
+#[test]
+fn builtin_predicate_denial_and_limit_release_the_source_owner() {
+    check_denial_and_limit(
+        "SELECT id FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('a')",
+        SqlValue::Integer(1),
+    );
+}
+
+fn check_denial_and_limit(sql: &str, expected: SqlValue) {
     for indexed in [false, true] {
         let (_, catalog, mut exec) = setup();
         run(
@@ -779,7 +813,6 @@ fn builtin_analysis_denial_and_limit_release_the_source_owner() {
             exec.set_memory_policy(Some(
                 MemoryPolicy::new(Some(16384), policy).with_metrics(sink.clone()),
             ));
-            let sql = "SELECT row_id FROM FTS_SEARCH('docs','body','a')";
             let requested = 96 + 8192 + 4096 * (56 + 1) + if indexed { 89 + 32 + 8 } else { 0 };
             let err = run(&mut exec, &catalog, sql).unwrap_err();
             assert!(
@@ -792,7 +825,7 @@ fn builtin_analysis_denial_and_limit_release_the_source_owner() {
                     .unwrap()
                     .unwrap()
                     .rows,
-                vec![vec![SqlValue::BigInt(1)]]
+                vec![vec![expected.clone()]]
             );
             assert_eq!(sink.0.lock().unwrap().last().unwrap().2, 0);
         }
@@ -801,6 +834,23 @@ fn builtin_analysis_denial_and_limit_release_the_source_owner() {
 
 #[test]
 fn literal_fts_source_scan_posting_sql_boundaries() {
+    check_literal_source_boundaries(
+        "SELECT row_id FROM FTS_SEARCH('docs','body','token')",
+        SqlValue::BigInt(1),
+        373,
+    );
+}
+
+#[test]
+fn literal_builtin_predicate_scan_posting_sql_boundaries() {
+    check_literal_source_boundaries(
+        "SELECT id FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('token')",
+        SqlValue::Integer(1),
+        162,
+    );
+}
+
+fn check_literal_source_boundaries(sql: &str, expected: SqlValue, scan_peak: u64) {
     // Decoded slots 2*48 + document5 = 101. Token56 + text5 = 61.
     // Output slots 5*48 + Row32 = 272, live alongside the decoded row.
     // Indexed owner adds cursor72 + heap16 + term5 + bridge capacity32 + candidate8.
@@ -828,7 +878,7 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
                 directory: spill_dir.path().to_path_buf(),
             },
         ] {
-            let minimum = if indexed { 506 } else { 373 };
+            let minimum = scan_peak + if indexed { 133 } else { 0 };
             for limit in [
                 Some(0),
                 Some(minimum - 1),
@@ -840,11 +890,7 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
                 exec.set_memory_policy(Some(
                     MemoryPolicy::new(limit, spill.clone()).with_metrics(sink.clone()),
                 ));
-                let result = run(
-                    &mut exec,
-                    &catalog,
-                    "SELECT row_id FROM FTS_SEARCH('docs','body','token')",
-                );
+                let result = run(&mut exec, &catalog, sql);
                 if limit.is_some_and(|v| v < minimum) {
                     let requested = if limit == Some(0) {
                         if indexed { 93 } else { 101 }
@@ -855,10 +901,7 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
                         matches!(result, Err(ExecutorError::ResourceExhausted { message }) if message == format!("query memory limit exceeded: {requested} bytes (limit {})", limit.unwrap()))
                     );
                 } else {
-                    assert_eq!(
-                        result.unwrap().unwrap().rows,
-                        vec![vec![SqlValue::BigInt(1)]]
-                    );
+                    assert_eq!(result.unwrap().unwrap().rows, vec![vec![expected.clone()]]);
                     let events = sink.0.lock().unwrap();
                     let owner = events.iter().find(|e| e.0 == "source").unwrap().1;
                     assert!(events.iter().all(|e| e.0 == "source" && e.1 == owner));
@@ -874,15 +917,8 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
                 }
                 exec.set_memory_policy(None);
                 assert_eq!(
-                    run(
-                        &mut exec,
-                        &catalog,
-                        "SELECT row_id FROM FTS_SEARCH('docs','body','token')"
-                    )
-                    .unwrap()
-                    .unwrap()
-                    .rows,
-                    vec![vec![SqlValue::BigInt(1)]]
+                    run(&mut exec, &catalog, sql).unwrap().unwrap().rows,
+                    vec![vec![expected.clone()]]
                 );
             }
         }
@@ -971,4 +1007,106 @@ fn adaptive_postings_rewind_preserves_or_predicates_and_variable_width() {
             expected
         );
     }
+}
+
+#[test]
+fn builtin_predicate_phrase_unicode_and_compound_residual() {
+    let (_, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO docs VALUES (1,'ΟΣ cat'),(2,'x CAT'),(3,'ος tail cat'),(4,NULL),(5,'cat')",
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for indexed in [false, true] {
+        if indexed {
+            run(
+                &mut exec,
+                &catalog,
+                "CREATE INDEX docs_fts ON docs(body) USING FTS",
+            )
+            .unwrap();
+        }
+        for policy in [
+            SpillPolicy::FailFast,
+            SpillPolicy::SpillToDisk {
+                directory: dir.path().into(),
+            },
+        ] {
+            exec.set_memory_policy(Some(MemoryPolicy::new(Some(16384), policy)));
+            let predicate = "TO_TSVECTOR(body) @@ TO_TSQUERY('(x | ος) <-> cat')";
+            let projected = run(
+                &mut exec,
+                &catalog,
+                &format!("SELECT body FROM docs WHERE {predicate} ORDER BY id"),
+            )
+            .unwrap()
+            .unwrap()
+            .rows;
+            assert_eq!(
+                projected,
+                vec![
+                    vec![SqlValue::Text("ΟΣ cat".into())],
+                    vec![SqlValue::Text("x CAT".into())]
+                ]
+            );
+            for (filter, expected) in [
+                (predicate.to_owned(), vec![1, 2]),
+                (format!("({predicate}) AND id > 1"), vec![2]),
+                (format!("({predicate}) OR id = 4"), vec![1, 2, 4]),
+            ] {
+                let rows = run(
+                    &mut exec,
+                    &catalog,
+                    &format!("SELECT id FROM docs WHERE {filter} ORDER BY id"),
+                )
+                .unwrap()
+                .unwrap()
+                .rows;
+                assert_eq!(
+                    rows,
+                    expected
+                        .into_iter()
+                        .map(|id| vec![SqlValue::Integer(id)])
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn builtin_predicate_preserves_vector_representation_limit() {
+    let (_, catalog, mut exec) = setup();
+    run(&mut exec, &catalog, "CREATE TABLE docs(body TEXT)").unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO docs SELECT REPEAT('a',1048572)",
+    )
+    .unwrap();
+    let sql = "SELECT COUNT(*) FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('a:*')";
+    assert_eq!(
+        run(&mut exec, &catalog, sql).unwrap().unwrap().rows,
+        vec![vec![SqlValue::BigInt(1)]]
+    );
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO docs SELECT REPEAT('a',1048573)",
+    )
+    .unwrap();
+    assert!(
+        run(&mut exec, &catalog, sql)
+            .unwrap_err()
+            .to_string()
+            .contains("TSVECTOR exceeds 1048576 bytes")
+    );
 }

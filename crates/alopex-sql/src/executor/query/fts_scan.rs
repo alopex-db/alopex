@@ -8,6 +8,7 @@ use std::rc::Rc;
 use alopex_core::kv::KVStore;
 
 use crate::catalog::{Catalog, ColumnMetadata, IndexMetadata, TableMetadata};
+use crate::executor::evaluator::fts::document_score;
 use crate::executor::fts_bridge;
 use crate::executor::memory::{
     CheckedMemoryBudget, MemoryPolicy, max_fitting_batch_len, row_accounted_bytes,
@@ -15,6 +16,7 @@ use crate::executor::memory::{
 use crate::executor::{ExecutorError, Result, Row};
 use crate::fts;
 use crate::planner::ResolvedType;
+use crate::planner::typed_expr::{TypedExpr, TypedExprKind};
 use crate::storage::{SqlTxn, SqlValue};
 
 use super::iterator::RowIterator;
@@ -53,7 +55,6 @@ struct TermPostingCursor {
     next_row_id: u64,
     exhausted: bool,
     needs_refill: bool,
-    owner_accounted: bool,
 }
 
 enum FtsMode {
@@ -189,24 +190,11 @@ where
             Some(index) => match fts_bridge::index_candidate_terms(&index, &query)? {
                 Some(terms) => {
                     let postings_batch = posting_batch_for_budget(&budget, terms.len());
-                    let count = terms.len();
-                    budget.try_reserve(cursor_owner_bytes(terms.iter())?)?;
-                    let cursors = terms
-                        .into_iter()
-                        .map(|term| TermPostingCursor {
-                            term,
-                            buffer: VecDeque::new(),
-                            next_row_id: 0,
-                            exhausted: false,
-                            needs_refill: true,
-                            owner_accounted: true,
-                        })
-                        .collect::<Vec<_>>()
-                        .into_boxed_slice();
+                    let (cursors, heap) = posting_cursors(terms, &mut budget)?;
                     FtsMode::Index {
                         index: Box::new(index),
                         cursors,
-                        heap: BinaryHeap::with_capacity(count),
+                        heap,
                         postings_batch,
                     }
                 }
@@ -544,36 +532,6 @@ where
     }
 }
 
-fn document_score(
-    budget: &mut CheckedMemoryBudget,
-    config: &str,
-    document: &str,
-    query: &fts::Query,
-) -> Result<Option<f64>> {
-    let score = if config.eq_ignore_ascii_case("simple") || config.eq_ignore_ascii_case("english") {
-        let plan = fts::BuiltinTokenPlan::new(config, document).map_err(|err| {
-            ExecutorError::InvalidOperation {
-                operation: "FTS_SEARCH".into(),
-                reason: err.to_string(),
-            }
-        })?;
-        let scratch = plan.match_scratch_bytes(query);
-        let bytes = plan.bytes() + scratch as u64;
-        budget.try_reserve(bytes)?;
-        let score = fts::builtin_score(&plan.allocate(), query, &mut vec![0; scratch]);
-        budget.release(bytes)?;
-        score
-    } else {
-        let plugin =
-            fts::tokenize(config, document).map_err(|reason| ExecutorError::InvalidOperation {
-                operation: "FTS_SEARCH".into(),
-                reason,
-            })?;
-        fts::matches_query(&plugin, query).then(|| fts::rank(&plugin, query))
-    };
-    Ok(score)
-}
-
 impl<'a, 'txn, S, T> Drop for FtsSearchIterator<'a, 'txn, S, T>
 where
     S: KVStore + 'txn,
@@ -651,6 +609,31 @@ where
     }
 }
 
+pub(super) fn contains_match(predicate: &TypedExpr) -> bool {
+    matches!(&predicate.kind, TypedExprKind::BinaryOp {left, op: crate::ast::expr::BinaryOp::TsMatch, ..}
+        if crate::executor::evaluator::fts::builtin_vector_column(left).is_some())
+        || super::subquery_plan::expr_children(predicate)
+            .into_iter()
+            .any(contains_match)
+}
+
+fn evaluate_candidate(
+    predicate: &TypedExpr,
+    values: &Vec<SqlValue>,
+    budget: &mut CheckedMemoryBudget,
+) -> Result<bool> {
+    let bytes = (values.capacity() * size_of::<SqlValue>()
+        + values.iter().map(SqlValue::owned_heap_bytes).sum::<usize>()) as u64;
+    budget.try_reserve(bytes)?;
+    let result = {
+        let mut ctx = crate::executor::evaluator::EvalContext::new(values);
+        ctx.source = Some(RefCell::new(budget));
+        crate::executor::evaluator::evaluate(predicate, &ctx)
+    };
+    budget.release(bytes)?;
+    Ok(matches!(result?, SqlValue::Boolean(true)))
+}
+
 /// Streaming index candidate iterator for `TO_TSVECTOR(column) @@ tsquery` predicates.
 pub(crate) struct FtsIndexMatchIterator<'a, 'txn, S, T>
 where
@@ -663,11 +646,9 @@ where
     cursors: Box<[TermPostingCursor]>,
     heap: BinaryHeap<Reverse<(u64, usize)>>,
     postings_batch: usize,
-    stashed_row_id: Option<u64>,
     needed_columns: Option<Vec<bool>>,
-    row_buffer: VecDeque<Row>,
-    pending_error: Option<ExecutorError>,
-    batch_cap: usize,
+    predicate: TypedExpr,
+    finished: bool,
     budget: CheckedMemoryBudget,
     _marker: PhantomData<&'txn S>,
 }
@@ -684,112 +665,69 @@ where
         terms: Vec<String>,
         needed_columns: Option<Vec<bool>>,
         memory: Option<&MemoryPolicy>,
-    ) -> Self {
-        let budget = CheckedMemoryBudget::new(memory.cloned()).with_stage("source");
+        predicate: TypedExpr,
+    ) -> Result<Self> {
+        let mut budget = CheckedMemoryBudget::new(memory.cloned()).with_stage("source");
         let postings_batch = posting_batch_for_budget(&budget, terms.len());
-        let cursors = terms
-            .into_iter()
-            .map(|term| TermPostingCursor {
-                term,
-                buffer: VecDeque::new(),
-                next_row_id: 0,
-                exhausted: false,
-                needs_refill: true,
-                owner_accounted: false,
-            })
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self {
+        let (cursors, heap) = posting_cursors(terms, &mut budget)?;
+        Ok(Self {
             txn,
             table,
             index,
             cursors,
-            heap: BinaryHeap::new(),
+            heap,
             postings_batch,
-            stashed_row_id: None,
             needed_columns,
-            row_buffer: VecDeque::new(),
-            pending_error: None,
-            batch_cap: DEFAULT_SCAN_BATCH_ROWS,
+            predicate,
+            finished: false,
             budget,
             _marker: PhantomData,
+        })
+    }
+
+    fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.cursors = Box::new([]);
+        self.heap = BinaryHeap::new();
+        if !std::thread::panicking() {
+            self.budget.reset();
         }
     }
 
-    fn refill(&mut self) -> Result<bool> {
-        let mut txn_ref = self.txn.borrow_mut();
-        let batch_limit = if self.budget.limit_bytes().is_some() {
-            1
-        } else {
-            self.batch_cap.max(1)
-        };
-        let posting_bytes = size_of::<u64>() as u64;
-        let mut index_eof = false;
-        while self.row_buffer.len() < batch_limit {
-            let candidate = if let Some(row_id) = self.stashed_row_id.take() {
-                Some(row_id)
-            } else {
-                match next_dedup_posting(
-                    &mut **txn_ref,
-                    &self.index,
-                    &mut self.cursors,
-                    &mut self.heap,
-                    self.postings_batch,
-                    &mut self.budget,
-                ) {
-                    Ok(candidate) => candidate,
-                    Err(err) => {
-                        if !self.row_buffer.is_empty() {
-                            self.pending_error = Some(err);
-                            index_eof = false;
-                            break;
-                        }
-                        return Err(err);
-                    }
+    fn next_match(&mut self) -> Result<Option<Row>> {
+        let mut txn = self.txn.borrow_mut();
+        while let Some(row_id) = next_dedup_posting(
+            &mut **txn,
+            &self.index,
+            &mut self.cursors,
+            &mut self.heap,
+            self.postings_batch,
+            &mut self.budget,
+        )? {
+            let row = txn.table_storage(&self.table).get(row_id)?;
+            if let Some(mut values) = row {
+                let mut result = evaluate_candidate(&self.predicate, &values, &mut self.budget);
+                if matches!(result, Err(ExecutorError::ResourceExhausted { .. }))
+                    && self
+                        .cursors
+                        .iter()
+                        .any(|cursor| cursor.buffer.capacity() > 4)
+                {
+                    rewind_posting_buffers(&mut self.cursors, &mut self.budget)?;
+                    result = evaluate_candidate(&self.predicate, &values, &mut self.budget);
                 }
-            };
-            let Some(row_id) = candidate else {
-                index_eof = true;
-                break;
-            };
-            let table_row = {
-                let mut storage = (**txn_ref).table_storage(&self.table);
-                match storage.get(row_id) {
-                    Ok(row) => row,
-                    Err(err) => {
-                        if !self.row_buffer.is_empty() {
-                            let _ = self.budget.release(posting_bytes);
-                            self.pending_error = Some(err.into());
-                            index_eof = false;
-                            break;
-                        }
-                        return Err(err.into());
-                    }
+                if result? {
+                    prune_row_values(&mut values, self.needed_columns.as_deref());
+                    self.budget.release(size_of::<u64>() as u64)?;
+                    return Ok(Some(Row::new(row_id, values)));
                 }
-            };
-            self.budget.release(posting_bytes)?;
-            let Some(mut values) = table_row else {
-                continue;
-            };
-            prune_row_values(&mut values, self.needed_columns.as_deref());
-            let row = Row::new(row_id, values);
-            let out_bytes = row_accounted_bytes(&row)?;
-            if !self.budget.fits(out_bytes)? {
-                rewind_posting_buffers(&mut self.cursors, &mut self.budget)?;
             }
-            if !self.budget.fits(out_bytes)? {
-                if self.row_buffer.is_empty() {
-                    self.budget.try_reserve(out_bytes)?;
-                }
-                self.budget.try_reserve(posting_bytes)?;
-                self.stashed_row_id = Some(row_id);
-                self.batch_cap = self.row_buffer.len().max(1);
-                break;
-            }
-            self.budget.try_reserve(out_bytes)?;
-            self.row_buffer.push_back(row);
+            self.budget.release(size_of::<u64>() as u64)?;
         }
-        Ok(!self.row_buffer.is_empty() || !index_eof)
+        Ok(None)
     }
 }
 
@@ -799,44 +737,30 @@ where
     T: SqlTxn<'txn, S>,
 {
     fn next_row(&mut self) -> Option<Result<Row>> {
-        while self.row_buffer.is_empty() {
-            if let Some(err) = self.pending_error.take() {
-                self.cursors = Box::new([]);
-                self.heap = BinaryHeap::new();
-                self.stashed_row_id = None;
-                self.row_buffer = VecDeque::new();
-                self.budget.reset();
-                return Some(Err(err));
-            }
-            match self.refill() {
-                Ok(true) => continue,
-                Ok(false) => {
-                    self.cursors = Box::new([]);
-                    self.heap = BinaryHeap::new();
-                    self.stashed_row_id = None;
-                    self.row_buffer = VecDeque::new();
-                    self.budget.reset();
-                    return None;
-                }
-                Err(err) => {
-                    self.cursors = Box::new([]);
-                    self.heap = BinaryHeap::new();
-                    self.stashed_row_id = None;
-                    self.row_buffer = VecDeque::new();
-                    self.budget.reset();
-                    return Some(Err(err));
-                }
-            }
+        if self.finished {
+            return None;
         }
-        let row = self.row_buffer.pop_front()?;
-        match row_accounted_bytes(&row).and_then(|bytes| self.budget.release(bytes)) {
-            Ok(()) => Some(Ok(row)),
-            Err(err) => Some(Err(err)),
+        match self.next_match() {
+            Ok(Some(row)) => Some(Ok(row)),
+            result => {
+                self.finish();
+                result.transpose()
+            }
         }
     }
 
     fn schema(&self) -> &[ColumnMetadata] {
         &self.table.columns
+    }
+}
+
+impl<'a, 'txn, S, T> Drop for FtsIndexMatchIterator<'a, 'txn, S, T>
+where
+    S: KVStore + 'txn,
+    T: SqlTxn<'txn, S>,
+{
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 
@@ -853,6 +777,7 @@ where
     next_row_id: u64,
     exhausted: bool,
     row_buffer: VecDeque<Row>,
+    predicate: Option<TypedExpr>,
     batch_cap: usize,
     budget: CheckedMemoryBudget,
     _marker: PhantomData<&'txn S>,
@@ -876,10 +801,38 @@ where
             next_row_id: 0,
             exhausted: false,
             row_buffer: VecDeque::new(),
+            predicate: None,
             batch_cap: DEFAULT_SCAN_BATCH_ROWS,
             budget: CheckedMemoryBudget::new(memory.cloned()).with_stage("source"),
             _marker: PhantomData,
         }
+    }
+
+    pub(super) fn with_predicate(mut self, predicate: TypedExpr) -> Self {
+        self.predicate = Some(predicate);
+        self
+    }
+
+    fn next_filtered(&mut self) -> Result<Option<Row>> {
+        if self.exhausted {
+            return Ok(None);
+        }
+        let predicate = self.predicate.as_ref().expect("predicate scan");
+        let mut txn = self.txn.borrow_mut();
+        let mut storage = txn.table_storage(&self.table);
+        for entry in storage.range_scan(self.next_row_id, u64::MAX)? {
+            let (row_id, mut values) = entry?;
+            if evaluate_candidate(predicate, &values, &mut self.budget)? {
+                match row_id.checked_add(1) {
+                    Some(next) => self.next_row_id = next,
+                    None => self.exhausted = true,
+                }
+                prune_row_values(&mut values, self.needed_columns.as_deref());
+                return Ok(Some(Row::new(row_id, values)));
+            }
+        }
+        self.exhausted = true;
+        Ok(None)
     }
 
     fn refill(&mut self) -> Result<bool> {
@@ -932,6 +885,13 @@ where
     T: SqlTxn<'txn, S>,
 {
     fn next_row(&mut self) -> Option<Result<Row>> {
+        if self.predicate.is_some() {
+            let result = self.next_filtered();
+            if result.is_err() {
+                self.exhausted = true;
+            }
+            return result.transpose();
+        }
         while self.row_buffer.is_empty() {
             match self.refill() {
                 Ok(true) => continue,
@@ -1234,18 +1194,6 @@ fn next_dedup_posting<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     postings_batch: usize,
     budget: &mut CheckedMemoryBudget,
 ) -> Result<Option<u64>> {
-    if cursors
-        .first()
-        .is_some_and(|cursor| !cursor.owner_accounted)
-    {
-        let bytes = cursor_owner_bytes(cursors.iter().map(|c| &c.term))?;
-        budget.try_reserve(bytes)?;
-        // Heap entries are retained even after pop. Allocate once, before reading postings.
-        *heap = BinaryHeap::with_capacity(cursors.len());
-        for cursor in cursors.iter_mut() {
-            cursor.owner_accounted = true;
-        }
-    }
     replenish_dirty_cursors(txn, index, cursors, heap, postings_batch, budget)?;
     let Some(Reverse((row_id, idx))) = heap.pop() else {
         return Ok(None);
@@ -1261,6 +1209,26 @@ fn next_dedup_posting<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     }
     budget.try_reserve(size_of::<u64>() as u64)?;
     Ok(Some(row_id))
+}
+
+fn posting_cursors(
+    terms: Vec<String>,
+    budget: &mut CheckedMemoryBudget,
+) -> Result<(Box<[TermPostingCursor]>, BinaryHeap<Reverse<(u64, usize)>>)> {
+    let count = terms.len();
+    budget.try_reserve(cursor_owner_bytes(terms.iter())?)?;
+    let cursors = terms
+        .into_iter()
+        .map(|term| TermPostingCursor {
+            term,
+            buffer: VecDeque::new(),
+            next_row_id: 0,
+            exhausted: false,
+            needs_refill: true,
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    Ok((cursors, BinaryHeap::with_capacity(count)))
 }
 
 fn cursor_owner_bytes<'a>(terms: impl ExactSizeIterator<Item = &'a String>) -> Result<u64> {
@@ -1292,9 +1260,8 @@ mod source_owner_tests {
             next_row_id: 0,
             exhausted: false,
             needs_refill: true,
-            owner_accounted: false,
         }];
-        // 64-bit layout: String 24 + deque 32 + id 8 + three flags/padding 8;
+        // 64-bit layout: String 24 + deque 32 + id 8 + flags/padding 8;
         // heap pair 16 and retained term allocation 40.
         #[cfg(target_pointer_width = "64")]
         assert_eq!(

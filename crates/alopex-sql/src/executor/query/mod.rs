@@ -1888,16 +1888,38 @@ where
                             fts_plan.terms,
                             early_mask,
                             memory,
-                        );
+                            predicate,
+                        )?;
                         let LogicalPlan::Scan { projection, .. } = *input else {
                             unreachable!()
                         };
                         return Ok((
-                            Box::new(FilterIterator::new(iter, predicate)),
+                            Box::new(iter),
                             projection,
                             schema,
                             PhysicalOrdering::None,
                             deferred_source,
+                        ));
+                    }
+                    IndexLookupKind::None
+                        if fts_scan::contains_match(&predicate)
+                            && table_meta.storage_options.storage_type == StorageType::Row =>
+                    {
+                        let schema = table_meta.columns.clone();
+                        let mask = prune_hint.map(|h| h.early_mask.clone());
+                        let deferred = make_table_deferred_source(table_meta, prune_hint);
+                        let iter =
+                            BatchedTableScanIterator::new(txn, table_meta.clone(), mask, memory)
+                                .with_predicate(predicate);
+                        let LogicalPlan::Scan { projection, .. } = *input else {
+                            unreachable!()
+                        };
+                        return Ok((
+                            Box::new(iter),
+                            projection,
+                            schema,
+                            PhysicalOrdering::None,
+                            deferred,
                         ));
                     }
                     IndexLookupKind::None => {}

@@ -1060,6 +1060,34 @@ pub fn headline(config: &str, document: &str, query: &Query) -> Result<String, S
     headline_from_tokens(document, &tokens, query)
 }
 
+/// Check the text-vector parser's input limit without serializing builtin tokens.
+pub(crate) fn validate_builtin_vector_size(
+    tokens: &mut [Token],
+    planned_bytes: u64,
+) -> Result<(), &'static str> {
+    // A Token slot exceeds the quotes, colon, separator and decimal position.
+    // Normalized term capacity also bounds its stemmed length. Builtin terms contain no quotes.
+    if planned_bytes <= MAX_DOCUMENT_BYTES as u64 {
+        return Ok(());
+    }
+    tokens.sort_unstable_by(|left, right| left.text.cmp(&right.text));
+    let mut bytes = 0;
+    let mut previous = None;
+    for token in tokens.iter() {
+        // Every position after the first contributes either a comma or a space.
+        bytes += usize::from(previous.is_some()) + token.position.ilog10() as usize + 1;
+        if previous != Some(token.text.as_str()) {
+            bytes += token.text.len() + 3; // two quotes and a colon
+            previous = Some(token.text.as_str());
+        }
+        if bytes > MAX_DOCUMENT_BYTES {
+            return Err("TSVECTOR exceeds 1048576 bytes");
+        }
+    }
+    tokens.sort_unstable_by_key(|token| token.position);
+    Ok(())
+}
+
 pub fn parse_tsvector(input: &str) -> Result<Vec<Token>, String> {
     if input.len() > MAX_DOCUMENT_BYTES {
         return Err("TSVECTOR exceeds 1048576 bytes".into());
