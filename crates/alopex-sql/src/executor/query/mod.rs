@@ -1281,12 +1281,9 @@ fn collect_projection_cols(
 ) {
     match projection {
         Projection::All(names) => {
-            if names.len() == leaf_schema.len()
-                && names
-                    .iter()
-                    .zip(leaf_schema.iter())
-                    .all(|(n, col)| n == &col.name)
-            {
+            // A full wildcard is positional, including relation column aliases.
+            // Public alias names need not occur in the physical leaf schema.
+            if names.len() == leaf_schema.len() {
                 cols.extend(0..leaf_schema.len());
             } else {
                 for name in names {
