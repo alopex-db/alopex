@@ -33,6 +33,7 @@ async fn post_sql(app: &axum::Router, uri: &str, payload: Value) -> (StatusCode,
         .method("POST")
         .uri(uri)
         .header("content-type", "application/json")
+        .header("x-correlation-id", "boundary")
         .body(Body::from(payload.to_string()))
         .expect("request");
     let resp = app.clone().oneshot(req).await.expect("response");
@@ -698,7 +699,8 @@ async fn literal_json_payload_boundaries_both_policies() {
             .collect::<Vec<_>>()
             .join(",");
         let result = format!("\"columns\":[{{\"name\":\"payload\",\"data_type\":\"TEXT\"}}],\"rows\":[{rows}],\"affected_rows\":null");
-        let wire = format!("{{{result},\"results\":[{{{result}}}]}}");
+        let diagnostics = r#"[{"schema_version":1,"update_epoch":0,"decision":"local_only","reason":"planning_input_unavailable","plan_id":"boundary:0","roles":[],"targets":[],"excluded_targets":[],"retry_summary":null}]"#;
+        let wire = format!("{{{result},\"results\":[{{{result}}}],\"routing_diagnostics\":{diagnostics}}}");
         for spill in [false, true] {
             for delta in [-1isize, 0, 1] {
                 let limit = wire.len().checked_add_signed(delta).unwrap();
