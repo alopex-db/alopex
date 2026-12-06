@@ -655,6 +655,8 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
     // Independent 64-bit fixture arithmetic: Row header 32, BIGINT row_id 8,
     // DOUBLE rank 8. Unneeded payload and PK are NULL. One posting ID is 8
     // bytes and is released before the 48-byte output row is reserved.
+    // Indexed owner: cursor72 + heap16 + term5 =93; bridge Vec retains
+    // four u64 slots (32), plus output48: minimum173.
     for indexed in [false, true] {
         let (_store, catalog, mut exec) = setup();
         run(
@@ -679,7 +681,14 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
                 directory: spill_dir.path().to_path_buf(),
             },
         ] {
-            for limit in [Some(0), Some(47), Some(48), Some(49), None] {
+            let minimum = if indexed { 173 } else { 48 };
+            for limit in [
+                Some(0),
+                Some(minimum - 1),
+                Some(minimum),
+                Some(minimum + 1),
+                None,
+            ] {
                 let sink = Arc::new(LiteralOwners::default());
                 exec.set_memory_policy(Some(
                     MemoryPolicy::new(limit, spill.clone()).with_metrics(sink.clone()),
@@ -689,8 +698,12 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
                     &catalog,
                     "SELECT row_id FROM FTS_SEARCH('docs','body','token')",
                 );
-                if matches!(limit, Some(0 | 47)) {
-                    let requested = if indexed && limit == Some(0) { 8 } else { 48 };
+                if limit.is_some_and(|v| v < minimum) {
+                    let requested = if indexed && limit == Some(0) {
+                        93
+                    } else {
+                        minimum
+                    };
                     assert!(
                         matches!(result, Err(ExecutorError::ResourceExhausted { message }) if message == format!("query memory limit exceeded: {requested} bytes (limit {})", limit.unwrap()))
                     );
@@ -702,7 +715,14 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
                     let events = sink.0.lock().unwrap();
                     let owner = events.iter().find(|e| e.0 == "source").unwrap().1;
                     assert!(events.iter().all(|e| e.0 == "source" && e.1 == owner));
-                    assert_eq!(events.iter().map(|e| e.3).max(), Some(48));
+                    assert_eq!(
+                        events.iter().map(|e| e.3).max(),
+                        Some(if indexed && limit.is_none() {
+                            93 + 256 * 8
+                        } else {
+                            minimum
+                        })
+                    );
                     assert_eq!(events.last().unwrap().2, 0);
                 }
                 exec.set_memory_policy(None);

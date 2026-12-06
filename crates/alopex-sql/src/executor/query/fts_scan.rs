@@ -368,7 +368,11 @@ where
                 stashed_row_id,
             } => {
                 let mut txn_ref = self.txn.borrow_mut();
-                let batch_limit = self.batch_cap.max(1);
+                let batch_limit = if self.budget.limit_bytes().is_some() {
+                    1
+                } else {
+                    self.batch_cap.max(1)
+                };
                 let mut index_eof = false;
                 while self.row_buffer.len() < batch_limit {
                     let candidate = if let Some(row_id) = stashed_row_id.take() {
@@ -537,12 +541,34 @@ where
     fn next_row(&mut self) -> Option<Result<Row>> {
         while self.row_buffer.is_empty() {
             if let Some(err) = self.pending_error.take() {
+                self.mode = FtsMode::Scan {
+                    next_row_id: 0,
+                    exhausted: true,
+                };
+                self.row_buffer = VecDeque::new();
+                self.budget.reset();
                 return Some(Err(err));
             }
             match self.refill() {
                 Ok(true) => continue,
-                Ok(false) => return None,
-                Err(err) => return Some(Err(err)),
+                Ok(false) => {
+                    self.mode = FtsMode::Scan {
+                        next_row_id: 0,
+                        exhausted: true,
+                    };
+                    self.row_buffer = VecDeque::new();
+                    self.budget.reset();
+                    return None;
+                }
+                Err(err) => {
+                    self.mode = FtsMode::Scan {
+                        next_row_id: 0,
+                        exhausted: true,
+                    };
+                    self.row_buffer = VecDeque::new();
+                    self.budget.reset();
+                    return Some(Err(err));
+                }
             }
         }
         let row = self.row_buffer.pop_front()?;
@@ -624,7 +650,11 @@ where
 
     fn refill(&mut self) -> Result<bool> {
         let mut txn_ref = self.txn.borrow_mut();
-        let batch_limit = self.batch_cap.max(1);
+        let batch_limit = if self.budget.limit_bytes().is_some() {
+            1
+        } else {
+            self.batch_cap.max(1)
+        };
         let posting_bytes = size_of::<u64>() as u64;
         let mut index_eof = false;
         while self.row_buffer.len() < batch_limit {
@@ -700,12 +730,31 @@ where
     fn next_row(&mut self) -> Option<Result<Row>> {
         while self.row_buffer.is_empty() {
             if let Some(err) = self.pending_error.take() {
+                self.cursors = Box::new([]);
+                self.heap = BinaryHeap::new();
+                self.stashed_row_id = None;
+                self.row_buffer = VecDeque::new();
+                self.budget.reset();
                 return Some(Err(err));
             }
             match self.refill() {
                 Ok(true) => continue,
-                Ok(false) => return None,
-                Err(err) => return Some(Err(err)),
+                Ok(false) => {
+                    self.cursors = Box::new([]);
+                    self.heap = BinaryHeap::new();
+                    self.stashed_row_id = None;
+                    self.row_buffer = VecDeque::new();
+                    self.budget.reset();
+                    return None;
+                }
+                Err(err) => {
+                    self.cursors = Box::new([]);
+                    self.heap = BinaryHeap::new();
+                    self.stashed_row_id = None;
+                    self.row_buffer = VecDeque::new();
+                    self.budget.reset();
+                    return Some(Err(err));
+                }
             }
         }
         let row = self.row_buffer.pop_front()?;
@@ -1002,21 +1051,18 @@ fn refill_cursor<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     if cursor.exhausted {
         return Ok(false);
     }
-    let fetch_cap = match budget.limit_bytes() {
-        Some(0) => 1,
-        Some(_) => {
-            let max_fit = max_fitting_batch_len(budget, size_of::<u64>() as u64, postings_batch);
-            match max_fit {
-                Ok(n) => n.max(1),
-                Err(_) => 1,
-            }
-        }
-        None => postings_batch.max(1),
-    };
-    // Empty buffers retain capacity: release it only when the allocation is dropped.
+    // Drop the previous allocation before selecting or reserving the next batch.
     let old_bytes = (cursor.buffer.capacity() * size_of::<u64>()) as u64;
     cursor.buffer = VecDeque::new();
     budget.release(old_bytes)?;
+    // A bounded source fetches one candidate at a time. The output width is only
+    // known after hydration/pruning; speculatively filling the remaining budget
+    // with postings would starve that row, even when its minimum working set fits.
+    let fetch_cap = if budget.limit_bytes().is_some() {
+        max_fitting_batch_len(budget, size_of::<u64>() as u64, 1).unwrap_or(1)
+    } else {
+        postings_batch.max(1)
+    };
     // The bridge owns its result allocation. Reserve the requested payload before crossing it;
     // reconcile allocator capacity on return (this is not a bound on bridge internals).
     budget.try_reserve((fetch_cap * size_of::<u64>()) as u64)?;
