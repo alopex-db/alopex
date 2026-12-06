@@ -37,6 +37,136 @@ pub enum TokenizePurpose {
     Highlight = 4,
 }
 
+use alopex_core::sql::workspace::{Lease, Workspace};
+
+#[derive(Debug, thiserror::Error)]
+pub enum BuiltinAnalyzerError {
+    #[error(transparent)]
+    Memory(#[from] alopex_core::Error),
+    #[error("expected a built-in analyzer")]
+    Unsupported,
+    #[error("document exceeds 1048576 bytes")]
+    DocumentLimit,
+    #[error("document exceeds 65536 tokens")]
+    TokenLimit,
+}
+
+/// Read-only token storage. Field order releases all allocations before admission.
+#[derive(Debug)]
+pub struct OwnedTokens {
+    tokens: Vec<Token>,
+    _lease: Lease,
+}
+
+impl OwnedTokens {
+    pub fn as_slice(&self) -> &[Token] {
+        &self.tokens
+    }
+}
+
+fn run_spans(input: &str) -> impl Iterator<Item = (usize, &str)> {
+    input
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|run| !run.is_empty())
+        .map(move |run| (run.as_ptr() as usize - input.as_ptr() as usize, run))
+}
+
+fn normalized_len(run: &str) -> usize {
+    run.chars()
+        .flat_map(char::to_lowercase)
+        .map(char::len_utf8)
+        .sum()
+}
+
+fn adjacent_cased(chars: impl Iterator<Item = char>) -> bool {
+    const CONTEXT: &[(u32, u32, bool)] = include!(concat!(env!("OUT_DIR"), "/sigma_context.rs"));
+    for c in chars {
+        let value = c as u32;
+        let index = CONTEXT.partition_point(|&(_, end, _)| end < value);
+        match CONTEXT.get(index) {
+            Some(&(start, _, false)) if start <= value => continue,
+            Some(&(start, _, true)) if start <= value => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn admitted_lowercase(run: &str) -> String {
+    let mut text = String::with_capacity(normalized_len(run));
+    for (i, c) in run.char_indices() {
+        if c == 'Σ'
+            && adjacent_cased(run[..i].chars().rev())
+            && !adjacent_cased(run[i + c.len_utf8()..].chars())
+        {
+            text.push('ς');
+        } else {
+            for lower in c.to_lowercase() {
+                text.push(lower);
+            }
+        }
+    }
+    text
+}
+
+/// All four purposes share identical built-in token semantics.
+pub fn tokenize_builtin_in(
+    config: &str,
+    input: &str,
+    _purpose: TokenizePurpose,
+    workspace: &Workspace,
+) -> Result<OwnedTokens, BuiltinAnalyzerError> {
+    if !["simple", "english"]
+        .iter()
+        .any(|name| config.eq_ignore_ascii_case(name))
+    {
+        return Err(BuiltinAnalyzerError::Unsupported);
+    }
+    if input.len() > MAX_DOCUMENT_BYTES {
+        return Err(BuiltinAnalyzerError::DocumentLimit);
+    }
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for (_, run) in run_spans(input) {
+        count += 1;
+        if count > MAX_TOKENS {
+            return Err(BuiltinAnalyzerError::TokenLimit);
+        }
+        // At most three scalar outputs per input scalar, on <= 1 MiB input.
+        bytes += normalized_len(run);
+    }
+    allocate_tokens(
+        workspace,
+        (bytes + count * size_of::<Token>()) as u64,
+        || {
+            let mut tokens = Vec::with_capacity(count);
+            for (start, run) in run_spans(input) {
+                tokens.push(Token {
+                    text: stem(config, admitted_lowercase(run)),
+                    position: tokens.len() + 1,
+                    position_length: 1,
+                    start,
+                    end: start + run.len(),
+                });
+            }
+            tokens
+        },
+    )
+}
+
+fn allocate_tokens(
+    workspace: &Workspace,
+    bytes: u64,
+    allocate: impl FnOnce() -> Vec<Token>,
+) -> Result<OwnedTokens, BuiltinAnalyzerError> {
+    let lease = workspace.reserve(bytes)?;
+    let tokens = allocate();
+    Ok(OwnedTokens {
+        tokens,
+        _lease: lease,
+    })
+}
+
 pub fn tokenize(config: &str, input: &str) -> Result<Vec<Token>, String> {
     tokenize_for(config, input, TokenizePurpose::Document)
 }
@@ -226,7 +356,10 @@ fn validate_config(config: &str) -> Result<(), String> {
 }
 
 fn normalize(config: &str, token: &str) -> String {
-    let mut token = token.to_lowercase();
+    stem(config, token.to_lowercase())
+}
+
+fn stem(config: &str, mut token: String) -> String {
     if config.eq_ignore_ascii_case("english") && token.is_ascii() {
         for suffix in ["ing", "ed", "es", "s"] {
             if token.len() > suffix.len() + 2 && token.ends_with(suffix) {
@@ -931,5 +1064,76 @@ mod tests {
     fn public_resource_limits_fail_closed() {
         assert!(tokenize("simple", &"x".repeat(MAX_DOCUMENT_BYTES + 1)).is_err());
         assert!(parse_tsquery("simple", &"x".repeat(MAX_QUERY_BYTES + 1)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod bounded_builtin_tests {
+    use super::*;
+    use alopex_core::sql::stream::{MemoryPolicy, SpillPolicy};
+
+    #[test]
+    fn admission_precedes_allocation_and_unwind_releases() {
+        let w = Workspace::new(MemoryPolicy::new(Some(1), SpillPolicy::FailFast), "tokens");
+        assert!(allocate_tokens(&w, 2, || panic!("denied allocation ran")).is_err());
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = allocate_tokens(&w, 1, || panic!("injected allocation failure"));
+        }));
+        assert!(failure.is_err());
+        assert_eq!(w.usage(), (0, 1));
+        assert!(allocate_tokens(&w, 1, Vec::new).is_ok());
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn literal_boundaries_and_reuse() {
+        assert_eq!(size_of::<Token>(), 56);
+        for policy in [
+            SpillPolicy::FailFast,
+            SpillPolicy::SpillToDisk {
+                directory: Default::default(),
+            },
+        ] {
+            for limit in [Some(0), Some(176), Some(177), Some(178), None] {
+                let w = Workspace::new(MemoryPolicy::new(limit, policy.clone()), "tokens");
+                for _ in 0..2 {
+                    let out =
+                        tokenize_builtin_in("simple", "Cat cat dog", TokenizePurpose::Document, &w);
+                    if limit.is_some_and(|n| n < 177) {
+                        assert!(matches!(
+                            out,
+                            Err(BuiltinAnalyzerError::Memory(
+                                alopex_core::Error::MemoryLimitExceeded { requested: 177, .. }
+                            ))
+                        ));
+                    } else {
+                        let out = out.unwrap();
+                        assert_eq!(out.as_slice(), tokenize("simple", "Cat cat dog").unwrap());
+                        assert_eq!(w.usage().0, 177);
+                    }
+                    assert_eq!(w.usage().0, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_and_stemming() {
+        let input = "İ AΣ ΣΑ AΣΑ AΣ_Α ǅΣ ʰΣ AʰΣ AΣʰΑ running boxes ".repeat(30);
+        let w = Workspace::new(MemoryPolicy::new(None, SpillPolicy::FailFast), "tokens");
+        for config in ["simple", "English"] {
+            for purpose in [
+                TokenizePurpose::Query,
+                TokenizePurpose::Prefix,
+                TokenizePurpose::Document,
+                TokenizePurpose::Highlight,
+            ] {
+                let out = tokenize_builtin_in(config, &input, purpose, &w).unwrap();
+                assert_eq!(
+                    out.as_slice(),
+                    tokenize_for(config, &input, purpose).unwrap()
+                );
+            }
+        }
     }
 }
