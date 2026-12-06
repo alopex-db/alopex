@@ -3749,8 +3749,13 @@ mod tests {
                     if streaming {
                         assert!(events.is_empty());
                     } else {
-                        assert_eq!(events.len(), 1);
-                        assert_eq!((events[0].0, events[0].2, events[0].3), ("aggregate", 4, 4));
+                        // Key reservation and a zero-byte accumulator reservation both report the retained key.
+                        assert_eq!(events.len(), 2);
+                        assert!(
+                            events
+                                .iter()
+                                .all(|e| (e.0, e.2, e.3) == ("aggregate", 4, 4))
+                        );
                     }
                 } else {
                     assert_eq!(result.unwrap().values, vec![SqlValue::Integer(7)]);

@@ -657,7 +657,13 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
     // bytes and is released before the 48-byte output row is reserved.
     for indexed in [false, true] {
         let (_store, catalog, mut exec) = setup();
-        run(&mut exec, &catalog, "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO docs VALUES(1, 'token')").unwrap();
+        run(
+            &mut exec,
+            &catalog,
+            "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+        )
+        .unwrap();
+        run(&mut exec, &catalog, "INSERT INTO docs VALUES(1, 'token')").unwrap();
         if indexed {
             run(
                 &mut exec,
@@ -666,7 +672,13 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
             )
             .unwrap();
         }
-        for spill in [SpillPolicy::FailFast, SpillPolicy::SpillToDisk] {
+        let spill_dir = tempfile::tempdir().unwrap();
+        for spill in [
+            SpillPolicy::FailFast,
+            SpillPolicy::SpillToDisk {
+                directory: spill_dir.path().to_path_buf(),
+            },
+        ] {
             for limit in [Some(0), Some(47), Some(48), Some(49), None] {
                 let sink = Arc::new(LiteralOwners::default());
                 exec.set_memory_policy(Some(
@@ -713,19 +725,15 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
 #[test]
 fn literal_sql_entry_aggregate_and_window_owners() {
     let (_store, catalog, mut exec) = setup();
-    run(
-        &mut exec,
-        &catalog,
-        "CREATE TABLE ints(k INTEGER); INSERT INTO ints VALUES(7)",
-    )
-    .unwrap();
-    // Hash group key4 plus output key4/count8 =16. Window partition
+    run(&mut exec, &catalog, "CREATE TABLE ints(k INTEGER)").unwrap();
+    run(&mut exec, &catalog, "INSERT INTO ints VALUES(7)").unwrap();
+    // Hash group key4 + COUNT state32 + output key4/count8 =48. Window partition
     // Vec header24 plus INTEGER4 =28; ROW_NUMBER has no ordering key.
     for (sql, stage, peak, expected) in [
         (
             "SELECT k, COUNT(*) FROM ints GROUP BY k",
             "aggregate",
-            16,
+            48,
             vec![SqlValue::Integer(7), SqlValue::BigInt(1)],
         ),
         (
