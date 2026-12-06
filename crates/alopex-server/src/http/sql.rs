@@ -1306,6 +1306,26 @@ struct EncodedStreamFrame {
     _queue_permit: Option<OwnedSemaphorePermit>,
 }
 
+// Count before reserving: no encoded payload is staged outside the queue budget.
+fn stream_frame_len(item: &StreamItem) -> std::result::Result<usize, serde_json::Error> {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("stream frame length overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(1); // JSONL newline
+    serde_json::to_writer(&mut counter, item)?;
+    Ok(counter.0)
+}
+
 fn encode_stream_frame_bytes(
     item: &StreamItem,
 ) -> std::result::Result<axum::body::Bytes, serde_json::Error> {
@@ -2528,7 +2548,7 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                                 error: None,
                                 done: false,
                             };
-                            let frame_bytes = match encode_stream_frame_bytes(&item) {
+                            let frame_len = match stream_frame_len(&item) {
                                 Ok(bytes) => bytes,
                                 Err(err) => {
                                     send_stream_error_until(
@@ -2542,7 +2562,16 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                                     break;
                                 }
                             };
-                            let frame_len = frame_bytes.len();
+                            if frame_len > queue_max_bytes || frame_len > u32::MAX as usize {
+                                send_stream_error_until(
+                                    &sender,
+                                    ServerError::PayloadTooLarge("stream frame exceeds queue byte limit".into()),
+                                    &correlation_id,
+                                    deadline,
+                                ).await;
+                                success = false;
+                                break;
+                            }
                             let projected_total = bytes_sent
                                 .checked_add(frame_len)
                                 .and_then(|total| total.checked_add(done_len));
@@ -2583,7 +2612,7 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                                 success = false;
                                 break;
                             }
-                            let permits = u32::try_from(frame_len.min(queue_max_bytes).max(1))
+                            let permits = u32::try_from(frame_len)
                                 .unwrap_or(u32::MAX);
                             let permit = match acquire_stream_queue_permit(
                                 &queue_bytes_sem,
@@ -2607,6 +2636,15 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                                         deadline,
                                     )
                                     .await;
+                                    success = false;
+                                    break;
+                                }
+                            };
+                            let frame_bytes = match encode_stream_frame_bytes(&item) {
+                                Ok(bytes) => bytes,
+                                Err(err) => {
+                                    drop(permit);
+                                    send_stream_error_until(&sender, ServerError::Internal(err.to_string()), &correlation_id, deadline).await;
                                     success = false;
                                     break;
                                 }
@@ -2932,6 +2970,19 @@ mod tests {
             is_terminal: true,
             _queue_permit: None,
         }
+    }
+
+    #[test]
+    fn stream_frame_count_matches_independent_jsonl_wire() {
+        // Literal wire contract, independent of the production encoder.
+        let item = StreamItem {
+            row: None,
+            error: None,
+            done: true,
+        };
+        let wire = b"{\"row\":null,\"error\":null,\"done\":true}\n";
+        assert_eq!(stream_frame_len(&item).unwrap(), wire.len());
+        assert_eq!(encode_stream_frame_bytes(&item).unwrap().as_ref(), wire);
     }
 
     #[tokio::test]
