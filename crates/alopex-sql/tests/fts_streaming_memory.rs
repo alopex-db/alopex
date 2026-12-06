@@ -424,7 +424,7 @@ fn late_materialization_defers_headline_across_topn_and_preserves_snapshot() {
 
 #[test]
 fn upper_sql_spill_io_errors_clean_up_and_executor_recovers() {
-    use alopex_core::sql::spill::{set_spill_io_fault, SpillIoFault};
+    use alopex_core::sql::spill::{SpillIoFault, set_spill_io_fault};
     let (_store, catalog, mut exec) = setup();
     run(
         &mut exec,
@@ -447,7 +447,11 @@ fn upper_sql_spill_io_errors_clean_up_and_executor_recovers() {
             directory: directory.path().to_path_buf(),
         },
     )));
-    for fault in [SpillIoFault::Write, SpillIoFault::Reopen, SpillIoFault::Read] {
+    for fault in [
+        SpillIoFault::Write,
+        SpillIoFault::Reopen,
+        SpillIoFault::Read,
+    ] {
         set_spill_io_fault(Some(fault));
         let error = run(&mut exec, &catalog, sql).unwrap_err();
         set_spill_io_fault(None);
@@ -461,5 +465,176 @@ fn upper_sql_spill_io_errors_clean_up_and_executor_recovers() {
             expected
         );
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn sql_window_policy_matrix_preserves_peers_and_partition_boundaries() {
+    use alopex_sql::executor::memory::SpillMetricsSink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    #[derive(Default)]
+    struct Spills(AtomicU64);
+    impl SpillMetricsSink for Spills {
+        fn record_spill(&self, _bytes: u64, files: u64) {
+            self.0.fetch_add(files, Ordering::Relaxed);
+        }
+    }
+    let (_, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE w(id INT PRIMARY KEY, p INT, k INT)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO w VALUES (1,1,2),(2,1,1),(3,1,1),(4,2,NULL),(5,2,3),(6,3,1)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO w SELECT g.n + 10, 1, 1 FROM GENERATE_SERIES(1, 600) AS g(n)",
+    )
+    .unwrap();
+    let queries = [
+        "SELECT id, ROW_NUMBER() OVER(PARTITION BY p ORDER BY k), RANK() OVER(PARTITION BY p ORDER BY k), DENSE_RANK() OVER(PARTITION BY p ORDER BY k) FROM w ORDER BY id",
+        "SELECT id, SUM(k) OVER(PARTITION BY p ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w ORDER BY id",
+        "SELECT id, SUM(k) OVER(PARTITION BY p ORDER BY k ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING) FROM w ORDER BY id",
+        "SELECT id, SUM(k) OVER(PARTITION BY p ORDER BY k) FROM w ORDER BY id",
+        "SELECT id, COUNT(*) OVER(PARTITION BY p), SUM(k) OVER(PARTITION BY p ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM w ORDER BY id",
+        "SELECT id, PERCENT_RANK() OVER(PARTITION BY p ORDER BY k), CUME_DIST() OVER(PARTITION BY p ORDER BY k), NTILE(2) OVER(PARTITION BY p ORDER BY k) FROM w ORDER BY id",
+        "SELECT id, RANK() OVER(PARTITION BY p ORDER BY k), RANK() OVER(PARTITION BY k ORDER BY p) FROM w ORDER BY id DESC LIMIT 3",
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    for sql in queries {
+        exec.set_memory_policy(None);
+        let expected = run(&mut exec, &catalog, sql).unwrap().unwrap().rows;
+        for limit in [None, Some(1_000_000), Some(4096), Some(0)] {
+            for spill in [false, true] {
+                let metrics = Arc::new(Spills::default());
+                exec.set_memory_policy(Some(
+                    MemoryPolicy::new(
+                        limit,
+                        if spill {
+                            SpillPolicy::SpillToDisk {
+                                directory: directory.path().to_path_buf(),
+                            }
+                        } else {
+                            SpillPolicy::FailFast
+                        },
+                    )
+                    .with_metrics(metrics.clone()),
+                ));
+                match run(&mut exec, &catalog, sql) {
+                    Ok(result) => {
+                        assert_eq!(result.unwrap().rows, expected, "{sql} {limit:?} {spill}")
+                    }
+                    Err(error) => {
+                        assert!(
+                            limit == Some(0) || (!spill && limit == Some(4096)),
+                            "unexpected {error:?}: {sql} {limit:?} {spill}"
+                        );
+                        assert!(
+                            matches!(error, ExecutorError::ResourceExhausted { .. }),
+                            "{error:?}"
+                        );
+                    }
+                }
+                if spill && limit == Some(4096) {
+                    assert!(
+                        metrics.0.load(Ordering::Relaxed) > 0,
+                        "must observe actual SD: {sql}"
+                    );
+                }
+                assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+                exec.set_memory_policy(None);
+                assert_eq!(
+                    run(&mut exec, &catalog, sql).unwrap().unwrap().rows,
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn final_text_projection_width_does_not_change_topk_spill_bytes() {
+    use alopex_sql::executor::memory::SpillMetricsSink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    #[derive(Default)]
+    struct Bytes(AtomicU64);
+    impl SpillMetricsSink for Bytes {
+        fn record_spill(&self, bytes: u64, _: u64) {
+            self.0.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+    let (_, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE widths(id INT PRIMARY KEY, payload TEXT, binary_payload BLOB)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO widths SELECT g.n, 'x', CAST('x' AS BLOB) FROM GENERATE_SERIES(1, 100) AS g(n)",
+    )
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    for spill in [false, true] {
+        let mut totals = Vec::new();
+        for width in [1, 8192] {
+            exec.set_memory_policy(None);
+            run(
+                &mut exec,
+                &catalog,
+                &format!(
+                    "UPDATE widths SET payload = '{0}', binary_payload = CAST('{0}' AS BLOB)",
+                    "x".repeat(width)
+                ),
+            )
+            .unwrap();
+            let metrics = Arc::new(Bytes::default());
+            exec.set_memory_policy(Some(
+                MemoryPolicy::new(
+                    Some(4096),
+                    if spill {
+                        SpillPolicy::SpillToDisk {
+                            directory: directory.path().to_path_buf(),
+                        }
+                    } else {
+                        SpillPolicy::FailFast
+                    },
+                )
+                .with_metrics(metrics.clone()),
+            ));
+            let rows = run(
+                &mut exec,
+                &catalog,
+                "SELECT payload, binary_payload FROM widths ORDER BY id DESC LIMIT 3",
+            )
+            .unwrap()
+            .unwrap()
+            .rows;
+            assert_eq!(
+                rows,
+                vec![
+                    vec![
+                        SqlValue::Text("x".repeat(width)),
+                        SqlValue::Blob(vec![b'x'; width])
+                    ];
+                    3
+                ]
+            );
+            totals.push(metrics.0.load(Ordering::Relaxed));
+            assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        }
+        assert_eq!(
+            totals[0], totals[1],
+            "final payload width changed retained sort state"
+        );
     }
 }

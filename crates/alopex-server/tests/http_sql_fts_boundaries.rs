@@ -3,14 +3,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use alopex_server::Server;
 use alopex_server::config::ServerConfig;
 use alopex_server::http;
 use alopex_server::ops::memory::{MemoryControlPolicy, SpillPolicy};
 use alopex_server::server::ServerState;
-use alopex_server::Server;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
@@ -245,9 +245,11 @@ async fn rest_sql_memory_policy_output_limit_and_max_response_are_independent() 
     .await;
     assert_eq!(st_jsonl_rej, StatusCode::OK);
     let rej_items = parse_jsonl(&jsonl_rej);
-    assert!(rej_items
-        .iter()
-        .any(|v| v["error"]["code"] == "PAYLOAD_TOO_LARGE"));
+    assert!(
+        rej_items
+            .iter()
+            .any(|v| v["error"]["code"] == "PAYLOAD_TOO_LARGE")
+    );
     assert!(rej_items.iter().all(|v| v["done"] != Value::Bool(true)));
 }
 
@@ -500,6 +502,61 @@ async fn rest_sorted_fts_policy_format_matrix_recovers_and_cleans_spills() {
                 let (recovery, _) = post_sql(&app, endpoint, json!({"sql":"SELECT 1"})).await;
                 assert_eq!(recovery, StatusCode::OK);
             }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_http_sql_deadline_is_terminal_and_next_request_recovers() {
+    for streaming in [false, true] {
+        for spill in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let config = ServerConfig {
+                data_dir: directory.path().join("data"),
+                query_timeout: Duration::from_millis(10),
+                audit_log_enabled: false,
+                tracing_enabled: false,
+                ..ServerConfig::default()
+            };
+            let server = Server::new(config).unwrap();
+            let state = server.state.clone();
+            let spill_dir = directory.path().join("spill");
+            let mut policy = MemoryControlPolicy::from_env().with_limit_bytes(Some(8192));
+            if spill {
+                policy = policy.with_spill_policy(SpillPolicy::SpillToDisk {
+                    directory: spill_dir.clone(),
+                });
+            }
+            state.set_memory_policy(Some(policy));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = http::router(state.clone());
+            let serving = app.clone();
+            let task = tokio::spawn(async move {
+                axum::serve(listener, serving).await.unwrap();
+            });
+            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let body = json!({"sql":"SELECT g.n FROM GENERATE_SERIES(1, 100000) AS g(n) ORDER BY g.n DESC LIMIT 3", "streaming":streaming}).to_string();
+            let request = format!(
+                "POST /sql HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut wire = Vec::new();
+            tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut wire))
+                .await
+                .unwrap()
+                .unwrap();
+            let text = String::from_utf8(wire).unwrap();
+            assert!(text.to_lowercase().contains("timeout"), "{text}");
+            assert!(!text.contains("\"done\":true"), "{text}");
+            let (status, _) = post_sql(&app, "/sql", json!({"sql":"SELECT 1"})).await;
+            assert_eq!(status, StatusCode::OK);
+            if spill_dir.exists() {
+                assert_eq!(std::fs::read_dir(&spill_dir).unwrap().count(), 0);
+            }
+            task.abort();
+            let _ = task.await;
         }
     }
 }
