@@ -654,7 +654,7 @@ fn lex_query(config: &str, input: &str) -> Result<Vec<QueryToken>, String> {
                 if prefix {
                     index += 2;
                 }
-                let terms = tokenize_for(
+                let mut terms = tokenize_for(
                     config,
                     &input[start..end],
                     if prefix {
@@ -671,19 +671,22 @@ fn lex_query(config: &str, input: &str) -> Result<Vec<QueryToken>, String> {
                     output.push(QueryToken::Left);
                 }
                 let last_position = terms.last().unwrap().position;
-                for (i, group) in terms.chunk_by(|a, b| a.position == b.position).enumerate() {
+                for (i, group) in terms
+                    .chunk_by_mut(|a, b| a.position == b.position)
+                    .enumerate()
+                {
                     if i > 0 {
                         output.push(QueryToken::Phrase);
                     }
                     if group.len() > 1 {
                         output.push(QueryToken::Left);
                     }
-                    for (j, term) in group.iter().enumerate() {
+                    for (j, term) in group.iter_mut().enumerate() {
                         if j > 0 {
                             output.push(QueryToken::Or);
                         }
                         output.push(QueryToken::Term(
-                            term.text.clone(),
+                            std::mem::take(&mut term.text),
                             prefix && term.position == last_position,
                         ));
                     }
@@ -741,10 +744,13 @@ impl QueryParser {
         if self.take(&QueryToken::Not) {
             return Ok(Query::Not(Box::new(self.parse_unary(depth + 1)?)));
         }
-        match self.tokens.get(self.index).cloned() {
+        match self.tokens.get_mut(self.index) {
             Some(QueryToken::Term(text, prefix)) => {
                 self.index += 1;
-                Ok(Query::Term { text, prefix })
+                Ok(Query::Term {
+                    text: std::mem::take(text),
+                    prefix: *prefix,
+                })
             }
             Some(QueryToken::Left) => {
                 self.index += 1;
