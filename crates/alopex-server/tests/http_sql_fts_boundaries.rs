@@ -560,3 +560,68 @@ async fn real_http_sql_deadline_is_terminal_and_next_request_recovers() {
         }
     }
 }
+
+#[tokio::test]
+async fn rest_projection_payload_shape_policy_format_matrix() {
+    for (payload, count) in [
+        ("é\"\\\n\t".repeat(20), 1),
+        ("巨大".repeat(32768), 1),
+        ("small".to_owned(), 300),
+    ] {
+        let (state, dir) = test_state(16 * 1024 * 1024);
+        let app = http::router(state.clone());
+        execute_fixture(
+            &app,
+            "/sql",
+            "CREATE TABLE payloads(id INT PRIMARY KEY, payload TEXT)",
+        )
+        .await;
+        let literal = payload.replace('\'', "''");
+        execute_fixture(&app, "/sql", &format!("INSERT INTO payloads SELECT g.n, '{literal}' FROM GENERATE_SERIES(1, {count}) AS g(n)")).await;
+        for spill in [false, true] {
+            let mut policy = MemoryControlPolicy::from_env()
+                .with_limit_bytes(Some(8 * 1024 * 1024))
+                .with_output_limit_bytes(None);
+            if spill {
+                policy = policy.with_spill_policy(SpillPolicy::SpillToDisk {
+                    directory: dir.path().join("spill"),
+                });
+            }
+            state.set_memory_policy(Some(policy));
+            for projected in [false, true] {
+                for streaming in [false, true] {
+                    for endpoint in ["/sql", "/api/sql/query"] {
+                        let projection = if projected { "id, payload" } else { "id" };
+                        let (status, body) = post_sql(&app, endpoint, json!({"sql":format!("SELECT {projection} FROM payloads ORDER BY id"),"streaming":streaming})).await;
+                        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+                        let rows = if streaming {
+                            let frames = parse_jsonl(&body);
+                            assert_eq!(frames.last().unwrap()["done"], true);
+                            assert!(frames.iter().all(|f| f["error"].is_null()));
+                            frames
+                                .into_iter()
+                                .filter_map(|f| f.get("row").filter(|r| !r.is_null()).cloned())
+                                .collect::<Vec<_>>()
+                        } else {
+                            serde_json::from_slice::<Value>(&body).unwrap()["rows"]
+                                .as_array()
+                                .unwrap()
+                                .clone()
+                        };
+                        assert_eq!(rows.len(), count);
+                        for (i, row) in rows.iter().enumerate() {
+                            assert_eq!(row[0], json!({"Integer":i + 1}));
+                            assert_eq!(
+                                row.as_array().unwrap().len(),
+                                if projected { 2 } else { 1 }
+                            );
+                            if projected {
+                                assert_eq!(row[1], json!({"Text":payload}));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

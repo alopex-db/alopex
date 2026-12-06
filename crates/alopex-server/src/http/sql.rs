@@ -1,8 +1,8 @@
 use std::convert::Infallible;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use alopex_cluster::{
@@ -14,26 +14,26 @@ use alopex_core::kv::async_adapter::AsyncKVTransactionAdapter;
 use alopex_core::kv::{KVStore, KVTransaction};
 use alopex_core::storage::format::bincode_config;
 use alopex_core::types::TxnMode;
-use alopex_sql::catalog::persistent::{PersistedTableMeta, TableFqn, TABLES_PREFIX};
+use alopex_sql::AlopexDialect;
+use alopex_sql::catalog::persistent::{PersistedTableMeta, TABLES_PREFIX, TableFqn};
 use alopex_sql::catalog::{IndexMetadata, TableMetadata};
 use alopex_sql::planner::{
     LogicalPlan, PlannedStatement, TableReference, TableReferenceAccess, TableReferenceSource,
 };
-use alopex_sql::storage::async_storage::AsyncTxnBridge;
 use alopex_sql::storage::AsyncSqlTransaction;
-use alopex_sql::AlopexDialect;
+use alopex_sql::storage::async_storage::AsyncTxnBridge;
+use axum::Json;
 use axum::extract::{Extension, Path};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use bincode::Options;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
-use crate::http::{error_response, json_response, json_response_with_output_limit, RequestContext};
+use crate::http::{RequestContext, error_response, json_response, json_response_with_output_limit};
 use crate::ops::distributed_read::{
     PreparedReadLease, ReadCancellation, ReadExecutionOutcome, ReadExecutionSummary,
 };
@@ -211,8 +211,8 @@ fn sql_timing_id_when(enabled: bool, correlation_id: &str) -> Option<Uuid> {
 #[cfg(test)]
 mod sql_timing_tests {
     use super::{log_sql_inner_timing, log_sql_timing, sql_timing_id_when};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use tracing::{Event, Subscriber};
     use tracing_subscriber::layer::{Context, Layer};
@@ -1770,12 +1770,14 @@ fn statement_effects_after_execution(
     #[cfg(test)]
     if POISON_BEFORE_EFFECT_COLLECTION.with(|flag| flag.replace(false)) {
         let catalog = state.catalog.clone();
-        assert!(std::thread::spawn(move || {
-            let _guard = catalog.write().expect("catalog lock");
-            panic!("inject DDL bookkeeping failure");
-        })
-        .join()
-        .is_err());
+        assert!(
+            std::thread::spawn(move || {
+                let _guard = catalog.write().expect("catalog lock");
+                panic!("inject DDL bookkeeping failure");
+            })
+            .join()
+            .is_err()
+        );
     }
     let mut lifecycle_effects = Vec::new();
     let mut catalog_rollback_effects = Vec::new();
@@ -2933,6 +2935,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queue_retained_bytes_release_and_blocked_wait_termination() {
+        let sem = Arc::new(Semaphore::new(128));
+        let (sender, receiver) = mpsc::channel(2);
+        let permit = sem.clone().acquire_many_owned(100).await.unwrap();
+        let mut frame = done_stream_item();
+        frame._queue_permit = Some(permit);
+        sender
+            .send(frame)
+            .await
+            .unwrap_or_else(|_| panic!("open receiver"));
+        assert_eq!(sem.available_permits(), 28, "queued bytes remain reserved");
+        let (_dir, state) = catalog_guard_test_server();
+        assert!(matches!(
+            acquire_stream_queue_permit(
+                &sem,
+                &sender,
+                29,
+                tokio::time::Instant::now(),
+                &state.metrics
+            )
+            .await,
+            QueuePermitWait::TimedOut
+        ));
+        assert_eq!(
+            sem.available_permits(),
+            28,
+            "timeout cannot leak a reservation"
+        );
+        drop(receiver);
+        assert_eq!(
+            sem.available_permits(),
+            128,
+            "disconnect drops queued reservations"
+        );
+        assert!(matches!(
+            acquire_stream_queue_permit(
+                &sem,
+                &sender,
+                1,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                &state.metrics
+            )
+            .await,
+            QueuePermitWait::Closed
+        ));
+        let recovered = sem
+            .clone()
+            .try_acquire_many_owned(128)
+            .expect("full capacity reusable");
+        drop(recovered);
+        assert_eq!(sem.available_permits(), 128);
+    }
+
+    #[tokio::test]
     async fn stream_send_stops_at_absolute_deadline_or_receiver_close() {
         let (sender, mut receiver) = mpsc::channel(1);
         sender.send(done_stream_item()).await.expect("fill channel");
@@ -3208,10 +3264,12 @@ mod tests {
         };
         assert_eq!(rows.rows, vec![vec![alopex_sql::SqlValue::Integer(7)]]);
         let manager = state.cluster_manager.read().unwrap();
-        assert!(manager
-            .placement_catalog()
-            .active_placement_for(&old_ref, table_id)
-            .is_none());
+        assert!(
+            manager
+                .placement_catalog()
+                .active_placement_for(&old_ref, table_id)
+                .is_none()
+        );
         let moved = manager
             .placement_catalog()
             .active_placement_for(&new_ref, table_id)
@@ -3315,9 +3373,11 @@ mod tests {
         )
         .await
         .expect("session insert");
-        assert!(Arc::clone(&state.catalog_txn_gate)
-            .try_write_owned()
-            .is_err());
+        assert!(
+            Arc::clone(&state.catalog_txn_gate)
+                .try_write_owned()
+                .is_err()
+        );
 
         let drop_state = state.clone();
         let foreign_drop = tokio::spawn(async move {
@@ -3344,21 +3404,25 @@ mod tests {
             .expect("foreign DROP task")
             .expect("foreign DROP");
 
-        assert!(!state
-            .catalog
-            .read()
-            .expect("catalog")
-            .table_exists("guarded_rows"));
+        assert!(
+            !state
+                .catalog
+                .read()
+                .expect("catalog")
+                .table_exists("guarded_rows")
+        );
         let mut raw = state.store.begin(TxnMode::ReadOnly).expect("raw read");
-        assert!(raw
-            .scan_prefix(&KeyEncoder::table_prefix(table_id))
-            .expect("row prefix")
-            .next()
-            .is_none());
-        assert!(raw
-            .get(&KeyEncoder::sequence_key(table_id))
-            .expect("sequence key")
-            .is_none());
+        assert!(
+            raw.scan_prefix(&KeyEncoder::table_prefix(table_id))
+                .expect("row prefix")
+                .next()
+                .is_none()
+        );
+        assert!(
+            raw.get(&KeyEncoder::sequence_key(table_id))
+                .expect("sequence key")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -3441,21 +3505,25 @@ mod tests {
             .await
             .expect("session commit");
 
-        assert!(!state
-            .catalog
-            .read()
-            .expect("catalog")
-            .table_exists("upgraded_rows"));
+        assert!(
+            !state
+                .catalog
+                .read()
+                .expect("catalog")
+                .table_exists("upgraded_rows")
+        );
         let mut raw = state.store.begin(TxnMode::ReadOnly).expect("raw read");
-        assert!(raw
-            .scan_prefix(&KeyEncoder::table_prefix(table_id))
-            .expect("row prefix")
-            .next()
-            .is_none());
-        assert!(raw
-            .get(&KeyEncoder::sequence_key(table_id))
-            .expect("sequence key")
-            .is_none());
+        assert!(
+            raw.scan_prefix(&KeyEncoder::table_prefix(table_id))
+                .expect("row prefix")
+                .next()
+                .is_none()
+        );
+        assert!(
+            raw.get(&KeyEncoder::sequence_key(table_id))
+                .expect("sequence key")
+                .is_none()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3534,16 +3602,20 @@ mod tests {
             .expect("foreign DDL task")
             .expect("foreign DDL");
 
-        assert!(state
-            .catalog
-            .read()
-            .expect("catalog")
-            .table_exists("upgrade_conflict_rows"));
-        assert!(state
-            .catalog
-            .read()
-            .expect("catalog")
-            .table_exists("waiting_foreign_ddl"));
+        assert!(
+            state
+                .catalog
+                .read()
+                .expect("catalog")
+                .table_exists("upgrade_conflict_rows")
+        );
+        assert!(
+            state
+                .catalog
+                .read()
+                .expect("catalog")
+                .table_exists("waiting_foreign_ddl")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3586,9 +3658,11 @@ mod tests {
         )
         .await;
         assert!(matches!(planning, Err(ServerError::Sql(_))));
-        assert!(Arc::clone(&state.catalog_txn_gate)
-            .try_write_owned()
-            .is_err());
+        assert!(
+            Arc::clone(&state.catalog_txn_gate)
+                .try_write_owned()
+                .is_err()
+        );
 
         let drop_state = state.clone();
         let foreign_drop = tokio::spawn(async move {
@@ -3683,11 +3757,13 @@ mod tests {
             Duration::from_millis(100),
         )
         .await;
-        assert!(!state
-            .catalog
-            .read()
-            .unwrap()
-            .table_exists("cancelled_unstarted_ddl"));
+        assert!(
+            !state
+                .catalog
+                .read()
+                .unwrap()
+                .table_exists("cancelled_unstarted_ddl")
+        );
         state
             .finalize_session(
                 &session_id,
@@ -3798,11 +3874,13 @@ mod tests {
                 )
                 .await
                 .expect("session rollback");
-            assert!(!state
-                .catalog
-                .read()
-                .expect("catalog")
-                .index_exists("retained_idx"));
+            assert!(
+                !state
+                    .catalog
+                    .read()
+                    .expect("catalog")
+                    .index_exists("retained_idx")
+            );
             if retain_writer {
                 assert!(
                     matches!(foreign_read, Err(ServerError::Timeout(_))),
@@ -3962,11 +4040,13 @@ mod tests {
             )
             .await
             .expect("session rollback");
-        assert!(!state
-            .catalog
-            .read()
-            .unwrap()
-            .table_exists("late_session_sql"));
+        assert!(
+            !state
+                .catalog
+                .read()
+                .unwrap()
+                .table_exists("late_session_sql")
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -3996,11 +4076,13 @@ mod tests {
 
         drop(gate);
         tokio::task::yield_now().await;
-        assert!(!state
-            .catalog
-            .read()
-            .unwrap()
-            .table_exists("late_non_session_sql"));
+        assert!(
+            !state
+                .catalog
+                .read()
+                .unwrap()
+                .table_exists("late_non_session_sql")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4034,9 +4116,11 @@ mod tests {
         )
         .await
         .expect("session create");
-        assert!(Arc::clone(&state.catalog_txn_gate)
-            .try_read_owned()
-            .is_err());
+        assert!(
+            Arc::clone(&state.catalog_txn_gate)
+                .try_read_owned()
+                .is_err()
+        );
 
         let foreign_insert = execute_non_session_statements_with_routing(
             state.clone(),
@@ -4056,11 +4140,13 @@ mod tests {
             .expect("session rollback");
         let foreign_error = foreign_insert.await.expect_err("foreign insert must fail");
         assert!(matches!(foreign_error, ServerError::Sql(_)));
-        assert!(!state
-            .catalog
-            .read()
-            .unwrap()
-            .table_exists("pending_session_table"));
+        assert!(
+            !state
+                .catalog
+                .read()
+                .unwrap()
+                .table_exists("pending_session_table")
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4451,20 +4537,24 @@ mod tests {
         state
             .apply_catalog_rollback_effects(no_op_rollback)
             .expect("no-op rollback");
-        assert!(state
-            .catalog
-            .read()
-            .expect("catalog")
-            .table_exists("copied"));
+        assert!(
+            state
+                .catalog
+                .read()
+                .expect("catalog")
+                .table_exists("copied")
+        );
 
         state
             .apply_catalog_rollback_effects(rollback)
             .expect("rollback new CTAS table");
-        assert!(!state
-            .catalog
-            .read()
-            .expect("catalog")
-            .table_exists("copied"));
+        assert!(
+            !state
+                .catalog
+                .read()
+                .expect("catalog")
+                .table_exists("copied")
+        );
     }
 
     fn continuous_aggregate_statement_kind() -> alopex_sql::ast::StatementKind {
