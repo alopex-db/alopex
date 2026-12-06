@@ -421,3 +421,45 @@ fn late_materialization_defers_headline_across_topn_and_preserves_snapshot() {
         ]
     );
 }
+
+#[test]
+fn upper_sql_spill_io_errors_clean_up_and_executor_recovers() {
+    use alopex_core::sql::spill::{set_spill_io_fault, SpillIoFault};
+    let (_store, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE items(id INT PRIMARY KEY, body TEXT)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO items SELECT g.n, 'token' FROM GENERATE_SERIES(1, 25) AS g(n)",
+    )
+    .unwrap();
+    let sql = "SELECT id FROM FTS_SEARCH('items','body','token') ORDER BY id DESC";
+    let expected = run(&mut exec, &catalog, sql).unwrap().unwrap().rows;
+    let directory = tempfile::tempdir().unwrap();
+    exec.set_memory_policy(Some(MemoryPolicy::new(
+        Some(256),
+        SpillPolicy::SpillToDisk {
+            directory: directory.path().to_path_buf(),
+        },
+    )));
+    for fault in [SpillIoFault::Write, SpillIoFault::Read] {
+        set_spill_io_fault(Some(fault));
+        let error = run(&mut exec, &catalog, sql).unwrap_err();
+        set_spill_io_fault(None);
+        assert!(
+            matches!(error, ExecutorError::InvalidOperation { .. }),
+            "{error:?}"
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+        assert_eq!(
+            run(&mut exec, &catalog, sql).unwrap().unwrap().rows,
+            expected
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+}

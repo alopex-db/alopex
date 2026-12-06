@@ -18,6 +18,27 @@ type RowId<T> = dyn Fn(&T) -> u64;
 
 static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// One-shot real filesystem fault for spill integration tests.
+#[cfg(feature = "test-utils")]
+#[derive(Clone, Copy)]
+pub enum SpillIoFault {
+    /// Reopen a newly created run read-only so its actual write fails.
+    Write,
+    /// Truncate a run before its actual reader opens it.
+    Read,
+}
+
+#[cfg(feature = "test-utils")]
+thread_local! {
+    static SPILL_IO_FAULT: std::cell::Cell<Option<SpillIoFault>> = const { std::cell::Cell::new(None) };
+}
+
+/// Set or clear the current thread's one-shot spill fault.
+#[cfg(feature = "test-utils")]
+pub fn set_spill_io_fault(fault: Option<SpillIoFault>) {
+    SPILL_IO_FAULT.with(|slot| slot.set(fault));
+}
+
 /// Write one sorted spill run to disk and clear the in-memory entries.
 pub fn spill_run<T, K, C, R, EK, ER>(
     entries: &mut Vec<(T, K)>,
@@ -163,6 +184,14 @@ where
     let (path, file) = create_spill_file(directory, prefix)?;
     let mut pending = PendingSpillFile(Some(path));
     // Declare the writer after the guard so it closes before unlink on errors.
+    #[cfg(feature = "test-utils")]
+    let file = if SPILL_IO_FAULT.with(|slot| matches!(slot.get(), Some(SpillIoFault::Write))) {
+        set_spill_io_fault(None);
+        drop(file);
+        File::open(pending.0.as_ref().unwrap()).map_err(|err| spill_io_error("sort spill", err))?
+    } else {
+        file
+    };
     let mut writer = BufWriter::new(file);
     let bytes = write(&mut writer)?;
     writer
@@ -236,6 +265,15 @@ impl<T, K> SpillRunReader<T, K> {
         decode_key: Arc<KeyDecoder<K>>,
         decode_row: Arc<RowDecoder<T>>,
     ) -> Result<Self> {
+        #[cfg(feature = "test-utils")]
+        if SPILL_IO_FAULT.with(|slot| matches!(slot.get(), Some(SpillIoFault::Read))) {
+            set_spill_io_fault(None);
+            OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_len(8))
+                .map_err(|err| spill_io_error("sort spill", err))?;
+        }
         let file = File::open(&path).map_err(|err| spill_io_error("sort spill", err))?;
         Ok(Self {
             path,
