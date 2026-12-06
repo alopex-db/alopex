@@ -4463,6 +4463,56 @@ mod frame_tests {
         }
     }
 
+    #[test]
+    fn literal_streaming_window_partition_owner_boundary() {
+        use crate::executor::memory::SpillMetricsSink;
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<(&'static str, u64, u64, u64)>>);
+        impl SpillMetricsSink for Sink {
+            fn record_spill(&self, _: u64, _: u64) {}
+            fn record_memory(&self, s: &'static str, o: u64, u: u64, p: u64) {
+                self.0.lock().unwrap().push((s, o, u, p));
+            }
+        }
+        // One partition key: 24-byte Vec header + four-byte integer.
+        for limit in [27, 28, 29] {
+            let sink = Arc::new(Sink::default());
+            let policy =
+                MemoryPolicy::new(Some(limit), SpillPolicy::FailFast).with_metrics(sink.clone());
+            let budget = Rc::new(RefCell::new(WindowBudget::new(Some(&policy))));
+            let mut window = row_number_window();
+            window.partition_by = vec![column(0, ResolvedType::Integer)];
+            let input = super::super::iterator::VecIterator::new(
+                vec![Row::new(0, vec![SqlValue::Integer(1)])],
+                vec![],
+            );
+            let mut stage =
+                StreamingRankStage::new(Box::new(input), window, vec![], budget.clone());
+            let result = stage.next_row().unwrap();
+            if limit == 27 {
+                assert!(
+                    matches!(result, Err(ExecutorError::ResourceExhausted { message })
+                    if message == "query memory limit exceeded: 28 bytes (limit 27)")
+                );
+                assert!(sink.0.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(
+                    result.unwrap().values,
+                    vec![SqlValue::Integer(1), SqlValue::BigInt(1)]
+                );
+                assert!(stage.next_row().is_none());
+                assert_eq!(budget.borrow().used_bytes(), 0);
+                let events = sink.0.lock().unwrap();
+                let owner = events[0].1;
+                assert_eq!(
+                    *events,
+                    vec![("window", owner, 28, 28), ("window", owner, 0, 28)]
+                );
+            }
+        }
+    }
+
     fn text_rows() -> Vec<Row> {
         vec![
             Row::new(0, vec![SqlValue::Text("a".repeat(100))]),

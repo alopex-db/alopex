@@ -3702,6 +3702,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn literal_group_key_boundaries_observe_both_aggregate_owners() {
+        use crate::executor::memory::{SpillMetricsSink, SpillPolicy};
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<(&'static str, u64, u64, u64)>>);
+        impl SpillMetricsSink for Sink {
+            fn record_spill(&self, _: u64, _: u64) {}
+            fn record_memory(&self, stage: &'static str, owner: u64, used: u64, peak: u64) {
+                self.0.lock().unwrap().push((stage, owner, used, peak));
+            }
+        }
+        // No accumulators: the hash path owns the four-byte INTEGER key;
+        // streaming additionally accounts the 24-byte key Vec header.
+        // Literal ABI contract is for the supported 64-bit target.
+        for (streaming, required) in [(false, 4u64), (true, 28u64)] {
+            for limit in [required - 1, required, required + 1] {
+                let sink = Arc::new(Sink::default());
+                let policy = MemoryPolicy::new(Some(limit), SpillPolicy::FailFast)
+                    .with_metrics(sink.clone());
+                let keys = vec![column_expr(0, "k", ResolvedType::Integer)];
+                let schema = vec![ColumnMetadata::new("k", ResolvedType::Integer)];
+                let input = Box::new(VecIterator::new(
+                    vec![Row::new(1, vec![SqlValue::Integer(7)])],
+                    schema.clone(),
+                ));
+                let mut iter: Box<dyn RowIterator> = if streaming {
+                    Box::new(
+                        StreamingAggregateIterator::new(input, keys, vec![], None, schema)
+                            .with_memory_policy(Some(policy)),
+                    )
+                } else {
+                    Box::new(
+                        AggregateIterator::new(input, keys, vec![], None, schema)
+                            .with_memory_policy(Some(policy)),
+                    )
+                };
+                let result = iter.next_row().expect("one group or typed error");
+                if limit < required {
+                    assert!(
+                        matches!(result, Err(ExecutorError::ResourceExhausted { message })
+                        if message == format!("query memory limit exceeded: {required} bytes (limit {limit})"))
+                    );
+                    assert!(sink.0.lock().unwrap().is_empty());
+                } else {
+                    assert_eq!(result.unwrap().values, vec![SqlValue::Integer(7)]);
+                    assert!(iter.next_row().is_none());
+                    let events = sink.0.lock().unwrap();
+                    assert!(!events.is_empty());
+                    let owner = events[0].1;
+                    assert!(events.iter().all(|e| e.0 == "aggregate" && e.1 == owner));
+                    assert_eq!(events.iter().map(|e| e.3).max(), Some(required));
+                }
+            }
+        }
+    }
+
     fn sample_aggregate_schema() -> Vec<ColumnMetadata> {
         vec![
             ColumnMetadata::new("category", ResolvedType::Text),

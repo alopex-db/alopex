@@ -221,6 +221,39 @@ mod observation_regression {
         }
     }
     #[test]
+    fn cloned_owner_release_and_reset_keep_independent_lifetime_peaks() {
+        #[derive(Default)]
+        struct Owners(Mutex<Vec<(u64, u64, u64)>>);
+        impl SpillMetricsSink for Owners {
+            fn record_spill(&self, _: u64, _: u64) {}
+            fn record_memory(&self, stage: &'static str, owner: u64, used: u64, peak: u64) {
+                assert_eq!(stage, "aggregate");
+                self.0.lock().unwrap().push((owner, used, peak));
+            }
+        }
+        let sink = Arc::new(Owners::default());
+        let policy = MemoryPolicy::new(Some(9), SpillPolicy::FailFast).with_metrics(sink.clone());
+        let mut first = CheckedMemoryBudget::new(Some(policy)).with_stage("aggregate");
+        first.try_reserve(8).unwrap();
+        let mut cloned = first.clone();
+        cloned.release(4).unwrap();
+        first.release(8).unwrap();
+        first.reset();
+        cloned.reset();
+        first.try_reserve(1).unwrap();
+        let events = sink.0.lock().unwrap();
+        let a = events[0].0;
+        let b = events[1].0;
+        assert_ne!(a, b);
+        assert_eq!(events[0], (a, 8, 8));
+        assert_eq!(events[1], (b, 4, 4));
+        assert_eq!(events[2], (a, 0, 8));
+        assert_eq!(events[3], (a, 0, 8));
+        assert_eq!(events[4], (b, 0, 4));
+        assert_eq!(events[5], (a, 1, 8));
+    }
+
+    #[test]
     fn literal_reservation_edges() {
         for stage in ["source", "aggregate", "sort", "topn", "window"] {
             for limit in [7, 8, 9] {
