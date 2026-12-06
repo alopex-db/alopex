@@ -269,6 +269,33 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
             .mode
     }
 
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let state = self
+            .state
+            .lock()
+            .expect("owned LSM transaction mutex poisoned");
+        Self::ensure_active(&state).map_err(crate::kv::VisitError::Storage)?;
+
+        if let crate::kv::VisitSelection::Point(k) = selection {
+            if let Some(staged) = state.write_set.get(k) {
+                return match staged {
+                    Some(v) => visitor(k, include_value.then_some(v.as_slice())),
+                    None => Ok(crate::kv::VisitFlow::Continue(())),
+                };
+            }
+        }
+        if state.mode != TxnMode::ReadOnly {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        self.lsm()
+            .map_err(crate::kv::VisitError::Storage)?
+            .visit_memtables(state.start_timestamp, selection, include_value, visitor)
+    }
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {
         let mut state = self
             .state

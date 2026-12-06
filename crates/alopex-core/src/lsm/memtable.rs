@@ -55,6 +55,111 @@ struct InternalKey {
     sequence: Reverse<u64>,
 }
 
+// Borrow the composite ordering for seeks without copying the user key.
+type SeekParts<'a> = (&'a [u8], Reverse<u64>, Reverse<u64>);
+trait SeekKey {
+    fn parts(&self) -> SeekParts<'_>;
+}
+impl SeekKey for InternalKey {
+    fn parts(&self) -> SeekParts<'_> {
+        (&self.user_key, self.timestamp, self.sequence)
+    }
+}
+impl SeekKey for SeekParts<'_> {
+    fn parts(&self) -> SeekParts<'_> {
+        *self
+    }
+}
+impl PartialEq for dyn SeekKey + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+impl Eq for dyn SeekKey + '_ {}
+impl PartialOrd for dyn SeekKey + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for dyn SeekKey + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.parts().cmp(&other.parts())
+    }
+}
+impl<'a> std::borrow::Borrow<dyn SeekKey + 'a> for InternalKey {
+    fn borrow(&self) -> &(dyn SeekKey + 'a) {
+        self
+    }
+}
+
+impl MemTable {
+    pub(super) fn visit_visible(
+        &self,
+        imm: &std::collections::VecDeque<Arc<ImmutableMemTable>>,
+        selection: crate::kv::VisitSelection<'_>,
+        ts: u64,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        use crate::kv::{VisitFlow, VisitSelection};
+        let active = self.data.read().expect("memtable lock poisoned");
+        let start = match selection {
+            VisitSelection::Point(k) | VisitSelection::Range(k, _) => k,
+        };
+        let mut after: Option<&[u8]> = None;
+        loop {
+            let mut best: Option<(&[u8], &MemTableEntry)> = None;
+            for table in std::iter::once(&*active).chain(imm.iter().rev().map(|t| &*t.data)) {
+                let parts = match after {
+                    Some(k) => (k, Reverse(0), Reverse(0)),
+                    None => (start, Reverse(ts), Reverse(u64::MAX)),
+                };
+                let bound = if after.is_some() {
+                    Excluded(&parts as &dyn SeekKey)
+                } else {
+                    Included(&parts as &dyn SeekKey)
+                };
+                for (key, entry) in table.range::<dyn SeekKey, _>((bound, Unbounded)) {
+                    let k = key.user_key.as_slice();
+                    if match selection {
+                        VisitSelection::Point(target) => k != target,
+                        VisitSelection::Range(_, end) => k >= end,
+                    } {
+                        break;
+                    }
+                    if entry.timestamp > ts {
+                        continue;
+                    }
+                    if best.is_none_or(|(b, e)| {
+                        k < b
+                            || (k == b
+                                && (entry.timestamp, entry.sequence) > (e.timestamp, e.sequence))
+                    }) {
+                        best = Some((k, entry));
+                    }
+                    break;
+                }
+                if best.is_some() && matches!(selection, VisitSelection::Point(_)) {
+                    break;
+                }
+            }
+            let Some((key, entry)) = best else {
+                break;
+            };
+            if let Some(value) = &entry.value {
+                if visitor(key, include_value.then_some(value.as_slice()))?.is_break() {
+                    return Ok(VisitFlow::Break(()));
+                }
+            }
+            if matches!(selection, VisitSelection::Point(_)) {
+                break;
+            }
+            after = Some(key);
+        }
+        Ok(VisitFlow::Continue(()))
+    }
+}
+
 fn internal_key_prefix(user_key: &[u8]) -> InternalKey {
     internal_key(user_key, u64::MAX, u64::MAX)
 }
@@ -628,6 +733,54 @@ impl ImmutableMemTable {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    #[test]
+    fn bounded_visit_merges_versions_and_stops_at_first_visible_key() {
+        use crate::kv::{VisitError, VisitFlow, VisitSelection};
+        let old = MemTable::new();
+        for id in 0..4096u32 {
+            old.put(
+                id.to_be_bytes().to_vec(),
+                vec![7; if id == 1 { 4096 } else { 1 }],
+                1,
+                1,
+            );
+        }
+        let imm = VecDeque::from([Arc::new(old.freeze())]);
+        let active = MemTable::new();
+        active.delete(0u32.to_be_bytes().to_vec(), 2, 1);
+        active.put(1u32.to_be_bytes().to_vec(), vec![9], 3, 1);
+        let start = 0u32.to_be_bytes();
+        let end = 4096u32.to_be_bytes();
+        let range = VisitSelection::Range(&start, &end);
+        let mut calls = 0;
+        assert!(active
+            .visit_visible(&imm, range, 2, false, &mut |k, v| {
+                calls += 1;
+                assert_eq!(k, &1u32.to_be_bytes());
+                assert_eq!(v, None);
+                Ok(VisitFlow::Break(()))
+            })
+            .unwrap()
+            .is_break());
+        assert_eq!(calls, 1);
+        let one = 1u32.to_be_bytes();
+        let point = VisitSelection::Point(&one);
+        assert!(matches!(
+            active.visit_visible(&imm, point, 2, true, &mut |_, v| {
+                assert_eq!(v.unwrap().len(), 4096);
+                Err(VisitError::MemoryDenied)
+            }),
+            Err(VisitError::MemoryDenied)
+        ));
+        assert!(active
+            .visit_visible(&imm, point, 3, true, &mut |_, v| {
+                assert_eq!(v, Some(&[9][..]));
+                Ok(VisitFlow::Break(()))
+            })
+            .unwrap()
+            .is_break());
+    }
+
     use super::*;
     use proptest::prelude::*;
 

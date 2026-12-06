@@ -1370,6 +1370,34 @@ impl LsmKV {
             .set_memtable_size_bytes(active_bytes.saturating_add(imm_bytes));
     }
 
+    pub(crate) fn visit_memtables(
+        &self,
+        ts: u64,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let active = self
+            .active_memtable
+            .read()
+            .expect("lsm active_memtable lock poisoned");
+        let imm = self
+            .immutable_memtables
+            .read()
+            .expect("lsm immutable_memtables lock poisoned");
+        let levels = self.levels.read().expect("lsm levels lock poisoned");
+        if levels.iter().flatten().any(|meta| match selection {
+            crate::kv::VisitSelection::Point(k) => meta.key_range.contains(k),
+            crate::kv::VisitSelection::Range(start, end) => {
+                meta.key_range.last_key.as_slice() >= start
+                    && meta.key_range.first_key.as_slice() < end
+            }
+        }) {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        active.visit_visible(&imm, selection, ts, include_value, visitor)
+    }
+
     fn get_visible_at(
         &self,
         key: &[u8],
@@ -2228,6 +2256,26 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         self.mode
     }
 
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        if let crate::kv::VisitSelection::Point(k) = selection {
+            if let Some(staged) = self.write_set.get(k) {
+                return match staged {
+                    Some(v) => visitor(k, include_value.then_some(v.as_slice())),
+                    None => Ok(crate::kv::VisitFlow::Continue(())),
+                };
+            }
+        }
+        if self.mode != TxnMode::ReadOnly {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        self.store
+            .visit_memtables(self.start_ts, selection, include_value, visitor)
+    }
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {
         if let Some(v) = self.write_set.get(key) {
             return Ok(v.clone());
