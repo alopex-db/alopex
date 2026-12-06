@@ -53,6 +53,7 @@ struct TermPostingCursor {
     next_row_id: u64,
     exhausted: bool,
     needs_refill: bool,
+    owner_accounted: bool,
 }
 
 enum FtsMode {
@@ -62,7 +63,7 @@ enum FtsMode {
     },
     Index {
         index: Box<IndexMetadata>,
-        cursors: Vec<TermPostingCursor>,
+        cursors: Box<[TermPostingCursor]>,
         heap: BinaryHeap<Reverse<(u64, usize)>>,
         postings_batch: usize,
         stashed_row_id: Option<u64>,
@@ -197,8 +198,10 @@ where
                             next_row_id: 0,
                             exhausted: false,
                             needs_refill: true,
+                            owner_accounted: false,
                         })
-                        .collect();
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice();
                     FtsMode::Index {
                         index: Box::new(index),
                         cursors,
@@ -563,7 +566,7 @@ where
     txn: SharedTxn<'a, T>,
     table: TableMetadata,
     index: IndexMetadata,
-    cursors: Vec<TermPostingCursor>,
+    cursors: Box<[TermPostingCursor]>,
     heap: BinaryHeap<Reverse<(u64, usize)>>,
     postings_batch: usize,
     stashed_row_id: Option<u64>,
@@ -598,8 +601,10 @@ where
                 next_row_id: 0,
                 exhausted: false,
                 needs_refill: true,
+                owner_accounted: false,
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
             txn,
             table,
@@ -1008,18 +1013,27 @@ fn refill_cursor<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
         }
         None => postings_batch.max(1),
     };
+    // Empty buffers retain capacity: release it only when the allocation is dropped.
+    let old_bytes = (cursor.buffer.capacity() * size_of::<u64>()) as u64;
+    cursor.buffer = VecDeque::new();
+    budget.release(old_bytes)?;
+    // The bridge owns its result allocation. Reserve the requested payload before crossing it;
+    // reconcile allocator capacity on return (this is not a bound on bridge internals).
+    budget.try_reserve((fetch_cap * size_of::<u64>()) as u64)?;
     let batch = fts_bridge::lookup_term_postings_from(
         txn,
         index,
         &cursor.term,
         cursor.next_row_id,
         fetch_cap,
-    )?;
+    );
+    budget.release((fetch_cap * size_of::<u64>()) as u64)?;
+    let batch = batch?;
     if batch.is_empty() {
         cursor.exhausted = true;
         return Ok(false);
     }
-    let batch_bytes = (batch.len() as u64).saturating_mul(size_of::<u64>() as u64);
+    let batch_bytes = (batch.capacity() * size_of::<u64>()) as u64;
     budget.try_reserve(batch_bytes)?;
     cursor.next_row_id = match batch.last().copied().and_then(|last| last.checked_add(1)) {
         Some(next) => {
@@ -1033,7 +1047,7 @@ fn refill_cursor<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
             u64::MAX
         }
     };
-    cursor.buffer.extend(batch);
+    cursor.buffer = batch.into();
     Ok(true)
 }
 
@@ -1079,6 +1093,18 @@ fn next_dedup_posting<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     postings_batch: usize,
     budget: &mut CheckedMemoryBudget,
 ) -> Result<Option<u64>> {
+    if cursors
+        .first()
+        .is_some_and(|cursor| !cursor.owner_accounted)
+    {
+        let bytes = cursor_owner_bytes(cursors)?;
+        budget.try_reserve(bytes)?;
+        // Heap entries are retained even after pop. Allocate once, before reading postings.
+        *heap = BinaryHeap::with_capacity(cursors.len());
+        for cursor in cursors.iter_mut() {
+            cursor.owner_accounted = true;
+        }
+    }
     replenish_dirty_cursors(txn, index, cursors, heap, postings_batch, budget)?;
     let Some(Reverse((row_id, idx))) = heap.pop() else {
         return Ok(None);
@@ -1090,8 +1116,48 @@ fn next_dedup_posting<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
         .is_some_and(|Reverse((top_id, _))| *top_id == row_id)
     {
         let Reverse((_, dup_idx)) = heap.pop().expect("peeked duplicate");
-        budget.release(size_of::<u64>() as u64)?;
         schedule_cursor_next(cursors, dup_idx, heap);
     }
+    budget.try_reserve(size_of::<u64>() as u64)?;
     Ok(Some(row_id))
+}
+
+// Catalog metadata and the transaction snapshot are shared inputs, not posting-owner storage.
+fn cursor_owner_bytes(cursors: &[TermPostingCursor]) -> Result<u64> {
+    let fixed = cursors
+        .len()
+        .checked_mul(size_of::<TermPostingCursor>() + size_of::<Reverse<(u64, usize)>>());
+    cursors
+        .iter()
+        .fold(fixed, |total, cursor| {
+            total.and_then(|bytes| bytes.checked_add(cursor.term.capacity()))
+        })
+        .map(|bytes| bytes as u64)
+        .ok_or_else(|| ExecutorError::InvalidOperation {
+            operation: "memory accounting".into(),
+            reason: "cursor capacity overflow".into(),
+        })
+}
+
+#[cfg(test)]
+mod source_owner_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_terms_and_heap_slots_are_retained() {
+        let mut term = String::with_capacity(40);
+        term.push_str("cat");
+        let cursors = [TermPostingCursor {
+            term,
+            buffer: VecDeque::new(),
+            next_row_id: 0,
+            exhausted: false,
+            needs_refill: true,
+            owner_accounted: false,
+        }];
+        // 64-bit layout: String 24 + deque 32 + id 8 + three flags/padding 8;
+        // heap pair 16 and retained term allocation 40.
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(cursor_owner_bytes(&cursors).unwrap(), 128);
+    }
 }
