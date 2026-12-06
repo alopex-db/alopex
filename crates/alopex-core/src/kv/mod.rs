@@ -64,6 +64,34 @@ pub type JournalPendingWrite = (Key, Option<Value>, Option<Value>);
 #[cfg(feature = "s3")]
 pub use s3::{S3Config, S3KV};
 
+/// Selection for an allocation-free transaction visit.
+#[derive(Clone, Copy)]
+pub enum VisitSelection<'a> {
+    /// One exact key.
+    Point(&'a [u8]),
+    /// Inclusive start and exclusive end.
+    Range(&'a [u8], &'a [u8]),
+}
+
+/// Result of a bounded storage visit.
+#[derive(Debug)]
+pub enum VisitError {
+    /// The producer cannot guarantee allocation-free access in this transaction.
+    Unsupported,
+    /// Transaction or engine failure.
+    Storage(crate::error::Error),
+    /// The callback reported failure.
+    Visitor,
+    /// The consumer denied a requested copy before allocating it.
+    MemoryDenied,
+}
+
+/// Continue scanning or stop immediately. Errors travel separately.
+pub type VisitFlow = std::ops::ControlFlow<()>;
+/// Callback under the engine guard. Do not reenter storage from this callback.
+pub type EntryVisitor<'a> =
+    dyn FnMut(&[u8], Option<&[u8]>) -> std::result::Result<VisitFlow, VisitError> + 'a;
+
 /// A transaction for interacting with the key-value store.
 ///
 /// Transactions provide snapshot isolation.
@@ -73,6 +101,17 @@ pub trait KVTransaction<'a> {
 
     /// Returns the transaction's mode (ReadOnly or ReadWrite).
     fn mode(&self) -> TxnMode;
+
+    /// Lend visible entries without allocating producer buffers. A missing point invokes no callback.
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let _ = (selection, include_value, visitor);
+        Err(crate::kv::VisitError::Unsupported)
+    }
 
     /// Retrieves the value for a given key.
     fn get(&mut self, key: &Key) -> Result<Option<Value>>;

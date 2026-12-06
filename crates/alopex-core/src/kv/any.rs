@@ -718,6 +718,19 @@ impl<'a> KVTransaction<'a> for AnyKVTransaction<'a> {
         }
     }
 
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        match self {
+            Self::Memory(tx) => tx.visit_entries(selection, include_value, visitor),
+            Self::Owned(tx) => tx.visit_entries(selection, include_value, visitor),
+            Self::Lsm(tx) => tx.visit_entries(selection, include_value, visitor),
+        }
+    }
+
     fn get(&mut self, key: &crate::types::Key) -> Result<Option<crate::types::Value>> {
         match self {
             Self::Memory(tx) => tx.get(key),
