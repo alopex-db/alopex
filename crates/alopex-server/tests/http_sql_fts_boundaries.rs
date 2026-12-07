@@ -833,26 +833,16 @@ async fn fts_tcp_stream_emits_prefix_then_late_row_error_and_recovers() {
         .expect("stream body failed")
         .to_bytes();
     let frames = parse_jsonl(&body);
-    assert!(
-        frames
-            .iter()
-            .any(|frame| frame["row"] == json!([{"BigInt":1}])),
-        "prefix row missing: {frames:?}"
-    );
-    let error = frames
-        .iter()
-        .find(|frame| !frame["error"].is_null())
-        .expect("late row must produce a terminal error frame");
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_eq!(frames[0]["row"], json!([{"BigInt":1}]));
+    assert!(frames[0]["error"].is_null());
+    let error = &frames[1];
+    assert!(error["row"].is_null());
     assert!(
         error["error"]
             .to_string()
             .contains("document exceeds 1048576 bytes"),
         "{frames:?}"
-    );
-    assert_eq!(
-        frames.last(),
-        Some(error),
-        "error must terminate the stream: {frames:?}"
     );
     assert!(
         frames
