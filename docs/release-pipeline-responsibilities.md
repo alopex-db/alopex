@@ -80,6 +80,7 @@ original run/attempt and verifier identity.
 | `ci.yml:build` | Development CI | exact-SHA cross-platform build result |
 | `ci.yml:v08-release-gate` | Development CI | exact-SHA implementation-surface result |
 | `ci.yml:ci-success` | Development CI | required status-only join |
+| `main-merge-scope.yml:main-merge-scope` | Development CI | PR-to-main product change scope result (RELEASING.md) |
 | `compatibility.yml:historical-parser` | Extended Verification | historical parser matrix result |
 | `compatibility.yml:historical-contract` | Extended Verification | historical API matrix result |
 | `compatibility.yml:current-windows-full` | Extended Verification | Windows full-workspace result |
