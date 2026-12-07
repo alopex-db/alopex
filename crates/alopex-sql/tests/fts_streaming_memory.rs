@@ -2061,6 +2061,10 @@ fn composite_fts_join_preserves_duplicate_and_unmatched_winners() {
             )
             .unwrap();
         }
+        exec.set_memory_policy(Some(MemoryPolicy::new(
+            Some(1 << 20),
+            SpillPolicy::FailFast,
+        )));
         let rows = run(
             &mut exec,
             &catalog,
@@ -2093,39 +2097,153 @@ fn composite_fts_join_preserves_duplicate_and_unmatched_winners() {
             ],
             "indexed={indexed}"
         );
-        let payload = "b".repeat(1024);
+        let both = run(&mut exec,&catalog,"SELECT f.document, m.selected FROM FTS_SEARCH('docs','body','token') AS f LEFT JOIN meta AS m ON f.k=m.k AND f.part=m.part ORDER BY f.row_id DESC,m.label ASC LIMIT 1").unwrap().unwrap();
+        assert_eq!(both.rows, vec![vec![Text("token".into()), Null]]);
+        exec.set_memory_policy(None);
+        let payload = "b".repeat(8192);
         run(&mut exec, &catalog, &format!("UPDATE meta SET selected=CAST('{payload}' AS BLOB), unused='{}' WHERE label='beta'", "u".repeat(65536))).unwrap();
         let sql =
             "SELECT m.selected, f.part FROM meta AS m JOIN FTS_SEARCH('docs','body','token') AS f
             ON m.k=f.k AND m.part=f.part ORDER BY f.row_id DESC, m.label DESC LIMIT 1";
+        let directory = tempfile::tempdir().unwrap();
+        let peak = 32 + 11 * 48 + 4 + 5 * 48 + 8192;
+        let mut baseline_peaks = None;
+        for unused_width in [1, 65536] {
+            run(
+                &mut exec,
+                &catalog,
+                &format!(
+                    "UPDATE meta SET unused='{}', selected=CAST('{}' AS BLOB) WHERE label='alpha'",
+                    "u".repeat(unused_width),
+                    "x".repeat(unused_width)
+                ),
+            )
+            .unwrap();
+            for policy in [
+                SpillPolicy::FailFast,
+                SpillPolicy::SpillToDisk {
+                    directory: directory.path().into(),
+                },
+            ] {
+                for limit in [peak - 1, peak, peak + 1] {
+                    let owners = Arc::new(LiteralOwners::default());
+                    exec.set_memory_policy(Some(
+                        MemoryPolicy::new(Some(limit), policy.clone()).with_metrics(owners.clone()),
+                    ));
+                    let result = run(&mut exec, &catalog, sql);
+                    if limit < peak {
+                        assert!(
+                            matches!(result, Err(ExecutorError::ResourceExhausted { .. })),
+                            "expected denial at {limit}"
+                        );
+                    } else {
+                        let events = owners.0.lock().unwrap();
+                        let mut peaks = std::collections::BTreeMap::new();
+                        for &(stage, _, _, high) in events.iter() {
+                            peaks
+                                .entry(stage)
+                                .and_modify(|p: &mut u64| *p = (*p).max(high))
+                                .or_insert(high);
+                        }
+                        assert_eq!(peaks["hydrate"], peak);
+                        assert_eq!(baseline_peaks.get_or_insert_with(|| peaks.clone()), &peaks);
+                        assert_eq!(
+                            result.unwrap().unwrap().rows,
+                            vec![vec![
+                                SqlValue::Blob(payload.as_bytes().to_vec()),
+                                Integer(9)
+                            ]]
+                        );
+                    }
+                }
+            }
+            exec.set_memory_policy(None);
+        }
+        run(
+            &mut exec,
+            &catalog,
+            "UPDATE meta SET selected=CAST('win' AS BLOB) WHERE label='beta'",
+        )
+        .unwrap();
+        // Same eager keys and match multiplicity. Shrinking the winner makes
+        // the retained join inputs, index and outputs the largest owner.
+        let join_peak = baseline_peaks.as_ref().unwrap()["join"];
+        assert_eq!(join_peak, 4263);
+        for policy in [
+            SpillPolicy::FailFast,
+            SpillPolicy::SpillToDisk {
+                directory: directory.path().into(),
+            },
+        ] {
+            for limit in [join_peak - 1, join_peak] {
+                exec.set_memory_policy(Some(MemoryPolicy::new(Some(limit), policy.clone())));
+                let result = run(&mut exec, &catalog, sql);
+                if limit < join_peak {
+                    assert!(matches!(
+                        result,
+                        Err(ExecutorError::ResourceExhausted { .. })
+                    ));
+                } else {
+                    assert_eq!(
+                        result.unwrap().unwrap().rows,
+                        vec![vec![SqlValue::Blob(b"win".to_vec()), Integer(9)]]
+                    );
+                }
+            }
+        }
+        exec.set_memory_policy(None);
+        run(
+            &mut exec,
+            &catalog,
+            &format!("UPDATE meta SET selected=CAST('{payload}' AS BLOB) WHERE label='beta'"),
+        )
+        .unwrap();
         let bridge = TxnBridge::new(Arc::clone(&store));
         let mut read = bridge.begin_read().unwrap();
-        let plan = plan_sql(&catalog, sql).pop().unwrap();
+        let snapshot_sql = sql.replace("m.selected, f.part", "m.selected, f.part, f.document");
+        let plan = plan_sql(&catalog, &snapshot_sql).pop().unwrap();
         let guard = catalog.read().unwrap();
         let owners = Arc::new(LiteralOwners::default());
-        let policy = MemoryPolicy::new(Some(1 << 20), SpillPolicy::FailFast).with_metrics(owners.clone());
+        let policy =
+            MemoryPolicy::new(Some(1 << 20), SpillPolicy::FailFast).with_metrics(owners.clone());
         let mut stream = alopex_sql::executor::query::execute_query_streaming_with_policy(
-            &mut read, &*guard, plan, Some(&policy),
+            &mut read,
+            &*guard,
+            plan,
+            Some(&policy),
         )
         .unwrap();
         drop(guard);
         run(
             &mut exec,
             &catalog,
-            "UPDATE meta SET selected=NULL WHERE label='beta'",
+            "UPDATE meta SET selected=NULL WHERE label='beta'; UPDATE docs SET body='token changed' WHERE k=40 AND part=9",
         )
         .unwrap();
         assert_eq!(
             stream.next_row().unwrap(),
-            Some(vec![SqlValue::Blob(payload.into_bytes()), Integer(9)])
+            Some(vec![
+                SqlValue::Blob(payload.clone().into_bytes()),
+                Integer(9),
+                Text("token".into())
+            ])
         );
         let events = owners.0.lock().unwrap();
         assert!(!events.is_empty());
-        assert!(events.iter().all(|event| event.0 != "hydrate"));
+        assert!(events.iter().any(|event| event.0 == "hydrate"));
         drop(events);
         assert_eq!(
-            run(&mut exec, &catalog, sql).unwrap().unwrap().rows,
-            vec![vec![Null, Integer(9)]]
+            run(&mut exec, &catalog, &snapshot_sql)
+                .unwrap()
+                .unwrap()
+                .rows,
+            vec![vec![Null, Integer(9), Text("token changed".into())]]
         );
+        run(
+            &mut exec,
+            &catalog,
+            "UPDATE docs SET body='token' WHERE k=40 AND part=9",
+        )
+        .unwrap();
     }
 }

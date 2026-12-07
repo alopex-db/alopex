@@ -105,6 +105,44 @@ fn read_only_fts_plan(plan: &LogicalPlan) -> bool {
             args,
             ..
         } => args.iter().all(pure),
+        LogicalPlan::LateralJoin {
+            left,
+            right,
+            condition,
+            join_type,
+            ..
+        } => {
+            matches!(
+                join_type,
+                crate::planner::JoinType::Inner | crate::planner::JoinType::Left
+            ) && matches!(left.as_ref(),LogicalPlan::Scan {projection,..} if pure_projection(projection))
+                && matches!(right.as_ref(),LogicalPlan::TableFunction { function:TableFunctionKind::FtsSearch,args,.. } if args.iter().all(|a|matches!(a.kind,TypedExprKind::Literal(_))))
+                && condition.as_ref().is_none_or(pure)
+        }
+        LogicalPlan::Join {
+            left,
+            right,
+            condition,
+            join_type,
+            ..
+        } if matches!(
+            join_type,
+            crate::planner::JoinType::Left | crate::planner::JoinType::Inner
+        ) =>
+        {
+            condition.as_ref().is_none_or(pure)
+                && match (left.as_ref(), right.as_ref()) {
+                    (
+                        fts @ LogicalPlan::TableFunction { .. },
+                        LogicalPlan::Scan { projection, .. },
+                    )
+                    | (
+                        LogicalPlan::Scan { projection, .. },
+                        fts @ LogicalPlan::TableFunction { .. },
+                    ) => pure_projection(projection) && read_only_fts_plan(fts),
+                    _ => false,
+                }
+        }
         LogicalPlan::Filter { input, predicate } => {
             pure(predicate)
                 && (read_only_fts_plan(input)

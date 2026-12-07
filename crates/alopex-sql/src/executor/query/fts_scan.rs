@@ -941,6 +941,7 @@ where
     exhausted: bool,
     row_buffer: VecDeque<Row>,
     predicate: Option<TypedExpr>,
+    projected_join: bool,
     batch_cap: usize,
     budget: CheckedMemoryBudget,
     _marker: PhantomData<&'txn S>,
@@ -965,10 +966,16 @@ where
             exhausted: false,
             row_buffer: VecDeque::new(),
             predicate: None,
+            projected_join: false,
             batch_cap: DEFAULT_SCAN_BATCH_ROWS,
             budget: CheckedMemoryBudget::new(memory.cloned()).with_stage("source"),
             _marker: PhantomData,
         }
+    }
+
+    pub(super) fn for_join(mut self, enabled: bool) -> Self {
+        self.projected_join = enabled;
+        self
     }
 
     pub(super) fn with_predicate(mut self, predicate: TypedExpr) -> Self {
@@ -980,7 +987,7 @@ where
         if self.exhausted {
             return Ok(None);
         }
-        let predicate = self.predicate.as_ref().expect("predicate scan");
+        let predicate = self.predicate.as_ref();
         let mut txn = self.txn.borrow_mut();
         if fts_bridge::admits_rows(txn.mode(), &self.budget, &self.table) {
             while !self.exhausted {
@@ -1003,7 +1010,9 @@ where
                     Some(next) => self.next_row_id = next,
                     None => self.exhausted = true,
                 }
-                let matched = evaluate_admitted_candidate(predicate, &values, &mut self.budget);
+                let matched = predicate.map_or(Ok(true), |p| {
+                    evaluate_admitted_candidate(p, &values, &mut self.budget)
+                });
                 let output = matched.map(|matched| {
                     if matched {
                         prune_row_values(&mut values, self.needed_columns.as_deref());
@@ -1023,7 +1032,9 @@ where
         let mut storage = txn.table_storage(&self.table);
         for entry in storage.range_scan(self.next_row_id, u64::MAX)? {
             let (row_id, mut values) = entry?;
-            if evaluate_candidate(predicate, &values, &mut self.budget)? {
+            if predicate.map_or(Ok(true), |p| {
+                evaluate_candidate(p, &values, &mut self.budget)
+            })? {
                 match row_id.checked_add(1) {
                     Some(next) => self.next_row_id = next,
                     None => self.exhausted = true,
@@ -1086,7 +1097,7 @@ where
     T: SqlTxn<'txn, S>,
 {
     fn next_row(&mut self) -> Option<Result<Row>> {
-        if self.predicate.is_some() {
+        if self.predicate.is_some() || self.projected_join {
             let result = self.next_filtered();
             if result.is_err() {
                 self.exhausted = true;
@@ -1150,6 +1161,13 @@ pub(crate) fn admitted_headline(
 
 /// Source description for hydrating deferred payload columns after sorting/top-k/windowing.
 pub(crate) enum LateMaterializeSource {
+    Joined {
+        ids: Vec<(u64, Option<u64>)>,
+        width: usize,
+        left: Option<Box<Self>>,
+        right: Option<Box<Self>>,
+        budget: CheckedMemoryBudget,
+    },
     Table {
         table: TableMetadata,
         deferred_indices: Vec<usize>,
@@ -1169,6 +1187,9 @@ pub(crate) enum LateMaterializeSource {
 impl LateMaterializeSource {
     pub(super) fn admits_winner(&self, mode: alopex_core::types::TxnMode) -> bool {
         match self {
+            Self::Joined { left, right, .. } => {
+                left.iter().chain(right).all(|s| s.admits_winner(mode))
+            }
             Self::Table { table, budget, .. } | Self::Fts { table, budget, .. } => {
                 fts_bridge::admits_rows(mode, budget, table)
             }
@@ -1177,7 +1198,9 @@ impl LateMaterializeSource {
 
     fn budget_mut(&mut self) -> &mut CheckedMemoryBudget {
         match self {
-            Self::Table { budget, .. } | Self::Fts { budget, .. } => budget,
+            Self::Joined { budget, .. } | Self::Table { budget, .. } | Self::Fts { budget, .. } => {
+                budget
+            }
         }
     }
 }
@@ -1216,12 +1239,45 @@ where
         }
     }
 
-    fn hydrate_row(&mut self, mut row: Row) -> Result<Row> {
+    fn hydrate_row(
+        txn_handle: &SharedTxn<'a, T>,
+        source: &mut LateMaterializeSource,
+        row: &mut Row,
+        physical_id: u64,
+        offset: usize,
+    ) -> Result<()> {
+        if let LateMaterializeSource::Joined {
+            ids,
+            width,
+            left,
+            right,
+            ..
+        } = source
+        {
+            let &(left_id, right_id) = usize::try_from(physical_id)
+                .ok()
+                .and_then(|i| ids.get(i))
+                .ok_or_else(|| ExecutorError::InvalidOperation {
+                operation: "joined late materialization".into(),
+                reason: "missing provenance for winner".into(),
+            })?;
+            for (input, id, start) in [(left, Some(left_id), 0), (right, right_id, *width)] {
+                if let (Some(input), Some(id)) = (input, id) {
+                    let initial = input.budget_mut().used_bytes();
+                    let result = Self::hydrate_row(txn_handle, input, row, id, start);
+                    let budget = input.budget_mut();
+                    budget.release(budget.used_bytes() - initial)?;
+                    result?;
+                }
+            }
+            return Ok(());
+        }
         let mut prepaid = false;
 
         let fetched = {
-            let mut txn = self.txn.borrow_mut();
-            match &mut self.source {
+            let mut txn = txn_handle.borrow_mut();
+            match source {
+                LateMaterializeSource::Joined { .. } => unreachable!(),
                 LateMaterializeSource::Table {
                     table,
                     deferred_indices,
@@ -1238,7 +1294,7 @@ where
                     fts_bridge::read_projected_row(
                         &mut **txn,
                         table.table_id,
-                        row.row_id,
+                        physical_id,
                         RowLookup::Point,
                         &|idx| deferred_indices.contains(&idx),
                         budget,
@@ -1266,7 +1322,7 @@ where
                     fts_bridge::read_projected_row(
                         &mut **txn,
                         table.table_id,
-                        row.row_id,
+                        physical_id,
                         RowLookup::Point,
                         &|idx| {
                             ((*hydrate_document || headline.is_some()) && idx == *text_column)
@@ -1280,20 +1336,22 @@ where
                 }
                 LateMaterializeSource::Table { table, .. }
                 | LateMaterializeSource::Fts { table, .. } => {
-                    (**txn).table_storage(table).get(row.row_id)?
+                    (**txn).table_storage(table).get(physical_id)?
                 }
             }
         };
         let mut full_row = fetched.ok_or_else(|| ExecutorError::InvalidOperation {
             operation: "late materialization".into(),
-            reason: format!("missing snapshot row {}", row.row_id),
+            reason: format!("missing snapshot row {}", physical_id),
         })?;
-        match &mut self.source {
+        match source {
+            LateMaterializeSource::Joined { .. } => unreachable!(),
             LateMaterializeSource::Table {
                 deferred_indices, ..
             } => {
                 for &idx in deferred_indices.iter() {
-                    row.values[idx] = std::mem::replace(&mut full_row[idx], SqlValue::Null);
+                    row.values[offset + idx] =
+                        std::mem::replace(&mut full_row[idx], SqlValue::Null);
                 }
             }
             LateMaterializeSource::Fts {
@@ -1327,12 +1385,12 @@ where
                             reason: "FTS document column is not TEXT".into(),
                         });
                     };
-                    row.values[3] =
+                    row.values[offset + 3] =
                         SqlValue::Text(admitted_headline(budget, config, document, query)?);
                 }
                 for &pk_pos in hydrate_pks.iter() {
                     let idx = primary_key_indices[pk_pos];
-                    row.values[4 + pk_pos] = if *hydrate_document && idx == *text_column {
+                    row.values[offset + 4 + pk_pos] = if *hydrate_document && idx == *text_column {
                         budget.try_reserve(full_row[idx].owned_heap_bytes() as u64)?;
                         full_row[idx].clone()
                     } else {
@@ -1340,11 +1398,12 @@ where
                     };
                 }
                 if *hydrate_document {
-                    row.values[1] = std::mem::replace(&mut full_row[*text_column], SqlValue::Null);
+                    row.values[offset + 1] =
+                        std::mem::replace(&mut full_row[*text_column], SqlValue::Null);
                 }
             }
         }
-        Ok(row)
+        Ok(())
     }
 }
 
@@ -1359,7 +1418,9 @@ where
             Err(err) => return Some(Err(err)),
         };
         let initial = self.source.budget_mut().used_bytes();
-        let result = self.hydrate_row(row);
+        let mut row = row;
+        let id = row.row_id;
+        let result = Self::hydrate_row(&self.txn, &mut self.source, &mut row, id, 0).map(|()| row);
         let budget = self.source.budget_mut();
         if let Err(err) = budget.release(budget.used_bytes() - initial) {
             return Some(Err(err));

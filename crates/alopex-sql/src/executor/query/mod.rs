@@ -1271,6 +1271,7 @@ fn collect_window_cols(window: &WindowExpr, cols: &mut BTreeSet<usize>) {
 
 #[derive(Clone, Debug)]
 struct LeafPruneHint {
+    join_child: bool,
     early_limit: Option<u64>,
     early_mask: Vec<bool>,
     deferred_mask: Vec<bool>,
@@ -1362,6 +1363,73 @@ fn analyze_linear_prune<C: Catalog + ?Sized>(
                     collect_window_cols(win, &mut early_cols);
                 }
                 curr = input;
+            }
+            LogicalPlan::Join {
+                left,
+                right,
+                condition,
+                join_type,
+                ..
+            }
+            | LogicalPlan::LateralJoin {
+                left,
+                right,
+                condition,
+                join_type,
+                ..
+            } if has_boundary
+                && super::read_only_fts_plan(plan)
+                && matches!(
+                    join_type,
+                    crate::planner::JoinType::Inner | crate::planner::JoinType::Left
+                ) =>
+            {
+                let inputs = [left.as_ref(), right.as_ref()];
+                let mut schema = Vec::new();
+                let mut native = Vec::new();
+                for input in inputs {
+                    match input {
+                        LogicalPlan::Scan { table, projection } => {
+                            let meta = catalog.get_table(table)?;
+                            if meta.storage_options.storage_type != StorageType::Row
+                                || !is_identity_projection(projection, &meta.columns)
+                            {
+                                return None;
+                            }
+                            schema.extend(meta.columns.iter().cloned());
+                        }
+                        LogicalPlan::TableFunction {
+                            function: crate::planner::TableFunctionKind::FtsSearch,
+                            schema: cols,
+                            args,
+                            ..
+                        } if args.iter().all(|a| !subquery::contains_subquery(a)) => {
+                            native.extend([schema.len(), schema.len() + 2]);
+                            schema.extend(cols.iter().cloned());
+                        }
+                        _ => return None,
+                    }
+                }
+                if native.len() != 2 {
+                    return None;
+                }
+                if let Some(expr) = condition {
+                    if subquery::contains_subquery(expr) {
+                        return None;
+                    }
+                    collect_typed_expr_cols(expr, &mut early_cols);
+                }
+                let mut selected = BTreeSet::new();
+                collect_projection_cols(outer_projection?, &schema, &mut selected);
+                early_cols.extend(native.into_iter().filter(|i| selected.contains(i)));
+                return finalize_prune_hint(
+                    schema.len(),
+                    false,
+                    true,
+                    None,
+                    &early_cols,
+                    &selected,
+                );
             }
             LogicalPlan::Scan { table, projection } => {
                 if table == LITERAL_TABLE {
@@ -1476,6 +1544,7 @@ fn finalize_prune_hint(
         return None;
     }
     Some(LeafPruneHint {
+        join_child: false,
         early_limit,
         early_mask,
         deferred_mask,
@@ -1762,8 +1831,13 @@ where
             let scan_started = diagnostic_start();
             let schema = table_meta.columns.clone();
             let early_mask = prune_hint.map(|h| h.early_mask.clone());
-            let deferred_source = make_table_deferred_source(&table_meta, prune_hint, None);
-            let iter = BatchedTableScanIterator::new(txn, table_meta, early_mask, memory);
+            let deferred_source = make_table_deferred_source(
+                &table_meta,
+                prune_hint,
+                memory.filter(|_| prune_hint.is_some_and(|hint| hint.join_child)),
+            );
+            let iter = BatchedTableScanIterator::new(txn, table_meta, early_mask, memory)
+                .for_join(prune_hint.is_some_and(|hint| hint.join_child));
             diagnostic_stage("query_row_scan", scan_started);
             Ok((
                 Box::new(iter),
@@ -2137,40 +2211,144 @@ where
             condition,
             using: _,
         } => {
-            let (left_iter, _left_projection, left_schema, _, _) = build_pipeline_node(
+            let mut budget = crate::executor::memory::CheckedMemoryBudget::new(memory.cloned())
+                .with_stage("join");
+            let input_width = |plan: &LogicalPlan| {
+                let (name, width) = match plan {
+                    LogicalPlan::Scan { table, .. } => {
+                        (table, catalog.get_table(table)?.columns.len())
+                    }
+                    LogicalPlan::TableFunction { args, schema, .. } => {
+                        let TypedExprKind::Literal(crate::ast::expr::Literal::String(name)) =
+                            &args.first()?.kind
+                        else {
+                            return None;
+                        };
+                        (name, schema.len())
+                    }
+                    _ => return None,
+                };
+                crate::executor::fts_bridge::admits_rows(
+                    txn.borrow().mode(),
+                    &budget,
+                    catalog.get_table(name)?,
+                )
+                .then_some(width)
+            };
+            let left_hint_width = prune_hint
+                .and_then(|_| input_width(&right))
+                .and_then(|_| input_width(&left));
+            let join_keys = left_hint_width.and_then(|width| {
+                condition
+                    .as_ref()
+                    .and_then(|expr| join::integer_join_keys(expr, width))
+            });
+            let hints = prune_hint
+                .filter(|_| join_keys.is_some())
+                .filter(|_| memory.and_then(MemoryPolicy::limit_bytes).is_some())
+                .zip(left_hint_width)
+                .map(|(hint, w)| {
+                    let slice = |r: std::ops::Range<usize>| LeafPruneHint {
+                        join_child: true,
+                        early_limit: None,
+                        early_mask: hint.early_mask[r.clone()].to_vec(),
+                        deferred_mask: hint.deferred_mask[r].to_vec(),
+                    };
+                    (slice(0..w), slice(w..hint.early_mask.len()))
+                });
+            let (left_iter, _left_projection, left_schema, _, left_source) = build_pipeline_node(
                 Rc::clone(&txn),
                 catalog,
                 *left,
                 memory,
                 outer,
                 context,
-                None,
+                hints.as_ref().map(|h| &h.0),
             )?;
-            let left_rows = drain_rows(left_iter)?;
-            let (right_iter, _right_projection, right_schema, _, _) =
-                build_pipeline_node(txn, catalog, *right, memory, outer, context, None)?;
-            let right_rows = drain_rows(right_iter)?;
+            let mut collect = |mut iter: Box<dyn RowIterator + 'a>| -> Result<Vec<Row>> {
+                if hints.is_none() {
+                    return drain_rows(iter);
+                }
+                let mut rows = Vec::new();
+                while let Some(row) = iter.next_row() {
+                    let row = row?;
+                    budget.try_reserve(join::owned_values_bytes(&row))?;
+                    join::reserve_slot(&mut rows, &mut budget)?;
+                    rows.push(row);
+                }
+                Ok(rows)
+            };
+            let left_rows = collect(left_iter)?;
+            let (right_iter, _right_projection, right_schema, _, right_source) =
+                build_pipeline_node(
+                    txn,
+                    catalog,
+                    *right,
+                    memory,
+                    outer,
+                    context,
+                    hints.as_ref().map(|h| &h.1),
+                )?;
+            let right_rows = collect(right_iter)?;
             let left_width = left_schema.len();
             let right_width = right_schema.len();
-            let rows = join::execute_join_with_widths(
-                left_rows,
-                right_rows,
-                join_type,
-                condition.as_ref(),
-                left_width,
-                right_width,
-            )?;
+            let input_bytes = budget.used_bytes();
+            let (rows, source) = if hints.is_some() {
+                let (rows, ids) = join::admitted_join(
+                    &left_rows,
+                    &right_rows,
+                    join_keys.expect("pruned join requires integer equality"),
+                    condition.as_ref(),
+                    join_type,
+                    left_width,
+                    right_width,
+                    &mut budget,
+                )?;
+                drop(left_rows);
+                drop(right_rows);
+                budget.release(input_bytes)?;
+                let id_bytes = (ids.capacity() * size_of::<(u64, Option<u64>)>()) as u64;
+                let mut provenance_budget =
+                    crate::executor::memory::CheckedMemoryBudget::new(memory.cloned())
+                        .with_stage("join_provenance");
+                provenance_budget.try_reserve(id_bytes)?;
+                budget.release(id_bytes)?;
+                (
+                    rows,
+                    Some(LateMaterializeSource::Joined {
+                        ids,
+                        width: left_width,
+                        left: left_source.map(Box::new),
+                        right: right_source.map(Box::new),
+                        budget: provenance_budget,
+                    }),
+                )
+            } else {
+                (
+                    join::execute_join_with_widths(
+                        left_rows,
+                        right_rows,
+                        join_type,
+                        condition.as_ref(),
+                        left_width,
+                        right_width,
+                    )?,
+                    None,
+                )
+            };
             let mut schema = left_schema;
             schema.extend(right_schema);
             let projection = Projection::All(schema.iter().map(|col| col.name.clone()).collect());
             let iter = iterator::VecIterator::new(rows, schema.clone());
-            Ok((
-                Box::new(iter),
-                projection,
-                schema,
-                PhysicalOrdering::None,
-                None,
-            ))
+            let iter: Box<dyn RowIterator> = if source.is_some() {
+                Box::new(join::AdmittedJoinRows {
+                    input: iter,
+                    budget,
+                })
+            } else {
+                Box::new(iter)
+            };
+            Ok((iter, projection, schema, PhysicalOrdering::None, source))
         }
         LogicalPlan::LateralJoin {
             left,
@@ -2179,6 +2357,23 @@ where
             condition,
             right_schema,
         } => {
+            if prune_hint.is_some() && memory.and_then(MemoryPolicy::limit_bytes).is_some() {
+                return build_pipeline_node(
+                    txn,
+                    catalog,
+                    LogicalPlan::Join {
+                        left,
+                        right,
+                        join_type,
+                        condition,
+                        using: None,
+                    },
+                    memory,
+                    outer,
+                    context,
+                    prune_hint,
+                );
+            }
             let (left_iter, _left_projection, left_schema, _, _) = build_pipeline_node(
                 Rc::clone(&txn),
                 catalog,

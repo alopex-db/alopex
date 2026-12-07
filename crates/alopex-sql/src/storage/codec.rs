@@ -768,6 +768,69 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    #[test]
+    fn joined_winner_copies_only_selected_snapshot_payload() {
+        use crate::{
+            catalog::MemoryCatalog,
+            dialect::AlopexDialect,
+            executor::{
+                ExecutionResult, Executor,
+                memory::{MemoryPolicy, SpillPolicy},
+            },
+            parser::Parser,
+            planner::Planner,
+        };
+        use alopex_core::kv::memory::MemoryKV;
+        use std::sync::{Arc, RwLock};
+        let catalog = Arc::new(RwLock::new(MemoryCatalog::new()));
+        let mut exec = Executor::new(Arc::new(MemoryKV::new()), catalog.clone());
+        let execute = |exec: &mut Executor<MemoryKV, MemoryCatalog>, sql: &str| {
+            let mut result = None;
+            for stmt in Parser::parse_sql(&AlopexDialect, sql).unwrap() {
+                let plan = Planner::new(&*catalog.read().unwrap()).plan(&stmt).unwrap();
+                result = Some(exec.execute(plan)?);
+            }
+            Ok::<_, crate::executor::ExecutorError>(result)
+        };
+        execute(&mut exec,"CREATE TABLE docs(k INT PRIMARY KEY,body TEXT);CREATE TABLE meta(k INT, selected BLOB,unused TEXT);INSERT INTO docs VALUES(1,'token'),(2,'token');").unwrap();
+        let winner = "w".repeat(8192);
+        for width in [1, 65536] {
+            exec.set_memory_policy(None);
+            execute(&mut exec,&format!("DELETE FROM meta;INSERT INTO meta VALUES(1,CAST('{0}' AS BLOB),'{0}'),(2,CAST('{winner}' AS BLOB),'{0}')","u".repeat(width))).unwrap();
+            let query = "SELECT m.selected FROM FTS_SEARCH('docs','body','token') AS f JOIN meta AS m ON f.k=m.k ORDER BY f.row_id DESC LIMIT 1";
+            // Eight joined slots and three decoded slots are live at winner hydration.
+            let peak = 32 + 8 * 48 + 3 * 48 + 8192;
+            exec.set_memory_policy(Some(MemoryPolicy::new(
+                Some(peak - 1),
+                SpillPolicy::FailFast,
+            )));
+            COPIED_BYTES.with(|n| n.set(0));
+            assert!(matches!(
+                execute(&mut exec, query),
+                Err(crate::executor::ExecutorError::ResourceExhausted { .. })
+            ));
+            assert_eq!(COPIED_BYTES.with(std::cell::Cell::get), 10);
+            exec.set_memory_policy(Some(MemoryPolicy::new(Some(peak), SpillPolicy::FailFast)));
+            COPIED_BYTES.with(|n| n.set(0));
+            let Some(ExecutionResult::Query(result)) = execute(&mut exec, query).unwrap() else {
+                panic!("expected joined result")
+            };
+            assert_eq!(
+                result.rows,
+                vec![vec![SqlValue::Blob(winner.as_bytes().to_vec())]]
+            );
+            // Two five-byte FTS documents and one 8 KiB winning BLOB.
+            assert_eq!(COPIED_BYTES.with(std::cell::Cell::get), 8202);
+            let SqlValue::Blob(blob) = &result.rows[0][0] else {
+                unreachable!()
+            };
+            assert_eq!(
+                LAST_PAYLOAD.with(std::cell::Cell::get),
+                (blob.as_ptr() as usize, blob.capacity())
+            );
+        }
+    }
+
     fn values_equal(a: &SqlValue, b: &SqlValue) -> bool {
         match (a, b) {
             (SqlValue::Float(x), SqlValue::Float(y)) => x.to_bits() == y.to_bits(),
