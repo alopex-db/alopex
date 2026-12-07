@@ -8,8 +8,11 @@ use alopex_server::http;
 use alopex_server::ops::memory::{MemoryControlPolicy, SpillPolicy};
 use alopex_server::server::ServerState;
 use alopex_server::Server;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
@@ -783,6 +786,95 @@ async fn sorted_fts_tcp_disconnect_cleans_forced_spills_and_recovers() {
     .expect("disconnect must release spill ownership");
     let (status, body) = post_sql(&app, "/sql", json!({"sql":"SELECT 1"})).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn fts_tcp_stream_emits_prefix_then_late_row_error_and_recovers() {
+    let (state, _dir) = test_state(8 * 1024 * 1024);
+    let app = http::router(state);
+    execute_fixture(
+        &app,
+        "/sql",
+        "CREATE TABLE late_error_docs(id INT PRIMARY KEY, body TEXT); INSERT INTO late_error_docs VALUES (1, 'needle valid prefix'), (2, 'needle ' || repeat('x', 1048576))",
+    )
+    .await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = app;
+    let task = tokio::spawn(async move {
+        axum::serve(listener, serving).await.unwrap();
+    });
+
+    // The hyper client uses a real TCP connection and decodes HTTP transfer framing.
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let query = "SELECT row_id FROM FTS_SEARCH('late_error_docs','body','needle')";
+    let request = |sql: &str, streaming: bool| {
+        hyper::Request::post(format!("http://{addr}/sql"))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                json!({"sql":sql,"streaming":streaming}).to_string(),
+            )))
+            .unwrap()
+    };
+    let response = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.request(request(query, true)),
+    )
+    .await
+    .expect("stream response timed out")
+    .expect("HTTP request failed");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = tokio::time::timeout(Duration::from_secs(20), response.into_body().collect())
+        .await
+        .expect("stream body timed out")
+        .expect("stream body failed")
+        .to_bytes();
+    let frames = parse_jsonl(&body);
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame["row"] == json!([{"BigInt":1}])),
+        "prefix row missing: {frames:?}"
+    );
+    let error = frames
+        .iter()
+        .find(|frame| !frame["error"].is_null())
+        .expect("late row must produce a terminal error frame");
+    assert!(
+        error["error"]
+            .to_string()
+            .contains("document exceeds 1048576 bytes"),
+        "{frames:?}"
+    );
+    assert_eq!(
+        frames.last(),
+        Some(error),
+        "error must terminate the stream: {frames:?}"
+    );
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["done"] != Value::Bool(true)),
+        "{frames:?}"
+    );
+
+    // The server remains usable after terminating this stream with a SQL row error.
+    let response = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.request(request("SELECT 7", true)),
+    )
+    .await
+    .expect("recovery request timed out")
+    .expect("recovery HTTP request failed");
+    assert_eq!(response.status(), StatusCode::OK);
+    let recovered = response.into_body().collect().await.unwrap().to_bytes();
+    let recovered_frames = parse_jsonl(&recovered);
+    assert_eq!(recovered_frames[0]["row"], json!([{"Integer":7}]));
+    assert_eq!(recovered_frames.last().unwrap()["done"], Value::Bool(true));
+
     task.abort();
     let _ = task.await;
 }
