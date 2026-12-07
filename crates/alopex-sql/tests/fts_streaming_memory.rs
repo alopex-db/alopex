@@ -1054,6 +1054,11 @@ fn check_literal_source_boundaries(sql: &str, expected: SqlValue, scan_peak: u64
                         events.iter().map(|e| e.3).max(),
                         Some(if indexed && limit.is_none() {
                             93 + 256 * 8 + if sql.contains("FTS_SEARCH") { 11 } else { 0 }
+                        } else if indexed
+                            && !sql.contains("FTS_SEARCH")
+                            && limit == Some(minimum + 1)
+                        {
+                            minimum + 1 // Posting refill also reserves its range bounds.
                         } else {
                             minimum
                         })
@@ -1599,45 +1604,53 @@ fn flushed_index_posting_read_denies_and_recovers() {
     )
     .unwrap();
     store.flush().unwrap();
-    let query = "SELECT id FROM FTS_SEARCH('docs','body','token') LIMIT 1";
-    let bridge = TxnBridge::new(store);
-    let mut read = bridge.begin_read().unwrap();
-    let mut query_rows = |policy: Option<&MemoryPolicy>| {
-        let plan = plan_sql(&catalog, query).pop().unwrap();
-        let mut rows = alopex_sql::executor::query::execute_query_streaming_with_policy(
-            &mut read,
-            &*catalog.read().unwrap(),
-            plan,
-            policy,
-        )?;
-        let mut result = Vec::new();
-        while let Some(row) = rows.next_row()? {
-            result.push(row);
-        }
-        Ok::<_, ExecutorError>(result)
-    };
-    let expected = query_rows(None).unwrap();
-    assert_eq!(expected.len(), 1);
-    for policy in [
-        SpillPolicy::FailFast,
-        SpillPolicy::SpillToDisk {
-            directory: spill.path().to_owned(),
-        },
+    for query in [
+        "SELECT id FROM FTS_SEARCH('docs','body','token') LIMIT 1",
+        "SELECT id FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('token') LIMIT 1",
     ] {
-        let tight = MemoryPolicy::new(Some(2048), policy.clone());
-        assert!(matches!(
-            query_rows(Some(&tight)),
-            Err(ExecutorError::ResourceExhausted { .. })
-        ));
-        let ample = MemoryPolicy::new(Some(1 << 20), policy);
-        assert_eq!(query_rows(Some(&ample)).unwrap(), expected);
-        assert_eq!(std::fs::read_dir(spill.path()).unwrap().count(), 0);
+        let mut query_rows = |policy: Option<&MemoryPolicy>| {
+            exec.set_memory_policy(policy.cloned());
+            run(&mut exec, &catalog, query).map(|result| result.unwrap().rows)
+        };
+        let expected = query_rows(None).unwrap();
+        assert_eq!(expected.len(), 1);
+        for policy in [
+            SpillPolicy::FailFast,
+            SpillPolicy::SpillToDisk {
+                directory: spill.path().to_owned(),
+            },
+        ] {
+            let tight = MemoryPolicy::new(Some(2048), policy.clone());
+            assert!(matches!(
+                query_rows(Some(&tight)),
+                Err(ExecutorError::ResourceExhausted { .. })
+            ));
+            let ample = MemoryPolicy::new(Some(1 << 20), policy);
+            assert_eq!(query_rows(Some(&ample)).unwrap(), expected);
+            assert_eq!(std::fs::read_dir(spill.path()).unwrap().count(), 0);
+        }
     }
 }
 
 #[test]
-fn readonly_decoder_denial_before_large_unused_column_and_limit() {
-    let (store, catalog, mut exec) = setup();
+fn ordinary_budgeted_queries_preserve_sequence_writes() {
+    let (_, catalog, mut exec) = setup();
+    run(&mut exec, &catalog, "CREATE SEQUENCE counter START WITH 7").unwrap();
+    exec.set_memory_policy(Some(MemoryPolicy::new(Some(4096), SpillPolicy::FailFast)));
+    for expected in [7, 8] {
+        assert_eq!(
+            run(&mut exec, &catalog, "SELECT nextval('counter')")
+                .unwrap()
+                .unwrap()
+                .rows,
+            vec![vec![SqlValue::BigInt(expected)]]
+        );
+    }
+}
+
+#[test]
+fn ordinary_decoder_denial_before_large_unused_column_and_limit() {
+    let (_store, catalog, mut exec) = setup();
     run(
         &mut exec,
         &catalog,
@@ -1654,7 +1667,6 @@ fn readonly_decoder_denial_before_large_unused_column_and_limit() {
     )
     .unwrap();
     let spill = tempfile::tempdir().unwrap();
-    let bridge = TxnBridge::new(store);
     for indexed in [false, true] {
         if indexed {
             run(
@@ -1664,21 +1676,9 @@ fn readonly_decoder_denial_before_large_unused_column_and_limit() {
             )
             .unwrap();
         }
-        let mut read = bridge.begin_read().unwrap();
         let mut evaluate = |sql: &str, limit: u64, spill: SpillPolicy| {
-            let plan = plan_sql(&catalog, sql).pop().unwrap();
-            let policy = MemoryPolicy::new(Some(limit), spill);
-            let mut stream = alopex_sql::executor::query::execute_query_streaming_with_policy(
-                &mut read,
-                &*catalog.read().unwrap(),
-                plan,
-                Some(&policy),
-            )?;
-            let mut rows = Vec::new();
-            while let Some(row) = stream.next_row()? {
-                rows.push(row);
-            }
-            Ok::<_, ExecutorError>(rows)
+            exec.set_memory_policy(Some(MemoryPolicy::new(Some(limit), spill)));
+            run(&mut exec, &catalog, sql).map(|result| result.unwrap().rows)
         };
         for policy in [
             SpillPolicy::FailFast,

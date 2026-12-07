@@ -65,6 +65,68 @@ pub use result::{
     QueryResult, QueryRowIterator, Row, SharedExecutionReport, SharedExecutionRequest,
 };
 
+// Standalone plans only. Both stores commit an empty write set without
+// conflict validation. Keep unknown expressions on the writable path.
+fn read_only_fts_plan(plan: &LogicalPlan) -> bool {
+    use crate::planner::{Projection, TableFunctionKind, TypedExpr, TypedExprKind};
+
+    fn pure(expr: &TypedExpr) -> bool {
+        match &expr.kind {
+            TypedExprKind::ColumnRef { .. } | TypedExprKind::Literal(_) => true,
+            TypedExprKind::BinaryOp { left, right, .. } => pure(left) && pure(right),
+            TypedExprKind::FunctionCall {
+                name,
+                args,
+                filter: None,
+                over: None,
+                order_by,
+                ..
+            } => {
+                ["to_tsvector", "to_tsquery", "plainto_tsquery"]
+                    .iter()
+                    .any(|f| name.eq_ignore_ascii_case(f))
+                    && order_by.is_empty()
+                    && args.iter().all(pure)
+            }
+            _ => false,
+        }
+    }
+
+    fn pure_projection(projection: &Projection) -> bool {
+        match projection {
+            Projection::All(_) => true,
+            Projection::Columns(columns) => columns.iter().all(|column| pure(&column.expr)),
+        }
+    }
+
+    match plan {
+        LogicalPlan::TableFunction {
+            function: TableFunctionKind::FtsSearch,
+            args,
+            ..
+        } => args.iter().all(pure),
+        LogicalPlan::Filter { input, predicate } => {
+            pure(predicate)
+                && (read_only_fts_plan(input)
+                    || matches!((&**input, &predicate.kind), (LogicalPlan::Scan { projection, .. },
+                TypedExprKind::BinaryOp { op: crate::ast::expr::BinaryOp::TsMatch, .. }) if pure_projection(projection)))
+        }
+        LogicalPlan::Project { input, projection } => {
+            pure_projection(projection) && read_only_fts_plan(input)
+        }
+        LogicalPlan::Sort { input, order_by } => {
+            order_by.iter().all(|key| pure(&key.expr)) && read_only_fts_plan(input)
+        }
+        LogicalPlan::Limit {
+            input,
+            ties,
+            knn_options,
+            ..
+        } => ties.is_none() && knn_options.is_empty() && read_only_fts_plan(input),
+        _ => false,
+    }
+}
+
 /// Returns whether a plan requires direct access to the backing KV store.
 pub fn is_store_direct_plan(plan: &LogicalPlan) -> bool {
     system::is_store_direct_plan(plan)
@@ -301,7 +363,14 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
     where
         F: FnOnce(&mut SqlTransaction<'_, S>) -> Result<R>,
     {
-        let mut txn = self.bridge.begin_write().map_err(ExecutorError::from)?;
+        self.run_in_txn(self.bridge.begin_write()?, f)
+    }
+
+    fn run_in_txn<'txn, R>(
+        &self,
+        mut txn: SqlTransaction<'txn, S>,
+        f: impl FnOnce(&mut SqlTransaction<'txn, S>) -> Result<R>,
+    ) -> Result<R> {
         match f(&mut txn) {
             Ok(result) => {
                 txn.commit().map_err(ExecutorError::from)?;
@@ -901,7 +970,17 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
         }
         let memory_policy = self.memory_policy.clone();
         let catalog = self.catalog.read().expect("catalog lock poisoned");
-        self.run_in_write_txn(|txn| {
+        let txn = if memory_policy
+            .as_ref()
+            .and_then(MemoryPolicy::limit_bytes)
+            .is_some()
+            && read_only_fts_plan(&plan)
+        {
+            self.bridge.begin_read()?
+        } else {
+            self.bridge.begin_write()?
+        };
+        self.run_in_txn(txn, |txn| {
             query::execute_query_with_policy(txn, &*catalog, plan, memory_policy.as_ref())
         })
     }
