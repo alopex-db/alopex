@@ -45,6 +45,208 @@ fn setup() -> (
 }
 
 #[test]
+fn unindexed_fts_scan_after_disk_reopen_obeys_finite_budget_and_rank() {
+    use alopex_core::{StorageFactory, StorageMode, kv::AnyKV};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        StorageFactory::create(StorageMode::Disk {
+            path: dir.path().to_owned(),
+            config: None,
+        })
+        .unwrap(),
+    );
+    let catalog = Arc::new(RwLock::new(MemoryCatalog::new()));
+    let mut exec = Executor::new(store.clone(), catalog.clone());
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO docs VALUES (1,'token other'),(2,'token other'),(3,'token token')",
+    )
+    .unwrap();
+    store.flush().unwrap();
+    drop(exec);
+    drop(store);
+
+    let reopened = Arc::new(
+        StorageFactory::create(StorageMode::Disk {
+            path: dir.path().to_owned(),
+            config: None,
+        })
+        .unwrap(),
+    );
+    let plan = plan_sql(
+        &catalog,
+        "SELECT id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC, row_id ASC LIMIT 3",
+    )
+    .pop()
+    .unwrap();
+    let bridge = TxnBridge::new(reopened.clone());
+    let AnyKV::Lsm(lsm) = &*reopened else {
+        panic!("expected reopened disk storage");
+    };
+    let reopened_sstables: usize = lsm.metrics().sstable_count_per_level.iter().sum();
+    assert!(
+        reopened_sstables > 0,
+        "flush/reopen produced no readable SSTables"
+    );
+    let mut txn = bridge.begin_read().unwrap();
+    let policy = MemoryPolicy::new(Some(16 * 1024), SpillPolicy::FailFast);
+    let mut rows = alopex_sql::executor::query::execute_query_streaming_with_policy(
+        &mut txn,
+        &*catalog.read().unwrap(),
+        plan,
+        Some(&policy),
+    )
+    .unwrap();
+    let mut actual = Vec::new();
+    while let Some(row) = rows.next_row().unwrap() {
+        actual.push(row);
+    }
+    assert_eq!(
+        actual,
+        vec![
+            vec![SqlValue::Integer(3)],
+            vec![SqlValue::Integer(1)],
+            vec![SqlValue::Integer(2)],
+        ]
+    );
+}
+
+#[test]
+fn unindexed_fts_late_winner_100001_has_exact_bounded_rank() {
+    let (store, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO docs SELECT g.n, 'token other' FROM GENERATE_SERIES(1, 100000) AS g(n)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO docs VALUES (100001, 'token token')",
+    )
+    .unwrap();
+    let policy = MemoryPolicy::new(Some(16 * 1024 * 1024), SpillPolicy::FailFast);
+    let bridge = TxnBridge::new(store);
+
+    let count_plan = plan_sql(
+        &catalog,
+        "SELECT COUNT(*) FROM FTS_SEARCH('docs','body','token')",
+    )
+    .pop()
+    .unwrap();
+    let mut txn = bridge.begin_read().unwrap();
+    let mut count = alopex_sql::executor::query::execute_query_streaming_with_policy(
+        &mut txn,
+        &*catalog.read().unwrap(),
+        count_plan,
+        Some(&policy),
+    )
+    .unwrap();
+    assert_eq!(
+        count.next_row().unwrap(),
+        Some(vec![SqlValue::BigInt(100_001)])
+    );
+    assert_eq!(count.next_row().unwrap(), None);
+
+    let top_plan = plan_sql(
+        &catalog,
+        "SELECT id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC, row_id ASC LIMIT 10",
+    )
+    .pop()
+    .unwrap();
+    let mut txn = bridge.begin_read().unwrap();
+    let mut top = alopex_sql::executor::query::execute_query_streaming_with_policy(
+        &mut txn,
+        &*catalog.read().unwrap(),
+        top_plan,
+        Some(&policy),
+    )
+    .unwrap();
+    let mut actual = Vec::new();
+    while let Some(row) = top.next_row().unwrap() {
+        actual.push(row);
+    }
+    let expected = std::iter::once(vec![SqlValue::Integer(100_001)])
+        .chain((1..=9).map(|id| vec![SqlValue::Integer(id)]))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+#[ignore = "requires the external Japanese FTS plugin and compiled IPADIC"]
+fn unindexed_japanese_fts_late_winner_100001_has_exact_bounded_top_ten() {
+    let (store, catalog, mut exec) = setup();
+    run(&mut exec, &catalog, "CREATE TABLE docs(body TEXT)").unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO docs SELECT '東京都の交通政策' FROM GENERATE_SERIES(1,100000) AS g(n)",
+    )
+    .unwrap();
+    run(&mut exec, &catalog, "INSERT INTO docs VALUES ('交通')").unwrap();
+
+    let policy = MemoryPolicy::new(Some(16 * 1024 * 1024), SpillPolicy::FailFast);
+    let bridge = TxnBridge::new(store);
+    let count_plan = plan_sql(
+        &catalog,
+        "SELECT COUNT(*) FROM FTS_SEARCH('docs','body','交通','japanese')",
+    )
+    .pop()
+    .unwrap();
+    let mut txn = bridge.begin_read().unwrap();
+    let mut count = alopex_sql::executor::query::execute_query_streaming_with_policy(
+        &mut txn,
+        &*catalog.read().unwrap(),
+        count_plan,
+        Some(&policy),
+    )
+    .unwrap();
+    assert_eq!(
+        count.next_row().unwrap(),
+        Some(vec![SqlValue::BigInt(100_001)])
+    );
+    assert_eq!(count.next_row().unwrap(), None);
+
+    let top_plan = plan_sql(
+        &catalog,
+        "SELECT row_id, rank FROM FTS_SEARCH('docs','body','交通','japanese') ORDER BY rank DESC, row_id ASC LIMIT 10",
+    )
+    .pop()
+    .unwrap();
+    let mut txn = bridge.begin_read().unwrap();
+    let mut top = alopex_sql::executor::query::execute_query_streaming_with_policy(
+        &mut txn,
+        &*catalog.read().unwrap(),
+        top_plan,
+        Some(&policy),
+    )
+    .unwrap();
+    let mut actual = Vec::new();
+    while let Some(row) = top.next_row().unwrap() {
+        actual.push(row);
+    }
+    let expected = std::iter::once(vec![SqlValue::BigInt(100_001), SqlValue::Double(1.0)])
+        .chain((1..=9).map(|row_id| vec![SqlValue::BigInt(row_id), SqlValue::Double(0.2)]))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn fts_streaming_handles_99999_100000_and_100001_hits_scan_and_index() {
     let (_store, catalog, mut exec) = setup();
     run(
