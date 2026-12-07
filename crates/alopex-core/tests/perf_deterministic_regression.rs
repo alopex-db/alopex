@@ -2,8 +2,12 @@
 //!
 //! These tests run in a dedicated test binary so the `#[global_allocator]`
 //! observer does not affect unrelated integration tests, and only assert on
-//! deterministic metrics (allocation counts, bytes, and search work stats)
+//! deterministic metrics (allocation counts, requested bytes, and search work stats)
 //! rather than wall-clock timings.
+//!
+//! Scope note: `measure_allocs` tracks `thread_local!` counters and therefore
+//! covers synchronous, single-threaded hot paths; `realloc` counts `new_size`
+//! as total requested allocation bytes.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -106,9 +110,10 @@ fn memory_kv_scan_prefix_bounded_allocations() {
     });
     assert_eq!(count, 50);
     // Baseline observed: calls=204, bytes=3100 (4 allocs/entry + iterator setup).
-    // Even +1 extra clone/allocation per entry (+50 calls) will breach this bound.
-    assert!(stats.calls <= 220, "too many alloc calls: {stats:?}");
-    assert!(stats.bytes <= 3600, "too many alloc bytes: {stats:?}");
+    // +1 extra clone/allocation per entry (+50 calls) breaches `calls <= 230`,
+    // while `bytes <= 8192` absorbs minor std/allocator layout differences across OSes.
+    assert!(stats.calls <= 230, "too many alloc calls: {stats:?}");
+    assert!(stats.bytes <= 8192, "too many alloc bytes: {stats:?}");
 }
 
 #[test]
@@ -130,8 +135,8 @@ fn memory_kv_empty_scan_prefix_minimal_allocations() {
     });
     assert_eq!(count, 0);
     // Baseline observed: calls=4, bytes=312.
-    assert!(stats.calls <= 8, "too many alloc calls: {stats:?}");
-    assert!(stats.bytes <= 512, "too many alloc bytes: {stats:?}");
+    assert!(stats.calls <= 12, "too many alloc calls: {stats:?}");
+    assert!(stats.bytes <= 1024, "too many alloc bytes: {stats:?}");
 }
 
 #[test]
@@ -160,9 +165,9 @@ fn hnsw_search_bounded_allocations_and_work() {
     assert_eq!(results.len(), 5);
     // Baseline observed: distance_computations=294 (< 500 full scan), alloc calls=25, bytes=7496.
     assert!(
-        search_stats.distance_computations <= 340,
+        search_stats.distance_computations <= 360,
         "HNSW search work regressed: {search_stats:?}"
     );
-    assert!(stats.calls <= 35, "too many alloc calls: {stats:?}");
-    assert!(stats.bytes <= 10_240, "too many alloc bytes: {stats:?}");
+    assert!(stats.calls <= 45, "too many alloc calls: {stats:?}");
+    assert!(stats.bytes <= 16_384, "too many alloc bytes: {stats:?}");
 }

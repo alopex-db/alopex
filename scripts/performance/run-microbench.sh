@@ -2,7 +2,7 @@
 # run-microbench.sh - Standardized local Criterion micro-bench helper for agents.
 #
 # Enforces Alopex serialized build constraints (CARGO_BUILD_JOBS=2, incremental=0,
-# debug=0) and supports lightweight before/after baseline comparison.
+# debug=0, shared target dir) and supports lightweight before/after baseline comparison.
 
 set -euo pipefail
 
@@ -31,26 +31,39 @@ Options:
 EOF
 }
 
+require_arg() {
+    if [[ "$1" -lt 2 ]]; then
+        echo "Error: $2 requires a value." >&2
+        usage >&2
+        exit 2
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --crate)
-            CRATE="${2:-}"
+            require_arg "$#" "$1"
+            CRATE="$2"
             shift 2
             ;;
         --bench)
-            BENCH="${2:-}"
+            require_arg "$#" "$1"
+            BENCH="$2"
             shift 2
             ;;
         --filter)
-            FILTER="${2:-}"
+            require_arg "$#" "$1"
+            FILTER="$2"
             shift 2
             ;;
         --mode)
-            MODE="${2:-}"
+            require_arg "$#" "$1"
+            MODE="$2"
             shift 2
             ;;
         --baseline)
-            BASELINE="${2:-}"
+            require_arg "$#" "$1"
+            BASELINE="$2"
             shift 2
             ;;
         --fast)
@@ -90,6 +103,16 @@ case "${MODE}" in
         exit 2
         ;;
 esac
+
+if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
+    COMMON_GIT_DIR="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+    if [[ -n "${COMMON_GIT_DIR}" ]]; then
+        COMMON_GIT_DIR="$(cd "${COMMON_GIT_DIR}" && pwd)"
+        if [[ "$(basename "${COMMON_GIT_DIR}")" == ".git" ]]; then
+            export CARGO_TARGET_DIR="$(dirname "${COMMON_GIT_DIR}")/target"
+        fi
+    fi
+fi
 
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"

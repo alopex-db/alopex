@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Diff-scoped performance quality check for changed Rust files only."""
+"""Diff-scoped performance quality check for changed Rust hunks/files only."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +36,8 @@ HOT_PATH_BENCH_HINTS: list[tuple[str, str, str]] = [
     ("crates/alopex-py/src/", "alopex-py", "binding_overhead"),
 ]
 
+HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
 
 def repo_root(start: Path | None = None) -> Path:
     cwd = start or Path.cwd()
@@ -50,24 +53,92 @@ def repo_root(start: Path | None = None) -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def collect_changed_rust_files(root: Path, base: str | None) -> list[str]:
-    files: set[str] = set()
-    cmds = [
-        ["git", "diff", "--name-only", "--diff-filter=ACMR"],
-        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
+def shared_target_dir(root: Path) -> Path:
+    """Resolve the shared target directory from git common dir for worktrees."""
+    res = subprocess.run(
+        ["git", "rev-parse", "--git-common-dir"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode == 0 and res.stdout.strip():
+        common = Path(res.stdout.strip())
+        if not common.is_absolute():
+            common = (root / common).resolve()
+        else:
+            common = common.resolve()
+        if common.name == ".git":
+            return common.parent / "target"
+    return root / "target"
+
+
+def parse_diff_hunks(diff_text: str) -> dict[str, list[tuple[int, int]]]:
+    """Parse `git diff -U0` output into {rel_path: [(start_line, end_line), ...]}."""
+    hunks: dict[str, list[tuple[int, int]]] = {}
+    current_file: str | None = None
+    for line in diff_text.splitlines():
+        if line.startswith("+++ b/"):
+            rel = line[6:].strip()
+            current_file = rel if rel.endswith(".rs") else None
+            if current_file:
+                hunks.setdefault(current_file, [])
+        elif line.startswith("+++ "):
+            current_file = None
+        elif current_file and line.startswith("@@ "):
+            m = HUNK_RE.match(line)
+            if m:
+                start = int(m.group(1))
+                count = int(m.group(2)) if m.group(2) is not None else 1
+                if count > 0:
+                    hunks[current_file].append((start, start + count - 1))
+    return hunks
+
+
+def collect_changed_rust_hunks(
+    root: Path, base: str | None
+) -> dict[str, list[tuple[int, int]] | None]:
+    """Return {rel_path: [(start, end), ...] | None} where None means whole file."""
+    changed: dict[str, list[tuple[int, int]] | None] = {}
+
+    # Untracked .rs files: check the entire file.
+    untracked = subprocess.run(
         ["git", "ls-files", "--others", "--exclude-standard"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if untracked.returncode == 0:
+        for line in untracked.stdout.splitlines():
+            rel = line.strip()
+            if rel.endswith(".rs") and (root / rel).exists():
+                changed[rel] = None
+
+    diff_cmds = [
+        ["git", "diff", "-U0", "--diff-filter=ACMR"],
+        ["git", "diff", "--cached", "-U0", "--diff-filter=ACMR"],
     ]
     if base:
-        cmds.append(["git", "diff", "--name-only", "--diff-filter=ACMR", f"{base}...HEAD"])
-    for cmd in cmds:
+        diff_cmds.append(["git", "diff", "-U0", "--diff-filter=ACMR", f"{base}...HEAD"])
+
+    for cmd in diff_cmds:
         res = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             continue
-        for line in res.stdout.splitlines():
-            rel = line.strip()
-            if rel.endswith(".rs") and (root / rel).exists():
-                files.add(rel)
-    return sorted(files)
+        for rel, ranges in parse_diff_hunks(res.stdout).items():
+            if not (root / rel).exists():
+                continue
+            existing = changed.get(rel)
+            if existing is None and rel in changed:
+                continue
+            if not ranges:
+                continue
+            changed.setdefault(rel, [])
+            if changed[rel] is not None:
+                changed[rel].extend(ranges)
+
+    return dict(sorted(changed.items()))
 
 
 def crate_for_file(rel_path: str) -> str | None:
@@ -86,19 +157,62 @@ def group_files_by_crate(files: list[str]) -> dict[str, list[str]]:
     return grouped
 
 
-def cargo_env() -> dict[str, str]:
+def cargo_env(root: Path) -> dict[str, str]:
     env = os.environ.copy()
     env.setdefault("CARGO_INCREMENTAL", "0")
     env.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
     env.setdefault("CARGO_PROFILE_TEST_DEBUG", "0")
     env.setdefault("CARGO_BUILD_JOBS", "2")
+    env.setdefault("CARGO_TARGET_DIR", str(shared_target_dir(root)))
+    # Prevent parent RUSTFLAGS=-Dwarnings from turning untouched-file warnings into hard errors.
+    rustflags = env.get("RUSTFLAGS", "")
+    if rustflags:
+        tokens = rustflags.split()
+        cleaned: list[str] = []
+        skip_next = False
+        for i, tok in enumerate(tokens):
+            if skip_next:
+                skip_next = False
+                continue
+            if tok == "-D" and i + 1 < len(tokens) and tokens[i + 1] == "warnings":
+                skip_next = True
+                continue
+            if tok == "-Dwarnings":
+                continue
+            cleaned.append(tok)
+        if cleaned:
+            env["RUSTFLAGS"] = " ".join(cleaned)
+        else:
+            env.pop("RUSTFLAGS", None)
     return env
 
 
+def _span_overlaps(span: dict, ranges: list[tuple[int, int]] | None) -> bool:
+    if ranges is None:
+        return True
+    s_start = int(span.get("line_start") or 0)
+    s_end = int(span.get("line_end") or s_start)
+    if s_start == 0:
+        return False
+    return any(s_start <= r_end and s_end >= r_start for r_start, r_end in ranges)
+
+
+def _normalize_span_path(fname: str, root: Path) -> str:
+    norm = fname.replace("\\", "/")
+    if not Path(fname).is_absolute():
+        return norm
+    try:
+        return Path(fname).resolve().relative_to(root).as_posix()
+    except ValueError:
+        return norm
+
+
 def filter_clippy_diagnostics(
-    json_lines: list[str], changed_files: set[str], root: Path
+    json_lines: list[str],
+    changed_hunks: dict[str, list[tuple[int, int]] | None],
+    root: Path,
 ) -> tuple[list[str], list[str]]:
-    """Return (changed_file_warnings, errors) from cargo --message-format=json."""
+    """Return (changed_hunk_perf_warnings, errors) from cargo --message-format=json."""
     warnings: list[str] = []
     errors: list[str] = []
 
@@ -122,24 +236,21 @@ def filter_clippy_diagnostics(
         if level != "warning":
             continue
 
+        code = (msg.get("code") or {}).get("code") or ""
+        if code and not code.startswith("clippy::"):
+            continue
+
         spans = msg.get("spans") or []
+        primary_spans = [s for s in spans if s.get("is_primary")] or spans
         matched = False
-        for span in spans:
+        for span in primary_spans:
             fname = span.get("file_name") or ""
             if not fname:
                 continue
-            norm = fname.replace("\\", "/")
-            # Handle both repo-relative paths and absolute paths.
-            if norm in changed_files:
+            rel = _normalize_span_path(fname, root)
+            if rel in changed_hunks and _span_overlaps(span, changed_hunks[rel]):
                 matched = True
                 break
-            try:
-                rel = Path(fname).resolve().relative_to(root).as_posix()
-                if rel in changed_files:
-                    matched = True
-                    break
-            except ValueError:
-                pass
         if matched and rendered:
             warnings.append(rendered)
 
@@ -161,18 +272,25 @@ def suggest_microbenches(files: list[str]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run performance clippy and deterministic tests scoped to changed Rust files only."
+        description="Run performance clippy and deterministic tests scoped to changed Rust hunks only."
     )
     parser.add_argument("--base", help="Optional git base ref (e.g. origin/main) in addition to working tree")
-    parser.add_argument("--files", nargs="*", help="Explicit repo-relative .rs files to check")
+    parser.add_argument("--files", nargs="*", help="Explicit repo-relative .rs files to check (whole file)")
     parser.add_argument("--skip-tests", action="store_true", help="Skip deterministic regression tests")
     parser.add_argument("--dry-run", action="store_true", help="Print planned commands without executing")
     args = parser.parse_args(argv)
 
     root = repo_root()
-    files = sorted(set(args.files)) if args.files is not None else collect_changed_rust_files(root, args.base)
+    if args.files is not None:
+        changed_hunks: dict[str, list[tuple[int, int]] | None] = {
+            f: None for f in sorted(set(args.files))
+        }
+    else:
+        changed_hunks = collect_changed_rust_hunks(root, args.base)
+
+    files = sorted(changed_hunks.keys())
     if not files:
-        print("No changed Rust files detected; skipping diff-scoped performance check.")
+        print("No changed Rust hunks detected; skipping diff-scoped performance check.")
         return 0
 
     by_crate = group_files_by_crate(files)
@@ -181,21 +299,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     print(f"Changed Rust files ({len(files)}): {', '.join(files)}")
-    env = cargo_env()
-    changed_set = set(files)
+    env = cargo_env(root)
     failed = False
 
     for crate, crate_files in sorted(by_crate.items()):
         clippy_cmd = [
-            "cargo", "clippy", "-p", crate, "--lib", "--tests",
+            "cargo", "clippy", "-p", crate, "--all-targets",
             "--message-format=json", "--", *PERF_CLIPPY_FLAGS,
         ]
         if args.dry_run:
             print(f"[dry-run] {' '.join(clippy_cmd)}")
         else:
-            print(f"Checking perf clippy on changed files in {crate} ({len(crate_files)} file(s))...")
+            print(f"Checking perf clippy on changed hunks in {crate} ({len(crate_files)} file(s))...")
             res = subprocess.run(clippy_cmd, cwd=root, env=env, capture_output=True, text=True, check=False)
-            warnings, errors = filter_clippy_diagnostics(res.stdout.splitlines(), changed_set, root)
+            warnings, errors = filter_clippy_diagnostics(res.stdout.splitlines(), changed_hunks, root)
             for err in errors:
                 print(err, file=sys.stderr)
             for warn in warnings:
@@ -204,12 +321,12 @@ def main(argv: list[str] | None = None) -> int:
                 if res.returncode != 0 and not errors and res.stderr:
                     print(res.stderr.strip(), file=sys.stderr)
                 print(
-                    f"FAILED: {len(warnings)} perf/async warning(s) and {len(errors)} error(s) in changed files of {crate}.",
+                    f"FAILED: {len(warnings)} perf/async warning(s) and {len(errors)} error(s) in changed hunks of {crate}.",
                     file=sys.stderr,
                 )
                 failed = True
             else:
-                print(f"OK: 0 perf/async warnings in changed files of {crate}.")
+                print(f"OK: 0 perf/async warnings in changed hunks of {crate}.")
 
         if not args.skip_tests:
             for test_name in DETERMINISTIC_TEST_CANDIDATES.get(crate, []):

@@ -69,3 +69,7 @@ def test_rejects_missing_required_args_and_invalid_mode():
     )
     assert invalid.returncode == 2
     assert "--mode must be quick, save, or compare" in invalid.stderr
+
+    missing_val = run_script("--crate", "alopex-core", "--bench")
+    assert missing_val.returncode == 2
+    assert "--bench requires a value" in missing_val.stderr
