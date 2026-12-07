@@ -22,6 +22,162 @@ const MAX_NESTED_DEPTH: usize = 16;
 /// ```
 pub struct RowCodec;
 
+/// Decoded backing and its aggregate reservation move and drop together.
+pub struct AdmittedRow<G> {
+    values: Vec<SqlValue>,
+    _guard: G,
+}
+
+impl<G> AsRef<[SqlValue]> for AdmittedRow<G> {
+    fn as_ref(&self) -> &[SqlValue] {
+        &self.values
+    }
+}
+
+#[derive(Debug)]
+pub enum AdmittedDecodeError {
+    Corrupt(&'static str),
+    UnsupportedJson,
+    Admission(alopex_core::Error),
+    Storage(StorageError),
+}
+
+type PlanResult<T> = std::result::Result<T, AdmittedDecodeError>;
+
+fn take<'a>(input: &mut &'a [u8], n: usize) -> PlanResult<&'a [u8]> {
+    let (head, tail) = input
+        .split_at_checked(n)
+        .ok_or(AdmittedDecodeError::Corrupt("truncated row"))?;
+    *input = tail;
+    Ok(head)
+}
+
+fn length(input: &mut &[u8]) -> PlanResult<usize> {
+    Ok(u32::from_le_bytes(take(input, 4)?.try_into().unwrap()) as usize)
+}
+
+struct Capacity(usize);
+
+impl Capacity {
+    fn slots<T>(&mut self, n: usize) -> PlanResult<()> {
+        self.0 = n
+            .checked_mul(size_of::<T>())
+            .and_then(|v| self.0.checked_add(v))
+            .ok_or(AdmittedDecodeError::Corrupt("capacity overflow"))?;
+        Ok(())
+    }
+
+    fn value(&mut self, input: &mut &[u8], depth: usize) -> PlanResult<()> {
+        use AdmittedDecodeError::Corrupt;
+        if depth > MAX_NESTED_DEPTH {
+            return Err(Corrupt("depth limit"));
+        }
+        let tag = take(input, 1)?[0];
+        match tag {
+            0 => (),
+            1 | 3 | 10 => {
+                take(input, 4)?;
+            }
+            2 | 4 | 8 | 11 => {
+                take(input, 8)?;
+            }
+            7 => {
+                if take(input, 1)?[0] > 1 {
+                    return Err(Corrupt("invalid boolean"));
+                }
+            }
+            12 => {
+                take(input, 16)?;
+            }
+            13 => {
+                take(input, 17)?;
+            }
+            5 | 6 | 14 => {
+                let n = length(input)?;
+                if n > MAX_INLINE_BYTES {
+                    return Err(Corrupt("inline length limit"));
+                }
+                let raw = take(input, n)?;
+                if tag != 6 {
+                    std::str::from_utf8(raw).map_err(|_| Corrupt("invalid UTF-8"))?;
+                }
+                if tag == 14 {
+                    return Err(AdmittedDecodeError::UnsupportedJson);
+                }
+                self.slots::<u8>(n)?;
+            }
+            9 => {
+                let n = length(input)?;
+                if n > MAX_VECTOR_LEN {
+                    return Err(Corrupt("vector length limit"));
+                }
+                take(input, n * 4)?;
+                self.slots::<f32>(n)?;
+            }
+            15..=17 => {
+                let n = length(input)?;
+                if n > MAX_NESTED_ELEMENTS {
+                    return Err(Corrupt("nested count limit"));
+                }
+                match tag {
+                    15 => self.slots::<SqlValue>(n)?,
+                    16 => self.slots::<(SqlValue, SqlValue)>(n)?,
+                    _ => self.slots::<(String, SqlValue)>(n)?,
+                }
+                for _ in 0..n {
+                    if tag == 17 {
+                        let len = length(input)?;
+                        std::str::from_utf8(take(input, len)?)
+                            .map_err(|_| Corrupt("invalid field name"))?;
+                        self.slots::<u8>(len)?;
+                    }
+                    for _ in 0..if tag == 16 { 2 } else { 1 } {
+                        let len = length(input)?;
+                        let mut nested = take(input, len)?;
+                        self.value(&mut nested, depth + 1)?;
+                        if !nested.is_empty() {
+                            return Err(Corrupt("trailing nested bytes"));
+                        }
+                    }
+                }
+            }
+            _ => return Err(Corrupt("unknown type tag")),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+std::thread_local! { static MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+impl RowCodec {
+    /// Reserve all decoded backing before materializing. Transfer the whole row
+    /// to its next owner. A smaller backing requires a separately admitted copy.
+    pub fn decode_admitted<G>(
+        bytes: &[u8],
+        admit: impl FnOnce(usize) -> alopex_core::Result<G>,
+    ) -> PlanResult<AdmittedRow<G>> {
+        let mut input = bytes;
+        let count = u16::from_le_bytes(take(&mut input, 2)?.try_into().unwrap()) as usize;
+        let bitmap = take(&mut input, count.div_ceil(8))?;
+        let mut plan = Capacity(0);
+        plan.slots::<SqlValue>(count)?;
+        for i in 0..count {
+            if bitmap[i / 8] & (1 << (i % 8)) == 0 {
+                plan.value(&mut input, 0)?;
+            }
+        }
+        if !input.is_empty() {
+            return Err(AdmittedDecodeError::Corrupt("trailing row bytes"));
+        }
+        let guard = admit(plan.0).map_err(AdmittedDecodeError::Admission)?;
+        Ok(AdmittedRow {
+            values: Self::decode(bytes).map_err(AdmittedDecodeError::Storage)?,
+            _guard: guard,
+        })
+    }
+}
+
 impl RowCodec {
     /// Encode a row into binary form.
     pub fn encode(row: &[SqlValue]) -> Vec<u8> {
@@ -54,6 +210,8 @@ impl RowCodec {
 
     /// Decode a row from binary form.
     pub fn decode(bytes: &[u8]) -> Result<Vec<SqlValue>> {
+        #[cfg(test)]
+        MATERIALIZATIONS.with(|n| n.set(n.get() + 1));
         let mut cursor = 0;
         if bytes.len() < 2 {
             return Err(StorageError::CorruptedData {
@@ -716,6 +874,11 @@ mod tests {
         fn proptest_roundtrip(row in proptest::collection::vec(sql_value_strategy(), 0..16)) {
             let encoded = RowCodec::encode(&row);
             let decoded = RowCodec::decode(&encoded).unwrap();
+            let admitted=RowCodec::decode_admitted(&encoded,|n|{
+                assert_eq!(n,decoded.capacity()*size_of::<SqlValue>()+decoded.iter().map(SqlValue::owned_heap_bytes).sum::<usize>());
+                Ok(())
+            }).unwrap();
+            prop_assert!(row_equal(admitted.as_ref(), &decoded));
             prop_assert!(row_equal(&row, &decoded));
         }
 
@@ -726,5 +889,119 @@ mod tests {
             let decoded = RowCodec::decode_with_schema(&encoded, &schema).unwrap();
             prop_assert!(row_equal(&row, &decoded));
         }
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod admission_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn literal_payload_boundaries() {
+        for value in [
+            SqlValue::Text("a".repeat(4096)),
+            SqlValue::Blob(vec![0; 4096]),
+        ] {
+            let bytes = RowCodec::encode(&[value]);
+            for limit in [Some(0), Some(4143), Some(4144), Some(4145), None] {
+                use alopex_core::sql::{
+                    stream::{MemoryPolicy, SpillPolicy},
+                    workspace::Workspace,
+                };
+                for policy in [
+                    SpillPolicy::FailFast,
+                    SpillPolicy::SpillToDisk {
+                        directory: Default::default(),
+                    },
+                ] {
+                    let ws = Workspace::new(MemoryPolicy::new(limit, policy), "codec");
+                    let before = MATERIALIZATIONS.with(Cell::get);
+                    let result = RowCodec::decode_admitted(&bytes, |n| ws.reserve(n as u64));
+                    if limit.is_none_or(|l| l >= 4144) {
+                        let row = result.unwrap();
+                        assert_eq!(ws.usage(), (4144, 4144));
+                        assert_eq!(row.as_ref().len(), 1);
+                        assert_eq!(MATERIALIZATIONS.with(Cell::get), before + 1);
+                    } else {
+                        assert!(
+                            matches!(result,Err(AdmittedDecodeError::Admission(alopex_core::Error::MemoryLimitExceeded{limit:l,requested:4144})) if Some(l as u64)==limit)
+                        );
+                        assert_eq!(MATERIALIZATIONS.with(Cell::get), before);
+                    }
+                    assert_eq!(ws.usage().0, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_capacity_and_unwind() {
+        struct Guard<'a>(&'a Cell<bool>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false)
+            }
+        }
+        let bytes = RowCodec::encode(&[SqlValue::Struct(vec![(
+            "field".into(),
+            SqlValue::Array(vec![SqlValue::Map(vec![(
+                SqlValue::Blob(vec![1; 7]),
+                SqlValue::Vector(vec![0.; 3]),
+            )])]),
+        )])]);
+        let live = Cell::new(false);
+        let decode = || {
+            RowCodec::decode_admitted(&bytes, |n| {
+                assert_eq!(
+                    n,
+                    size_of::<SqlValue>() * 4 + size_of::<(String, SqlValue)>() + 5 + 7 + 12
+                );
+                assert!(!live.replace(true));
+                Ok(Guard(&live))
+            })
+            .unwrap()
+        };
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let row = decode();
+                assert_eq!(row.as_ref(), RowCodec::decode(&bytes).unwrap());
+                panic!("consumer unwind")
+            }))
+            .is_err()
+        );
+        drop(decode());
+        assert!(!live.get());
+    }
+
+    #[test]
+    fn invalid_rows_never_request_admission() {
+        for bytes in [
+            vec![1],
+            vec![1, 0],
+            vec![1, 0, 0, 5, 1, 0, 0, 0, 255],
+            vec![1, 0, 0, 6, 255, 255, 255, 255],
+            vec![0, 0, 9],
+            vec![1, 0, 0, 15, 255, 255, 255, 255],
+        ] {
+            assert!(matches!(
+                RowCodec::decode_admitted::<()>(&bytes, |_| panic!()),
+                Err(AdmittedDecodeError::Corrupt(_))
+            ));
+        }
+        let mut deep = SqlValue::Null;
+        for _ in 0..=MAX_NESTED_DEPTH {
+            deep = SqlValue::Array(vec![deep]);
+        }
+        assert!(matches!(
+            RowCodec::decode_admitted::<()>(&RowCodec::encode(&[deep]), |_| panic!()),
+            Err(AdmittedDecodeError::Corrupt("depth limit"))
+        ));
+        let bytes = [1, 0, 0, 14, 2, 0, 0, 0, b'{', b'}'];
+        assert!(matches!(
+            RowCodec::decode_admitted::<()>(&bytes, |_| panic!()),
+            Err(AdmittedDecodeError::UnsupportedJson)
+        ));
+        assert!(RowCodec::decode(&bytes).is_ok());
     }
 }
