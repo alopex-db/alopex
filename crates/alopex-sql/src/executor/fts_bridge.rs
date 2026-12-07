@@ -142,9 +142,9 @@ pub(crate) fn index_candidate_terms(
     result.map(Some)
 }
 
-struct PostingAdmission<'a>(RefCell<&'a mut CheckedMemoryBudget>);
+struct SourceAdmission<'a>(RefCell<&'a mut CheckedMemoryBudget>);
 
-impl ReadAdmission for PostingAdmission<'_> {
+impl ReadAdmission for SourceAdmission<'_> {
     fn reserve(&self, bytes: usize) -> alopex_core::Result<()> {
         let mut budget = self.0.borrow_mut();
         budget
@@ -161,6 +161,113 @@ impl ReadAdmission for PostingAdmission<'_> {
             .release(bytes as u64)
             .expect("paired storage admission");
     }
+}
+
+// JSON's canonicalizing decoder needs a separately bounded parse workspace.
+// Keep the existing decoder for declared JSON, including nested JSON fields.
+pub(crate) fn admits_rows(
+    mode: alopex_core::types::TxnMode,
+    budget: &CheckedMemoryBudget,
+    table: &crate::catalog::TableMetadata,
+) -> bool {
+    fn has_json(ty: &crate::planner::ResolvedType) -> bool {
+        use crate::planner::ResolvedType::*;
+        match ty {
+            Json => true,
+            Array(t) => has_json(t),
+            Map { key, value } => has_json(key) || has_json(value),
+            Struct(fields) => fields.iter().any(|(_, t)| has_json(t)),
+            _ => false,
+        }
+    }
+    mode == alopex_core::types::TxnMode::ReadOnly
+        && budget.limit_bytes().is_some()
+        && table
+            .columns
+            .iter()
+            .all(|column| !has_json(&column.data_type))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RowLookup {
+    Point,
+    FirstFrom,
+}
+
+/// The caller takes ownership of the decoded capacity reservation with the values.
+pub(crate) fn read_row<'txn, S: KVStore + 'txn>(
+    txn: &mut impl SqlTxn<'txn, S>,
+    table: u32,
+    row_id: u64,
+    lookup: RowLookup,
+    budget: &mut CheckedMemoryBudget,
+) -> Result<Option<(u64, Vec<SqlValue>, usize)>> {
+    use crate::executor::memory::map_core_memory_error;
+    use crate::storage::{RowCodec, codec::AdmittedDecodeError};
+    let mut start = [0u8; 13];
+    start[0] = 1;
+    start[1..5].copy_from_slice(&table.to_be_bytes());
+    start[5..].copy_from_slice(&row_id.to_be_bytes());
+    let mut end = [0xff; 14];
+    end[..5].copy_from_slice(&start[..5]);
+    let selection = match lookup {
+        RowLookup::Point => VisitSelection::Point(&start),
+        RowLookup::FirstFrom => VisitSelection::Range(&start, &end),
+    };
+    let admission = SourceAdmission(RefCell::new(budget));
+    let mut outcome = Ok(None);
+    let visit =
+        txn.inner_mut()
+            .visit_entries_admitted(selection, true, &admission, &mut |key, value| {
+                let key =
+                    alopex_core::CanonicalRowKey::decode(key).map_err(|_| VisitError::Visitor)?;
+                let bytes = value.ok_or(VisitError::Visitor)?;
+                let mut granted = 0;
+                outcome = match RowCodec::decode_admitted(bytes, |n| {
+                    admission.reserve(n)?;
+                    granted = n;
+                    Ok(n)
+                }) {
+                    Ok(row) => {
+                        let (values, bytes) = row.into_parts();
+                        Ok(Some((key.row_id(), values, bytes)))
+                    }
+                    Err(err) => {
+                        admission.release(granted);
+                        Err(match err {
+                            AdmittedDecodeError::Admission(e) => map_core_memory_error(e),
+                            AdmittedDecodeError::Storage(e) => e.into(),
+                            AdmittedDecodeError::Corrupt(reason) => {
+                                crate::storage::StorageError::CorruptedData {
+                                    reason: reason.into(),
+                                }
+                                .into()
+                            }
+                            AdmittedDecodeError::UnsupportedJson => {
+                                crate::storage::StorageError::CorruptedData {
+                                    reason: "JSON value in a table without JSON columns".into(),
+                                }
+                                .into()
+                            }
+                        })
+                    }
+                };
+                Ok(VisitFlow::Break(()))
+            });
+    if let Err(err) = visit {
+        if let Ok(Some((_, values, n))) = outcome {
+            drop(values);
+            admission.release(n);
+        }
+        return Err(match err {
+            VisitError::AdmissionDenied { limit, requested } => {
+                memory_limit_exceeded(requested as u64, limit as u64)
+            }
+            VisitError::Storage(e) => e.into(),
+            other => invalid(format!("FTS row storage visit: {other:?}")),
+        });
+    }
+    outcome
 }
 
 pub(crate) fn lookup_term_postings_from<'txn, S: KVStore + 'txn>(
@@ -193,7 +300,7 @@ pub(crate) fn lookup_term_postings_from<'txn, S: KVStore + 'txn>(
             let visit = txn.inner_mut().visit_entries_admitted(
                 VisitSelection::Range(&start, &end),
                 false,
-                &PostingAdmission(RefCell::new(budget)),
+                &SourceAdmission(RefCell::new(budget)),
                 &mut |key, _| {
                     if key.len() == key_len {
                         ids.push(u64::from_be_bytes(key[key_len - 8..].try_into().unwrap()));
@@ -270,5 +377,62 @@ fn invalid(reason: String) -> ExecutorError {
     ExecutorError::InvalidOperation {
         operation: "FTS index maintenance".into(),
         reason,
+    }
+}
+
+#[cfg(test)]
+mod admitted_storage_tests {
+    use super::*;
+    use crate::executor::memory::{MemoryPolicy, SpillPolicy};
+    use crate::storage::{KeyEncoder, RowCodec, TxnBridge};
+    use alopex_core::kv::memory::MemoryKV;
+    use std::sync::Arc;
+
+    #[test]
+    fn point_and_range_deny_before_row_materialization() {
+        let bridge = TxnBridge::new(Arc::new(MemoryKV::new()));
+        let mut writer = bridge.begin_write().unwrap();
+        let encoded = RowCodec::encode(&[SqlValue::Blob(vec![3; 65536])]);
+        writer
+            .inner_mut()
+            .put(KeyEncoder::row_key(7, 19), encoded)
+            .unwrap();
+        writer.commit().unwrap();
+        let mut read = bridge.begin_read().unwrap();
+        let bytes = 65536 + size_of::<SqlValue>();
+        let dir = tempfile::tempdir().unwrap();
+        for spill in [
+            SpillPolicy::FailFast,
+            SpillPolicy::SpillToDisk {
+                directory: dir.path().into(),
+            },
+        ] {
+            for lookup in [RowLookup::Point, RowLookup::FirstFrom] {
+                for limit in [bytes - 1, bytes, bytes + 1] {
+                    let mut budget = CheckedMemoryBudget::new(Some(MemoryPolicy::new(
+                        Some(limit as u64),
+                        spill.clone(),
+                    )));
+                    let before = RowCodec::materializations();
+                    let result = read_row(&mut read, 7, 19, lookup, &mut budget);
+                    if limit < bytes {
+                        assert!(matches!(
+                            result,
+                            Err(ExecutorError::ResourceExhausted { .. })
+                        ));
+                        assert_eq!(RowCodec::materializations(), before);
+                    } else {
+                        let (id, row, charge) = result.unwrap().unwrap();
+                        assert_eq!(id, 19);
+                        assert_eq!(charge, bytes);
+                        assert_eq!(RowCodec::materializations(), before + 1);
+                        assert_eq!(budget.used_bytes(), bytes as u64);
+                        drop(row);
+                        budget.release(charge as u64).unwrap();
+                    }
+                    assert_eq!(budget.used_bytes(), 0);
+                }
+            }
+        }
     }
 }

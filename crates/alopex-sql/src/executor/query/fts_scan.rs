@@ -9,7 +9,7 @@ use alopex_core::kv::KVStore;
 
 use crate::catalog::{Catalog, ColumnMetadata, IndexMetadata, TableMetadata};
 use crate::executor::evaluator::fts::document_score;
-use crate::executor::fts_bridge;
+use crate::executor::fts_bridge::{self, RowLookup};
 use crate::executor::memory::{
     CheckedMemoryBudget, MemoryPolicy, checked_add_bytes, max_fitting_batch_len,
     row_accounted_bytes,
@@ -291,6 +291,42 @@ where
                     return Ok(false);
                 }
                 let mut txn_ref = self.txn.borrow_mut();
+                if fts_bridge::admits_rows(txn_ref.mode(), &self.budget, &self.table) {
+                    let Some((row_id, mut values, bytes)) = fts_bridge::read_row(
+                        &mut **txn_ref,
+                        self.table.table_id,
+                        *next_row_id,
+                        RowLookup::FirstFrom,
+                        &mut self.budget,
+                    )?
+                    else {
+                        *exhausted = true;
+                        return Ok(false);
+                    };
+                    let evaluated = Self::evaluate_row_fields(
+                        &mut self.budget,
+                        &mut self.row_buffer,
+                        &self.config,
+                        &self.query,
+                        self.column,
+                        &self.primary_key_indices,
+                        &self.needed,
+                        row_id,
+                        &mut values,
+                        Some(bytes),
+                    );
+                    if let Err(err) = evaluated {
+                        drop(values);
+                        self.budget.release(bytes as u64)?;
+                        return Err(err);
+                    }
+                    if let Some(next) = row_id.checked_add(1) {
+                        *next_row_id = next;
+                    } else {
+                        *exhausted = true;
+                    }
+                    return Ok(!*exhausted || !self.row_buffer.is_empty());
+                }
                 let mut storage = (**txn_ref).table_storage(&self.table);
                 let mut scanned = 0usize;
                 let max_scan = self.batch_cap.max(1);
@@ -328,6 +364,7 @@ where
                         &self.needed,
                         row_id,
                         &mut table_row,
+                        None,
                     ) {
                         Ok(()) => (),
                         Err(ExecutorError::ResourceExhausted { .. })
@@ -401,21 +438,55 @@ where
                         index_eof = true;
                         break;
                     };
-                    let table_row = {
-                        let mut storage = (**txn_ref).table_storage(&self.table);
-                        match storage.get(row_id) {
-                            Ok(row) => row,
-                            Err(err) => {
-                                if !self.row_buffer.is_empty() {
-                                    let _ = self.budget.release(size_of::<u64>() as u64);
-                                    self.pending_error = Some(err.into());
+                    let mut prepaid = None;
+                    let table_row =
+                        if fts_bridge::admits_rows(txn_ref.mode(), &self.budget, &self.table) {
+                            let mut read = |budget: &mut CheckedMemoryBudget| {
+                                fts_bridge::read_row(
+                                    &mut **txn_ref,
+                                    self.table.table_id,
+                                    row_id,
+                                    RowLookup::Point,
+                                    budget,
+                                )
+                            };
+                            let mut result = read(&mut self.budget);
+                            if matches!(result, Err(ExecutorError::ResourceExhausted { .. }))
+                                && cursors.iter().any(|c| c.buffer.capacity() > 4)
+                            {
+                                rewind_posting_buffers(cursors, &mut self.budget)?;
+                                result = read(&mut self.budget);
+                            }
+                            match result {
+                                Ok(row) => row.map(|(_, values, bytes)| {
+                                    prepaid = Some(bytes);
+                                    values
+                                }),
+                                Err(e) => {
+                                    self.budget.release(size_of::<u64>() as u64)?;
+                                    if self.row_buffer.is_empty() {
+                                        return Err(e);
+                                    }
+                                    self.pending_error = Some(e);
                                     index_eof = false;
                                     break;
                                 }
-                                return Err(err.into());
                             }
-                        }
-                    };
+                        } else {
+                            let mut storage = (**txn_ref).table_storage(&self.table);
+                            match storage.get(row_id) {
+                                Ok(row) => row,
+                                Err(err) => {
+                                    if !self.row_buffer.is_empty() {
+                                        let _ = self.budget.release(size_of::<u64>() as u64);
+                                        self.pending_error = Some(err.into());
+                                        index_eof = false;
+                                        break;
+                                    }
+                                    return Err(err.into());
+                                }
+                            }
+                        };
                     let Some(mut table_row) = table_row else {
                         self.budget.release(size_of::<u64>() as u64)?;
                         continue;
@@ -431,6 +502,7 @@ where
                             &self.needed,
                             row_id,
                             &mut table_row,
+                            prepaid,
                         )
                     };
                     let mut result = evaluate(&mut self.budget);
@@ -443,6 +515,10 @@ where
                     match result {
                         Ok(()) => self.budget.release(size_of::<u64>() as u64)?,
                         Err(err) => {
+                            drop(table_row);
+                            if let Some(bytes) = prepaid {
+                                self.budget.release(bytes as u64)?;
+                            }
                             let _ = self.budget.release(size_of::<u64>() as u64);
                             if !self.row_buffer.is_empty() {
                                 self.pending_error = Some(err);
@@ -468,6 +544,7 @@ where
         needed: &FtsNeededColumns,
         row_id: u64,
         table_row: &mut Vec<SqlValue>,
+        prepaid: Option<usize>,
     ) -> Result<()> {
         // Storage has already decoded the row. Charge its full returned capacity before
         // allocating any analyzer or projection state alongside it.
@@ -476,7 +553,11 @@ where
                 .iter()
                 .map(SqlValue::owned_heap_bytes)
                 .sum::<usize>();
-        budget.try_reserve(decoded as u64)?;
+        if let Some(bytes) = prepaid {
+            debug_assert_eq!(bytes, decoded);
+        } else {
+            budget.try_reserve(decoded as u64)?;
+        }
         let result = (|| {
             let SqlValue::Text(document) = &table_row[column] else {
                 return Ok(None);
@@ -553,7 +634,9 @@ where
         let next = match result {
             Ok(next) => next,
             Err(err) => {
-                budget.release(decoded as u64)?;
+                if prepaid.is_none() {
+                    budget.release(decoded as u64)?;
+                }
                 return Err(err);
             }
         };
@@ -638,12 +721,21 @@ fn evaluate_candidate(
     let bytes = (values.capacity() * size_of::<SqlValue>()
         + values.iter().map(SqlValue::owned_heap_bytes).sum::<usize>()) as u64;
     budget.try_reserve(bytes)?;
+    let result = evaluate_admitted_candidate(predicate, values, budget);
+    budget.release(bytes)?;
+    result
+}
+
+fn evaluate_admitted_candidate(
+    predicate: &TypedExpr,
+    values: &[SqlValue],
+    budget: &mut CheckedMemoryBudget,
+) -> Result<bool> {
     let result = {
         let mut ctx = crate::executor::evaluator::EvalContext::new(values);
         ctx.source = Some(RefCell::new(budget));
         crate::executor::evaluator::evaluate(predicate, &ctx)
     };
-    budget.release(bytes)?;
     Ok(matches!(result?, SqlValue::Boolean(true)))
 }
 
@@ -719,6 +811,50 @@ where
             self.postings_batch,
             &mut self.budget,
         )? {
+            if fts_bridge::admits_rows(txn.mode(), &self.budget, &self.table) {
+                let mut read = |budget: &mut CheckedMemoryBudget| {
+                    fts_bridge::read_row(
+                        &mut **txn,
+                        self.table.table_id,
+                        row_id,
+                        RowLookup::Point,
+                        budget,
+                    )
+                };
+                let mut entry = read(&mut self.budget);
+                if matches!(entry, Err(ExecutorError::ResourceExhausted { .. }))
+                    && self.cursors.iter().any(|c| c.buffer.capacity() > 4)
+                {
+                    rewind_posting_buffers(&mut self.cursors, &mut self.budget)?;
+                    entry = read(&mut self.budget);
+                }
+                if let Some((_, mut values, bytes)) = entry? {
+                    let mut matches =
+                        evaluate_admitted_candidate(&self.predicate, &values, &mut self.budget);
+                    if matches!(matches, Err(ExecutorError::ResourceExhausted { .. }))
+                        && self.cursors.iter().any(|c| c.buffer.capacity() > 4)
+                    {
+                        rewind_posting_buffers(&mut self.cursors, &mut self.budget)?;
+                        matches =
+                            evaluate_admitted_candidate(&self.predicate, &values, &mut self.budget);
+                    }
+                    let output = matches.map(|matched| {
+                        if matched {
+                            prune_row_values(&mut values, self.needed_columns.as_deref());
+                            Some(Row::new(row_id, values))
+                        } else {
+                            None
+                        }
+                    });
+                    self.budget.release(bytes as u64)?;
+                    if let Some(row) = output? {
+                        self.budget.release(size_of::<u64>() as u64)?;
+                        return Ok(Some(row));
+                    }
+                }
+                self.budget.release(size_of::<u64>() as u64)?;
+                continue;
+            }
             let row = txn.table_storage(&self.table).get(row_id)?;
             if let Some(mut values) = row {
                 let mut result = evaluate_candidate(&self.predicate, &values, &mut self.budget);
@@ -831,6 +967,39 @@ where
         }
         let predicate = self.predicate.as_ref().expect("predicate scan");
         let mut txn = self.txn.borrow_mut();
+        if fts_bridge::admits_rows(txn.mode(), &self.budget, &self.table) {
+            while !self.exhausted {
+                let Some((row_id, mut values, bytes)) = fts_bridge::read_row(
+                    &mut **txn,
+                    self.table.table_id,
+                    self.next_row_id,
+                    RowLookup::FirstFrom,
+                    &mut self.budget,
+                )?
+                else {
+                    break;
+                };
+                match row_id.checked_add(1) {
+                    Some(next) => self.next_row_id = next,
+                    None => self.exhausted = true,
+                }
+                let matched = evaluate_admitted_candidate(predicate, &values, &mut self.budget);
+                let output = matched.map(|matched| {
+                    if matched {
+                        prune_row_values(&mut values, self.needed_columns.as_deref());
+                        Some(Row::new(row_id, values))
+                    } else {
+                        None
+                    }
+                });
+                self.budget.release(bytes as u64)?;
+                if let Some(row) = output? {
+                    return Ok(Some(row));
+                }
+            }
+            self.exhausted = true;
+            return Ok(None);
+        }
         let mut storage = txn.table_storage(&self.table);
         for entry in storage.range_scan(self.next_row_id, u64::MAX)? {
             let (row_id, mut values) = entry?;
@@ -1011,21 +1180,41 @@ where
     }
 
     fn hydrate_row(&mut self, mut row: Row) -> Result<Row> {
-        let table = match &self.source {
-            LateMaterializeSource::Table { table, .. }
-            | LateMaterializeSource::Fts { table, .. } => table,
-        };
+        let mut prepaid = false;
+
         let fetched = {
-            let mut txn_ref = self.txn.borrow_mut();
-            let mut storage = (**txn_ref).table_storage(table);
-            storage.get(row.row_id)?
+            let mut txn = self.txn.borrow_mut();
+            match &mut self.source {
+                LateMaterializeSource::Fts { table, budget, .. }
+                    if fts_bridge::admits_rows(txn.mode(), budget, table) =>
+                {
+                    prepaid = true;
+                    let projected = size_of::<Row>()
+                        + row.values.capacity() * size_of::<SqlValue>()
+                        + row
+                            .values
+                            .iter()
+                            .map(SqlValue::owned_heap_bytes)
+                            .sum::<usize>();
+                    budget.try_reserve(projected as u64)?;
+                    fts_bridge::read_row(
+                        &mut **txn,
+                        table.table_id,
+                        row.row_id,
+                        RowLookup::Point,
+                        budget,
+                    )?
+                    .map(|(_, values, _)| values)
+                }
+                LateMaterializeSource::Table { table, .. }
+                | LateMaterializeSource::Fts { table, .. } => {
+                    (**txn).table_storage(table).get(row.row_id)?
+                }
+            }
         };
         let mut full_row = fetched.ok_or_else(|| ExecutorError::InvalidOperation {
             operation: "late materialization".into(),
-            reason: format!(
-                "missing snapshot row {} in table '{}'",
-                row.row_id, table.name
-            ),
+            reason: format!("missing snapshot row {}", row.row_id),
         })?;
         match &mut self.source {
             LateMaterializeSource::Table {
@@ -1062,7 +1251,9 @@ where
                         .iter()
                         .map(SqlValue::owned_heap_bytes)
                         .sum::<usize>();
-                budget.try_reserve((decoded + projected) as u64)?;
+                if !prepaid {
+                    budget.try_reserve((decoded + projected) as u64)?;
+                }
                 if let Some((config, query)) = headline {
                     row.values[3] =
                         SqlValue::Text(admitted_headline(budget, config, document, query)?);
@@ -1157,31 +1348,51 @@ fn refill_cursor<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     budget.release(old_bytes)?;
     // Use at most half the available headroom for a bounded fetch. Actual output
     // width is reconciled after hydration by rewinding unconsumed posting tails.
-    let fetch_cap = if budget.limit_bytes().is_some() {
+    let mut fetch_cap = if budget.limit_bytes().is_some() {
         max_fitting_batch_len(budget, 2 * size_of::<u64>() as u64, postings_batch.max(1))
             .unwrap_or(1)
     } else {
         postings_batch.max(1)
     };
-    // The bridge owns its result allocation. Reserve the requested payload before crossing it;
-    // reconcile allocator capacity on return (this is not a bound on bridge internals).
-    budget.try_reserve((fetch_cap * size_of::<u64>()) as u64)?;
-    let batch = fts_bridge::lookup_term_postings_from(
-        txn,
-        index,
-        &cursor.term,
-        cursor.next_row_id,
-        fetch_cap,
-        budget,
-    );
-    budget.release((fetch_cap * size_of::<u64>()) as u64)?;
-    let batch = batch?;
+    // The posting producer transfers this allocation to the cursor.
+    let (batch, granted) = loop {
+        let granted = (fetch_cap * size_of::<u64>()) as u64;
+        budget.try_reserve(granted)?;
+        match fts_bridge::lookup_term_postings_from(
+            txn,
+            index,
+            &cursor.term,
+            cursor.next_row_id,
+            fetch_cap,
+            budget,
+        ) {
+            Ok(batch) => break (batch, granted),
+            Err(err) => {
+                budget.release(granted)?;
+                if fetch_cap == 1 || !matches!(err, ExecutorError::ResourceExhausted { .. }) {
+                    return Err(err);
+                }
+                // The LSM reader and the posting output must fit simultaneously.
+                fetch_cap = fetch_cap.div_ceil(2);
+            }
+        }
+    };
     if batch.is_empty() {
+        drop(batch);
+        budget.release(granted)?;
         cursor.exhausted = true;
         return Ok(false);
     }
     let batch_bytes = (batch.capacity() * size_of::<u64>()) as u64;
-    budget.try_reserve(batch_bytes)?;
+    if batch_bytes > granted {
+        if let Err(err) = budget.try_reserve(batch_bytes - granted) {
+            drop(batch);
+            budget.release(granted)?;
+            return Err(err);
+        }
+    } else {
+        budget.release(granted - batch_bytes)?;
+    }
     cursor.next_row_id = match batch.last().copied().and_then(|last| last.checked_add(1)) {
         Some(next) => {
             if batch.len() < fetch_cap {

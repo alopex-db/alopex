@@ -1634,3 +1634,193 @@ fn flushed_index_posting_read_denies_and_recovers() {
         assert_eq!(std::fs::read_dir(spill.path()).unwrap().count(), 0);
     }
 }
+
+#[test]
+fn readonly_decoder_denial_before_large_unused_column_and_limit() {
+    let (store, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT, payload TEXT)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        &format!(
+            "INSERT INTO docs VALUES(1,'token',''),(2,'token','{}')",
+            "x".repeat(65536)
+        ),
+    )
+    .unwrap();
+    let spill = tempfile::tempdir().unwrap();
+    let bridge = TxnBridge::new(store);
+    for indexed in [false, true] {
+        if indexed {
+            run(
+                &mut exec,
+                &catalog,
+                "CREATE INDEX docs_fts ON docs(body) USING FTS",
+            )
+            .unwrap();
+        }
+        let mut read = bridge.begin_read().unwrap();
+        let mut evaluate = |sql: &str, limit: u64, spill: SpillPolicy| {
+            let plan = plan_sql(&catalog, sql).pop().unwrap();
+            let policy = MemoryPolicy::new(Some(limit), spill);
+            let mut stream = alopex_sql::executor::query::execute_query_streaming_with_policy(
+                &mut read,
+                &*catalog.read().unwrap(),
+                plan,
+                Some(&policy),
+            )?;
+            let mut rows = Vec::new();
+            while let Some(row) = stream.next_row()? {
+                rows.push(row);
+            }
+            Ok::<_, ExecutorError>(rows)
+        };
+        for policy in [
+            SpillPolicy::FailFast,
+            SpillPolicy::SpillToDisk {
+                directory: spill.path().into(),
+            },
+        ] {
+            let sql = "SELECT row_id FROM FTS_SEARCH('docs','body','token')";
+            let err = evaluate(sql, 4096, policy.clone()).unwrap_err();
+            assert!(
+                matches!(&err, ExecutorError::ResourceExhausted { .. }),
+                "{err}"
+            );
+            let predicate = "SELECT id FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('token')";
+            assert!(matches!(
+                evaluate(predicate, 4096, policy.clone()),
+                Err(ExecutorError::ResourceExhausted { .. })
+            ));
+            assert_eq!(
+                evaluate(&format!("{predicate} LIMIT 1"), 4096, policy.clone()).unwrap(),
+                vec![vec![SqlValue::Integer(1)]]
+            );
+            assert_eq!(
+                evaluate(predicate, 131072, policy.clone()).unwrap().len(),
+                2
+            );
+            let decoder_peak = 11 + 3 * 48 + 5 + 65536 + if indexed { 133 } else { 0 };
+            assert!(
+                matches!(err,ExecutorError::ResourceExhausted { message } if message == format!("query memory limit exceeded: {decoder_peak} bytes (limit 4096)"))
+            );
+            let peak = decoder_peak + 5 * 48;
+            for limit in [peak - 1, peak, peak + 1] {
+                let result = evaluate(sql, limit, policy.clone());
+                if limit < peak {
+                    assert!(
+                        matches!(result,Err(ExecutorError::ResourceExhausted{message}) if message==format!("query memory limit exceeded: {peak} bytes (limit {limit})"))
+                    );
+                } else {
+                    assert_eq!(
+                        result.unwrap(),
+                        vec![vec![SqlValue::BigInt(1)], vec![SqlValue::BigInt(2)]]
+                    );
+                }
+            }
+            assert_eq!(
+                evaluate(&format!("{sql} LIMIT 1"), 4096, policy.clone())
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(evaluate(sql, 131072, policy).unwrap().len(), 2);
+            assert_eq!(std::fs::read_dir(spill.path()).unwrap().count(), 0);
+        }
+    }
+}
+
+#[test]
+fn readonly_fts_json_payload_remains_queryable() {
+    let (store, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT, payload JSON)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        r#"INSERT INTO docs VALUES(1, 'token', JSON '{"b":1,"a":2}')"#,
+    )
+    .unwrap();
+    let bridge = TxnBridge::new(store);
+    for indexed in [false, true] {
+        if indexed {
+            run(
+                &mut exec,
+                &catalog,
+                "CREATE INDEX docs_fts ON docs(body) USING FTS",
+            )
+            .unwrap();
+        }
+        let plan = plan_sql(&catalog, "SELECT id FROM FTS_SEARCH('docs','body','token')")
+            .pop()
+            .unwrap();
+        let mut read = bridge.begin_read().unwrap();
+        let mut rows = alopex_sql::executor::query::execute_query_streaming_with_policy(
+            &mut read,
+            &*catalog.read().unwrap(),
+            plan,
+            Some(&MemoryPolicy::new(Some(4096), SpillPolicy::FailFast)),
+        )
+        .unwrap();
+        assert_eq!(rows.next_row().unwrap(), Some(vec![SqlValue::Integer(1)]));
+        assert_eq!(rows.next_row().unwrap(), None);
+    }
+}
+
+#[test]
+fn readonly_admitted_sources_and_late_hydration_keep_original_snapshot() {
+    for indexed in [false, true] {
+        let (store, catalog, mut exec) = setup();
+        run(
+            &mut exec,
+            &catalog,
+            "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+        )
+        .unwrap();
+        run(
+            &mut exec,
+            &catalog,
+            "INSERT INTO docs VALUES(1,'token old')",
+        )
+        .unwrap();
+        if indexed {
+            run(
+                &mut exec,
+                &catalog,
+                "CREATE INDEX docs_fts ON docs(body) USING FTS",
+            )
+            .unwrap();
+        }
+        let bridge = TxnBridge::new(store);
+        let mut read = bridge.begin_read().unwrap();
+        run(&mut exec, &catalog, "UPDATE docs SET body='new' WHERE id=1").unwrap();
+        let plan = plan_sql(
+            &catalog,
+            "SELECT headline FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1",
+        )
+        .pop()
+        .unwrap();
+        let policy = MemoryPolicy::new(Some(65536), SpillPolicy::FailFast);
+        let mut stream = alopex_sql::executor::query::execute_query_streaming_with_policy(
+            &mut read,
+            &*catalog.read().unwrap(),
+            plan,
+            Some(&policy),
+        )
+        .unwrap();
+        assert_eq!(
+            stream.next_row().unwrap(),
+            Some(vec![SqlValue::Text("<b>token</b> old".into())])
+        );
+        assert_eq!(stream.next_row().unwrap(), None);
+    }
+}

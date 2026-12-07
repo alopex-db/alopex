@@ -28,6 +28,12 @@ pub struct AdmittedRow<G> {
     _guard: G,
 }
 
+impl<G> AdmittedRow<G> {
+    pub(crate) fn into_parts(self) -> (Vec<SqlValue>, G) {
+        (self.values, self._guard)
+    }
+}
+
 impl<G> AsRef<[SqlValue]> for AdmittedRow<G> {
     fn as_ref(&self) -> &[SqlValue] {
         &self.values
@@ -151,6 +157,11 @@ impl Capacity {
 std::thread_local! { static MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 impl RowCodec {
+    #[cfg(test)]
+    pub(crate) fn materializations() -> usize {
+        MATERIALIZATIONS.with(std::cell::Cell::get)
+    }
+
     /// Reserve all decoded backing before materializing. Transfer the whole row
     /// to its next owner. A smaller backing requires a separately admitted copy.
     pub fn decode_admitted<G>(
