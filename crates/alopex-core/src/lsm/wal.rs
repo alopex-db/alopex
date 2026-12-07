@@ -25,6 +25,39 @@ pub mod spool;
 #[cfg(test)]
 thread_local! {
     static WAL_SYNC_CALLS: Cell<usize> = const { Cell::new(0) };
+    static WAL_FAIL_AFTER_PREFIX: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_wal_payload_after(prefix_bytes: usize) {
+    WAL_FAIL_AFTER_PREFIX.with(|fault| fault.set(Some(prefix_bytes)));
+}
+
+fn write_all_bytes(writer: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    writer.write_all(bytes)
+}
+
+#[cfg(test)]
+struct FailAfterPrefix<'a> {
+    file: &'a mut File,
+    remaining: usize,
+}
+
+#[cfg(test)]
+impl Write for FailAfterPrefix<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(std::io::Error::other("injected WAL payload write failure"));
+        }
+        let count = bytes.len().min(self.remaining);
+        let written = self.file.write(&bytes[..count])?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
 }
 
 #[cfg(test)]
@@ -790,7 +823,19 @@ impl WalWriter {
             let phys =
                 ring_logical_to_physical(logical_offset, self.segment_size, self.segment_data_len)?;
             self.file.seek(SeekFrom::Start(phys))?;
-            self.file.write_all(&data[..chunk_len])?;
+            #[cfg(test)]
+            let failed_after_prefix = WAL_FAIL_AFTER_PREFIX.with(|fault| fault.take());
+            #[cfg(not(test))]
+            let failed_after_prefix: Option<usize> = None;
+            if let Some(prefix_len) = failed_after_prefix {
+                let mut writer = FailAfterPrefix {
+                    file: &mut self.file,
+                    remaining: prefix_len.min(chunk_len),
+                };
+                write_all_bytes(&mut writer, &data[..chunk_len])?;
+            } else {
+                write_all_bytes(&mut self.file, &data[..chunk_len])?;
+            }
 
             logical_offset = (logical_offset + (chunk_len as u64)) % self.ring_len;
             data = &data[chunk_len..];
@@ -818,6 +863,34 @@ mod tests {
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
     use tempfile::tempdir;
+
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        max_write: usize,
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let count = bytes.len().min(self.max_write);
+            self.bytes.extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_all_retries_successful_short_writes() {
+        let expected = b"short writes are completed";
+        let mut writer = ShortWriter {
+            bytes: Vec::new(),
+            max_write: 3,
+        };
+        write_all_bytes(&mut writer, expected).unwrap();
+        assert_eq!(writer.bytes, expected);
+    }
 
     #[test]
     fn segment_header_roundtrip() {
