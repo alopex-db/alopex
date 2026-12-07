@@ -68,6 +68,34 @@ def test_btree_adaptive_explain_reports_actual_path(db):
             txn.rollback()
 
 
+def test_fts_late_document_error_does_not_return_partial_rows(db):
+    db.execute_sql("CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)")
+    db.execute_sql(
+        "INSERT INTO docs VALUES (?, ?), (?, ?)",
+        [1, "needle valid prefix", 2, "needle " + ("x" * (1024 * 1024))],
+    )
+    query = (
+        "SELECT row_id, document FROM FTS_SEARCH('docs', 'body', 'needle') "
+        "ORDER BY row_id"
+    )
+
+    # The same public API can stop after the valid first row without evaluating
+    # the later document that exceeds the tokenizer's per-document byte limit.
+    assert db.execute_sql(query + " LIMIT 1") == [
+        {"row_id": 1, "document": "needle valid prefix"}
+    ]
+
+    # Reading the later row fails during document tokenization, not SQL parsing.
+    with pytest.raises(Exception, match="document exceeds 1048576 bytes"):
+        db.execute_sql(query)
+
+    # execute_sql exposes no partial list, and its connection remains reusable.
+    assert db.execute_sql("SELECT id FROM docs ORDER BY id") == [
+        {"id": 1},
+        {"id": 2},
+    ]
+
+
 def test_parameterized_multiple_statements_fail_before_execution(db):
     db.execute_sql("CREATE TABLE multi_params (id INTEGER PRIMARY KEY)")
     sql = "INSERT INTO multi_params VALUES (?); INSERT INTO multi_params VALUES (?)"
