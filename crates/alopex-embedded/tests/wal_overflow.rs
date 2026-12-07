@@ -162,6 +162,25 @@ mod failure_acceptance {
         tx.rollback().unwrap();
         assert_eq!(db.wal_overflow_stats().unwrap(), before);
         assert_reopened(&path, db);
+
+        let db = Database::open_with_options(&path, options()).unwrap();
+        let mut tx = db.begin(TxnMode::ReadWrite).unwrap();
+        tx.put(b"after-rollback", b"committed after reopen")
+            .unwrap();
+        tx.commit().unwrap();
+        db.close().unwrap();
+        drop(db);
+
+        let db = Database::open_with_options(&path, options()).unwrap();
+        let mut tx = db.begin(TxnMode::ReadOnly).unwrap();
+        assert_eq!(tx.get(b"previous").unwrap(), Some(b"ok".to_vec()));
+        assert_eq!(
+            tx.get(b"after-rollback").unwrap(),
+            Some(b"committed after reopen".to_vec())
+        );
+        assert_eq!(tx.get(b"pending").unwrap(), None);
+        tx.rollback().unwrap();
+        db.close().unwrap();
     }
 
     #[test]

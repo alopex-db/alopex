@@ -24,6 +24,10 @@ prior-success preservation requirement in condition 4.
   hiding the incomplete commit; inspect the public cooperative cancellation
   contract and record its boundary without conflating rollback or visitor
   errors with cancellation.
+- Follow-up acceptance check: explicitly roll back a pending overflow value,
+  reopen and confirm it remains invisible while the earlier commit survives,
+  then commit a new key, reopen again, and confirm both committed keys survive
+  while the rolled-back key remains absent.
 - Cancellation boundary: `KeySearchCancellation::cancel` requests a shared
   atomic flag; `KVTransaction::search_keys_with_cancellation` observes it and
   returns `Error::SearchCancelled`. LSM checks while collecting the search
