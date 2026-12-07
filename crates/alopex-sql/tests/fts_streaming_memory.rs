@@ -2034,3 +2034,98 @@ fn fts_search_winner_selects_only_deferred_key() {
         }
     }
 }
+
+#[test]
+fn composite_fts_join_preserves_duplicate_and_unmatched_winners() {
+    let (store, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE docs(k INTEGER, part INTEGER, body TEXT, PRIMARY KEY(k,part));
+        CREATE TABLE meta(k INTEGER, part INTEGER, label TEXT, selected BLOB, unused TEXT);",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO docs VALUES (90,7,'token'),(40,9,'token'),(40,2,'token');
+        INSERT INTO meta(k,part,label) VALUES (40,9,'beta'),(90,7,'excluded'),(40,9,'alpha')",
+    )
+    .unwrap();
+    for indexed in [false, true] {
+        if indexed {
+            run(
+                &mut exec,
+                &catalog,
+                "CREATE INDEX docs_fts ON docs(body) USING FTS",
+            )
+            .unwrap();
+        }
+        let rows = run(
+            &mut exec,
+            &catalog,
+            "SELECT f.k, f.part, m.part, m.label AS first_label, m.label AS second_label
+            FROM FTS_SEARCH('docs','body','token') AS f LEFT JOIN meta AS m
+            ON f.k=m.k AND f.part=m.part ORDER BY f.row_id DESC, m.label ASC LIMIT 3",
+        )
+        .unwrap()
+        .unwrap()
+        .rows;
+        use SqlValue::{Integer, Null, Text};
+        assert_eq!(
+            rows,
+            vec![
+                vec![Integer(40), Integer(2), Null, Null, Null],
+                vec![
+                    Integer(40),
+                    Integer(9),
+                    Integer(9),
+                    Text("alpha".into()),
+                    Text("alpha".into())
+                ],
+                vec![
+                    Integer(40),
+                    Integer(9),
+                    Integer(9),
+                    Text("beta".into()),
+                    Text("beta".into())
+                ],
+            ],
+            "indexed={indexed}"
+        );
+        let payload = "b".repeat(1024);
+        run(&mut exec, &catalog, &format!("UPDATE meta SET selected=CAST('{payload}' AS BLOB), unused='{}' WHERE label='beta'", "u".repeat(65536))).unwrap();
+        let sql =
+            "SELECT m.selected, f.part FROM meta AS m JOIN FTS_SEARCH('docs','body','token') AS f
+            ON m.k=f.k AND m.part=f.part ORDER BY f.row_id DESC, m.label DESC LIMIT 1";
+        let bridge = TxnBridge::new(Arc::clone(&store));
+        let mut read = bridge.begin_read().unwrap();
+        let plan = plan_sql(&catalog, sql).pop().unwrap();
+        let guard = catalog.read().unwrap();
+        let owners = Arc::new(LiteralOwners::default());
+        let policy = MemoryPolicy::new(Some(1 << 20), SpillPolicy::FailFast).with_metrics(owners.clone());
+        let mut stream = alopex_sql::executor::query::execute_query_streaming_with_policy(
+            &mut read, &*guard, plan, Some(&policy),
+        )
+        .unwrap();
+        drop(guard);
+        run(
+            &mut exec,
+            &catalog,
+            "UPDATE meta SET selected=NULL WHERE label='beta'",
+        )
+        .unwrap();
+        assert_eq!(
+            stream.next_row().unwrap(),
+            Some(vec![SqlValue::Blob(payload.into_bytes()), Integer(9)])
+        );
+        let events = owners.0.lock().unwrap();
+        assert!(!events.is_empty());
+        assert!(events.iter().all(|event| event.0 != "hydrate"));
+        drop(events);
+        assert_eq!(
+            run(&mut exec, &catalog, sql).unwrap().unwrap().rows,
+            vec![vec![Null, Integer(9)]]
+        );
+    }
+}
