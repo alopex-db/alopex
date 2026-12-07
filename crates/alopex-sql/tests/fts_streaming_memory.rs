@@ -1708,10 +1708,7 @@ fn fts_projected_decoder_skips_unused_text_and_blob() {
                 if message == format!("query memory limit exceeded: {requested} bytes (limit 4096)")));
             assert_eq!(evaluate(sql, 4096, policy.clone()).unwrap().len(), 2);
             let predicate = "SELECT id FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('token')";
-            assert!(matches!(
-                evaluate(predicate, 4096, policy.clone()),
-                Err(ExecutorError::ResourceExhausted { .. })
-            ));
+            assert_eq!(evaluate(predicate, 4096, policy.clone()).unwrap().len(), 2);
             assert_eq!(
                 evaluate(&format!("{predicate} LIMIT 1"), 4096, policy.clone()).unwrap(),
                 vec![vec![SqlValue::Integer(1)]]
@@ -1871,5 +1868,169 @@ fn readonly_admitted_sources_and_late_hydration_keep_original_snapshot() {
             Some(vec![SqlValue::Text("<b>token</b> old".into())])
         );
         assert_eq!(stream.next_row().unwrap(), None);
+    }
+}
+
+#[test]
+fn projected_table_winner_hydrates_only_selected_capacity() {
+    let (store, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE docs(id INT PRIMARY KEY, body TEXT, payload TEXT, bin BLOB)",
+    )
+    .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    for (column, text_width, blob_width) in [("payload", 8192, 65536), ("bin", 65536, 8192)] {
+        exec.set_memory_policy(None);
+        run(&mut exec, &catalog, "DELETE FROM docs").unwrap();
+        run(&mut exec,&catalog,&format!("INSERT INTO docs VALUES(9,'token','loser',CAST('loser' AS BLOB)),(17,'token','{}',CAST('{}' AS BLOB))","t".repeat(text_width),"b".repeat(blob_width))).unwrap();
+        if column == "bin" {
+            run(&mut exec, &catalog, "CREATE INDEX docs_fts ON docs(body) USING FTS").unwrap();
+        }
+        let query = format!(
+            "SELECT {column} FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('token') ORDER BY id DESC LIMIT 1"
+        );
+        let expected = if column == "payload" {
+            SqlValue::Text("t".repeat(text_width))
+        } else {
+            SqlValue::Blob(vec![b'b'; blob_width])
+        };
+        for policy in [
+            SpillPolicy::FailFast,
+            SpillPolicy::SpillToDisk {
+                directory: directory.path().into(),
+            },
+        ] {
+            // Incoming Row and four value slots (with predicate body), plus four decoded slots and selected bytes.
+            let peak = 32 + 4 * 48 + 5 + 4 * 48 + 8192;
+            for limit in [peak - 1, peak, peak + 1] {
+                exec.set_memory_policy(Some(MemoryPolicy::new(Some(limit), policy.clone())));
+                let result = run(&mut exec, &catalog, &query);
+                if limit < peak {
+                    assert!(
+                        matches!(&result, Err(ExecutorError::ResourceExhausted { .. })),
+                        "{:?}",
+                        result.map(|v| v.map(|r| r.rows.len()))
+                    );
+                } else {
+                    assert_eq!(result.unwrap().unwrap().rows, vec![vec![expected.clone()]]);
+                }
+                assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+            }
+            let repeated = query.replacen(column, &format!("{column}, {column}"), 1);
+            let duplicate_peak = 32 + 4 * 48 + 5 + 2 * 48 + 2 * 8192;
+            for limit in [duplicate_peak - 1, duplicate_peak, duplicate_peak + 1] {
+                exec.set_memory_policy(Some(MemoryPolicy::new(Some(limit), policy.clone())));
+                let result = run(&mut exec, &catalog, &repeated);
+                if limit < duplicate_peak {
+                    assert!(matches!(
+                        result,
+                        Err(ExecutorError::ResourceExhausted { .. })
+                    ));
+                } else {
+                    assert_eq!(
+                        result.unwrap().unwrap().rows,
+                        vec![vec![expected.clone(), expected.clone()]]
+                    );
+                }
+            }
+        }
+        let bridge = TxnBridge::new(Arc::clone(&store));
+        let mut read = bridge.begin_read().unwrap();
+        exec.set_memory_policy(None);
+        run(
+            &mut exec,
+            &catalog,
+            &format!("UPDATE docs SET {column} = NULL WHERE id = 17"),
+        )
+        .unwrap();
+        let policy = MemoryPolicy::new(Some(16384), SpillPolicy::FailFast);
+        let plan = plan_sql(&catalog, &query).pop().unwrap();
+        let mut stream = alopex_sql::executor::query::execute_query_streaming_with_policy(
+            &mut read,
+            &*catalog.read().unwrap(),
+            plan,
+            Some(&policy),
+        )
+        .unwrap();
+        assert_eq!(stream.next_row().unwrap(), Some(vec![expected]));
+        exec.set_memory_policy(Some(policy));
+        assert_eq!(
+            run(&mut exec, &catalog, &query).unwrap().unwrap().rows,
+            vec![vec![SqlValue::Null]]
+        );
+    }
+}
+
+#[test]
+fn fts_search_winner_selects_only_deferred_key() {
+    let winner = "w".repeat(1024);
+    let directory = tempfile::tempdir().unwrap();
+    for (ty, literal, expected) in [
+        (
+            "TEXT",
+            format!("'{winner}'"),
+            SqlValue::Text(winner.clone()),
+        ),
+        (
+            "BLOB",
+            format!("CAST('{winner}' AS BLOB)"),
+            SqlValue::Blob(winner.as_bytes().to_vec()),
+        ),
+    ] {
+        let (_, catalog, mut exec) = setup();
+        run(
+            &mut exec,
+            &catalog,
+            &format!("CREATE TABLE docs(payload {ty} PRIMARY KEY, body TEXT, unused TEXT)"),
+        )
+        .unwrap();
+        let loser = if ty == "TEXT" {
+            "'first'"
+        } else {
+            "CAST('first' AS BLOB)"
+        };
+        run(
+            &mut exec,
+            &catalog,
+            &format!(
+                "INSERT INTO docs VALUES({loser},'token',''),({literal},'token','{}')",
+                "u".repeat(65536)
+            ),
+        )
+        .unwrap();
+        if ty == "BLOB" {
+            run(&mut exec, &catalog, "CREATE INDEX docs_fts ON docs(body) USING FTS").unwrap();
+        }
+        let sql =
+            "SELECT payload FROM FTS_SEARCH('docs','body','token') ORDER BY row_id DESC LIMIT 1";
+        let peak = 32 + 5 * 48 + 3 * 48 + 1024;
+        for policy in [
+            SpillPolicy::FailFast,
+            SpillPolicy::SpillToDisk {
+                directory: directory.path().into(),
+            },
+        ] {
+            for limit in [peak - 1, peak, peak + 1] {
+                let owners = Arc::new(LiteralOwners::default());
+                exec.set_memory_policy(Some(
+                    MemoryPolicy::new(Some(limit), policy.clone()).with_metrics(owners.clone()),
+                ));
+                let result = run(&mut exec, &catalog, sql);
+                if limit < peak {
+                    assert!(
+                        matches!(result,Err(ExecutorError::ResourceExhausted{message}) if message == format!("query memory limit exceeded: {peak} bytes (limit {limit})"))
+                    );
+                } else {
+                    assert_eq!(result.unwrap().unwrap().rows, vec![vec![expected.clone()]]);
+                }
+                let events = owners.0.lock().unwrap();
+                assert_eq!(
+                    events.iter().rev().find(|e| e.0 == "hydrate").map(|e| e.2),
+                    Some(0)
+                );
+            }
+        }
     }
 }

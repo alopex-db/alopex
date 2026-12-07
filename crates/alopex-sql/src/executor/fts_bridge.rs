@@ -195,6 +195,7 @@ pub(crate) enum RowLookup {
 }
 
 /// The caller takes ownership of the decoded capacity reservation with the values.
+#[cfg(test)]
 pub(crate) fn read_row<'txn, S: KVStore + 'txn>(
     txn: &mut impl SqlTxn<'txn, S>,
     table: u32,

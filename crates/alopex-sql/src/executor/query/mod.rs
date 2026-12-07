@@ -1485,6 +1485,7 @@ fn finalize_prune_hint(
 fn make_table_deferred_source(
     table: &crate::catalog::TableMetadata,
     prune_hint: Option<&LeafPruneHint>,
+    memory: Option<&MemoryPolicy>,
 ) -> Option<LateMaterializeSource> {
     let hint = prune_hint?;
     let deferred_indices: Vec<usize> = hint
@@ -1499,6 +1500,8 @@ fn make_table_deferred_source(
     Some(LateMaterializeSource::Table {
         table: table.clone(),
         deferred_indices,
+        budget: crate::executor::memory::CheckedMemoryBudget::new(memory.cloned())
+            .with_stage("hydrate"),
     })
 }
 
@@ -1590,7 +1593,18 @@ where
         root_prune.as_ref(),
     )?;
     if let Some(source) = deferred_leaf {
+        let project_winner = source.admits_winner(txn.borrow().mode());
         iter = Box::new(LateMaterializeIterator::new(iter, txn, source));
+        if project_winner
+            && matches!(&projection, Projection::Columns(cols) if cols.iter().all(|col| matches!(col.expr.kind, TypedExprKind::ColumnRef { .. })))
+        {
+            let mut projected = ProjectIterator::with_policy(iter, projection, memory)?;
+            projected.project_winner = true;
+            let schema = projected.schema().to_vec();
+            let projection =
+                Projection::All(schema.iter().map(|column| column.name.clone()).collect());
+            return Ok((Box::new(projected), projection, schema));
+        }
     }
     finalize_fts_projection((iter, projection, schema), outer.is_none(), memory)
 }
@@ -1748,7 +1762,7 @@ where
             let scan_started = diagnostic_start();
             let schema = table_meta.columns.clone();
             let early_mask = prune_hint.map(|h| h.early_mask.clone());
-            let deferred_source = make_table_deferred_source(&table_meta, prune_hint);
+            let deferred_source = make_table_deferred_source(&table_meta, prune_hint, None);
             let iter = BatchedTableScanIterator::new(txn, table_meta, early_mask, memory);
             diagnostic_stage("query_row_scan", scan_started);
             Ok((
@@ -1925,7 +1939,8 @@ where
                     IndexLookupKind::Fts(fts_plan) => {
                         let schema = table_meta.columns.clone();
                         let early_mask = prune_hint.map(|h| h.early_mask.clone());
-                        let deferred_source = make_table_deferred_source(table_meta, prune_hint);
+                        let deferred_source =
+                            make_table_deferred_source(table_meta, prune_hint, memory);
                         let iter = FtsIndexMatchIterator::new(
                             txn,
                             table_meta.clone(),
@@ -1952,7 +1967,7 @@ where
                     {
                         let schema = table_meta.columns.clone();
                         let mask = prune_hint.map(|h| h.early_mask.clone());
-                        let deferred = make_table_deferred_source(table_meta, prune_hint);
+                        let deferred = make_table_deferred_source(table_meta, prune_hint, memory);
                         let iter =
                             BatchedTableScanIterator::new(txn, table_meta.clone(), mask, memory)
                                 .with_predicate(predicate);
@@ -2023,6 +2038,9 @@ where
                         context,
                         child_prune.as_ref(),
                     )?;
+                let project_winner = deferred_leaf
+                    .as_ref()
+                    .is_some_and(|source| source.admits_winner(txn.borrow().mode()));
                 if let Some(source) = deferred_leaf {
                     input_iter = Box::new(LateMaterializeIterator::new(
                         input_iter,
@@ -2055,7 +2073,8 @@ where
                     let schema = in_schema.to_vec();
                     return Ok((input_iter, projection, schema, PhysicalOrdering::None, None));
                 }
-                let proj_iter = ProjectIterator::with_policy(input_iter, projection, memory)?;
+                let mut proj_iter = ProjectIterator::with_policy(input_iter, projection, memory)?;
+                proj_iter.project_winner = project_winner;
                 let out_schema = proj_iter.schema().to_vec();
                 let out_proj =
                     Projection::All(out_schema.iter().map(|col| col.name.clone()).collect());

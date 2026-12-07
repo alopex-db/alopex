@@ -159,6 +159,15 @@ std::thread_local! { static MATERIALIZATIONS: std::cell::Cell<usize> = const { s
 #[cfg(test)]
 std::thread_local! { static COPIED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+#[cfg(test)]
+std::thread_local! { static LAST_PAYLOAD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
+
+#[cfg(test)]
+fn observe_payload_copy(owned: &Vec<u8>) {
+    COPIED_BYTES.with(|n| n.set(n.get() + owned.capacity()));
+    LAST_PAYLOAD.with(|seen| seen.set((owned.as_ptr() as usize, owned.capacity())));
+}
+
 impl RowCodec {
     #[cfg(test)]
     pub(crate) fn materializations() -> usize {
@@ -492,7 +501,7 @@ fn decode_value_depth(tag: u8, bytes: &[u8], cursor: &mut usize, depth: usize) -
             let raw = take(len, "truncated Text payload")?;
             let owned = raw.to_vec();
             #[cfg(test)]
-            COPIED_BYTES.with(|n| n.set(n.get() + owned.capacity()));
+            observe_payload_copy(&owned);
             let s = String::from_utf8(owned).map_err(|_| StorageError::CorruptedData {
                 reason: "invalid UTF-8 in Text".into(),
             })?;
@@ -509,7 +518,7 @@ fn decode_value_depth(tag: u8, bytes: &[u8], cursor: &mut usize, depth: usize) -
             let raw = take(len, "truncated Blob payload")?;
             let owned = raw.to_vec();
             #[cfg(test)]
-            COPIED_BYTES.with(|n| n.set(n.get() + owned.capacity()));
+            observe_payload_copy(&owned);
             Ok(SqlValue::Blob(owned))
         }
         0x07 => {
@@ -1026,6 +1035,56 @@ mod admission_tests {
         );
         drop(decode());
         assert!(!live.get());
+    }
+
+    #[test]
+    fn sql_winner_retains_decoder_allocation() {
+        use crate::{
+            catalog::MemoryCatalog,
+            dialect::AlopexDialect,
+            executor::{
+                ExecutionResult, Executor,
+                memory::{MemoryPolicy, SpillPolicy},
+            },
+            parser::Parser,
+            planner::Planner,
+        };
+        use std::sync::{Arc, RwLock};
+        let catalog = Arc::new(RwLock::new(MemoryCatalog::new()));
+        let mut exec = Executor::new(
+            Arc::new(alopex_core::kv::memory::MemoryKV::new()),
+            catalog.clone(),
+        )
+        .with_memory_policy(MemoryPolicy::new(Some(16000), SpillPolicy::FailFast));
+        let mut run = |sql: &str| {
+            let stmt = Parser::parse_sql(&AlopexDialect, sql)
+                .unwrap()
+                .pop()
+                .unwrap();
+            let plan = Planner::new(&*catalog.read().unwrap()).plan(&stmt).unwrap();
+            exec.execute(plan).unwrap()
+        };
+        run("CREATE TABLE docs(id INT PRIMARY KEY, body TEXT, payload TEXT, bin BLOB)");
+        run(&format!(
+            "INSERT INTO docs VALUES(1,'token','other',CAST('other' AS BLOB)),(2,'token','{}',CAST('{}' AS BLOB))",
+            "t".repeat(8192),
+            "b".repeat(8192)
+        ));
+        for col in ["payload", "bin"] {
+            COPIED_BYTES.with(|n| n.set(0));
+            let ExecutionResult::Query(result) = run(&format!(
+                "SELECT {col} FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('token') ORDER BY id DESC LIMIT 1"
+            )) else {
+                panic!("expected SQL result")
+            };
+            let (ptr, capacity) = match &result.rows[0][0] {
+                SqlValue::Text(s) => (s.as_ptr(), s.capacity()),
+                SqlValue::Blob(b) => (b.as_ptr(), b.capacity()),
+                other => panic!("unexpected value {other:?}"),
+            };
+            assert_eq!(COPIED_BYTES.with(Cell::get), 2 * 5 + 8192);
+            assert_eq!(LAST_PAYLOAD.with(Cell::get), (ptr as usize, capacity));
+        }
     }
 
     #[test]

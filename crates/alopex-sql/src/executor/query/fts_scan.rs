@@ -823,11 +823,16 @@ where
         )? {
             if fts_bridge::admits_rows(txn.mode(), &self.budget, &self.table) {
                 let mut read = |budget: &mut CheckedMemoryBudget| {
-                    fts_bridge::read_row(
+                    fts_bridge::read_projected_row(
                         &mut **txn,
                         self.table.table_id,
                         row_id,
                         RowLookup::Point,
+                        &|idx| {
+                            self.needed_columns
+                                .as_ref()
+                                .is_none_or(|mask| mask.get(idx).copied().unwrap_or(false))
+                        },
                         budget,
                     )
                 };
@@ -979,11 +984,16 @@ where
         let mut txn = self.txn.borrow_mut();
         if fts_bridge::admits_rows(txn.mode(), &self.budget, &self.table) {
             while !self.exhausted {
-                let Some((row_id, mut values, bytes)) = fts_bridge::read_row(
+                let Some((row_id, mut values, bytes)) = fts_bridge::read_projected_row(
                     &mut **txn,
                     self.table.table_id,
                     self.next_row_id,
                     RowLookup::FirstFrom,
+                    &|idx| {
+                        self.needed_columns
+                            .as_ref()
+                            .is_none_or(|mask| mask.get(idx).copied().unwrap_or(false))
+                    },
                     &mut self.budget,
                 )?
                 else {
@@ -1143,6 +1153,7 @@ pub(crate) enum LateMaterializeSource {
     Table {
         table: TableMetadata,
         deferred_indices: Vec<usize>,
+        budget: CheckedMemoryBudget,
     },
     Fts {
         table: TableMetadata,
@@ -1153,6 +1164,22 @@ pub(crate) enum LateMaterializeSource {
         hydrate_document: bool,
         hydrate_pks: Vec<usize>,
     },
+}
+
+impl LateMaterializeSource {
+    pub(super) fn admits_winner(&self, mode: alopex_core::types::TxnMode) -> bool {
+        match self {
+            Self::Table { table, budget, .. } | Self::Fts { table, budget, .. } => {
+                fts_bridge::admits_rows(mode, budget, table)
+            }
+        }
+    }
+
+    fn budget_mut(&mut self) -> &mut CheckedMemoryBudget {
+        match self {
+            Self::Table { budget, .. } | Self::Fts { budget, .. } => budget,
+        }
+    }
 }
 
 /// Hydrates deferred columns by `row_id` from the same transaction snapshot after
@@ -1195,9 +1222,38 @@ where
         let fetched = {
             let mut txn = self.txn.borrow_mut();
             match &mut self.source {
-                LateMaterializeSource::Fts { table, budget, .. }
-                    if fts_bridge::admits_rows(txn.mode(), budget, table) =>
-                {
+                LateMaterializeSource::Table {
+                    table,
+                    deferred_indices,
+                    budget,
+                } if fts_bridge::admits_rows(txn.mode(), budget, table) => {
+                    let incoming = size_of::<Row>()
+                        + row.values.capacity() * size_of::<SqlValue>()
+                        + row
+                            .values
+                            .iter()
+                            .map(SqlValue::owned_heap_bytes)
+                            .sum::<usize>();
+                    budget.try_reserve(incoming as u64)?;
+                    fts_bridge::read_projected_row(
+                        &mut **txn,
+                        table.table_id,
+                        row.row_id,
+                        RowLookup::Point,
+                        &|idx| deferred_indices.contains(&idx),
+                        budget,
+                    )?
+                    .map(|(_, values, _)| values)
+                }
+                LateMaterializeSource::Fts {
+                    table,
+                    budget,
+                    text_column,
+                    headline,
+                    hydrate_document,
+                    primary_key_indices,
+                    hydrate_pks,
+                } if fts_bridge::admits_rows(txn.mode(), budget, table) => {
                     prepaid = true;
                     let projected = size_of::<Row>()
                         + row.values.capacity() * size_of::<SqlValue>()
@@ -1207,11 +1263,17 @@ where
                             .map(SqlValue::owned_heap_bytes)
                             .sum::<usize>();
                     budget.try_reserve(projected as u64)?;
-                    fts_bridge::read_row(
+                    fts_bridge::read_projected_row(
                         &mut **txn,
                         table.table_id,
                         row.row_id,
                         RowLookup::Point,
+                        &|idx| {
+                            ((*hydrate_document || headline.is_some()) && idx == *text_column)
+                                || hydrate_pks
+                                    .iter()
+                                    .any(|&pos| primary_key_indices[pos] == idx)
+                        },
                         budget,
                     )?
                     .map(|(_, values, _)| values)
@@ -1231,7 +1293,7 @@ where
                 deferred_indices, ..
             } => {
                 for &idx in deferred_indices.iter() {
-                    row.values[idx] = full_row[idx].clone();
+                    row.values[idx] = std::mem::replace(&mut full_row[idx], SqlValue::Null);
                 }
             }
             LateMaterializeSource::Fts {
@@ -1243,12 +1305,6 @@ where
                 hydrate_pks,
                 ..
             } => {
-                let SqlValue::Text(document) = &full_row[*text_column] else {
-                    return Err(ExecutorError::InvalidOperation {
-                        operation: "late materialization".into(),
-                        reason: "FTS document column is not TEXT".into(),
-                    });
-                };
                 let decoded = full_row.capacity() * size_of::<SqlValue>()
                     + full_row
                         .iter()
@@ -1265,6 +1321,12 @@ where
                     budget.try_reserve((decoded + projected) as u64)?;
                 }
                 if let Some((config, query)) = headline {
+                    let SqlValue::Text(document) = &full_row[*text_column] else {
+                        return Err(ExecutorError::InvalidOperation {
+                            operation: "late materialization".into(),
+                            reason: "FTS document column is not TEXT".into(),
+                        });
+                    };
                     row.values[3] =
                         SqlValue::Text(admitted_headline(budget, config, document, query)?);
                 }
@@ -1296,15 +1358,11 @@ where
             Ok(row) => row,
             Err(err) => return Some(Err(err)),
         };
-        let initial = match &self.source {
-            LateMaterializeSource::Fts { budget, .. } => budget.used_bytes(),
-            _ => 0,
-        };
+        let initial = self.source.budget_mut().used_bytes();
         let result = self.hydrate_row(row);
-        if let LateMaterializeSource::Fts { budget, .. } = &mut self.source {
-            if let Err(err) = budget.release(budget.used_bytes() - initial) {
-                return Some(Err(err));
-            }
+        let budget = self.source.budget_mut();
+        if let Err(err) = budget.release(budget.used_bytes() - initial) {
+            return Some(Err(err));
         }
         Some(result)
     }

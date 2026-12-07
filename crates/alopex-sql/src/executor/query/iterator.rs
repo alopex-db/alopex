@@ -747,6 +747,7 @@ impl<I: RowIterator> RowIterator for TopNIterator<I> {
 
 /// Streaming row projection iterator preserving `row.row_id`.
 pub struct ProjectIterator<I: RowIterator> {
+    pub(super) project_winner: bool,
     scalar_fts: bool,
     budget: CheckedMemoryBudget,
     input: I,
@@ -795,6 +796,7 @@ impl<I: RowIterator> ProjectIterator<I> {
             .collect();
         Ok(Self {
             input,
+            project_winner: false,
             scalar_fts: matches!(&projection, Projection::Columns(columns) if columns.iter().any(|c| contains_scalar_fts(&c.expr))),
             projection,
             input_schema,
@@ -804,13 +806,58 @@ impl<I: RowIterator> ProjectIterator<I> {
     }
 }
 
+fn column_index(expr: &TypedExpr) -> Option<usize> {
+    match expr.kind {
+        crate::planner::typed_expr::TypedExprKind::ColumnRef { column_index, .. } => {
+            Some(column_index)
+        }
+        _ => None,
+    }
+}
+
 impl<I: RowIterator> RowIterator for ProjectIterator<I> {
     fn next_row(&mut self) -> Option<Result<Row>> {
-        let row = match self.input.next_row()? {
+        let mut row = match self.input.next_row()? {
             Ok(row) => row,
             Err(err) => return Some(Err(err)),
         };
         let row_id = row.row_id;
+        if self.project_winner
+            && let Projection::Columns(columns) = &self.projection
+            && columns
+                .iter()
+                .all(|column| column_index(&column.expr).is_some_and(|idx| idx < row.values.len()))
+        {
+            let result = (|| {
+                let incoming = size_of::<Row>()
+                    + row.values.capacity() * size_of::<SqlValue>()
+                    + row
+                        .values
+                        .iter()
+                        .map(SqlValue::owned_heap_bytes)
+                        .sum::<usize>();
+                self.budget
+                    .try_reserve((incoming + columns.len() * size_of::<SqlValue>()) as u64)?;
+                let mut output = Vec::with_capacity(columns.len());
+                for (position, column) in columns.iter().enumerate() {
+                    let idx = column_index(&column.expr).expect("checked column projection");
+                    let value = &mut row.values[idx];
+                    let needed_again = columns[position + 1..]
+                        .iter()
+                        .any(|later| column_index(&later.expr) == Some(idx));
+                    if needed_again {
+                        self.budget.try_reserve(value.owned_heap_bytes() as u64)?;
+                        output.push(value.clone());
+                    } else {
+                        output.push(std::mem::replace(value, SqlValue::Null));
+                    }
+                }
+                Ok(Row::new(row_id, output))
+            })();
+            drop(row);
+            self.budget.reset();
+            return Some(result);
+        }
         if self.scalar_fts
             && let Projection::Columns(columns) = &self.projection
         {
