@@ -320,6 +320,27 @@ def _write_private(path: Path, data: bytes, *, mode: int = 0o600) -> None:
         stream.flush()
 
 
+def _invalidate_prior_export(runner_temp: Path) -> None:
+    """Remove only our known prior report; reject ambiguous or linked state."""
+    export_dir = runner_temp / "issue682-public-export"
+    if export_dir.is_symlink():
+        raise OSError("prior export directory is a symlink")
+    if not export_dir.exists():
+        return
+    if not export_dir.is_dir():
+        raise OSError("prior export path is not a directory")
+
+    report = export_dir / "issue682-wal-cost-public.json"
+    entries = list(export_dir.iterdir())
+    if any(entry.name != report.name for entry in entries):
+        raise OSError("prior export directory contains unexpected entries")
+    if entries:
+        if report.is_symlink() or not stat.S_ISREG(report.lstat().st_mode):
+            raise OSError("prior report is not a regular file")
+        report.unlink()
+    export_dir.rmdir()
+
+
 def _check_elf_amd64(path: Path) -> None:
     require(path.is_file() and not path.is_symlink(), "BUILD_ELF")
     size = path.stat().st_size
@@ -1366,6 +1387,9 @@ def run_hosted_job(
                 expected_tree=env["EXPECTED_WAL_COST_SOURCE_TREE"],
             )
         runner_temp = Path(env["RUNNER_TEMP"]).resolve(strict=True)
+        # Never let a previous report survive a failed invocation and be
+        # mistaken for this job's measured output by the downstream receipt.
+        _invalidate_prior_export(runner_temp)
         home = Path.home().resolve(strict=True)
         task_parent = Path(tempfile.mkdtemp(prefix="issue682-task-", dir=runner_temp))
         os.chmod(task_parent, 0o700)
@@ -1508,24 +1532,24 @@ def run_hosted_job(
             })
             if compare_full:
                 full_started = time.monotonic()
-                full_rows = _run_measurement_matrix(
+                rows = _run_measurement_matrix(
                     packages, hashes, dirs["work"], guard, job_started,
                 )
-                summarize(full_rows)
                 _emit({
                     "case": CASE,
                     "stage": "compare_full",
                     "measure_seconds": round(time.monotonic() - full_started, 3),
                 })
-            return {"passed": 0, "regression": 1, "inconclusive": 2}[outcome]
-
-        rows = _run_measurement_matrix(
-            packages,
-            hashes,
-            dirs["work"],
-            guard,
-            job_started,
-        )
+            else:
+                return {"passed": 0, "regression": 1, "inconclusive": 2}[outcome]
+        else:
+            rows = _run_measurement_matrix(
+                packages,
+                hashes,
+                dirs["work"],
+                guard,
+                job_started,
+            )
         summary = summarize(rows)
         stages["measure"] = "passed"
         _emit({
@@ -1556,19 +1580,20 @@ def run_hosted_job(
         # Stage 6: export allowlisted public JSON only
         export_dir = runner_temp / "issue682-public-export"
         export_dir.mkdir(mode=0o700)
-        os.chmod(export_dir, 0o700)
         export_file = export_dir / "issue682-wal-cost-public.json"
         _write_private(export_file, canonical_bytes)
         stages["export"] = "passed"
         _emit({
             "case": CASE,
-            "outcome": "passed",
+            "outcome": outcome if quick_shape is not None else "passed",
             "boundary": BOUNDARY_TAG,
             "public_sha256": public_sha256,
             "commit_after_before_ratios": report["commit_after_before_ratios"],
             "investigate": report["investigate"],
             "stages": stages,
         })
+        if quick_shape is not None:
+            return {"passed": 0, "regression": 1, "inconclusive": 2}[outcome]
         return 0
     except Exception:
         _emit({"case": CASE, "outcome": "failed", "error_code": ERROR})
