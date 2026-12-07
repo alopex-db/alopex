@@ -47,6 +47,33 @@ async fn post_sql(app: &axum::Router, uri: &str, payload: Value) -> (StatusCode,
     (status, bytes.to_vec())
 }
 
+async fn post_sql_over_tcp(addr: std::net::SocketAddr, payload: Value) -> (u16, Vec<u8>) {
+    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body = payload.to_string();
+    let request = format!(
+        "POST /sql HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut wire = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut wire))
+        .await
+        .unwrap()
+        .unwrap();
+    let split = wire
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("HTTP response headers");
+    let headers = std::str::from_utf8(&wire[..split]).unwrap();
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("HTTP status");
+    (status, wire[split + 4..].to_vec())
+}
+
 async fn execute_fixture(app: &axum::Router, uri: &str, statements: &str) {
     for sql in statements
         .split(';')
@@ -510,12 +537,14 @@ async fn rest_sorted_fts_policy_format_matrix_recovers_and_cleans_spills() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_http_sql_deadline_is_terminal_and_next_request_recovers() {
+    let query_timeout = Duration::from_millis(10);
     for streaming in [false, true] {
         for spill in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let config = ServerConfig {
                 data_dir: directory.path().join("data"),
-                query_timeout: Duration::from_millis(10),
+                query_timeout,
+                max_response_size: 1024 * 1024 * 1024,
                 audit_log_enabled: false,
                 tracing_enabled: false,
                 ..ServerConfig::default()
@@ -523,7 +552,11 @@ async fn real_http_sql_deadline_is_terminal_and_next_request_recovers() {
             let server = Server::new(config).unwrap();
             let state = server.state.clone();
             let spill_dir = directory.path().join("spill");
-            let mut policy = MemoryControlPolicy::from_env().with_limit_bytes(Some(8192));
+            let mut policy = MemoryControlPolicy::from_env().with_limit_bytes(Some(if spill {
+                8192
+            } else {
+                1024 * 1024 * 1024
+            }));
             if spill {
                 policy = policy.with_spill_policy(SpillPolicy::SpillToDisk {
                     directory: spill_dir.clone(),
@@ -537,25 +570,34 @@ async fn real_http_sql_deadline_is_terminal_and_next_request_recovers() {
             let task = tokio::spawn(async move {
                 axum::serve(listener, serving).await.unwrap();
             });
-            let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let body = json!({"sql":"SELECT g.n FROM GENERATE_SERIES(1, 100000) AS g(n) ORDER BY g.n DESC LIMIT 3", "streaming":streaming}).to_string();
-            let request = format!(
-                "POST /sql HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(request.as_bytes()).await.unwrap();
-            let mut wire = Vec::new();
-            tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut wire))
-                .await
-                .unwrap()
-                .unwrap();
+            let request_started = tokio::time::Instant::now();
+            let (status, wire) = post_sql_over_tcp(
+                addr,
+                // Consume and serialize the full generated relation. A LIMIT can
+                // let the executor short-circuit this range before the deadline.
+                json!({"sql":"SELECT g.n FROM GENERATE_SERIES(1, 100000) AS g(n) ORDER BY g.n DESC", "streaming":streaming}),
+            )
+            .await;
             let text = String::from_utf8(wire).unwrap();
+            assert!(
+                request_started.elapsed() >= query_timeout,
+                "the timeout must elapse after this TCP request starts; status={status}"
+            );
+            assert_eq!(status, if streaming { 200 } else { 408 }, "{text}");
+            assert!(text.contains("QUERY_TIMEOUT"), "{text}");
             assert!(text.to_lowercase().contains("timeout"), "{text}");
             assert!(!text.contains("\"done\":true"), "{text}");
-            let (status, _) = post_sql(&app, "/sql", json!({"sql":"SELECT 1"})).await;
-            assert_eq!(status, StatusCode::OK);
+            let (status, body) = post_sql_over_tcp(addr, json!({"sql":"SELECT 1"})).await;
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            assert!(String::from_utf8_lossy(&body).contains("\"Integer\":1"));
             if spill_dir.exists() {
-                assert_eq!(std::fs::read_dir(&spill_dir).unwrap().count(), 0);
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while std::fs::read_dir(&spill_dir).unwrap().count() != 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("timed-out SQL must release spill files");
             }
             task.abort();
             let _ = task.await;
@@ -703,7 +745,9 @@ async fn literal_json_payload_boundaries_both_policies() {
             .join(",");
         let result = format!("\"columns\":[{{\"name\":\"payload\",\"data_type\":\"TEXT\"}}],\"rows\":[{rows}],\"affected_rows\":null");
         let diagnostics = r#"[{"schema_version":1,"update_epoch":0,"decision":"local_only","reason":"planning_input_unavailable","plan_id":"boundary:0","roles":[],"targets":[],"excluded_targets":[],"retry_summary":null}]"#;
-        let wire = format!("{{{result},\"results\":[{{{result}}}],\"routing_diagnostics\":{diagnostics}}}");
+        let wire = format!(
+            "{{{result},\"results\":[{{{result}}}],\"routing_diagnostics\":{diagnostics}}}"
+        );
         for spill in [false, true] {
             for delta in [-1isize, 0, 1] {
                 let limit = wire.len().checked_add_signed(delta).unwrap();
