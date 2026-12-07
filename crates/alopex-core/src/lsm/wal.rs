@@ -824,10 +824,7 @@ impl WalWriter {
                 ring_logical_to_physical(logical_offset, self.segment_size, self.segment_data_len)?;
             self.file.seek(SeekFrom::Start(phys))?;
             #[cfg(test)]
-            let failed_after_prefix = WAL_FAIL_AFTER_PREFIX.with(|fault| fault.take());
-            #[cfg(not(test))]
-            let failed_after_prefix: Option<usize> = None;
-            if let Some(prefix_len) = failed_after_prefix {
+            if let Some(prefix_len) = WAL_FAIL_AFTER_PREFIX.with(|fault| fault.take()) {
                 let mut writer = FailAfterPrefix {
                     file: &mut self.file,
                     remaining: prefix_len.min(chunk_len),
@@ -836,6 +833,8 @@ impl WalWriter {
             } else {
                 write_all_bytes(&mut self.file, &data[..chunk_len])?;
             }
+            #[cfg(not(test))]
+            write_all_bytes(&mut self.file, &data[..chunk_len])?;
 
             logical_offset = (logical_offset + (chunk_len as u64)) % self.ring_len;
             data = &data[chunk_len..];
