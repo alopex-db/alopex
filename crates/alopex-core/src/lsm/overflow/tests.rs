@@ -111,13 +111,15 @@ fn inline_wal_prefix_io_failure_keeps_only_committed_prefix_on_reopen() {
     drop(store);
     let (reopened, recovery) =
         LsmKV::open_with_overflow(crash.path(), inline_config(), inline_options()).unwrap();
+    // Read-only transactions also reserve timestamps; capture the recovery LSN
+    // before the value assertions advance the reopened oracle.
+    assert_eq!(reopened.ts_oracle.current_timestamp(), committed_lsn);
     assert_eq!(value(&reopened, 7), Some(b"committed".to_vec()));
     assert_eq!(
         value(&reopened, 8),
         None,
         "the incomplete commit must stay invisible"
     );
-    assert_eq!(reopened.ts_oracle.current_timestamp(), committed_lsn);
     assert_eq!(recovery.entries_recovered, 1);
     drop(reopened);
 
