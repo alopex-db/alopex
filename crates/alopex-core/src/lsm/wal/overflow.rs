@@ -406,7 +406,7 @@ impl WalWriter {
             return Err(full("WAL ring lacks room for overflow reference"));
         }
         let sealed = spool_path(directory, identity);
-        if sealed.try_exists()? {
+        if spool_identity_conflicts(directory, identity)? {
             return Err(invalid("spool identity already exists"));
         }
         let temporary = sealed.with_extension("tmp");

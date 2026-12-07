@@ -1118,19 +1118,28 @@ impl Database {
     /// (`PREFIX_COLUMN_SEGMENT_V08`) are rejected because `StorageMode::InMemory`
     /// does not support V08 streaming (`requires_v08_chunked_layout`).
     pub fn clone_to_memory(&self) -> Result<Self> {
-        let snapshot = self.snapshot_pairs()?;
-        let segments = match self.columnar_mode {
-            StorageMode::Disk => ColumnarKvsBridge::decode_segments_from_snapshot(&snapshot)
-                .map_err(|error| Error::Core(error.into()))?,
-            StorageMode::InMemory => self
-                .columnar_memory
-                .as_ref()
-                .ok_or_else(|| {
+        let (snapshot, segments) = match self.columnar_mode {
+            StorageMode::Disk => {
+                let snapshot = self.snapshot_pairs()?;
+                let segments = ColumnarKvsBridge::decode_segments_from_snapshot(&snapshot)
+                    .map_err(|error| Error::Core(error.into()))?;
+                (snapshot, segments)
+            }
+            StorageMode::InMemory => {
+                let store = self.columnar_memory.as_ref().ok_or_else(|| {
                     Error::Core(alopex_core::Error::InvalidFormat(
                         "in-memory columnar store is not initialized".into(),
                     ))
-                })?
-                .snapshot_segments(),
+                })?;
+                // Pin the KV read timestamp under the segment read lock. The
+                // potentially long KV scan then runs without blocking segment writers.
+                let (txn, segments) =
+                    store.snapshot_segments_with(|| self.store.begin(TxnMode::ReadOnly));
+                (
+                    Self::collect_snapshot_pairs(txn.map_err(Error::Core)?)?,
+                    segments,
+                )
+            }
         };
         let cache_stats = self.hnsw_cache_stats();
         let memory_limit = self.effective_memory_limit();
@@ -1200,7 +1209,10 @@ impl Database {
     }
 
     fn snapshot_pairs(&self) -> Result<Vec<(Key, Vec<u8>)>> {
-        let mut txn = self.store.begin(TxnMode::ReadOnly).map_err(Error::Core)?;
+        Self::collect_snapshot_pairs(self.store.begin(TxnMode::ReadOnly).map_err(Error::Core)?)
+    }
+
+    fn collect_snapshot_pairs(mut txn: AnyKVTransaction<'_>) -> Result<Vec<(Key, Vec<u8>)>> {
         let pairs: Vec<(Key, Vec<u8>)> = txn.scan_prefix(b"").map_err(Error::Core)?.collect();
         txn.commit_self().map_err(Error::Core)?;
         Ok(pairs)
@@ -2791,6 +2803,56 @@ mod tests {
             panic!("cached HNSW reads require no write-set visit")
         });
         assert!(reusable.is_empty());
+    }
+
+    #[test]
+    fn open_with_config_restores_persistent_sql_catalog() {
+        use alopex_sql::catalog::{Catalog, PersistentCatalog, TableMetadata};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("configured-db");
+        let db = Database::open_with_config(crate::EmbeddedConfig::disk(path.clone())).unwrap();
+        let mut persistent = PersistentCatalog::new(db.store.clone());
+        let table = TableMetadata::new("persisted", Vec::new());
+        let mut txn = db.store.begin(TxnMode::ReadWrite).unwrap();
+        persistent.persist_create_table(&mut txn, &table).unwrap();
+        txn.commit_self().unwrap();
+        drop(persistent);
+        db.close().unwrap();
+        drop(db);
+
+        let reopened = Database::open_with_config(crate::EmbeddedConfig::disk(path)).unwrap();
+        let catalog = reopened.sql_catalog.read().unwrap();
+        assert!(catalog.get_table("persisted").is_some());
+    }
+
+    #[test]
+    fn configured_disk_open_reads_rows_and_rejects_corrupt_catalog_metadata() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("configured-db");
+        let open = || Database::open_with_config(crate::EmbeddedConfig::disk(path.clone()));
+        let db = open().unwrap();
+        db.execute_sql("CREATE TABLE saved (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        db.execute_sql("INSERT INTO saved VALUES (7)").unwrap();
+        db.close().unwrap();
+        drop(db);
+
+        let reopened = open().unwrap();
+        let alopex_sql::ExecutionResult::Query(result) =
+            reopened.execute_sql("SELECT id FROM saved").unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(result.rows, vec![vec![alopex_sql::SqlValue::Integer(7)]]);
+
+        let mut txn = reopened.begin(TxnMode::ReadWrite).unwrap();
+        txn.put(alopex_sql::catalog::persistent::META_KEY, &[0xff])
+            .unwrap();
+        txn.commit().unwrap();
+        reopened.close().unwrap();
+        drop(reopened);
+        assert!(matches!(open(), Err(Error::Sql(_))));
     }
 
     #[test]

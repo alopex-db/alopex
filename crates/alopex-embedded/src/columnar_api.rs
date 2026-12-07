@@ -159,7 +159,9 @@ pub enum StorageMode {
 impl Database {
     /// 構成付きでデータベースを開く（カラムナー機能を初期化）。
     pub fn open_with_config(config: EmbeddedConfig) -> Result<Self> {
-        Self::open_config_inner(config, None)
+        let mut db = Self::open_config_inner(config, None)?;
+        db.load_sql_catalog()?;
+        Ok(db)
     }
 
     pub(crate) fn open_options_config(

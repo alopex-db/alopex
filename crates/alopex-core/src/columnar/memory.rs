@@ -110,15 +110,24 @@ impl InMemorySegmentStore {
 
     /// Return an owned snapshot of all segment ids and segment payloads.
     pub fn snapshot_segments(&self) -> Vec<(u32, u64, ColumnSegmentV2)> {
-        let mut segments: Vec<(u32, u64, ColumnSegmentV2)> = self
-            .segments
-            .read()
-            .unwrap()
+        self.snapshot_segments_with(|| ()).1
+    }
+
+    /// Pin a related snapshot while segment writers are excluded, then copy the
+    /// segments visible at that instant. The callback must not mutate this store.
+    pub fn snapshot_segments_with<T>(
+        &self,
+        pin: impl FnOnce() -> T,
+    ) -> (T, Vec<(u32, u64, ColumnSegmentV2)>) {
+        let guard = self.segments.read().unwrap();
+        let pinned = pin();
+        let mut segments: Vec<_> = guard
             .iter()
             .map(|(&(table_id, segment_id), segment)| (table_id, segment_id, segment.clone()))
             .collect();
+        drop(guard);
         segments.sort_by_key(|(table_id, segment_id, _)| (*table_id, *segment_id));
-        segments
+        (pinned, segments)
     }
 
     /// セグメントを読み取り、指定カラムを返す。
@@ -409,7 +418,14 @@ mod tests {
         store.write_segment_with_id(2, 9, make_segment()).unwrap();
         store.write_segment_with_id(10, 1, make_segment()).unwrap();
 
-        let snapshot = store.snapshot_segments();
+        let (pinned, snapshot) = store.snapshot_segments_with(|| {
+            assert!(matches!(
+                store.segments.try_write(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            17
+        });
+        assert_eq!(pinned, 17);
         let ids: Vec<(u32, u64)> = snapshot.iter().map(|(t, s, _)| (*t, *s)).collect();
         assert_eq!(ids, vec![(2, 9), (10, 1), (10, 4)]);
 

@@ -37,6 +37,10 @@ class WindowsPhaseTests(unittest.TestCase):
                 for n in range(1, 40)
             )
         outputs = {
+            "lowlevel-writer": (
+                "test lsm::wal::overflow::tests::append_spool_rejects_retired_identity_without_mutation ... ok\n"
+                "test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 630 filtered out\n"
+            ),
             "hnsw-cosine-kernel": COSINE_RESULTS,
             "hnsw-scoring-dispatch": (
                 "test vector::hnsw::graph::scoring_dispatch_tests::layer_scoring_matches_dynamic_distance_bits_order_and_statistics ... ok\n"
@@ -178,6 +182,26 @@ class WindowsPhaseTests(unittest.TestCase):
         self.assertIn("if: always() && runner.os == 'Windows'", cleanup)
         self.assertIn("Remove-Item -Recurse -Force -ErrorAction Stop target", cleanup)
         self.assertIn('if (Test-Path target) { throw "Windows validation target remains after cleanup" }', cleanup)
+
+    def test_lowlevel_writer_requires_current_count_and_retired_identity_case(self):
+        valid = (
+            "test lsm::wal::overflow::tests::append_spool_rejects_retired_identity_without_mutation ... ok\n"
+            "test result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 630 filtered out\n"
+        )
+        calls, error = self.execute('wal-contracts')
+        self.assertIsNone(error)
+        self.assertGreater(len(calls), 3)  # downstream stages run after this gate
+        for before, after in (
+            ('40 passed', '39 passed'), ('40 passed', '140 passed'),
+            ('40 passed; 0 failed; 0 ignored', '39 passed; 0 failed; 1 ignored'),
+            ('append_spool_rejects_retired_identity_without_mutation', 'unrelated'),
+            ('... ok', '... FAILED'),
+        ):
+            with self.subTest(before=before, after=after):
+                calls, error = self.execute('wal-contracts', output_overrides={
+                    'lowlevel-writer': valid.replace(before, after, 1)})
+                self.assertEqual(error, 'lowlevel-writer: expected native tests did not run')
+                self.assertEqual(calls[-1][0], 'lowlevel-writer')
 
     def test_cosine_requires_all_named_cases_and_runtime_kernel(self):
         name = "hnsw-cosine-kernel"

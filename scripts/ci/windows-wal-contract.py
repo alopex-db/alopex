@@ -136,7 +136,13 @@ for name, command in commands:
             raise SystemExit(f"{name}: expected native tests did not run")
         if name == "hnsw-cosine-kernel" and re.findall(r"^HNSW_COSINE_KERNEL=(avx|scalar)$", contents, re.M) not in (["avx"], ["scalar"]):
             raise SystemExit(f"{name}: runtime kernel evidence missing")
-    required = {"readonly-recovery": "3 passed; 0 failed", "lowlevel-writer": "39 passed; 0 failed; 0 ignored",
+    if name == "lowlevel-writer":
+        regression = "lsm::wal::overflow::tests::append_spool_rejects_retired_identity_without_mutation"
+        if (re.findall(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;", contents, re.M)
+                != [("ok", "40", "0", "0", "0")]
+                or len(re.findall(r"^test " + re.escape(regression) + r" \.\.\. ok\s*$", contents, re.M)) != 1):
+            raise SystemExit(f"{name}: expected native tests did not run")
+    required = {"readonly-recovery": "3 passed; 0 failed", "lowlevel-writer": "40 passed; 0 failed; 0 ignored",
                 "spool-codec": "29 passed; 0 failed; 0 ignored",
                 "windows-publication": "5 passed; 0 failed", "lsm-publication": "12 passed; 0 failed",
                 "container-fence": "11 passed; 0 failed", "directory-publication": "8 passed; 0 failed",
