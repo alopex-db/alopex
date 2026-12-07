@@ -12,6 +12,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest.mock import patch
 
 PERF_DIR = Path(__file__).resolve().parents[1]
 if str(PERF_DIR) not in sys.path:
@@ -424,6 +425,38 @@ class Issue682HostedWalCostTests(unittest.TestCase):
 
 
 class QuickOutcomeTests(unittest.TestCase):
+    def test_prior_export_invalidation_removes_only_known_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            export_dir = root / "issue682-public-export"
+            export_dir.mkdir()
+            report = export_dir / "issue682-wal-cost-public.json"
+            report.write_bytes(b"stale")
+            mod._invalidate_prior_export(root)
+            self.assertFalse(export_dir.exists())
+
+            # A same-directory keep file makes the state ambiguous. Fail
+            # closed and retain it byte-for-byte.
+            export_dir.mkdir()
+            keep = export_dir / "keep.txt"
+            keep.write_bytes(b"preserve me")
+            with self.assertRaises(OSError):
+                mod._invalidate_prior_export(root)
+            self.assertEqual(keep.read_bytes(), b"preserve me")
+
+    def test_prior_export_symlink_is_rejected_without_touching_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            export_dir = root / "issue682-public-export"
+            export_dir.mkdir()
+            target = root / "keep-target.json"
+            target.write_bytes(b"preserve target")
+            (export_dir / "issue682-wal-cost-public.json").symlink_to(target)
+            with self.assertRaises(OSError):
+                mod._invalidate_prior_export(root)
+            self.assertTrue(target.exists())
+            self.assertEqual(target.read_bytes(), b"preserve target")
+
     def test_threshold_and_mixed_pairs(self):
         rows = [
             row for row in _sample_rows(after_commit_ns=125)
@@ -435,6 +468,109 @@ class QuickOutcomeTests(unittest.TestCase):
         next(row for row in rows if row["engine"] == "candidate"
              and row["round"] == 1)["commit_ns"] = 100
         self.assertEqual(mod._quick_outcome(rows, 1.25), "inconclusive")
+
+    def test_compare_full_audits_exports_full_report_and_failure_invalidates_old_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner_temp = root / "runner-temp"
+            runner_temp.mkdir()
+            workspace = root / "workspace"
+            workspace.mkdir()
+            export_dir = runner_temp / "issue682-public-export"
+            export_dir.mkdir()
+            stale = _sample_report()
+            (export_dir / "issue682-wal-cost-public.json").write_bytes(mod._canonical(stale))
+
+            env_values = {
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_REPOSITORY": "alopex-db/alopex",
+                "ISSUE_NUMBER": "682",
+                "RUNNER_ENVIRONMENT": "github-hosted",
+                "EXPECTED_CONTROLLER_SHA": "f" * 40,
+                "GITHUB_SHA": "f" * 40,
+                "EXPECTED_WAL_COST_SOURCE_TREE": "e" * 40,
+                "GITHUB_WORKSPACE": str(workspace),
+                "RUNNER_TEMP": str(runner_temp),
+            }
+            pin_entries = {
+                arm: {
+                    "source_commit": mod.PINS[arm]["commit"],
+                    "source_tree": mod.PINS[arm]["tree"],
+                    "cargo_lock_sha256": mod.PINS[arm]["lock"],
+                    "parser_sha256": "1" * 64,
+                    "parser_record_sha256": "2" * 64,
+                    "native_sha256": ("a" if arm == "before" else "b") * 64,
+                    "python_tree_sha256": ("c" if arm == "before" else "d") * 64,
+                    "profile": "release",
+                    "ordinary_extension": True,
+                }
+                for arm in mod.ARMS
+            }
+            packages = {arm: root / arm for arm in mod.ARMS}
+            for package in packages.values():
+                package.mkdir()
+            quick_rows = [
+                row for row in _sample_rows()
+                if (row["surface"], row["value_bytes"]) == mod.SHAPES[0]
+                and row["round"] < 4
+            ]
+            for row in quick_rows:
+                if row["engine"] == "candidate" and row["round"] > 0:
+                    row["commit_ns"] = 300
+            full_rows = _sample_rows()
+            matrix = iter((quick_rows, full_rows))
+
+            with patch.dict(os.environ, env_values, clear=False), \
+                 patch.object(mod.scoped_storage, "make_manifest", return_value={}), \
+                 patch.object(mod.capacity, "HostStorageGuard", return_value=lambda **kwargs: None), \
+                 patch.object(mod.rust_preflight, "install_pinned_minimal"), \
+                 patch.object(mod, "_acquire_pair_sources", return_value=({arm: root for arm in mod.ARMS}, {})), \
+                 patch.object(mod.nim_archive, "fetch_archive"), \
+                 patch.object(mod.nim_archive, "extract_archive", return_value=root), \
+                 patch.object(mod.parser_tools, "verify_tools", return_value={"nim": root / "nim", "nimble": root / "nimble"}), \
+                 patch.object(mod.parser_seed, "acquire_seed", return_value=root), \
+                 patch.object(mod, "_build_parser_for_candidate", return_value=root), \
+                 patch.object(mod, "_stage_cargo_vendor"), \
+                 patch.object(mod, "_build_and_stage_arm", side_effect=[(packages[a], pin_entries[a]) for a in mod.ARMS]), \
+                 patch.object(mod, "_run_measurement_matrix", side_effect=lambda *a, **k: next(matrix)), \
+                 patch.object(mod, "check_checkpoint_budget"), \
+                 patch.object(mod, "_write_private", side_effect=lambda path, data: path.write_bytes(data)):
+                exit_code = mod.run_hosted_job(
+                    mod.SHAPES[0], 2.0, True, pins=mod.PINS
+                )
+
+            self.assertEqual(exit_code, 1)  # full report is emitted, quick gate remains a regression
+            output = export_dir / "issue682-wal-cost-public.json"
+            self.assertEqual(audit_mod.main([str(export_dir)]), 0)
+            report = json.loads(output.read_bytes())
+            self.assertEqual(report["rounds"], mod.ROUNDS)
+            self.assertEqual(report["writer_processes"], 48)
+            self.assertEqual(report["reader_processes"], 96)
+
+            # A failed full comparison must remove a previous accepted export.
+            output.write_bytes(mod._canonical(stale))
+            export_dir = runner_temp / "issue682-public-export"
+            with patch.dict(os.environ, env_values, clear=False), \
+                 patch.object(mod.scoped_storage, "make_manifest", return_value={}), \
+                 patch.object(mod.capacity, "HostStorageGuard", return_value=lambda **kwargs: None), \
+                 patch.object(mod.rust_preflight, "install_pinned_minimal"), \
+                 patch.object(mod, "_acquire_pair_sources", return_value=({arm: root for arm in mod.ARMS}, {})), \
+                 patch.object(mod.nim_archive, "fetch_archive"), \
+                 patch.object(mod.nim_archive, "extract_archive", return_value=root), \
+                 patch.object(mod.parser_tools, "verify_tools", return_value={"nim": root / "nim", "nimble": root / "nimble"}), \
+                 patch.object(mod.parser_seed, "acquire_seed", return_value=root), \
+                 patch.object(mod, "_build_parser_for_candidate", return_value=root), \
+                 patch.object(mod, "_stage_cargo_vendor"), \
+                 patch.object(mod, "_build_and_stage_arm", side_effect=[(packages[a], pin_entries[a]) for a in mod.ARMS]), \
+                 patch.object(mod, "_run_measurement_matrix", side_effect=[quick_rows, RuntimeError("full comparison failed")]), \
+                 patch.object(mod, "check_checkpoint_budget"):
+                failed_code = mod.run_hosted_job(
+                    mod.SHAPES[0], 2.0, True, pins=mod.PINS
+                )
+            self.assertEqual(failed_code, 1)
+            self.assertFalse(output.exists())
+            with self.assertRaises((OSError, ValueError)):
+                audit_directory(export_dir)
 
 
 class PinAndDeterminismTests(unittest.TestCase):

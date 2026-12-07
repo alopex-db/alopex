@@ -27,7 +27,11 @@ SUITES = evidence.PHASES
 
 
 class PublicAcceptance:
-    def __init__(self, phase):
+    def __init__(self, phase, *, supplied_input=None, producer_request=None):
+        self.supplied_input = supplied_input
+        self.producer_request = producer_request
+        if bool(supplied_input) != bool(producer_request):
+            raise ValueError("both supplied inputs required")
         self.repo = REPO
         self.phase = phase
         self.suite = os.environ["ALOPEX_ACCEPTANCE_SUITE"]
@@ -146,6 +150,38 @@ class PublicAcceptance:
         self.state["counts"]["legacy_wheel"] = 1
         self.state["legacy_wheel_sha256"] = sha256
 
+    def record_legacy_compatibility_case(self, case, legacy_runtime_path,
+                                         current_runtime_path):
+        pair = cases.runtime_pair(legacy_runtime_path, current_runtime_path)
+        legacy_runtime_sha256 = pair["legacy_sha256"]
+        current_runtime_sha256 = pair["current_sha256"]
+        asset = self.state.get("ordinary_asset")
+        legacy_wheel = self.state.get("legacy_wheel_sha256")
+        if (not isinstance(asset, dict) or asset.get("source_sha") != self.state.get("supplied_binding", {}).get("request", {}).get("source_sha")
+                or legacy_wheel != OLD_WHEEL_SHA256
+                or not re.fullmatch(r"[0-9a-f]{64}", str(legacy_runtime_sha256))
+                or not re.fullmatch(r"[0-9a-f]{64}", str(current_runtime_sha256))):
+            raise EvidenceError("CASE")
+        receipts = self.state.setdefault("legacy_compatibility_cases", [])
+        if (not isinstance(receipts, list)
+                or any(not isinstance(item, dict) for item in receipts)
+                or any(item.get("case") == case for item in receipts)):
+            raise EvidenceError("CASE")
+        group = "container" if case.startswith("container:") else "wal"
+        identities = self.state.setdefault("legacy_runtime_identities", {})
+        if group in identities and identities[group] != pair:
+            raise EvidenceError("CASE")
+        identities[group] = pair
+        receipts.append({
+            "case": case,
+            "source_sha": asset["source_sha"],
+            "legacy_wheel_sha256": legacy_wheel,
+            "current_wheel_sha256": asset["wheel_sha256"],
+            "legacy_runtime_sha256": legacy_runtime_sha256,
+            "current_runtime_sha256": current_runtime_sha256,
+            "result": "pass",
+        })
+
     def prepare(self):
         evidence.checkout_identity()
         if not 0 <= self.phase_started - self.job_started < 600:
@@ -221,7 +257,26 @@ class PublicAcceptance:
     def execute(self):
         if self.phase != "prepare" and self.state_path.is_file():
             self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        supplied = self.supplied_input is not None
+        if supplied or "supplied_binding" in self.state:
+            try:
+                import supplied_phase
+                if not supplied or self.suite != evidence.FULL:
+                    raise ValueError("supplied mode binding required")
+                request = supplied_phase.admit(self, self.supplied_input, self.producer_request)
+                if Path(request["source_repo"]).resolve() != self.repo.resolve():
+                    raise ValueError("supplied execution checkout mismatch")
+            except Exception:
+                self.state["error"] = "SOURCE"
+                if self.state["owned"] and self.work.exists():
+                    shutil.rmtree(self.work, onerror=retry_readonly)
+                self.save()
+                raise
         if self.phase == "publish":
+            if supplied:
+                supplied_phase.publish(self)
+                self.state_path.unlink(missing_ok=True)
+                return
             code = self.state["error"]
             if self.state["completed"] != list(self.phases):
                 code = code or "EVIDENCE"
@@ -243,6 +298,8 @@ class PublicAcceptance:
             if self.phase == "cleanup":
                 self.cleanup()
             else:
+                if self.state["error"] is not None:
+                    raise EvidenceError("EVIDENCE")
                 if self.phase not in self.phases or self.state["completed"] != list(self.phases[:self.phases.index(self.phase)]):
                     raise EvidenceError("EVIDENCE")
                 if self.phase == "prepare":
@@ -250,9 +307,13 @@ class PublicAcceptance:
                         raise EvidenceError("PREPARE")
                     self.prepare()
                 elif self.phase == "parser":
-                    self.parser_build()
+                    if supplied:
+                        supplied_phase.stage_parser(self, request)
+                    else:
+                        self.parser_build()
                 elif self.phase == "toolchain":
-                    self.toolchain()
+                    if not supplied:
+                        self.toolchain()
                 elif self.phase == "verify":
                     evidence.checkout_identity()
                     receipt = evidence.validate_admission(os.environ.get("ALOPEX_PILOT_ADMISSION_PATH", ""))
@@ -267,7 +328,19 @@ class PublicAcceptance:
                             or self.state["legacy_wheel_sha256"] != OLD_WHEEL_SHA256):
                         raise EvidenceError("CASE")
                 else:
-                    getattr(cases, self.phase)(self)
+                    if supplied and self.phase == "normal":
+                        import release_runtime
+                        release_runtime.ordinary(self, request, retain_runtime=True)
+                    elif supplied and self.phase == "legacy":
+                        cases.legacy(self, current_env=supplied_phase.current_env(self, request))
+                    else:
+                        getattr(cases, self.phase)(self)
+                        if supplied and self.phase == "instrumented":
+                            import hashlib
+                            self.state["diagnostic_asset"] = dict(kind="debug-test-hooks",
+                                source_sha=request["source_sha"],
+                                sha256=hashlib.sha256((self.target / "debug/_alopex.dll").read_bytes()).hexdigest(),
+                                parser=request["parser_input"]["manifest_sha256"])
                 self.time_guard()
             if self.phase in ("toolchain", "parser"):
                 self.state["durations"][self.phase] = max(.001, time.time() - self.phase_started)
@@ -275,6 +348,8 @@ class PublicAcceptance:
         except Exception as exc:
             code = getattr(exc, "code", None)
             self.state["error"] = self.state["error"] or (code if code in evidence.ERRORS else self.phase.upper())
+            if supplied and self.state["owned"] and self.work.exists():
+                shutil.rmtree(self.work, onerror=retry_readonly)
             raise
         finally:
             self.save()
@@ -283,9 +358,12 @@ class PublicAcceptance:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=tuple(dict.fromkeys((*SUITES[evidence.FULL], "pilot", "publish"))))
-    phase = parser.parse_args().phase
+    parser.add_argument("--supplied-input")
+    parser.add_argument("--producer-request")
+    args = parser.parse_args()
+    phase = args.phase
     try:
-        PublicAcceptance(phase).execute()
+        PublicAcceptance(phase, supplied_input=args.supplied_input, producer_request=args.producer_request).execute()
     except Exception:
         print("WINDOWS_OVERFLOW_PUBLIC_" + phase.upper() + "_FAILED", file=sys.stderr)
         return 1
