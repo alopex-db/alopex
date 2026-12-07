@@ -299,22 +299,23 @@ fn frequent_term_fts_returns_exact_bounded_windows() {
     run(
         &mut executor,
         &catalog,
-        "INSERT INTO docs SELECT 'token other' FROM GENERATE_SERIES(1,100000) AS g(n)",
+        "INSERT INTO docs SELECT 'token other' FROM GENERATE_SERIES(1,99999) AS g(n)",
     )
     .unwrap();
     let source = "FROM FTS_SEARCH('docs','body','token')";
     let all = format!("SELECT row_id {source}");
-    assert_eq!(
-        run(&mut executor, &catalog, &all)
-            .unwrap()
-            .unwrap()
-            .rows
-            .len(),
-        100_000
-    );
-    run(&mut executor, &catalog, "INSERT INTO docs VALUES ('token')").unwrap();
+    let mut inserted = 99_999;
     for indexed in [false, true] {
         if indexed {
+            run(
+                &mut executor,
+                &catalog,
+                "DROP TABLE docs;
+                 CREATE TABLE docs(body TEXT);
+                 INSERT INTO docs SELECT 'token other' FROM GENERATE_SERIES(1,99999) AS g(n)",
+            )
+            .unwrap();
+            inserted = 99_999;
             run(
                 &mut executor,
                 &catalog,
@@ -322,42 +323,79 @@ fn frequent_term_fts_returns_exact_bounded_windows() {
             )
             .unwrap();
         }
-        assert_eq!(
-            run(&mut executor, &catalog, &all)
+        for expected in [99_999, 100_000, 100_001] {
+            while inserted < expected {
+                let body = if inserted == 100_000 {
+                    "token"
+                } else {
+                    "token other"
+                };
+                run(
+                    &mut executor,
+                    &catalog,
+                    &format!("INSERT INTO docs VALUES ('{body}')"),
+                )
+                .unwrap();
+                inserted += 1;
+            }
+            assert_eq!(
+                run(&mut executor, &catalog, &all)
+                    .unwrap()
+                    .unwrap()
+                    .rows
+                    .len(),
+                expected,
+                "all matches, indexed={indexed}, expected={expected}"
+            );
+            let first = run(&mut executor, &catalog, &format!("{all} LIMIT 10"))
                 .unwrap()
-                .unwrap()
-                .rows
-                .len(),
-            100_001
-        );
-        let first = run(&mut executor, &catalog, &format!("{all} LIMIT 10"))
+                .unwrap();
+            assert_eq!(first.rows.len(), 10);
+            let ranked = run(
+                &mut executor,
+                &catalog,
+                &format!("SELECT row_id, document, rank {source} ORDER BY rank DESC LIMIT 10"),
+            )
             .unwrap()
             .unwrap();
-        assert_eq!(first.rows.len(), 10);
-        let ranked = run(
-            &mut executor,
-            &catalog,
-            &format!("SELECT document, rank {source} ORDER BY rank DESC LIMIT 10"),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(ranked.rows.len(), 10);
-        assert_eq!(
-            ranked.rows[0],
-            vec![SqlValue::Text("token".into()), SqlValue::Double(1.0)]
-        );
-        let offset = run(
-            &mut executor,
-            &catalog,
-            &format!("SELECT row_id {source} ORDER BY rank DESC LIMIT 3 OFFSET 1"),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(offset.rows, first.rows[..3]);
-        // A filter over all 100,001 matches streams cleanly without any 100k cap.
-        let filtered = format!("{all} WHERE rank = 1.0 LIMIT 1");
-        let filtered_res = run(&mut executor, &catalog, &filtered).unwrap().unwrap();
-        assert_eq!(filtered_res.rows.len(), 1);
+            assert_eq!(ranked.rows.len(), 10);
+            if expected == 100_001 {
+                assert_eq!(
+                    ranked.rows[0],
+                    vec![
+                        SqlValue::BigInt(100_001),
+                        SqlValue::Text("token".into()),
+                        SqlValue::Double(1.0),
+                    ],
+                    "late highest-ranked match, indexed={indexed}"
+                );
+            } else {
+                let first_row = &ranked.rows[0];
+                assert!(
+                    matches!(first_row[0], SqlValue::BigInt(row_id) if (1..=expected as i64).contains(&row_id)),
+                    "tied rank has an in-range identity, indexed={indexed}, expected={expected}: {first_row:?}"
+                );
+                assert_eq!(
+                    first_row[1..],
+                    [SqlValue::Text("token other".into()), SqlValue::Double(0.5),],
+                    "first tied rank score, indexed={indexed}, expected={expected}"
+                );
+            }
+            if expected == 100_001 {
+                let offset = run(
+                    &mut executor,
+                    &catalog,
+                    &format!("SELECT row_id {source} ORDER BY rank DESC LIMIT 3 OFFSET 1"),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(offset.rows, first.rows[..3]);
+                // A filter over all 100,001 matches streams cleanly without any 100k cap.
+                let filtered = format!("{all} WHERE rank = 1.0 LIMIT 1");
+                let filtered_res = run(&mut executor, &catalog, &filtered).unwrap().unwrap();
+                assert_eq!(filtered_res.rows.len(), 1);
+            }
+        }
     }
 }
 
