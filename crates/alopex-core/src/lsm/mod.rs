@@ -1370,6 +1370,160 @@ impl LsmKV {
             .set_memtable_size_bytes(active_bytes.saturating_add(imm_bytes));
     }
 
+    pub(crate) fn visit_admitted(
+        &self,
+        ts: u64,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        use crate::kv::{VisitError, VisitFlow, VisitSelection};
+        struct Lease<'a>(&'a dyn crate::kv::ReadAdmission, usize);
+        impl Drop for Lease<'_> {
+            fn drop(&mut self) {
+                self.0.release(self.1);
+            }
+        }
+        let admit = |n| {
+            admission.reserve(n)?;
+            Ok(Lease(admission, n))
+        };
+        let err = |e| match e {
+            Error::MemoryLimitExceeded { limit, requested } => {
+                VisitError::AdmissionDenied { limit, requested }
+            }
+            e => VisitError::Storage(e),
+        };
+        // A commit may already have a timestamp while it publishes its writes.
+        // Wait for publication and pin the source layout across the whole visit.
+        let _snapshot = self.acquire_owned_snapshot_reader();
+        let active = self.active_memtable.read().expect("active lock poisoned");
+        let imm = self
+            .immutable_memtables
+            .read()
+            .expect("immutable lock poisoned");
+        let levels = self.levels.read().expect("levels lock poisoned");
+        let tables = levels.iter().flatten().filter(|m| match selection {
+            VisitSelection::Point(k) => m.key_range.contains(k),
+            VisitSelection::Range(s, e) => {
+                s < e
+                    && m.key_range.last_key.as_slice() >= s
+                    && m.key_range.first_key.as_slice() < e
+            }
+        });
+        let count = tables.clone().count();
+        if count == 0 {
+            return active.visit_visible(&imm, selection, ts, include_value, visitor);
+        }
+        let overflow = || VisitError::MemoryDenied;
+        let _slots = admit(
+            count
+                .checked_mul(std::mem::size_of::<sstable::AdmittedSSTableReader<Lease<'_>>>())
+                .ok_or_else(overflow)?,
+        )
+        .map_err(err)?;
+        let mut readers = Vec::with_capacity(count);
+        for meta in tables {
+            // A u64 filename occupies at most 20 digits plus ".sst".
+            let mut name = [0u8; 24];
+            let mut output = std::io::Cursor::new(&mut name[..]);
+            std::io::Write::write_fmt(&mut output, format_args!("{}.sst", meta.id))
+                .map_err(|e| VisitError::Storage(e.into()))?;
+            let used = output.position() as usize;
+            let capacity = self
+                .sst_dir
+                .as_os_str()
+                .len()
+                .checked_add(1 + used)
+                .ok_or_else(overflow)?;
+            let _path_lease = admit(capacity).map_err(err)?;
+            let mut path = std::path::PathBuf::with_capacity(capacity);
+            path.push(&self.sst_dir);
+            path.push(std::str::from_utf8(&name[..used]).expect("ASCII table name"));
+            readers.push(sstable::AdmittedSSTableReader::open(&path, admit).map_err(err)?);
+        }
+        let mut lower: Option<(Vec<u8>, Lease<'_>)> = None;
+        loop {
+            let current = match selection {
+                VisitSelection::Range(start, end) => {
+                    VisitSelection::Range(lower.as_ref().map_or(start, |b| b.0.as_slice()), end)
+                }
+                point => point,
+            };
+            struct Candidate<'a> {
+                key: Vec<u8>,
+                value: Option<Vec<u8>>,
+                version: (u64, u64),
+                _lease: Lease<'a>,
+            }
+            let mut best: Option<Candidate<'_>> = None;
+            let mut consider =
+                |key: &[u8], value: Option<&[u8]>, timestamp, sequence| -> Result<bool> {
+                    let version = (timestamp, sequence);
+                    if best.as_ref().is_none_or(|b| {
+                        key < b.key.as_slice() || (key == b.key && version > b.version)
+                    }) {
+                        let bytes = key
+                            .len()
+                            .checked_add(if include_value {
+                                value.map_or(0, |v| v.len())
+                            } else {
+                                0
+                            })
+                            .ok_or(Error::MemoryLimitExceeded {
+                                limit: usize::MAX,
+                                requested: usize::MAX,
+                            })?;
+                        let lease = admit(bytes)?;
+                        best = Some(Candidate {
+                            key: key.to_vec(),
+                            value: value.map(|v| {
+                                if include_value {
+                                    v.to_vec()
+                                } else {
+                                    Vec::new()
+                                }
+                            }),
+                            version,
+                            _lease: lease,
+                        });
+                    }
+                    Ok(false)
+                };
+            active.first_visible(&imm, current, ts, |k, e| {
+                consider(k, e.value.as_deref(), e.timestamp, e.sequence)
+                    .map(|_| ())
+                    .map_err(err)
+            })?;
+            for reader in &mut readers {
+                match current {
+                    VisitSelection::Point(k) => reader.visit_point(k, ts, admit, &mut consider),
+                    VisitSelection::Range(s, e) => {
+                        reader.visit_range(s, Some(e), ts, admit, &mut consider)
+                    }
+                }
+                .map_err(err)?;
+            }
+            let Some(best) = best else { break };
+            if let Some(v) = best.value.as_deref() {
+                if visitor(&best.key, include_value.then_some(v))?.is_break() {
+                    return Ok(VisitFlow::Break(()));
+                }
+            }
+            if matches!(selection, VisitSelection::Point(_)) {
+                break;
+            }
+            let len = best.key.len().checked_add(1).ok_or_else(overflow)?;
+            let lease = admit(len).map_err(err)?;
+            let mut next = Vec::with_capacity(len);
+            next.extend_from_slice(&best.key);
+            next.push(0);
+            lower = Some((next, lease));
+        }
+        Ok(VisitFlow::Continue(()))
+    }
+
     pub(crate) fn visit_memtables(
         &self,
         ts: u64,
@@ -2276,6 +2430,29 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         self.store
             .visit_memtables(self.start_ts, selection, include_value, visitor)
     }
+
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        if let crate::kv::VisitSelection::Point(k) = selection {
+            if let Some(staged) = self.write_set.get(k) {
+                return match staged {
+                    Some(v) => visitor(k, include_value.then_some(v.as_slice())),
+                    None => Ok(crate::kv::VisitFlow::Continue(())),
+                };
+            }
+        }
+        if self.mode != TxnMode::ReadOnly {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        self.store
+            .visit_admitted(self.start_ts, selection, include_value, admission, visitor)
+    }
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {
         if let Some(v) = self.write_set.get(key) {
             return Ok(v.clone());
@@ -2813,6 +2990,69 @@ mod methods {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn admitted_native_combines_immutable_active_and_cached_disk() {
+        use crate::kv::{ReadAdmission, VisitError, VisitFlow, VisitSelection};
+        struct Account;
+        impl ReadAdmission for Account {
+            fn reserve(&self, _: usize) -> Result<()> {
+                Ok(())
+            }
+            fn release(&self, _: usize) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = LsmKV::open_with_config(dir.path(), test_config()).unwrap();
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        for key in [b"a", b"b", b"d"] {
+            tx.put(key.to_vec(), vec![1]).unwrap();
+        }
+        tx.commit_self().unwrap();
+        store.flush().unwrap();
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        tx.delete(b"b".to_vec()).unwrap();
+        tx.put(b"c".to_vec(), vec![2]).unwrap();
+        assert!(tx
+            .visit_entries_admitted(VisitSelection::Point(b"c"), true, &Account, &mut |_, v| {
+                assert_eq!(v, Some([2].as_slice()));
+                Ok(VisitFlow::Break(()))
+            })
+            .unwrap()
+            .is_break());
+        assert!(matches!(
+            tx.visit_entries_admitted(
+                VisitSelection::Point(b"d"),
+                true,
+                &Account,
+                &mut |_, _| panic!()
+            ),
+            Err(VisitError::Unsupported)
+        ));
+        tx.commit_self().unwrap();
+        store.flush_inner().unwrap();
+        assert!(!store.immutable_memtables.read().unwrap().is_empty());
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        tx.put(b"a".to_vec(), vec![3]).unwrap();
+        tx.commit_self().unwrap();
+        let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+        assert_eq!(tx.get(&b"d".to_vec()).unwrap(), Some(vec![1]));
+        let mut rows = Vec::new();
+        assert!(tx
+            .visit_entries_admitted(
+                VisitSelection::Range(b"a", b"e"),
+                true,
+                &Account,
+                &mut |k, v| {
+                    assert_eq!(store.owned_snapshot_gate.state.lock().unwrap().readers, 1);
+                    rows.push((k[0], v.unwrap()[0]));
+                    Ok(VisitFlow::Continue(()))
+                }
+            )
+            .unwrap()
+            .is_continue());
+        assert_eq!(rows, [(b'a', 3), (b'c', 2), (b'd', 1)]);
+        assert_eq!(store.owned_snapshot_gate.state.lock().unwrap().readers, 0);
     }
 
     #[test]

@@ -93,6 +93,20 @@ impl<'a> std::borrow::Borrow<dyn SeekKey + 'a> for InternalKey {
 }
 
 impl MemTable {
+    pub(super) fn first_visible(
+        &self,
+        imm: &std::collections::VecDeque<Arc<ImmutableMemTable>>,
+        selection: crate::kv::VisitSelection<'_>,
+        ts: u64,
+        mut visit: impl FnMut(&[u8], &MemTableEntry) -> Result<(), crate::kv::VisitError>,
+    ) -> Result<(), crate::kv::VisitError> {
+        self.visit_versions(imm, selection, ts, |key, entry| {
+            visit(key, entry)?;
+            Ok(crate::kv::VisitFlow::Break(()))
+        })
+        .map(|_| ())
+    }
+
     pub(super) fn visit_visible(
         &self,
         imm: &std::collections::VecDeque<Arc<ImmutableMemTable>>,
@@ -100,6 +114,24 @@ impl MemTable {
         ts: u64,
         include_value: bool,
         visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        self.visit_versions(imm, selection, ts, |key, entry| {
+            match entry.value.as_deref() {
+                Some(v) => visitor(key, include_value.then_some(v)),
+                None => Ok(crate::kv::VisitFlow::Continue(())),
+            }
+        })
+    }
+
+    fn visit_versions(
+        &self,
+        imm: &std::collections::VecDeque<Arc<ImmutableMemTable>>,
+        selection: crate::kv::VisitSelection<'_>,
+        ts: u64,
+        mut visit: impl FnMut(
+            &[u8],
+            &MemTableEntry,
+        ) -> Result<crate::kv::VisitFlow, crate::kv::VisitError>,
     ) -> Result<crate::kv::VisitFlow, crate::kv::VisitError> {
         use crate::kv::{VisitFlow, VisitSelection};
         let active = self.data.read().expect("memtable lock poisoned");
@@ -139,17 +171,12 @@ impl MemTable {
                     }
                     break;
                 }
-                if best.is_some() && matches!(selection, VisitSelection::Point(_)) {
-                    break;
-                }
             }
             let Some((key, entry)) = best else {
                 break;
             };
-            if let Some(value) = &entry.value {
-                if visitor(key, include_value.then_some(value.as_slice()))?.is_break() {
-                    return Ok(VisitFlow::Break(()));
-                }
+            if visit(key, entry)?.is_break() {
+                return Ok(VisitFlow::Break(()));
             }
             if matches!(selection, VisitSelection::Point(_)) {
                 break;

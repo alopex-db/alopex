@@ -59,6 +59,18 @@ pub trait OwnedKVTransaction: Send {
         Err(crate::kv::VisitError::Unsupported)
     }
 
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let _ = admission;
+        self.visit_entries(selection, include_value, visitor)
+    }
+
     /// Read one key at the transaction's snapshot.
     fn get(&mut self, key: &Key) -> Result<Option<Value>>;
 
@@ -217,6 +229,18 @@ impl<'a> KVTransaction<'a> for OwnedKVTransactionAdapter<'a> {
     ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
         self.transaction
             .visit_entries(selection, include_value, visitor)
+    }
+
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        self.transaction
+            .visit_entries_admitted(selection, include_value, admission, visitor)
     }
 
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {

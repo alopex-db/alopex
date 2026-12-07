@@ -296,6 +296,42 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
             .map_err(crate::kv::VisitError::Storage)?
             .visit_memtables(state.start_timestamp, selection, include_value, visitor)
     }
+
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let state = self
+            .state
+            .lock()
+            .expect("owned LSM transaction mutex poisoned");
+        Self::ensure_active(&state).map_err(crate::kv::VisitError::Storage)?;
+
+        if let crate::kv::VisitSelection::Point(k) = selection {
+            if let Some(staged) = state.write_set.get(k) {
+                return match staged {
+                    Some(v) => visitor(k, include_value.then_some(v.as_slice())),
+                    None => Ok(crate::kv::VisitFlow::Continue(())),
+                };
+            }
+        }
+        if state.mode != TxnMode::ReadOnly {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        self.lsm()
+            .map_err(crate::kv::VisitError::Storage)?
+            .visit_admitted(
+                state.start_timestamp,
+                selection,
+                include_value,
+                admission,
+                visitor,
+            )
+    }
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {
         let mut state = self
             .state
@@ -758,6 +794,27 @@ impl<'a> KVTransaction<'a> for AnyKVTransaction<'a> {
         }
     }
 
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        match self {
+            Self::Memory(tx) => {
+                tx.visit_entries_admitted(selection, include_value, admission, visitor)
+            }
+            Self::Owned(tx) => {
+                tx.visit_entries_admitted(selection, include_value, admission, visitor)
+            }
+            Self::Lsm(tx) => {
+                tx.visit_entries_admitted(selection, include_value, admission, visitor)
+            }
+        }
+    }
+
     fn get(&mut self, key: &crate::types::Key) -> Result<Option<crate::types::Value>> {
         match self {
             Self::Memory(tx) => tx.get(key),
@@ -997,6 +1054,194 @@ mod tests {
             })
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn admitted_disk_transaction_merge_denial_and_early_stop() {
+        use crate::kv::{
+            KVStore, KVTransaction, OwnedKVStore, ReadAdmission, VisitError, VisitFlow,
+            VisitSelection,
+        };
+        use crate::lsm::sstable::{ADMITTED_ALLOCATIONS, ADMITTED_BLOCK_READS};
+        use std::cell::Cell;
+        #[derive(Default)]
+        struct Account {
+            live: Cell<usize>,
+            calls: Cell<usize>,
+            deny: Cell<usize>,
+            peak: Cell<usize>,
+            limit: Cell<Option<usize>>,
+        }
+        impl ReadAdmission for Account {
+            fn reserve(&self, n: usize) -> crate::error::Result<()> {
+                let call = self.calls.get() + 1;
+                self.calls.set(call);
+                if self.deny.get() == call
+                    || self.limit.get().is_some_and(|l| self.live.get() + n > l)
+                {
+                    return Err(crate::error::Error::MemoryLimitExceeded {
+                        limit: self.limit.get().unwrap_or(self.live.get()),
+                        requested: self.live.get() + n,
+                    });
+                }
+                self.live.set(self.live.get() + n);
+                self.peak.set(self.live.get().max(self.peak.get()));
+                Ok(())
+            }
+            fn release(&self, n: usize) {
+                self.live.set(self.live.get() - n);
+            }
+        }
+        use crate::lsm::sstable::CompressionType;
+        for codec in [
+            CompressionType::None,
+            #[cfg(feature = "compression-lz4")]
+            CompressionType::Lz4,
+            #[cfg(feature = "compression-zstd")]
+            CompressionType::Zstd { level: 1 },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = crate::lsm::LsmKVConfig::default();
+            config.sstable.compression = codec;
+            let store = Arc::new(
+                StorageFactory::create(StorageMode::Disk {
+                    path: dir.path().to_owned(),
+                    config: Some(config),
+                })
+                .unwrap(),
+            );
+            let key = |n: u32| n.to_be_bytes().to_vec();
+            let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+            for n in 0..4096 {
+                writer
+                    .put(key(n), vec![7; if n == 1 { 65536 } else { 16 }])
+                    .unwrap();
+            }
+            writer.commit_self().unwrap();
+            store.flush().unwrap();
+            let mut historic = store.begin(TxnMode::ReadOnly).unwrap();
+            let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+            writer.delete(key(0)).unwrap();
+            writer.put(key(2), vec![8]).unwrap();
+            writer.commit_self().unwrap();
+            store.flush().unwrap();
+            let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+            writer.put(key(2), vec![9]).unwrap();
+            writer.commit_self().unwrap();
+            let budget = Account::default();
+            let historic_flow = historic
+                .visit_entries_admitted(
+                    VisitSelection::Point(&key(0)),
+                    true,
+                    &budget,
+                    &mut |_, v| {
+                        assert_eq!(v, Some([7; 16].as_slice()));
+                        Ok(VisitFlow::Break(()))
+                    },
+                )
+                .unwrap();
+            assert!(historic_flow.is_break());
+            let mut tx = store
+                .clone()
+                .begin_owned_kv_transaction(TxnMode::ReadOnly)
+                .unwrap();
+            let start = key(0);
+            let end = key(4096);
+            let range = VisitSelection::Range(&start, &end);
+            let mut first = |k: &[u8], v: Option<&[u8]>| {
+                assert_eq!(k, key(1));
+                assert!(v.is_none());
+                Ok(VisitFlow::Break(()))
+            };
+            budget.calls.set(0);
+            let reads = ADMITTED_BLOCK_READS.with(Cell::get);
+            let alloc = ADMITTED_ALLOCATIONS.with(Cell::get);
+            assert!(tx
+                .visit_entries_admitted(range, false, &budget, &mut first)
+                .unwrap()
+                .is_break());
+            assert!(ADMITTED_BLOCK_READS.with(Cell::get) - reads <= 4);
+            assert!(ADMITTED_ALLOCATIONS.with(Cell::get) - alloc <= 10);
+            assert_eq!(budget.live.get(), 0);
+            for deny in 1..=budget.calls.get() {
+                budget.calls.set(0);
+                budget.deny.set(deny);
+                assert!(matches!(
+                    tx.visit_entries_admitted(range, false, &budget, &mut first),
+                    Err(VisitError::AdmissionDenied{limit,requested}) if requested>=limit
+                ));
+                assert_eq!(budget.live.get(), 0);
+            }
+            budget.deny.set(0);
+            let giant_key = key(1);
+            let point = VisitSelection::Point(&giant_key);
+            budget.peak.set(0);
+            assert!(tx
+                .visit_entries_admitted(point, false, &budget, &mut first)
+                .unwrap()
+                .is_break());
+            let keys_only_peak = budget.peak.get();
+            budget.limit.set(Some(keys_only_peak));
+            assert!(tx
+                .visit_entries_admitted(point, false, &budget, &mut first)
+                .unwrap()
+                .is_break());
+            assert!(
+                matches!(tx.visit_entries_admitted(point,true,&budget,&mut |_,_|panic!("unexpected delivery")),Err(VisitError::AdmissionDenied{limit,requested}) if limit==keys_only_peak && requested>limit)
+            );
+            budget.limit.set(Some(keys_only_peak - 1));
+            assert!(matches!(
+                tx.visit_entries_admitted(point, false, &budget, &mut first),
+                Err(VisitError::AdmissionDenied { .. })
+            ));
+            budget.limit.set(None);
+            assert!(matches!(
+                tx.visit_entries_admitted(point, true, &budget, &mut |_, v| {
+                    assert_eq!(v.unwrap().len(), 65536);
+                    Err(VisitError::Visitor)
+                }),
+                Err(VisitError::Visitor)
+            ));
+            assert_eq!(budget.live.get(), 0);
+            let mut rows = Vec::new();
+            let flow = tx
+                .visit_entries_admitted(
+                    VisitSelection::Range(&key(2), &key(4)),
+                    true,
+                    &budget,
+                    &mut |k, v| {
+                        rows.push((k.to_vec(), v.unwrap().to_vec()));
+                        Ok(VisitFlow::Continue(()))
+                    },
+                )
+                .unwrap();
+            assert_eq!(rows, vec![(key(2), vec![9]), (key(3), vec![7; 16])]);
+            assert_eq!(budget.live.get(), 0);
+            assert!(flow.is_continue());
+            let AnyKV::Lsm(lsm) = store.as_ref() else {
+                unreachable!()
+            };
+            let file = std::fs::read_dir(&lsm.sst_dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "sst"))
+                .unwrap();
+            let original = std::fs::read(&file).unwrap();
+            let mut damaged = original.clone();
+            let middle = damaged.len() / 2;
+            damaged[middle] ^= 1;
+            std::fs::write(&file, &damaged).unwrap();
+            assert!(matches!(
+                tx.visit_entries_admitted(range, false, &budget, &mut first),
+                Err(VisitError::Storage(crate::error::Error::ChecksumMismatch))
+            ));
+            assert_eq!(budget.live.get(), 0);
+            std::fs::write(&file, original).unwrap();
+            assert!(tx
+                .visit_entries_admitted(range, false, &budget, &mut first)
+                .unwrap()
+                .is_break());
+        }
     }
 
     #[test]

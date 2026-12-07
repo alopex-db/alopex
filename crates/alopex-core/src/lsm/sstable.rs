@@ -907,13 +907,17 @@ fn validated_file(path: &Path) -> Result<(File, SSTableHeader, SSTableFooter, Co
 }
 
 #[cfg(test)]
-std::thread_local! { static ADMITTED_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+std::thread_local! { pub(crate) static ADMITTED_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+std::thread_local! { pub(crate) static ADMITTED_BLOCK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 fn admitted_bytes<L>(n: usize, admit: &impl Fn(usize) -> Result<L>) -> Result<(Vec<u8>, L)> {
     let lease = admit(n)?;
+    let bytes = vec![0; n];
     #[cfg(test)]
     ADMITTED_ALLOCATIONS.with(|c| c.set(c.get() + 1));
-    Ok((vec![0; n], lease))
+    Ok((bytes, lease))
 }
 
 /// Cold reader retaining just the serialized index and its caller-owned lease.
@@ -1039,6 +1043,8 @@ impl<L> AdmittedSSTableReader<L> {
             let block = &mut physical.0;
             self.file.seek(SeekFrom::Start(off))?;
             self.file.read_exact(block)?;
+            #[cfg(test)]
+            ADMITTED_BLOCK_READS.with(|c| c.set(c.get() + 1));
             let crc_pos = block.len() - 4;
             if crc32(&block[..crc_pos]) != u32::from_le_bytes(block[crc_pos..].try_into().unwrap())
             {
