@@ -24,7 +24,7 @@ pub(crate) fn memory_limit_exceeded(requested: u64, limit: u64) -> ExecutorError
     }
 }
 
-fn checked_add_bytes(lhs: u64, rhs: u64, limit: Option<u64>) -> Result<u64> {
+pub(crate) fn checked_add_bytes(lhs: u64, rhs: u64, limit: Option<u64>) -> Result<u64> {
     lhs.checked_add(rhs).ok_or_else(|| match limit {
         Some(limit) => memory_limit_exceeded(u64::MAX, limit),
         None => ExecutorError::ResourceExhausted {
@@ -148,6 +148,14 @@ impl CheckedMemoryBudget {
     pub(crate) fn reset(&mut self) {
         self.used_bytes = 0;
         self.observe();
+    }
+}
+
+impl Drop for CheckedMemoryBudget {
+    fn drop(&mut self) {
+        if self.used_bytes != 0 && !std::thread::panicking() {
+            self.reset();
+        }
     }
 }
 

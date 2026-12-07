@@ -11,12 +11,13 @@ use crate::catalog::{Catalog, ColumnMetadata, IndexMetadata, TableMetadata};
 use crate::executor::evaluator::fts::document_score;
 use crate::executor::fts_bridge;
 use crate::executor::memory::{
-    CheckedMemoryBudget, MemoryPolicy, max_fitting_batch_len, row_accounted_bytes,
+    CheckedMemoryBudget, MemoryPolicy, checked_add_bytes, max_fitting_batch_len,
+    row_accounted_bytes,
 };
 use crate::executor::{ExecutorError, Result, Row};
 use crate::fts;
 use crate::planner::ResolvedType;
-use crate::planner::typed_expr::{TypedExpr, TypedExprKind};
+use crate::planner::typed_expr::TypedExpr;
 use crate::storage::{SqlTxn, SqlValue};
 
 use super::iterator::RowIterator;
@@ -101,10 +102,10 @@ where
     pub(crate) fn new<C: Catalog + ?Sized>(
         txn: SharedTxn<'a, T>,
         catalog: &C,
-        args: &[SqlValue],
+        args: Vec<SqlValue>,
         schema: Vec<ColumnMetadata>,
         needed: Option<FtsNeededColumns>,
-        memory: Option<&MemoryPolicy>,
+        mut budget: CheckedMemoryBudget,
     ) -> Result<Self> {
         let argument = |index: usize| match args.get(index) {
             Some(SqlValue::Text(value)) => Ok(value.as_str()),
@@ -173,21 +174,31 @@ where
             });
         }
 
-        // Fail fast on missing/broken analyzers even if the query or table is empty.
-        fts::tokenize(config, "").map_err(|reason| ExecutorError::InvalidOperation {
+        let invalid = |reason| ExecutorError::InvalidOperation {
             operation: "FTS_SEARCH".into(),
             reason,
-        })?;
-        let query = fts::parse_tsquery(config, query_text).map_err(|reason| {
-            ExecutorError::InvalidOperation {
-                operation: "FTS_SEARCH".into(),
-                reason,
-            }
-        })?;
-
-        let mut budget = CheckedMemoryBudget::new(memory.cloned()).with_stage("source");
+        };
+        let arg_bytes = budget.used_bytes();
+        budget.try_reserve(config.len() as u64)?;
+        let config = config.to_owned();
+        let query =
+            if config.eq_ignore_ascii_case("simple") || config.eq_ignore_ascii_case("english") {
+                let parser = fts::BuiltinQueryPlan::new(query_text).map_err(invalid)?;
+                let slots = parser.token_bytes();
+                budget.try_reserve(slots + parser.tree_bytes)?;
+                let query = parser.parse(&config).map_err(invalid)?;
+                budget.release(slots)?;
+                query
+            } else {
+                fts::tokenize(&config, "").map_err(invalid)?;
+                let query = fts::parse_tsquery(&config, query_text).map_err(invalid)?;
+                budget.try_reserve(fts::query_heap_bytes(&query, String::capacity) as u64)?;
+                query
+            };
+        drop(args);
+        budget.release(arg_bytes)?;
         let mode = match index {
-            Some(index) => match fts_bridge::index_candidate_terms(&index, &query)? {
+            Some(index) => match fts_bridge::index_candidate_terms(&index, &query, &mut budget)? {
                 Some(terms) => {
                     let postings_batch = posting_batch_for_budget(&budget, terms.len());
                     let (cursors, heap) = posting_cursors(terms, &mut budget)?;
@@ -217,7 +228,7 @@ where
             table,
             column,
             primary_key_indices,
-            config: config.to_owned(),
+            config,
             query,
             schema,
             needed,
@@ -252,6 +263,22 @@ where
 
     pub(crate) fn query(&self) -> &fts::Query {
         &self.query
+    }
+
+    fn finish(&mut self) {
+        self.mode = FtsMode::Scan {
+            next_row_id: 0,
+            exhausted: true,
+        };
+        self.config = String::new();
+        self.query = fts::Query::Term {
+            text: String::new(),
+            prefix: false,
+        };
+        self.row_buffer = VecDeque::new();
+        if !std::thread::panicking() {
+            self.budget.reset();
+        }
     }
 
     fn refill(&mut self) -> Result<bool> {
@@ -452,10 +479,10 @@ where
         budget.try_reserve(decoded as u64)?;
         let result = (|| {
             let SqlValue::Text(document) = &table_row[column] else {
-                return Ok(0);
+                return Ok(None);
             };
             let score = document_score(budget, config, document, query)?;
-            let Some(score) = score else { return Ok(0) };
+            let Some(score) = score else { return Ok(None) };
             let signed_row_id =
                 i64::try_from(row_id).map_err(|_| ExecutorError::InvalidOperation {
                     operation: "FTS_SEARCH".into(),
@@ -491,15 +518,18 @@ where
                 0
             };
             // Keep the old queue reservation through replacement. append moves the retained rows.
-            if let Err(e) = budget.try_reserve((payload + new_cap * size_of::<Row>()) as u64) {
+            let retiring = (decoded - transferred) as u64;
+            let queue = (new_cap * size_of::<Row>()) as u64;
+            // Validate both peaks before moving anything out of the retryable storage row.
+            let after_transfer = budget.used_bytes() - retiring;
+            let limit = budget.limit_bytes();
+            if let Err(e) = checked_add_bytes(after_transfer, payload as u64, limit)
+                .and_then(|live| checked_add_bytes(live, queue, limit))
+                .and_then(|peak| budget.check_single(peak))
+                .and_then(|()| budget.try_reserve(payload as u64))
+            {
                 budget.release(headline_val.owned_heap_bytes() as u64)?;
                 return Err(e);
-            }
-            if new_cap != 0 {
-                let mut replacement = VecDeque::with_capacity(new_cap);
-                replacement.append(buffer);
-                *buffer = replacement;
-                budget.release((old_cap * size_of::<Row>()) as u64)?;
             }
             let mut values = Vec::with_capacity(value_count);
             values.push(SqlValue::BigInt(signed_row_id));
@@ -518,19 +548,30 @@ where
             if needed.document {
                 values[1] = std::mem::replace(&mut table_row[column], SqlValue::Null);
             }
-            buffer.push_back(Row::new(row_id, values));
-            Ok(transferred)
+            Ok(Some((Row::new(row_id, values), transferred, new_cap)))
         })();
-        // On failure the storage row remains intact for an adaptive posting retry.
-        let transferred = match result {
-            Ok(bytes) => bytes,
+        let next = match result {
+            Ok(next) => next,
             Err(err) => {
                 budget.release(decoded as u64)?;
                 return Err(err);
             }
         };
         *table_row = Vec::new();
-        budget.release((decoded - transferred) as u64)
+        let Some((row, transferred, new_cap)) = next else {
+            return budget.release(decoded as u64);
+        };
+        budget.release((decoded - transferred) as u64)?;
+        if new_cap != 0 {
+            let old_cap = buffer.capacity();
+            budget.try_reserve((new_cap * size_of::<Row>()) as u64)?;
+            let mut replacement = VecDeque::with_capacity(new_cap);
+            replacement.append(buffer);
+            *buffer = replacement;
+            budget.release((old_cap * size_of::<Row>()) as u64)?;
+        }
+        buffer.push_back(row);
+        Ok(())
     }
 }
 
@@ -540,14 +581,7 @@ where
     T: SqlTxn<'txn, S>,
 {
     fn drop(&mut self) {
-        self.mode = FtsMode::Scan {
-            next_row_id: 0,
-            exhausted: true,
-        };
-        self.row_buffer = VecDeque::new();
-        if !std::thread::panicking() {
-            self.budget.reset();
-        }
+        self.finish();
     }
 }
 
@@ -559,32 +593,17 @@ where
     fn next_row(&mut self) -> Option<Result<Row>> {
         while self.row_buffer.is_empty() {
             if let Some(err) = self.pending_error.take() {
-                self.mode = FtsMode::Scan {
-                    next_row_id: 0,
-                    exhausted: true,
-                };
-                self.row_buffer = VecDeque::new();
-                self.budget.reset();
+                self.finish();
                 return Some(Err(err));
             }
             match self.refill() {
                 Ok(true) => continue,
                 Ok(false) => {
-                    self.mode = FtsMode::Scan {
-                        next_row_id: 0,
-                        exhausted: true,
-                    };
-                    self.row_buffer = VecDeque::new();
-                    self.budget.reset();
+                    self.finish();
                     return None;
                 }
                 Err(err) => {
-                    self.mode = FtsMode::Scan {
-                        next_row_id: 0,
-                        exhausted: true,
-                    };
-                    self.row_buffer = VecDeque::new();
-                    self.budget.reset();
+                    self.finish();
                     return Some(Err(err));
                 }
             }
@@ -609,14 +628,6 @@ where
     fn schema(&self) -> &[ColumnMetadata] {
         &self.schema
     }
-}
-
-pub(super) fn contains_match(predicate: &TypedExpr) -> bool {
-    matches!(&predicate.kind, TypedExprKind::BinaryOp {left, op: crate::ast::expr::BinaryOp::TsMatch, ..}
-        if crate::executor::evaluator::fts::builtin_vector_column(left).is_some())
-        || super::subquery_plan::expr_children(predicate)
-            .into_iter()
-            .any(contains_match)
 }
 
 fn evaluate_candidate(
@@ -666,10 +677,9 @@ where
         index: IndexMetadata,
         terms: Vec<String>,
         needed_columns: Option<Vec<bool>>,
-        memory: Option<&MemoryPolicy>,
+        mut budget: CheckedMemoryBudget,
         predicate: TypedExpr,
     ) -> Result<Self> {
-        let mut budget = CheckedMemoryBudget::new(memory.cloned()).with_stage("source");
         let postings_batch = posting_batch_for_budget(&budget, terms.len());
         let (cursors, heap) = posting_cursors(terms, &mut budget)?;
         Ok(Self {
@@ -914,7 +924,7 @@ where
 }
 
 // Returns a string whose capacity remains charged to the caller.
-fn admitted_headline(
+pub(crate) fn admitted_headline(
     budget: &mut CheckedMemoryBudget,
     config: &str,
     document: &str,
@@ -959,10 +969,9 @@ pub(crate) enum LateMaterializeSource {
         table: TableMetadata,
         text_column: usize,
         primary_key_indices: Vec<usize>,
-        config: String,
-        query: fts::Query,
+        headline: Option<(String, fts::Query)>,
+        budget: CheckedMemoryBudget,
         hydrate_document: bool,
-        hydrate_headline: bool,
         hydrate_pks: Vec<usize>,
     },
 }
@@ -978,7 +987,6 @@ where
     txn: SharedTxn<'a, T>,
     source: LateMaterializeSource,
     schema: Vec<ColumnMetadata>,
-    budget: CheckedMemoryBudget,
     _marker: PhantomData<&'txn S>,
 }
 
@@ -991,7 +999,6 @@ where
         input: Box<dyn RowIterator + 'a>,
         txn: SharedTxn<'a, T>,
         source: LateMaterializeSource,
-        memory: Option<&MemoryPolicy>,
     ) -> Self {
         let schema = input.schema().to_vec();
         Self {
@@ -999,7 +1006,6 @@ where
             txn,
             source,
             schema,
-            budget: CheckedMemoryBudget::new(memory.cloned()).with_stage("hydrate"),
             _marker: PhantomData,
         }
     }
@@ -1021,21 +1027,20 @@ where
                 row.row_id, table.name
             ),
         })?;
-        match &self.source {
+        match &mut self.source {
             LateMaterializeSource::Table {
                 deferred_indices, ..
             } => {
-                for &idx in deferred_indices {
+                for &idx in deferred_indices.iter() {
                     row.values[idx] = full_row[idx].clone();
                 }
             }
             LateMaterializeSource::Fts {
                 text_column,
                 primary_key_indices,
-                config,
-                query,
+                headline,
+                budget,
                 hydrate_document,
-                hydrate_headline,
                 hydrate_pks,
                 ..
             } => {
@@ -1045,7 +1050,6 @@ where
                         reason: "FTS document column is not TEXT".into(),
                     });
                 };
-                let budget = &mut self.budget;
                 let decoded = full_row.capacity() * size_of::<SqlValue>()
                     + full_row
                         .iter()
@@ -1059,11 +1063,11 @@ where
                         .map(SqlValue::owned_heap_bytes)
                         .sum::<usize>();
                 budget.try_reserve((decoded + projected) as u64)?;
-                if *hydrate_headline {
+                if let Some((config, query)) = headline {
                     row.values[3] =
                         SqlValue::Text(admitted_headline(budget, config, document, query)?);
                 }
-                for &pk_pos in hydrate_pks {
+                for &pk_pos in hydrate_pks.iter() {
                     let idx = primary_key_indices[pk_pos];
                     row.values[4 + pk_pos] = if *hydrate_document && idx == *text_column {
                         budget.try_reserve(full_row[idx].owned_heap_bytes() as u64)?;
@@ -1091,9 +1095,15 @@ where
             Ok(row) => row,
             Err(err) => return Some(Err(err)),
         };
+        let initial = match &self.source {
+            LateMaterializeSource::Fts { budget, .. } => budget.used_bytes(),
+            _ => 0,
+        };
         let result = self.hydrate_row(row);
-        if matches!(self.source, LateMaterializeSource::Fts { .. }) {
-            self.budget.reset();
+        if let LateMaterializeSource::Fts { budget, .. } = &mut self.source {
+            if let Err(err) = budget.release(budget.used_bytes() - initial) {
+                return Some(Err(err));
+            }
         }
         Some(result)
     }
@@ -1275,7 +1285,9 @@ fn posting_cursors(
     budget: &mut CheckedMemoryBudget,
 ) -> Result<(Box<[TermPostingCursor]>, BinaryHeap<Reverse<(u64, usize)>>)> {
     let count = terms.len();
-    budget.try_reserve(cursor_owner_bytes(terms.iter())?)?;
+    let old_slots = terms.capacity() * size_of::<String>();
+    let string_bytes: u64 = terms.iter().map(|s| s.capacity() as u64).sum();
+    budget.try_reserve(cursor_owner_bytes(terms.iter())? - string_bytes)?;
     let cursors = terms
         .into_iter()
         .map(|term| TermPostingCursor {
@@ -1287,6 +1299,7 @@ fn posting_cursors(
         })
         .collect::<Vec<_>>()
         .into_boxed_slice();
+    budget.release(old_slots as u64)?;
     Ok((cursors, BinaryHeap::with_capacity(count)))
 }
 

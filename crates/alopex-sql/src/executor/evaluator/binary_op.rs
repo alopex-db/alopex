@@ -15,9 +15,11 @@ pub fn eval_binary_op(
 ) -> Result<SqlValue> {
     if matches!(op, BinaryOp::TsMatch)
         && let Some(source) = &ctx.source
-        && let Some((column, config)) = crate::executor::evaluator::fts::builtin_vector_column(left)
     {
-        return super::fts::eval_builtin_match(column, config, right, ctx, source);
+        if let Some(vector_args) = super::fts::vector_arguments(left) {
+            return super::fts::eval_builtin_vector_query(false, vector_args, right, ctx, source);
+        }
+        return super::fts::eval_vector_text(false, left, right, ctx, source);
     }
     let l = evaluate(left, ctx)?;
     let r = evaluate(right, ctx)?;

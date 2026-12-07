@@ -101,13 +101,41 @@ impl FtsBridge {
 pub(crate) fn index_candidate_terms(
     index: &IndexMetadata,
     query: &fts::Query,
+    budget: &mut crate::executor::memory::CheckedMemoryBudget,
 ) -> Result<Option<Vec<String>>> {
+    fn visit<'a>(query: &'a fts::Query, f: &mut impl FnMut(&'a str)) -> bool {
+        match query {
+            fts::Query::Term {
+                text,
+                prefix: false,
+            } => {
+                f(text);
+                true
+            }
+            fts::Query::And(a, b) | fts::Query::Or(a, b) | fts::Query::Phrase(a, b) => {
+                visit(a, f) && visit(b, f)
+            }
+            _ => false,
+        }
+    }
     validate_analyzer(index)?;
-    let mut terms = BTreeSet::new();
-    if !fts::index_terms(query, &mut terms) {
+    let mut count = 0;
+    if !visit(query, &mut |_| count += 1) {
         return Ok(None);
     }
-    Ok(Some(terms.into_iter().collect()))
+    let scratch = (count * size_of::<&str>()) as u64;
+    budget.try_reserve(scratch)?;
+    let mut terms = Vec::with_capacity(count);
+    visit(query, &mut |term| terms.push(term));
+    terms.sort_unstable();
+    terms.dedup();
+    let bytes = terms.len() * size_of::<String>() + terms.iter().map(|s| s.len()).sum::<usize>();
+    let result = budget
+        .try_reserve(bytes as u64)
+        .map(|()| terms.iter().map(|s| (*s).to_owned()).collect());
+    drop(terms);
+    budget.release(scratch)?;
+    result.map(Some)
 }
 
 pub(crate) fn lookup_term_postings_from<'txn, S: KVStore + 'txn>(

@@ -111,12 +111,27 @@ impl RowIterator for ScanIterator<'_> {
 pub struct FilterIterator<I: RowIterator> {
     input: I,
     predicate: TypedExpr,
+    scalar_budget: Option<CheckedMemoryBudget>,
 }
 
 impl<I: RowIterator> FilterIterator<I> {
     /// Creates a new filter iterator with the given input and predicate.
     pub fn new(input: I, predicate: TypedExpr) -> Self {
-        Self { input, predicate }
+        Self::with_policy(input, predicate, None)
+    }
+
+    pub(crate) fn with_policy(
+        input: I,
+        predicate: TypedExpr,
+        policy: Option<&MemoryPolicy>,
+    ) -> Self {
+        let scalar_budget = contains_scalar_fts(&predicate)
+            .then(|| CheckedMemoryBudget::new(policy.cloned()).with_stage("filter"));
+        Self {
+            input,
+            predicate,
+            scalar_budget,
+        }
     }
 }
 
@@ -125,8 +140,26 @@ impl<I: RowIterator> RowIterator for FilterIterator<I> {
         loop {
             match self.input.next_row()? {
                 Ok(row) => {
-                    let ctx = EvalContext::new(&row.values);
-                    match crate::executor::evaluator::evaluate(&self.predicate, &ctx) {
+                    let mut ctx = EvalContext::new(&row.values);
+                    let result = if let Some(budget) = &mut self.scalar_budget {
+                        let bytes = size_of::<Row>()
+                            + row.values.capacity() * size_of::<SqlValue>()
+                            + row
+                                .values
+                                .iter()
+                                .map(SqlValue::owned_heap_bytes)
+                                .sum::<usize>();
+                        if let Err(err) = budget.try_reserve(bytes as u64) {
+                            return Some(Err(err));
+                        }
+                        ctx.source = Some(std::cell::RefCell::new(budget));
+                        let result = crate::executor::evaluator::evaluate(&self.predicate, &ctx);
+                        budget.reset();
+                        result
+                    } else {
+                        crate::executor::evaluator::evaluate(&self.predicate, &ctx)
+                    };
+                    match result {
                         Ok(SqlValue::Boolean(true)) => return Some(Ok(row)),
                         Ok(_) => continue, // false or null - skip this row
                         Err(e) => return Some(Err(e)),
@@ -714,15 +747,45 @@ impl<I: RowIterator> RowIterator for TopNIterator<I> {
 
 /// Streaming row projection iterator preserving `row.row_id`.
 pub struct ProjectIterator<I: RowIterator> {
+    scalar_fts: bool,
+    budget: CheckedMemoryBudget,
     input: I,
     projection: Projection,
     input_schema: Vec<ColumnMetadata>,
     output_schema: Vec<ColumnMetadata>,
 }
 
+pub(super) fn contains_scalar_fts(expr: &TypedExpr) -> bool {
+    use crate::planner::typed_expr::TypedExprKind;
+    match &expr.kind {
+        TypedExprKind::BinaryOp {
+            op: crate::ast::expr::BinaryOp::TsMatch,
+            ..
+        } => true,
+        TypedExprKind::FunctionCall { name, .. }
+            if ["ts_rank", "ts_headline"]
+                .iter()
+                .any(|f| name.eq_ignore_ascii_case(f)) =>
+        {
+            true
+        }
+        _ => super::subquery_plan::expr_children(expr)
+            .into_iter()
+            .any(contains_scalar_fts),
+    }
+}
+
 impl<I: RowIterator> ProjectIterator<I> {
     /// Creates a streaming projection iterator over `input`.
     pub fn new(input: I, projection: Projection) -> Result<Self> {
+        Self::with_policy(input, projection, None)
+    }
+
+    pub(crate) fn with_policy(
+        input: I,
+        projection: Projection,
+        policy: Option<&MemoryPolicy>,
+    ) -> Result<Self> {
         let input_schema = input.schema().to_vec();
         let columns =
             crate::executor::query::project::projected_columns(&projection, &input_schema)?;
@@ -732,9 +795,11 @@ impl<I: RowIterator> ProjectIterator<I> {
             .collect();
         Ok(Self {
             input,
+            scalar_fts: matches!(&projection, Projection::Columns(columns) if columns.iter().any(|c| contains_scalar_fts(&c.expr))),
             projection,
             input_schema,
             output_schema,
+            budget: CheckedMemoryBudget::new(policy.cloned()).with_stage("projection"),
         })
     }
 }
@@ -746,6 +811,33 @@ impl<I: RowIterator> RowIterator for ProjectIterator<I> {
             Err(err) => return Some(Err(err)),
         };
         let row_id = row.row_id;
+        if self.scalar_fts
+            && let Projection::Columns(columns) = &self.projection
+        {
+            let result = (|| {
+                let input = size_of::<Row>()
+                    + row.values.capacity() * size_of::<SqlValue>()
+                    + row
+                        .values
+                        .iter()
+                        .map(SqlValue::owned_heap_bytes)
+                        .sum::<usize>();
+                self.budget
+                    .try_reserve((input + columns.len() * size_of::<SqlValue>()) as u64)?;
+                let mut values = Vec::with_capacity(columns.len());
+                for column in columns {
+                    let mut ctx = EvalContext::new(&row.values);
+                    ctx.source = Some(std::cell::RefCell::new(&mut self.budget));
+                    let value =
+                        crate::executor::evaluator::fts::owned_argument(&column.expr, &ctx)?;
+                    values.push(value);
+                }
+                Ok(Row::new(row_id, values))
+            })();
+            drop(row);
+            self.budget.reset();
+            return Some(result);
+        }
         match crate::executor::query::project::project_row_values(
             &row,
             &self.projection,

@@ -57,6 +57,7 @@ mod btree;
 pub(crate) use btree::{BtreeAccessStats, BtreeChoice, BtreeTrace};
 pub mod columnar_scan;
 mod fts_scan;
+pub(crate) use fts_scan::admitted_headline;
 pub mod iterator;
 pub mod join;
 mod knn;
@@ -1270,7 +1271,7 @@ fn collect_window_cols(window: &WindowExpr, cols: &mut BTreeSet<usize>) {
 
 #[derive(Clone, Debug)]
 struct LeafPruneHint {
-    has_limit: bool,
+    early_limit: Option<u64>,
     early_mask: Vec<bool>,
     deferred_mask: Vec<bool>,
 }
@@ -1312,7 +1313,7 @@ fn analyze_linear_prune<C: Catalog + ?Sized>(
     }
     let mut early_cols = BTreeSet::new();
     let mut has_boundary = false;
-    let mut has_limit = false;
+    let mut early_limit: Option<u64> = None;
     let mut curr = plan;
     loop {
         match curr {
@@ -1339,8 +1340,14 @@ fn analyze_linear_prune<C: Catalog + ?Sized>(
                 }
                 curr = input;
             }
-            LogicalPlan::Limit { input, ties, .. } => {
-                has_limit = true;
+            LogicalPlan::Limit {
+                input, ties, limit, ..
+            } => {
+                early_limit = Some(
+                    early_limit
+                        .unwrap_or(u64::MAX)
+                        .min(limit.unwrap_or(u64::MAX)),
+                );
                 has_boundary = true;
                 if let Some(tie_keys) = ties {
                     for sort in tie_keys {
@@ -1394,7 +1401,7 @@ fn analyze_linear_prune<C: Catalog + ?Sized>(
                     leaf_schema.len(),
                     false,
                     has_boundary,
-                    has_limit,
+                    early_limit,
                     &early_cols,
                     &final_cols,
                 );
@@ -1419,7 +1426,7 @@ fn analyze_linear_prune<C: Catalog + ?Sized>(
                     schema.len(),
                     true,
                     has_boundary,
-                    has_limit,
+                    early_limit,
                     &early_cols,
                     &final_cols,
                 );
@@ -1433,7 +1440,7 @@ fn finalize_prune_hint(
     leaf_width: usize,
     is_fts: bool,
     has_boundary: bool,
-    has_limit: bool,
+    early_limit: Option<u64>,
     early_cols: &BTreeSet<usize>,
     final_cols: &BTreeSet<usize>,
 ) -> Option<LeafPruneHint> {
@@ -1465,11 +1472,11 @@ fn finalize_prune_hint(
             *slot = early_cols.contains(&i) || final_cols.contains(&i);
         }
     }
-    if early_mask.iter().all(|&b| b) {
+    if early_mask.iter().all(|&b| b) && early_limit != Some(0) {
         return None;
     }
     Some(LeafPruneHint {
-        has_limit,
+        early_limit,
         early_mask,
         deferred_mask,
     })
@@ -1498,12 +1505,15 @@ fn make_table_deferred_source(
 fn make_fts_deferred_source<'a, 'txn, S, T>(
     fts_iter: &FtsSearchIterator<'a, 'txn, S, T>,
     prune_hint: Option<&LeafPruneHint>,
-) -> Option<LateMaterializeSource>
+    memory: Option<&MemoryPolicy>,
+) -> Result<Option<LateMaterializeSource>>
 where
     S: KVStore + 'txn,
     T: SqlTxn<'txn, S>,
 {
-    let hint = prune_hint?;
+    let Some(hint) = prune_hint else {
+        return Ok(None);
+    };
     let hydrate_document = hint.deferred_mask.get(1).copied().unwrap_or(false);
     let hydrate_headline = hint.deferred_mask.get(3).copied().unwrap_or(false);
     let hydrate_pks: Vec<usize> = hint
@@ -1514,18 +1524,28 @@ where
         .filter_map(|(i, &needed)| needed.then_some(i))
         .collect();
     if !hydrate_document && !hydrate_headline && hydrate_pks.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(LateMaterializeSource::Fts {
+    let mut budget =
+        crate::executor::memory::CheckedMemoryBudget::new(memory.cloned()).with_stage("hydrate");
+    let headline = if hydrate_headline {
+        budget.try_reserve(
+            (fts_iter.config().len() + crate::fts::query_heap_bytes(fts_iter.query(), String::len))
+                as u64,
+        )?;
+        Some((fts_iter.config().to_owned(), fts_iter.query().clone()))
+    } else {
+        None
+    };
+    Ok(Some(LateMaterializeSource::Fts {
+        budget,
         table: fts_iter.table_meta().clone(),
         text_column: fts_iter.text_column(),
         primary_key_indices: fts_iter.primary_key_indices().to_vec(),
-        config: fts_iter.config().to_owned(),
-        query: fts_iter.query().clone(),
+        headline,
         hydrate_document,
-        hydrate_headline,
         hydrate_pks,
-    })
+    }))
 }
 
 fn build_iterator_pipeline_with_outer<'a, 'txn: 'a, S, C, T>(
@@ -1550,7 +1570,7 @@ where
         };
         if let Some(result) = pk_result {
             diagnostic_choice("ordered_limit_primary_key");
-            return Ok(result);
+            return finalize_fts_projection(result, true, memory);
         }
     }
 
@@ -1570,7 +1590,24 @@ where
         root_prune.as_ref(),
     )?;
     if let Some(source) = deferred_leaf {
-        iter = Box::new(LateMaterializeIterator::new(iter, txn, source, memory));
+        iter = Box::new(LateMaterializeIterator::new(iter, txn, source));
+    }
+    finalize_fts_projection((iter, projection, schema), outer.is_none(), memory)
+}
+
+fn finalize_fts_projection<'a>(
+    (iter, projection, schema): Pipeline<'a>,
+    uncorrelated: bool,
+    memory: Option<&MemoryPolicy>,
+) -> Result<Pipeline<'a>> {
+    if uncorrelated
+        && !projection_contains_subquery(&projection)
+        && matches!(&projection,Projection::Columns(cols) if cols.iter().any(|c|iterator::contains_scalar_fts(&c.expr)))
+    {
+        let projected = ProjectIterator::with_policy(iter, projection, memory)?;
+        let schema = projected.schema().to_vec();
+        let projection = Projection::All(schema.iter().map(|c| c.name.clone()).collect());
+        return Ok((Box::new(projected), projection, schema));
     }
     Ok((iter, projection, schema))
 }
@@ -1828,7 +1865,7 @@ where
                 if let btree::IndexScanOutcome::Rows { rows, .. } = outcome {
                     diagnostic_choice("filter_btree_index");
                     let input_iter = iterator::VecIterator::new(rows, schema.clone());
-                    let filter_iter = FilterIterator::new(input_iter, predicate);
+                    let filter_iter = FilterIterator::with_policy(input_iter, predicate, memory);
                     return Ok((
                         Box::new(filter_iter),
                         projection.clone(),
@@ -1863,6 +1900,7 @@ where
                         catalog,
                         table_meta,
                         &predicate,
+                        memory,
                     )? {
                         IndexLookupKind::Fts(fts_plan)
                     } else {
@@ -1877,7 +1915,7 @@ where
                             unreachable!()
                         };
                         return Ok((
-                            Box::new(FilterIterator::new(iter, predicate)),
+                            Box::new(FilterIterator::with_policy(iter, predicate, memory)),
                             projection,
                             schema,
                             PhysicalOrdering::None,
@@ -1894,7 +1932,7 @@ where
                             fts_plan.index,
                             fts_plan.terms,
                             early_mask,
-                            memory,
+                            fts_plan.budget,
                             predicate,
                         )?;
                         let LogicalPlan::Scan { projection, .. } = *input else {
@@ -1909,7 +1947,7 @@ where
                         ));
                     }
                     IndexLookupKind::None
-                        if fts_scan::contains_match(&predicate)
+                        if iterator::contains_scalar_fts(&predicate)
                             && table_meta.storage_options.storage_type == StorageType::Row =>
                     {
                         let schema = table_meta.columns.clone();
@@ -1963,7 +2001,7 @@ where
                 let iter = iterator::VecIterator::new(rows, schema.clone());
                 return Ok((Box::new(iter), projection, schema, ordering, deferred_leaf));
             }
-            let filter_iter = FilterIterator::new(input_iter, predicate);
+            let filter_iter = FilterIterator::with_policy(input_iter, predicate, memory);
             Ok((
                 Box::new(filter_iter),
                 projection,
@@ -1990,7 +2028,6 @@ where
                         input_iter,
                         Rc::clone(&txn),
                         source,
-                        memory,
                     ));
                 }
                 // A leaf can carry a projection that has not run yet. CTEs and
@@ -2009,7 +2046,8 @@ where
                         )?;
                         (input_iter, _, _) = materialize_query_result(result);
                     } else {
-                        input_iter = Box::new(ProjectIterator::new(input_iter, in_proj)?);
+                        input_iter =
+                            Box::new(ProjectIterator::with_policy(input_iter, in_proj, memory)?);
                     }
                 }
                 let in_schema = input_iter.schema();
@@ -2017,7 +2055,7 @@ where
                     let schema = in_schema.to_vec();
                     return Ok((input_iter, projection, schema, PhysicalOrdering::None, None));
                 }
-                let proj_iter = ProjectIterator::new(input_iter, projection)?;
+                let proj_iter = ProjectIterator::with_policy(input_iter, projection, memory)?;
                 let out_schema = proj_iter.schema().to_vec();
                 let out_proj =
                     Projection::All(out_schema.iter().map(|col| col.name.clone()).collect());
@@ -2166,22 +2204,25 @@ where
             ..
         } => {
             if function == crate::planner::TableFunctionKind::FtsSearch {
-                let eval_values = {
-                    let empty = Row::new(0, Vec::new());
-                    let eval_row = combine_outer_for_eval(&empty, outer);
-                    let mut txn_ref = txn.borrow_mut();
-                    let mut values = Vec::with_capacity(args.len());
-                    for arg in args {
-                        values.push(subquery::evaluate_expr_with_subqueries_with_context(
-                            &mut **txn_ref,
-                            catalog,
-                            arg,
-                            &eval_row,
-                            context,
-                        )?);
-                    }
-                    values
-                };
+                if prune_hint.is_some_and(|hint| hint.early_limit == Some(0)) {
+                    let projection =
+                        Projection::All(schema.iter().map(|c| c.name.clone()).collect());
+                    return Ok((
+                        Box::new(iterator::VecIterator::new(Vec::new(), schema.clone())),
+                        projection,
+                        schema.clone(),
+                        PhysicalOrdering::FtsRowIdAsc,
+                        None,
+                    ));
+                }
+                let (eval_values, budget) = prepare_fts_args(
+                    &mut **txn.borrow_mut(),
+                    catalog,
+                    args,
+                    outer,
+                    memory,
+                    context,
+                )?;
                 let needed = prune_hint.map(|hint| FtsNeededColumns {
                     document: hint.early_mask.get(1).copied().unwrap_or(true),
                     headline: hint.early_mask.get(3).copied().unwrap_or(true),
@@ -2193,15 +2234,15 @@ where
                 let mut fts_iter = FtsSearchIterator::new(
                     txn,
                     catalog,
-                    &eval_values,
+                    eval_values,
                     schema.clone(),
                     needed,
-                    memory,
+                    budget,
                 )?;
-                if prune_hint.is_none_or(|hint| hint.has_limit) {
+                if prune_hint.is_none_or(|hint| hint.early_limit.is_some()) {
                     fts_iter.disable_lookahead();
                 }
-                let deferred_source = make_fts_deferred_source(&fts_iter, prune_hint);
+                let deferred_source = make_fts_deferred_source(&fts_iter, prune_hint, memory)?;
                 return Ok((
                     Box::new(fts_iter),
                     projection,
@@ -2867,6 +2908,37 @@ fn execute_lateral_join<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<
 ///
 /// Arguments are evaluated against the outer row alone: the node has no input
 /// of its own, so its expression indexes address the outer row directly.
+fn prepare_fts_args<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<'txn, S>>(
+    txn: &mut T,
+    catalog: &C,
+    args: &[TypedExpr],
+    row: Option<&Row>,
+    memory: Option<&MemoryPolicy>,
+    context: &QueryExecutionContext,
+) -> Result<(Vec<SqlValue>, crate::executor::memory::CheckedMemoryBudget)> {
+    let mut budget =
+        crate::executor::memory::CheckedMemoryBudget::new(memory.cloned()).with_stage("source");
+    budget.try_reserve((args.len() * size_of::<SqlValue>()) as u64)?;
+    let mut values = Vec::with_capacity(args.len());
+    let empty = Row::new(0, Vec::new());
+    let row = row.unwrap_or(&empty);
+    for arg in args {
+        let value = if subquery::contains_subquery(arg) {
+            let value = subquery::evaluate_expr_with_subqueries_with_context(
+                txn, catalog, arg, row, context,
+            )?;
+            budget.try_reserve(value.owned_heap_bytes() as u64)?;
+            value
+        } else {
+            let mut ctx = EvalContext::new(&row.values);
+            ctx.source = Some(RefCell::new(&mut budget));
+            crate::executor::evaluator::fts::owned_argument(arg, &ctx)?
+        };
+        values.push(value);
+    }
+    Ok((values, budget))
+}
+
 fn execute_table_function<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<'txn, S>>(
     txn: &mut T,
     catalog: &C,
@@ -2886,6 +2958,18 @@ fn execute_table_function<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTx
     else {
         unreachable!("table function execution requires a table function plan");
     };
+    if *function == TableFunctionKind::FtsSearch {
+        let (values, budget) = prepare_fts_args(txn, catalog, args, outer, memory, context)?;
+        let shared = Rc::new(RefCell::new(txn));
+        return drain_rows(Box::new(FtsSearchIterator::new(
+            shared,
+            catalog,
+            values,
+            schema.clone(),
+            None,
+            budget,
+        )?));
+    }
     let function = *function;
     let empty = Row::new(0, Vec::new());
     let eval_row = combine_outer_for_eval(&empty, outer);
@@ -2956,12 +3040,7 @@ fn execute_table_function<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTx
                     .collect()
             })
         }
-        TableFunctionKind::FtsSearch => {
-            let shared_txn = Rc::new(RefCell::new(txn));
-            let iter =
-                FtsSearchIterator::new(shared_txn, catalog, &values, schema.clone(), None, memory)?;
-            drain_rows(Box::new(iter))
-        }
+        TableFunctionKind::FtsSearch => unreachable!("FTS uses a budgeted argument vector"),
         TableFunctionKind::ReadParquet => {
             let Some(SqlValue::Text(path)) = values.first() else {
                 return Err(ExecutorError::InvalidOperation {

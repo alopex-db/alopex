@@ -71,7 +71,7 @@ fn run_spans(input: &str) -> impl Iterator<Item = (usize, &str)> {
         .map(move |run| (run.as_ptr() as usize - input.as_ptr() as usize, run))
 }
 
-fn normalized_len(run: &str) -> usize {
+pub(crate) fn normalized_len(run: &str) -> usize {
     run.chars()
         .flat_map(char::to_lowercase)
         .map(char::len_utf8)
@@ -92,7 +92,7 @@ fn adjacent_cased(chars: impl Iterator<Item = char>) -> bool {
     false
 }
 
-fn admitted_lowercase(run: &str) -> String {
+pub(crate) fn admitted_lowercase(run: &str) -> String {
     let mut text = String::with_capacity(normalized_len(run));
     for (i, c) in run.char_indices() {
         if c == 'Σ'
@@ -427,6 +427,10 @@ pub fn parse_tsquery(config: &str, input: &str) -> Result<Query, String> {
     validate_config(config)?;
     validate_query_input(input)?;
     let tokens = lex_query(config, input)?;
+    parse_query_tokens(tokens)
+}
+
+fn parse_query_tokens(tokens: Vec<QueryToken>) -> Result<Query, String> {
     if tokens.is_empty() {
         return Err("TSQUERY is empty".into());
     }
@@ -478,8 +482,40 @@ pub fn plainto_tsquery(config: &str, input: &str) -> Result<Query, String> {
 pub fn websearch_to_tsquery(config: &str, input: &str) -> Result<Query, String> {
     validate_config(config)?;
     validate_query_input(input)?;
-    let mut groups = Vec::<Vec<Query>>::new();
-    let mut current = Vec::new();
+    let query = fold_web_query(
+        input,
+        |chunk, phrase| {
+            position_queries(
+                &tokenize_for(config, chunk, TokenizePurpose::Query)?,
+                phrase,
+            )
+        },
+        |query| Query::Not(Box::new(query)),
+        join_web_query,
+    )?;
+    if query_term_count(&query) > MAX_QUERY_TERMS {
+        return Err("TSQUERY exceeds 1024 terms".into());
+    }
+    Ok(query)
+}
+
+fn join_web_query(left: Query, right: Query, or: bool) -> Query {
+    if or {
+        Query::Or(Box::new(left), Box::new(right))
+    } else {
+        Query::And(Box::new(left), Box::new(right))
+    }
+}
+
+// Preserve web-search grouping while folding each completed branch immediately.
+fn fold_web_query<T>(
+    input: &str,
+    mut term: impl FnMut(&str, bool) -> Result<T, String>,
+    negate: impl Fn(T) -> T,
+    join: impl Fn(T, T, bool) -> T,
+) -> Result<T, String> {
+    let mut groups = None;
+    let mut current = None;
     let mut chars = input.char_indices().peekable();
     while let Some((offset, ch)) = chars.next() {
         if ch.is_whitespace() {
@@ -495,10 +531,13 @@ pub fn websearch_to_tsquery(config: &str, input: &str) -> Result<Query, String> 
                 .is_none_or(char::is_whitespace)
         {
             chars.next();
-            if current.is_empty() {
-                return Err("TSQUERY has an empty OR branch".into());
-            }
-            groups.push(std::mem::take(&mut current));
+            let group = current
+                .take()
+                .ok_or_else(|| "TSQUERY has an empty OR branch".to_owned())?;
+            groups = Some(match groups {
+                Some(left) => join(left, group, true),
+                None => group,
+            });
             continue;
         }
         let negated = ch == '-';
@@ -519,8 +558,7 @@ pub fn websearch_to_tsquery(config: &str, input: &str) -> Result<Query, String> 
                 }
             }
             let end = end.ok_or_else(|| "TSQUERY has an unterminated quote".to_string())?;
-            let terms = tokenize_for(config, &input[start..end], TokenizePurpose::Query)?;
-            position_queries(&terms, true)?
+            term(&input[start..end], true)?
         } else {
             let start = first.0;
             let mut end = input.len();
@@ -531,32 +569,19 @@ pub fn websearch_to_tsquery(config: &str, input: &str) -> Result<Query, String> 
                 }
                 chars.next();
             }
-            let terms = tokenize_for(config, &input[start..end], TokenizePurpose::Query)?;
-            position_queries(&terms, false)?
+            term(&input[start..end], false)?
         };
-        current.push(if negated {
-            Query::Not(Box::new(query))
-        } else {
-            query
+        let value = if negated { negate(query) } else { query };
+        current = Some(match current {
+            Some(left) => join(left, value, false),
+            None => value,
         });
     }
-    if !current.is_empty() {
-        groups.push(current);
+    match (groups, current) {
+        (Some(left), Some(right)) => Ok(join(left, right, true)),
+        (Some(value), None) | (None, Some(value)) => Ok(value),
+        _ => Err("TSQUERY is empty".into()),
     }
-    if groups.is_empty() {
-        return Err("TSQUERY is empty".into());
-    }
-    let query = groups
-        .into_iter()
-        .map(|group| and_queries(group.into_iter()))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .reduce(|left, right| Query::Or(Box::new(left), Box::new(right)))
-        .ok_or_else(|| "TSQUERY is empty".to_string())?;
-    if query_term_count(&query) > MAX_QUERY_TERMS {
-        return Err("TSQUERY exceeds 1024 terms".into());
-    }
-    Ok(query)
 }
 
 fn validate_query_input(input: &str) -> Result<(), String> {
@@ -564,6 +589,18 @@ fn validate_query_input(input: &str) -> Result<(), String> {
         Err("TSQUERY exceeds 4096 bytes".into())
     } else {
         Ok(())
+    }
+}
+
+pub(crate) fn query_heap_bytes(query: &Query, term_bytes: fn(&String) -> usize) -> usize {
+    match query {
+        Query::Term { text, .. } => term_bytes(text),
+        Query::Not(inner) => size_of::<Query>() + query_heap_bytes(inner, term_bytes),
+        Query::And(a, b) | Query::Or(a, b) | Query::Phrase(a, b) => {
+            2 * size_of::<Query>()
+                + query_heap_bytes(a, term_bytes)
+                + query_heap_bytes(b, term_bytes)
+        }
     }
 }
 
@@ -603,12 +640,6 @@ fn position_queries(tokens: &[Token], phrase: bool) -> Result<Query, String> {
         .ok_or_else(|| "TSQUERY is empty".into())
 }
 
-fn and_queries(queries: impl Iterator<Item = Query>) -> Result<Query, String> {
-    queries
-        .reduce(|left, right| Query::And(Box::new(left), Box::new(right)))
-        .ok_or_else(|| "TSQUERY is empty".into())
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum QueryToken {
     Term(String, bool),
@@ -620,43 +651,171 @@ enum QueryToken {
     Right,
 }
 
+enum Lexeme<'a> {
+    Term(&'a str, bool),
+    Operator(QueryToken),
+}
+
+fn query_lexemes(mut input: &str) -> impl Iterator<Item = Result<Lexeme<'_>, String>> {
+    std::iter::from_fn(move || {
+        input = input.trim_start();
+        let ch = input.chars().next()?;
+        if ch.is_alphanumeric() || ch == '_' {
+            let end = input
+                .find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(input.len());
+            let (term, rest) = input.split_at(end);
+            let prefix = rest.starts_with(":*");
+            input = if prefix { &rest[2..] } else { rest };
+            return Some(Ok(Lexeme::Term(term, prefix)));
+        }
+        let phrase = input.starts_with("<->");
+        input = &input[if phrase { 3 } else { ch.len_utf8() }..];
+        Some(match ch {
+            '&' => Ok(Lexeme::Operator(QueryToken::And)),
+            '|' => Ok(Lexeme::Operator(QueryToken::Or)),
+            '!' => Ok(Lexeme::Operator(QueryToken::Not)),
+            '(' => Ok(Lexeme::Operator(QueryToken::Left)),
+            ')' => Ok(Lexeme::Operator(QueryToken::Right)),
+            '<' if phrase => Ok(Lexeme::Operator(QueryToken::Phrase)),
+            _ => Err(format!("TSQUERY contains unsupported character '{ch}'")),
+        })
+    })
+}
+
+pub(crate) struct BuiltinQueryPlan<'a> {
+    input: &'a str,
+    slots: usize,
+    pub(crate) tree_bytes: u64,
+}
+
+impl<'a> BuiltinQueryPlan<'a> {
+    pub(crate) fn new(input: &'a str) -> Result<Self, String> {
+        validate_query_input(input)?;
+        let mut slots = 0;
+        let mut terms = 0;
+        let mut tree_bytes = 0;
+        for lexeme in query_lexemes(input) {
+            slots += 1;
+            match lexeme? {
+                Lexeme::Term(term, _) => {
+                    terms += 1;
+                    tree_bytes += normalized_len(term);
+                }
+                Lexeme::Operator(QueryToken::Not) => tree_bytes += size_of::<Query>(),
+                Lexeme::Operator(QueryToken::And | QueryToken::Or | QueryToken::Phrase) => {
+                    tree_bytes += 2 * size_of::<Query>()
+                }
+                _ => {}
+            }
+        }
+        if terms > MAX_QUERY_TERMS {
+            return Err("TSQUERY exceeds 1024 terms".into());
+        }
+        Ok(Self {
+            input,
+            slots,
+            tree_bytes: tree_bytes as u64,
+        })
+    }
+
+    pub(crate) fn plain(input: &'a str) -> Result<Self, String> {
+        validate_query_input(input)?;
+        let mut count = 0;
+        let mut text_bytes = 0;
+        for (_, term) in run_spans(input) {
+            count += 1;
+            text_bytes += normalized_len(term);
+        }
+        if count == 0 {
+            return Err("TSQUERY is empty".into());
+        }
+        if count > MAX_QUERY_TERMS {
+            return Err("TSQUERY exceeds 1024 terms".into());
+        }
+        Ok(Self {
+            input,
+            slots: 0,
+            tree_bytes: (text_bytes + 2 * (count - 1) * size_of::<Query>()) as u64,
+        })
+    }
+
+    pub(crate) fn web(input: &'a str) -> Result<Self, String> {
+        validate_query_input(input)?;
+        let mut terms = 0;
+        let bytes = fold_web_query(
+            input,
+            |chunk, _| {
+                let plan = BuiltinQueryPlan::plain(chunk)?;
+                terms += run_spans(chunk).count();
+                Ok(plan.tree_bytes)
+            },
+            |v| v + size_of::<Query>() as u64,
+            |left, right, _| left + right + 2 * size_of::<Query>() as u64,
+        )?;
+        if terms > MAX_QUERY_TERMS {
+            return Err("TSQUERY exceeds 1024 terms".into());
+        }
+        Ok(Self {
+            input,
+            slots: 0,
+            tree_bytes: bytes,
+        })
+    }
+    pub(crate) fn parse_web(self, config: &str) -> Result<Query, String> {
+        fold_web_query(
+            self.input,
+            |chunk, phrase| normalized_query_runs(config, chunk, phrase),
+            |v| Query::Not(Box::new(v)),
+            join_web_query,
+        )
+    }
+    pub(crate) fn parse_plain(self, config: &str) -> Result<Query, String> {
+        normalized_query_runs(config, self.input, false)
+    }
+    pub(crate) fn token_bytes(&self) -> u64 {
+        (self.slots * size_of::<QueryToken>()) as u64
+    }
+
+    pub(crate) fn parse(self, config: &str) -> Result<Query, String> {
+        let mut tokens = Vec::with_capacity(self.slots);
+        for lexeme in query_lexemes(self.input) {
+            tokens.push(match lexeme? {
+                Lexeme::Term(term, prefix) => {
+                    QueryToken::Term(stem(config, admitted_lowercase(term)), prefix)
+                }
+                Lexeme::Operator(token) => token,
+            });
+        }
+        parse_query_tokens(tokens)
+    }
+}
+
+fn normalized_query_runs(config: &str, input: &str, phrase: bool) -> Result<Query, String> {
+    run_spans(input)
+        .map(|(_, term)| Query::Term {
+            text: stem(config, admitted_lowercase(term)),
+            prefix: false,
+        })
+        .reduce(|left, right| {
+            if phrase {
+                Query::Phrase(Box::new(left), Box::new(right))
+            } else {
+                Query::And(Box::new(left), Box::new(right))
+            }
+        })
+        .ok_or_else(|| "TSQUERY is empty".to_owned())
+}
+
 fn lex_query(config: &str, input: &str) -> Result<Vec<QueryToken>, String> {
     let mut output = Vec::new();
-    let mut index = 0;
-    while index < input.len() {
-        let ch = input[index..].chars().next().unwrap();
-        if ch.is_whitespace() {
-            index += ch.len_utf8();
-            continue;
-        }
-        let token = match ch {
-            '&' => QueryToken::And,
-            '|' => QueryToken::Or,
-            '!' => QueryToken::Not,
-            '(' => QueryToken::Left,
-            ')' => QueryToken::Right,
-            '<' if input[index..].starts_with("<->") => {
-                index += 2;
-                QueryToken::Phrase
-            }
-            _ if ch.is_alphanumeric() || ch == '_' => {
-                let start = index;
-                index += ch.len_utf8();
-                while index < input.len() {
-                    let next = input[index..].chars().next().unwrap();
-                    if !(next.is_alphanumeric() || next == '_') {
-                        break;
-                    }
-                    index += next.len_utf8();
-                }
-                let end = index;
-                let prefix = input[index..].starts_with(":*");
-                if prefix {
-                    index += 2;
-                }
+    for lexeme in query_lexemes(input) {
+        match lexeme? {
+            Lexeme::Operator(token) => output.push(token),
+            Lexeme::Term(raw, prefix) => {
                 let mut terms = tokenize_for(
                     config,
-                    &input[start..end],
+                    raw,
                     if prefix {
                         TokenizePurpose::Prefix
                     } else {
@@ -697,12 +856,8 @@ fn lex_query(config: &str, input: &str) -> Result<Vec<QueryToken>, String> {
                 if grouped {
                     output.push(QueryToken::Right);
                 }
-                continue;
             }
-            _ => return Err(format!("TSQUERY contains unsupported character '{ch}'")),
-        };
-        output.push(token);
-        index += ch.len_utf8();
+        }
     }
     Ok(output)
 }
@@ -775,42 +930,52 @@ impl QueryParser {
 }
 
 pub fn format_query(query: &Query) -> String {
-    format_query_precedence(query, 0)
+    let mut out = String::with_capacity(query_format_len(query));
+    write_query(query, &mut out);
+    out
 }
 
-fn format_query_precedence(query: &Query, parent: u8) -> String {
-    let (precedence, value) = match query {
-        Query::Term { text, prefix } => (5, format!("{text}{}", if *prefix { ":*" } else { "" })),
-        Query::Not(query) => (4, format!("!{}", format_query_precedence(query, 4))),
-        Query::Phrase(left, right) => (
-            3,
-            format!(
-                "{} <-> {}",
-                format_query_precedence(left, 3),
-                format_query_precedence(right, 3)
-            ),
-        ),
-        Query::And(left, right) => (
-            2,
-            format!(
-                "{} & {}",
-                format_query_precedence(left, 2),
-                format_query_precedence(right, 2)
-            ),
-        ),
-        Query::Or(left, right) => (
-            1,
-            format!(
-                "{} | {}",
-                format_query_precedence(left, 1),
-                format_query_precedence(right, 1)
-            ),
-        ),
+pub(crate) fn query_format_len(query: &Query) -> usize {
+    let mut len = 0;
+    query_parts(query, 0, &mut |part| len += part.len());
+    len
+}
+
+pub(crate) fn write_query(query: &Query, out: &mut String) {
+    query_parts(query, 0, &mut |part| out.push_str(part));
+}
+
+fn query_parts(query: &Query, parent: u8, emit: &mut impl FnMut(&str)) {
+    let (precedence, operator) = match query {
+        Query::Term { text, prefix } => {
+            emit(text);
+            if *prefix {
+                emit(":*");
+            }
+            return;
+        }
+        Query::Not(_) => (4, "!"),
+        Query::Phrase(..) => (3, " <-> "),
+        Query::And(..) => (2, " & "),
+        Query::Or(..) => (1, " | "),
     };
     if precedence < parent {
-        format!("({value})")
-    } else {
-        value
+        emit("(");
+    }
+    match query {
+        Query::Not(inner) => {
+            emit(operator);
+            query_parts(inner, precedence, emit);
+        }
+        Query::Phrase(left, right) | Query::And(left, right) | Query::Or(left, right) => {
+            query_parts(left, precedence, emit);
+            emit(operator);
+            query_parts(right, precedence, emit);
+        }
+        Query::Term { .. } => unreachable!(),
+    }
+    if precedence < parent {
+        emit(")");
     }
 }
 
@@ -840,11 +1005,27 @@ fn boolean_layers(query: &Query) -> usize {
 fn phrase_ends(tokens: &[Token], query: &Query, positions: &mut [u8], scratch: &mut [u8]) {
     match query {
         Query::Term { .. } => {
-            for (i, token) in tokens.iter().enumerate().rev() {
-                positions[i + 2] =
-                    positions[i + 1] & u8::from(positive_token_match(query, &token.text));
+            // Slot zero admits any start on the first step. Subsequent steps
+            // must follow a matching alternative at exactly the preceding position.
+            let mut end = tokens.len();
+            while end > 0 {
+                let position = tokens[end - 1].position;
+                let mut start = end - 1;
+                while start > 0 && tokens[start - 1].position == position {
+                    start -= 1;
+                }
+                let admitted = positions[0] != 0
+                    || (start > 0
+                        && tokens[start - 1].position.checked_add(1) == Some(position)
+                        && positions[start] != 0);
+                let matched = admitted
+                    && tokens[start..end]
+                        .iter()
+                        .any(|token| positive_token_match(query, &token.text));
+                positions[start + 1..=end].fill(u8::from(matched));
+                end = start;
             }
-            positions[..2].fill(0);
+            positions[0] = 0;
         }
         Query::Not(inner) => {
             let matched = positions[0] != 0 && !builtin_matches(tokens, inner, scratch);
@@ -886,7 +1067,8 @@ fn builtin_matches(tokens: &[Token], query: &Query, scratch: &mut [u8]) -> bool 
         Query::Term { .. } => tokens.iter().any(|t| positive_token_match(query, &t.text)),
         Query::Phrase(..) => {
             let (positions, rest) = scratch.split_at_mut(tokens.len() + 2);
-            positions.fill(1);
+            positions.fill(0);
+            positions[0] = 1;
             phrase_ends(tokens, query, positions, rest);
             positions.contains(&1)
         }
@@ -900,6 +1082,17 @@ pub(crate) fn builtin_score(tokens: &[Token], query: &Query, scratch: &mut [u8])
             .filter(|token| positive_token_match(query, &token.text))
             .count();
         matched as f64 / tokens.len().max(1) as f64
+    })
+}
+
+pub(crate) fn vector_score(tokens: &[Token], query: &Query, scratch: &mut [u8]) -> Option<f64> {
+    builtin_matches(tokens, query, scratch).then(|| {
+        let matched = covered_positions(
+            tokens
+                .iter()
+                .filter(|t| positive_token_match(query, &t.text)),
+        );
+        matched as f64 / covered_positions(tokens.iter()).max(1) as f64
     })
 }
 
@@ -1107,36 +1300,93 @@ pub(crate) fn validate_builtin_vector_size(
     Ok(())
 }
 
-pub fn parse_tsvector(input: &str) -> Result<Vec<Token>, String> {
+pub(crate) struct VectorPlan<'a> {
+    input: &'a str,
+    count: usize,
+    pub(crate) bytes: u64,
+}
+
+fn vector_terms(input: &str, mut visit: impl FnMut(&str, usize, usize)) -> Result<(), String> {
     if input.len() > MAX_DOCUMENT_BYTES {
         return Err("TSVECTOR exceeds 1048576 bytes".into());
     }
-    let mut tokens = Vec::new();
+    let mut count = 0;
     for entry in input.split_whitespace() {
         let (term, positions) = entry
             .rsplit_once(':')
             .ok_or_else(|| "invalid TSVECTOR entry".to_string())?;
         let term = term
             .strip_prefix('\'')
-            .and_then(|value| value.strip_suffix('\''))
-            .ok_or_else(|| "invalid TSVECTOR term".to_string())?
-            .replace("''", "'");
-        for position in positions.split(',') {
-            if tokens.len() >= MAX_TOKENS {
+            .and_then(|s| s.strip_suffix('\''))
+            .ok_or_else(|| "invalid TSVECTOR term".to_string())?;
+        let term_bytes = term.len() - term.matches("''").count();
+        for pos in positions.split(',') {
+            if count >= MAX_TOKENS {
                 return Err("TSVECTOR exceeds 65536 positions".into());
             }
-            let position = position
+            let pos = pos
                 .parse::<usize>()
                 .map_err(|_| "invalid TSVECTOR position".to_string())?;
+            visit(term, term_bytes, pos);
+            count += 1;
+        }
+    }
+    Ok(())
+}
+
+impl<'a> VectorPlan<'a> {
+    pub(crate) fn new(input: &'a str) -> Result<Self, String> {
+        let mut count = 0;
+        let mut bytes = 0u64;
+        vector_terms(input, |_, term_bytes, _| {
+            count += 1;
+            bytes += (size_of::<Token>() + term_bytes) as u64;
+        })?;
+        Ok(Self {
+            input,
+            count,
+            bytes,
+        })
+    }
+    pub(crate) fn allocate(self) -> Vec<Token> {
+        let mut tokens = Vec::with_capacity(self.count);
+        vector_terms(self.input, |term, term_bytes, position| {
+            let mut text = String::with_capacity(term_bytes);
+            for (i, part) in term.split("''").enumerate() {
+                if i > 0 {
+                    text.push('\'');
+                }
+                text.push_str(part);
+            }
             tokens.push(Token {
-                text: term.clone(),
+                text,
                 position,
                 position_length: 1,
                 start: 0,
                 end: 0,
             });
-        }
+        })
+        .expect("validated immutable vector");
+        tokens.sort_unstable_by_key(|t| t.position);
+        tokens
     }
+    pub(crate) fn scratch(&self, query: &Query) -> usize {
+        (self.count + 2) * boolean_layers(query)
+    }
+}
+
+pub fn parse_tsvector(input: &str) -> Result<Vec<Token>, String> {
+    // Public callers also observe the original order of alternatives at each position.
+    let mut tokens = Vec::new();
+    vector_terms(input, |term, _, position| {
+        tokens.push(Token {
+            text: term.replace("''", "'"),
+            position,
+            position_length: 1,
+            start: 0,
+            end: 0,
+        })
+    })?;
     tokens.sort_by_key(|token| token.position);
     Ok(tokens)
 }
