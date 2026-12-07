@@ -80,6 +80,10 @@ impl CheckedMemoryBudget {
         self
     }
 
+    pub(crate) fn identity(&self) -> (&'static str, u64) {
+        self.observation.identity()
+    }
+
     fn observe(&mut self) {
         if let Some(policy) = &self.policy {
             self.observation.observe(policy, self.used_bytes);

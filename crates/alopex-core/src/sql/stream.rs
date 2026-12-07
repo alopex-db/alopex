@@ -24,6 +24,10 @@ pub enum SpillPolicy {
 pub trait SpillMetricsSink: Send + Sync {
     /// Record the total bytes and file count written by a spill operation.
     fn record_spill(&self, bytes: u64, files: u64);
+    /// Record a completed spill for the owner used in memory observations.
+    fn record_owned_spill(&self, _stage: &'static str, _owner: u64, bytes: u64, files: u64) {
+        self.record_spill(bytes, files);
+    }
     /// Observe successful owned reservations; owner distinguishes independent trackers.
     fn record_memory(&self, _stage: &'static str, _owner: u64, _used: u64, _peak: u64) {}
 }
@@ -60,6 +64,11 @@ impl MemoryPolicy {
     /// Return the configured spill behavior.
     pub fn spill_policy(&self) -> &SpillPolicy {
         &self.spill_policy
+    }
+
+    /// Access the observer for operator-specific events.
+    pub fn metrics_sink(&self) -> Option<&Arc<dyn SpillMetricsSink>> {
+        self.metrics.as_ref()
     }
 
     /// Attach a metrics sink to this policy.
@@ -145,6 +154,10 @@ impl MemoryObservation {
             owner: NEXT_MEMORY_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             peak: 0,
         }
+    }
+    /// Identity shared by reservation and spill events.
+    pub fn identity(&self) -> (&'static str, u64) {
+        (self.stage, self.owner)
     }
     /// Observe successfully retained bytes.
     pub fn observe(&mut self, policy: &MemoryPolicy, used: u64) {

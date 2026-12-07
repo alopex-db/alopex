@@ -587,7 +587,7 @@ impl PartitionSpillWriter {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<SpilledPartition> {
+    fn finish(mut self, budget: &RefCell<WindowBudget>) -> Result<SpilledPartition> {
         self.data_writer
             .flush()
             .map_err(|e| map_window_spill_io_error("flush partition spill", e))?;
@@ -595,6 +595,31 @@ impl PartitionSpillWriter {
             idx_writer
                 .flush()
                 .map_err(|e| map_window_spill_io_error("flush partition spill index", e))?;
+        }
+        let (sink, (stage, owner)) = {
+            let budget = budget.borrow();
+            (
+                budget
+                    .policy
+                    .as_ref()
+                    .and_then(MemoryPolicy::metrics_sink)
+                    .cloned(),
+                budget.budget.identity(),
+            )
+        };
+        if let Some(sink) = sink {
+            let indexed = self.offset_guard.is_some();
+            let index_bytes = if indexed {
+                (self.row_count as u64).saturating_mul(8)
+            } else {
+                0
+            };
+            sink.record_owned_spill(
+                stage,
+                owner,
+                self.byte_offset.saturating_add(index_bytes),
+                1 + u64::from(indexed),
+            );
         }
         Ok(SpilledPartition {
             data_guard: self.data_guard,
@@ -824,7 +849,7 @@ impl SpillableRowBuffer {
 
     fn finish(&mut self) -> Result<FinishedRowBuffer> {
         if let Some(writer) = self.writer.take() {
-            let spilled = writer.finish()?;
+            let spilled = writer.finish(&self.budget)?;
             Ok(FinishedRowBuffer::Spilled(spilled))
         } else {
             let rows = std::mem::take(&mut self.rows);
@@ -1637,6 +1662,7 @@ struct SpillLagFifo {
 
 impl SpillLagFifo {
     fn from_ring(
+        budget: &RefCell<WindowBudget>,
         dir: &Path,
         k: usize,
         mut mem_ring: VecDeque<(Row, u64)>,
@@ -1648,7 +1674,7 @@ impl SpillLagFifo {
             head_writer.push_row(&r)?;
             count += 1;
         }
-        let head_spilled = head_writer.finish()?;
+        let head_spilled = head_writer.finish(budget)?;
         let head_reader = Some(head_spilled.open_reader()?);
         let mut tail_writer = PartitionSpillWriter::new(dir, "win_lag_tail", false)?;
         if let Some(r) = first_overflow_row {
@@ -1664,7 +1690,11 @@ impl SpillLagFifo {
         })
     }
 
-    fn push_and_pop_target(&mut self, incoming: &Row) -> Result<Option<Row>> {
+    fn push_and_pop_target(
+        &mut self,
+        budget: &RefCell<WindowBudget>,
+        incoming: &Row,
+    ) -> Result<Option<Row>> {
         if self.total_queued < self.k {
             self.tail_writer.push_row(incoming)?;
             self.total_queued += 1;
@@ -1681,7 +1711,7 @@ impl SpillLagFifo {
                 &mut self.tail_writer,
                 PartitionSpillWriter::new(&self.spill_dir, "win_lag_tail", false)?,
             );
-            let spilled = old_tail.finish()?;
+            let spilled = old_tail.finish(budget)?;
             if spilled.row_count() == 0 {
                 return Err(ExecutorError::InvalidOperation {
                     operation: "window spill".into(),
@@ -1789,7 +1819,7 @@ impl<'a> RowIterator for SlidingLagStage<'a> {
             }
 
             let target = if let Some(fifo) = &mut self.spill_fifo {
-                fifo.push_and_pop_target(&row)?
+                fifo.push_and_pop_target(&self.budget, &row)?
             } else if self.mem_ring.len() == self.k {
                 let (popped, pb) = self.mem_ring.pop_front().expect("non-empty ring");
                 let rb = row_accounted_bytes(&row)?;
@@ -1805,7 +1835,13 @@ impl<'a> RowIterator for SlidingLagStage<'a> {
                         .borrow_mut()
                         .release_slot(&mut self.mem_ring_bytes);
                     let ring = std::mem::take(&mut self.mem_ring);
-                    let mut fifo = SpillLagFifo::from_ring(&dir, self.k, ring, Some(row.clone()))?;
+                    let mut fifo = SpillLagFifo::from_ring(
+                        &self.budget,
+                        &dir,
+                        self.k,
+                        ring,
+                        Some(row.clone()),
+                    )?;
                     fifo.total_queued = self.k;
                     self.spill_fifo = Some(fifo);
                 } else {
@@ -1824,8 +1860,8 @@ impl<'a> RowIterator for SlidingLagStage<'a> {
                         .borrow_mut()
                         .release_slot(&mut self.mem_ring_bytes);
                     let ring = std::mem::take(&mut self.mem_ring);
-                    let mut fifo = SpillLagFifo::from_ring(&dir, self.k, ring, None)?;
-                    let popped = fifo.push_and_pop_target(&row)?;
+                    let mut fifo = SpillLagFifo::from_ring(&self.budget, &dir, self.k, ring, None)?;
+                    let popped = fifo.push_and_pop_target(&self.budget, &row)?;
                     self.spill_fifo = Some(fifo);
                     debug_assert!(popped.is_none());
                 } else {
@@ -2039,7 +2075,7 @@ impl<'a> RowIterator for SlidingLeadStage<'a> {
 
                 let Some(row) = incoming else {
                     if let Some(writer) = self.spilling_writer.take() {
-                        let spilled = writer.finish()?;
+                        let spilled = writer.finish(&self.budget)?;
                         self.spilled_drain = Some(SpilledLeadDrain::open(spilled, self.k)?);
                         continue;
                     }
@@ -2081,7 +2117,7 @@ impl<'a> RowIterator for SlidingLeadStage<'a> {
                         .set_reserved(&mut self.stashed_bytes, rb)?;
                     self.stashed_row = Some(row);
                     if let Some(writer) = self.spilling_writer.take() {
-                        let spilled = writer.finish()?;
+                        let spilled = writer.finish(&self.budget)?;
                         self.spilled_drain = Some(SpilledLeadDrain::open(spilled, self.k)?);
                     } else {
                         self.draining_mem_tail = true;
@@ -2533,7 +2569,7 @@ impl<'a> RowIterator for SlidingRowsStage<'a> {
 
                 let Some(row) = incoming else {
                     if let Some((writer, base_pos)) = self.spilling_writer.take() {
-                        let spilled = writer.finish()?;
+                        let spilled = writer.finish(&self.budget)?;
                         let plen = base_pos + spilled.row_count();
                         let reader = spilled.open_indexed_reader()?;
                         self.spilled_drain = Some(SpilledRowsDrain {
@@ -2586,7 +2622,7 @@ impl<'a> RowIterator for SlidingRowsStage<'a> {
                         .set_reserved(&mut self.stashed_bytes, rb)?;
                     self.stashed_row = Some(row);
                     if let Some((writer, base_pos)) = self.spilling_writer.take() {
-                        let spilled = writer.finish()?;
+                        let spilled = writer.finish(&self.budget)?;
                         let plen = base_pos + spilled.row_count();
                         let reader = spilled.open_indexed_reader()?;
                         self.spilled_drain = Some(SpilledRowsDrain {
@@ -2806,7 +2842,7 @@ impl<'a> PartitionBufferedStage<'a> {
                         writer.push_row(&r)?;
                     }
                     budget.borrow_mut().release_slot(&mut bytes);
-                    let spilled = writer.finish()?;
+                    let spilled = writer.finish(&self.budget)?;
                     return self.open_spilled_out_stream(spilled);
                 }
                 let mut output = vec![SqlValue::Null; rows.len()];
