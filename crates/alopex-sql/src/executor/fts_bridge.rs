@@ -344,12 +344,16 @@ pub(crate) fn lookup_term_postings_from<'txn, S: KVStore + 'txn>(
 
 pub(crate) fn validate_analyzer(index: &IndexMetadata) -> Result<()> {
     let name = config(index);
-    let expected = fts::analyzer_version(name).map_err(invalid)?;
+    let validation_error = |reason| ExecutorError::InvalidOperation {
+        operation: "FTS index analyzer validation".into(),
+        reason,
+    };
+    let expected = fts::analyzer_version(name).map_err(validation_error)?;
     let stored = index.get_option("fts_analyzer_version");
     let legacy = stored.is_none()
         && (name.eq_ignore_ascii_case("simple") || name.eq_ignore_ascii_case("english"));
     if !legacy && stored != Some(expected) {
-        return Err(invalid(format!(
+        return Err(validation_error(format!(
             "incompatible analyzer '{name}'; rebuild the FTS index"
         )));
     }
