@@ -22,6 +22,8 @@ static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "test-utils")]
 #[derive(Clone, Copy)]
 pub enum SpillIoFault {
+    /// Create the run below a missing parent, exercising the actual open error.
+    Create,
     /// Reopen a newly created run read-only so its actual write fails.
     Write,
     /// Remove a completed run before its actual reader reopens it.
@@ -32,13 +34,21 @@ pub enum SpillIoFault {
 
 #[cfg(feature = "test-utils")]
 thread_local! {
+    static SPILL_FILE_FAULT: std::cell::Cell<Option<(&'static str, SpillIoFault)>> = const { std::cell::Cell::new(None) };
     static SPILL_IO_FAULT: std::cell::Cell<Option<SpillIoFault>> = const { std::cell::Cell::new(None) };
 }
 
 /// Set or clear the current thread's one-shot spill fault.
 #[cfg(feature = "test-utils")]
 pub fn set_spill_io_fault(fault: Option<SpillIoFault>) {
+    SPILL_FILE_FAULT.with(|slot| slot.set(None));
     SPILL_IO_FAULT.with(|slot| slot.set(fault));
+}
+
+/// Arm a one-shot create or write fault for a specific spill filename prefix.
+#[cfg(feature = "test-utils")]
+pub fn set_spill_file_fault(prefix: &'static str, fault: SpillIoFault) {
+    SPILL_FILE_FAULT.with(|slot| slot.set(Some((prefix, fault))));
 }
 
 /// Write one sorted spill run to disk and clear the in-memory entries.
@@ -186,14 +196,6 @@ where
     let (path, file) = create_spill_file(directory, prefix)?;
     let mut pending = PendingSpillFile(Some(path));
     // Declare the writer after the guard so it closes before unlink on errors.
-    #[cfg(feature = "test-utils")]
-    let file = if SPILL_IO_FAULT.with(|slot| matches!(slot.get(), Some(SpillIoFault::Write))) {
-        set_spill_io_fault(None);
-        drop(file);
-        File::open(pending.0.as_ref().unwrap()).map_err(|err| spill_io_error("sort spill", err))?
-    } else {
-        file
-    };
     let mut writer = BufWriter::new(file);
     let bytes = write(&mut writer)?;
     writer
@@ -211,6 +213,12 @@ pub fn ensure_spill_dir(directory: &Path) -> Result<()> {
 
 /// Create a unique spill file in `directory` using `prefix`.
 pub fn create_spill_file(directory: &Path, prefix: &str) -> Result<(PathBuf, File)> {
+    #[cfg(feature = "test-utils")]
+    SPILL_FILE_FAULT.with(|slot| {
+        if let Some((_, fault)) = slot.get().filter(|(target, _)| *target == prefix) {
+            set_spill_io_fault(Some(fault));
+        }
+    });
     for _ in 0..16 {
         let counter = SPILL_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
         let timestamp = std::time::SystemTime::now()
@@ -218,8 +226,26 @@ pub fn create_spill_file(directory: &Path, prefix: &str) -> Result<(PathBuf, Fil
             .unwrap_or_default()
             .as_nanos();
         let path = directory.join(format!("{prefix}-{timestamp}-{counter}.bin"));
+        #[cfg(feature = "test-utils")]
+        let path = if SPILL_IO_FAULT.with(|slot| matches!(slot.get(), Some(SpillIoFault::Create))) {
+            set_spill_io_fault(None);
+            path.join("run")
+        } else {
+            path
+        };
         match OpenOptions::new().create_new(true).write(true).open(&path) {
-            Ok(file) => return Ok((path, file)),
+            Ok(file) => {
+                #[cfg(feature = "test-utils")]
+                if SPILL_IO_FAULT.with(|slot| matches!(slot.get(), Some(SpillIoFault::Write))) {
+                    set_spill_io_fault(None);
+                    drop(file);
+                    let mut pending = PendingSpillFile(Some(path));
+                    let readonly = File::open(pending.0.as_ref().unwrap())
+                        .map_err(|err| spill_io_error("open test spill read-only", err))?;
+                    return Ok((pending.0.take().unwrap(), readonly));
+                }
+                return Ok((path, file));
+            }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(spill_io_error("sort spill", err)),
         }

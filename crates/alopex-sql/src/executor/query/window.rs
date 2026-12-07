@@ -19,15 +19,15 @@ use crate::ast::{WindowFrame, WindowFrameBound, WindowFrameUnits};
 use crate::catalog::ColumnMetadata;
 use crate::executor::evaluator::{self, EvalContext};
 use crate::executor::memory::{
-    CheckedMemoryBudget, MemoryPolicy, memory_limit_exceeded, row_accounted_bytes,
+    CheckedMemoryBudget, MemoryPolicy, SpillPolicy, memory_limit_exceeded, row_accounted_bytes,
     values_payload_bytes,
 };
 use crate::executor::{ExecutorError, Result, Row};
-use crate::planner::AggregateExpr;
 use crate::planner::logical_plan::{
     OffsetWindowFunction, ValueWindowFunction, WindowExpr, WindowFunction,
 };
 use crate::planner::typed_expr::{SortExpr, TypedExpr, TypedExprKind};
+use crate::planner::{AggregateExpr, AggregateFunction};
 use crate::storage::{RowCodec, SqlValue};
 
 use super::aggregate::{Accumulator, create_accumulator_for_aggregate};
@@ -90,16 +90,32 @@ impl ExplicitFrameBudget {
     }
 }
 
-/// Shared memory budget across all chained stages of a `WindowIterator`.
+/// Stage-local observations with a shared admission limit across chained windows.
 #[derive(Debug)]
 struct WindowBudget {
+    shared: Rc<RefCell<CheckedMemoryBudget>>,
     budget: CheckedMemoryBudget,
     policy: Option<MemoryPolicy>,
 }
 
 impl WindowBudget {
+    fn shared_limit(policy: Option<&MemoryPolicy>) -> Rc<RefCell<CheckedMemoryBudget>> {
+        let limit_only =
+            policy.map(|policy| MemoryPolicy::new(policy.limit_bytes(), SpillPolicy::FailFast));
+        Rc::new(RefCell::new(CheckedMemoryBudget::new(limit_only)))
+    }
+
+    #[cfg(test)]
     fn new(policy: Option<&MemoryPolicy>) -> Self {
+        Self::with_shared(policy, Self::shared_limit(policy))
+    }
+
+    fn with_shared(
+        policy: Option<&MemoryPolicy>,
+        shared: Rc<RefCell<CheckedMemoryBudget>>,
+    ) -> Self {
         Self {
+            shared,
             budget: CheckedMemoryBudget::new(policy.cloned()).with_stage("window"),
             policy: policy.cloned(),
         }
@@ -114,23 +130,25 @@ impl WindowBudget {
     }
 
     fn fits(&self, additional: u64) -> Result<bool> {
-        self.budget.fits(additional)
+        self.shared.borrow().fits(additional)
     }
 
     fn try_reserve(&mut self, bytes: u64) -> Result<()> {
+        self.shared.borrow_mut().try_reserve(bytes)?;
         self.budget.try_reserve(bytes)
     }
 
     fn release(&mut self, bytes: u64) -> Result<()> {
-        self.budget.release(bytes)
+        self.budget.release(bytes)?;
+        self.shared.borrow_mut().release(bytes)
     }
 
     /// Update one tracked reservation slot cleanly via checked delta reserve/release.
     fn set_reserved(&mut self, slot: &mut u64, new_bytes: u64) -> Result<()> {
         if new_bytes > *slot {
-            self.budget.try_reserve(new_bytes - *slot)?;
+            self.try_reserve(new_bytes - *slot)?;
         } else if new_bytes < *slot {
-            self.budget.release(*slot - new_bytes)?;
+            self.release(*slot - new_bytes)?;
         }
         *slot = new_bytes;
         Ok(())
@@ -141,17 +159,23 @@ impl WindowBudget {
         if *slot > 0 {
             let amount = *slot;
             *slot = 0;
-            if self.budget.release(amount).is_err() {
-                let remaining = self.budget.used_bytes().saturating_sub(amount);
-                self.budget.reset();
-                let _ = self.budget.try_reserve(remaining);
-            }
+            let retained = self.budget.used_bytes();
+            let _ = self.release(amount.min(retained));
         }
     }
 
     #[cfg(test)]
     fn used_bytes(&self) -> u64 {
         self.budget.used_bytes()
+    }
+}
+
+impl Drop for WindowBudget {
+    fn drop(&mut self) {
+        let remaining = self.budget.used_bytes();
+        if remaining > 0 {
+            let _ = self.release(remaining);
+        }
     }
 }
 
@@ -192,7 +216,7 @@ pub struct WindowIterator<'a> {
     schema: Vec<ColumnMetadata>,
     output_ordering: WindowInputOrdering,
     #[cfg(test)]
-    budget: Rc<RefCell<WindowBudget>>,
+    budget: Rc<RefCell<CheckedMemoryBudget>>,
     finished: bool,
 }
 
@@ -211,7 +235,7 @@ impl<'a> WindowIterator<'a> {
         input_ordering: WindowInputOrdering,
         memory: Option<&MemoryPolicy>,
     ) -> Result<Self> {
-        let budget = Rc::new(RefCell::new(WindowBudget::new(memory)));
+        let budget = WindowBudget::shared_limit(memory);
         let mut stage: Box<dyn RowIterator + 'a> = Box::new(input);
         let mut schema = stage.schema().to_vec();
         let mut current_ordering = input_ordering;
@@ -233,7 +257,13 @@ impl<'a> WindowIterator<'a> {
                 window.result_type.clone(),
             ));
             schema = next_schema.clone();
-            stage = build_window_stage(stage, window, next_schema, Rc::clone(&budget))?;
+            let stage_budget = WindowBudget::with_shared(memory, Rc::clone(&budget));
+            stage = build_window_stage(
+                stage,
+                window,
+                next_schema,
+                Rc::new(RefCell::new(stage_budget)),
+            )?;
         }
 
         Ok(Self {
@@ -367,6 +397,27 @@ fn build_window_stage<'a>(
             if is_unbounded_preceding_first_value(&window) =>
         {
             Ok(Box::new(StreamingFirstValueStage::new(
+                input, window, schema, budget,
+            )))
+        }
+        // With no window ordering every row of the partition belongs to one
+        // peer group. Accumulate simple inputs once and replay the saved rows.
+        WindowFunction::Aggregate(agg)
+            if window.frame.is_none()
+                && window.order_by.is_empty()
+                && matches!(
+                    agg.function,
+                    AggregateFunction::Count | AggregateFunction::Sum
+                )
+                && !agg.distinct
+                && agg.filter.is_none()
+                && agg.order_by.is_empty()
+                && agg
+                    .arg
+                    .as_ref()
+                    .is_none_or(|arg| matches!(arg.kind, TypedExprKind::ColumnRef { .. })) =>
+        {
+            Ok(Box::new(StreamingPeerGroupStage::new(
                 input, window, schema, budget,
             )))
         }
@@ -649,6 +700,7 @@ impl SpilledPartition {
         Ok(SpillPartitionReader {
             _guard: Rc::clone(&self.data_guard),
             reader: BufReader::new(file),
+            remaining: self.row_count,
         })
     }
 
@@ -681,11 +733,25 @@ impl SpilledPartition {
 struct SpillPartitionReader {
     _guard: Rc<SpillFileGuard>,
     reader: BufReader<File>,
+    remaining: usize,
 }
 
 impl SpillPartitionReader {
     fn next_row(&mut self) -> Result<Option<Row>> {
-        read_spill_record(&mut self.reader)
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let row = read_spill_record(&mut self.reader)?.ok_or_else(|| {
+            ExecutorError::InvalidOperation {
+                operation: "window spill".into(),
+                reason: format!(
+                    "unexpected EOF with {} partition rows remaining",
+                    self.remaining
+                ),
+            }
+        })?;
+        self.remaining -= 1;
+        Ok(Some(row))
     }
 }
 
@@ -958,16 +1024,18 @@ impl<'a> RowIterator for StreamingRankStage<'a> {
 
         let result: Result<Row> = (|| {
             let pkey = evaluate_exprs(&row, &self.window.partition_by)?;
+            let pkey_bytes = key_accounted_bytes(&pkey)?;
+            self.budget.borrow_mut().try_reserve(pkey_bytes)?;
             let is_new_partition = self
                 .partition_key
                 .as_ref()
                 .is_none_or(|prev| !partition_values_equal(prev, &pkey));
 
             if is_new_partition {
-                let pkey_bytes = key_accounted_bytes(&pkey)?;
                 self.budget
                     .borrow_mut()
-                    .set_reserved(&mut self.partition_key_bytes, pkey_bytes)?;
+                    .release_slot(&mut self.partition_key_bytes);
+                self.partition_key_bytes = pkey_bytes;
                 self.budget
                     .borrow_mut()
                     .release_slot(&mut self.prev_order_key_bytes);
@@ -976,6 +1044,9 @@ impl<'a> RowIterator for StreamingRankStage<'a> {
                 self.position = 0;
                 self.rank = 1;
                 self.dense_rank = 1;
+            } else {
+                drop(pkey);
+                self.budget.borrow_mut().release(pkey_bytes)?;
             }
 
             self.position += 1;
@@ -983,6 +1054,8 @@ impl<'a> RowIterator for StreamingRankStage<'a> {
                 WindowFunction::RowNumber => SqlValue::BigInt(self.position),
                 WindowFunction::Rank | WindowFunction::DenseRank => {
                     let okey = order_values(&row, &self.window.order_by)?;
+                    let okey_bytes = key_accounted_bytes(&okey)?;
+                    self.budget.borrow_mut().try_reserve(okey_bytes)?;
                     if self.position > 1
                         && self.prev_order_key.as_ref().is_some_and(|prev| {
                             compare_key_values(prev, &okey, &self.window.order_by)
@@ -992,10 +1065,10 @@ impl<'a> RowIterator for StreamingRankStage<'a> {
                         self.rank = self.position;
                         self.dense_rank += 1;
                     }
-                    let okey_bytes = key_accounted_bytes(&okey)?;
                     self.budget
                         .borrow_mut()
-                        .set_reserved(&mut self.prev_order_key_bytes, okey_bytes)?;
+                        .release_slot(&mut self.prev_order_key_bytes);
+                    self.prev_order_key_bytes = okey_bytes;
                     self.prev_order_key = Some(okey);
                     if matches!(self.window.function, WindowFunction::Rank) {
                         SqlValue::BigInt(self.rank)
@@ -1361,7 +1434,6 @@ impl<'a> StreamingPeerGroupStage<'a> {
     }
 
     fn flush_peer_group(&mut self) -> Result<()> {
-        let finished = self.peer_buffer.finish()?;
         let val = match &self.window.function {
             WindowFunction::Aggregate(_) => {
                 let acc = self.acc.as_ref().expect("acc initialized");
@@ -1382,7 +1454,10 @@ impl<'a> StreamingPeerGroupStage<'a> {
             .release_slot(&mut self.last_peer_row_bytes);
 
         let val_bytes = val.estimated_bytes();
-        if let Err(err) = self.budget.borrow_mut().try_reserve(val_bytes) {
+        self.peer_buffer.spill_if_needed(val_bytes)?;
+        let finished = self.peer_buffer.finish()?;
+        let reservation = self.budget.borrow_mut().try_reserve(val_bytes);
+        if let Err(err) = reservation {
             if let FinishedRowBuffer::InMemory {
                 mut rows,
                 mut bytes,
@@ -2762,6 +2837,26 @@ enum PartitionOutStream {
     },
 }
 
+fn is_suffix_count(window: &WindowExpr) -> bool {
+    let WindowFunction::Aggregate(agg) = &window.function else {
+        return false;
+    };
+    matches!(agg.function, AggregateFunction::Count)
+        && agg.arg.is_none()
+        && !agg.distinct
+        && agg.extra_args.is_empty()
+        && agg.filter.is_none()
+        && agg.order_by.is_empty()
+        && matches!(
+            &window.frame,
+            Some(WindowFrame {
+                units: WindowFrameUnits::Rows,
+                start_bound: WindowFrameBound::CurrentRow,
+                end_bound: WindowFrameBound::UnboundedFollowing
+            })
+        )
+}
+
 fn needs_spill_index_for(window: &WindowExpr) -> bool {
     match &window.function {
         WindowFunction::PercentRank | WindowFunction::CumeDist | WindowFunction::Ntile(_) => false,
@@ -2819,17 +2914,33 @@ impl<'a> PartitionBufferedStage<'a> {
                 mut bytes,
                 budget,
             } => {
-                // Re-index temporary local row ids 0..N while keeping original row_ids in a separate vector.
-                let original_row_ids = rows.iter().map(|r| r.row_id).collect::<Vec<_>>();
-                for (idx, r) in rows.iter_mut().enumerate() {
-                    r.row_id = idx as u64;
-                }
                 let values_slots_bytes = u64::try_from(rows.len())
                     .ok()
                     .and_then(|n| n.checked_mul(std::mem::size_of::<SqlValue>() as u64))
                     .ok_or_else(window_memory_overflow)?;
+                let row_id_bytes = (rows.len() as u64)
+                    .checked_mul(8)
+                    .ok_or_else(window_memory_overflow)?;
+                let workspace_bytes = values_slots_bytes
+                    .checked_add(row_id_bytes)
+                    .ok_or_else(window_memory_overflow)?;
                 let mut win_mem = WindowMemory::from_shared(Rc::clone(&budget));
-                if !budget.borrow().fits(values_slots_bytes)?
+                // Eight-byte results live alongside their slots and saved row IDs.
+                // CUME_DIST holds one extra value while filling the peer group.
+                let result_count = match &self.window.function {
+                    WindowFunction::Ntile(_) | WindowFunction::PercentRank => rows.len(),
+                    WindowFunction::CumeDist => rows
+                        .len()
+                        .checked_add(1)
+                        .ok_or_else(window_memory_overflow)?,
+                    _ if is_suffix_count(&self.window) => rows.len(),
+                    _ => 0,
+                };
+                let completion_bytes = (result_count as u64)
+                    .checked_mul(8)
+                    .and_then(|bytes| workspace_bytes.checked_add(bytes))
+                    .ok_or_else(window_memory_overflow)?;
+                if !budget.borrow().fits(completion_bytes)?
                     && let Some(dir) = owned_spill_directory(&budget)
                 {
                     let mut writer = PartitionSpillWriter::new(
@@ -2837,20 +2948,24 @@ impl<'a> PartitionBufferedStage<'a> {
                         "win_part",
                         needs_spill_index_for(&self.window),
                     )?;
-                    for (mut r, orig_id) in rows.drain(..).zip(original_row_ids) {
-                        r.row_id = orig_id;
+                    for r in rows.drain(..) {
                         writer.push_row(&r)?;
                     }
                     budget.borrow_mut().release_slot(&mut bytes);
                     let spilled = writer.finish(&self.budget)?;
                     return self.open_spilled_out_stream(spilled);
                 }
-                let mut output = vec![SqlValue::Null; rows.len()];
-                if let Err(e) = win_mem.reserve_bytes(values_slots_bytes) {
+                if let Err(e) = win_mem.reserve_bytes(workspace_bytes) {
                     rows.clear();
                     budget.borrow_mut().release_slot(&mut bytes);
                     return Err(e);
                 }
+                // Re-index temporary local row ids 0..N while keeping original row_ids in a separate vector.
+                let original_row_ids = rows.iter().map(|r| r.row_id).collect::<Vec<_>>();
+                for (idx, r) in rows.iter_mut().enumerate() {
+                    r.row_id = idx as u64;
+                }
+                let mut output = vec![SqlValue::Null; rows.len()];
                 let eval_res = evaluate_partition(
                     &self.window,
                     &rows,
@@ -2865,13 +2980,14 @@ impl<'a> PartitionBufferedStage<'a> {
                 if let Err(e) = eval_res {
                     rows.clear();
                     output.clear();
-                    let _ = win_mem.release_bytes(output_dyn + values_slots_bytes);
+                    let _ = win_mem.release_bytes(output_dyn + workspace_bytes);
                     budget.borrow_mut().release_slot(&mut bytes);
                     return Err(e);
                 }
                 for (r, orig_id) in rows.iter_mut().zip(original_row_ids) {
                     r.row_id = orig_id;
                 }
+                win_mem.release_bytes(row_id_bytes)?;
                 let total_bytes = bytes
                     .checked_add(values_slots_bytes)
                     .and_then(|v| v.checked_add(output_dyn))
@@ -4039,6 +4155,19 @@ fn evaluate_framed_aggregate(
     frame_budget: &mut ExplicitFrameBudget,
     memory: &mut WindowMemory,
 ) -> Result<()> {
+    if is_suffix_count(window) {
+        for (position, row) in partition.iter().enumerate() {
+            let count = partition.len() - position;
+            frame_budget.charge_aggregate_visits(count as u64)?;
+            set_output(
+                output,
+                row,
+                SqlValue::BigInt(i64::try_from(count).map_err(|_| frame_overflow())?),
+                memory,
+            )?;
+        }
+        return Ok(());
+    }
     if frame.units == WindowFrameUnits::Range {
         ensure_range_boundary_budget(partition.len(), frame_budget)?;
     }
@@ -4484,7 +4613,6 @@ fn set_output(
 mod frame_tests {
     use super::*;
     use crate::Span;
-    use crate::executor::memory::SpillPolicy;
     use crate::planner::aggregate_expr::AggregateExpr;
     use crate::planner::typed_expr::{TypedExpr, TypedExprKind};
     use crate::planner::types::ResolvedType;
@@ -4546,6 +4674,395 @@ mod frame_tests {
                     vec![("window", owner, 28, 28), ("window", owner, 0, 28)]
                 );
             }
+        }
+    }
+
+    use crate::executor::memory::SpillMetricsSink;
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct WindowTrace {
+        peak: Mutex<Option<(u64, u64)>>,
+        spool: Mutex<Vec<(u64, u64, u64)>>,
+    }
+    impl SpillMetricsSink for WindowTrace {
+        fn record_spill(&self, _: u64, _: u64) {}
+        fn record_memory(&self, stage: &'static str, owner: u64, _: u64, peak: u64) {
+            if stage == "window" {
+                *self.peak.lock().unwrap() = Some((owner, peak));
+            }
+        }
+        fn record_owned_spill(&self, stage: &'static str, owner: u64, bytes: u64, files: u64) {
+            assert_eq!(stage, "window");
+            self.spool.lock().unwrap().push((owner, bytes, files));
+        }
+    }
+
+    #[test]
+    fn ordered_ranks_charge_overlapping_keys_before_emitting_next_peer() {
+        let directory = tempfile::tempdir().unwrap();
+        for (function, boundary, expected) in [
+            (WindowFunction::RowNumber, 56, [1, 2, 3, 1]),
+            (WindowFunction::Rank, 84, [1, 1, 3, 1]),
+            (WindowFunction::DenseRank, 84, [1, 1, 2, 1]),
+        ] {
+            // A one-INT tuple is 24 + 4. Partition comparisons overlap two
+            // such tuples. Ranking also retains the prior order tuple.
+            for policy in [
+                SpillPolicy::FailFast,
+                SpillPolicy::SpillToDisk {
+                    directory: directory.path().into(),
+                },
+            ] {
+                for limit in [boundary - 1, boundary, boundary + 1] {
+                    let trace = Arc::new(WindowTrace::default());
+                    let policy =
+                        MemoryPolicy::new(Some(limit), policy.clone()).with_metrics(trace.clone());
+                    let budget = Rc::new(RefCell::new(WindowBudget::new(Some(&policy))));
+                    let mut window = row_number_window();
+                    window.function = function.clone();
+                    window.partition_by = vec![column(0, ResolvedType::Integer)];
+                    window.order_by = vec![SortExpr::asc(column(1, ResolvedType::Integer))];
+                    let rows = [(1, 1), (1, 1), (1, 2), (2, 1)]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(id, (p, k))| {
+                            Row::new(id as u64, vec![SqlValue::Integer(p), SqlValue::Integer(k)])
+                        })
+                        .collect();
+                    let input = super::super::iterator::VecIterator::new(rows, vec![]);
+                    let mut stage =
+                        StreamingRankStage::new(Box::new(input), window, vec![], budget.clone());
+                    for (i, value) in expected.into_iter().enumerate() {
+                        let result = stage.next_row().unwrap();
+                        if limit < boundary && i == 1 {
+                            assert!(
+                                matches!(result, Err(ExecutorError::ResourceExhausted {message})
+                                if message == format!("query memory limit exceeded: {boundary} bytes (limit {limit})"))
+                            );
+                            break;
+                        }
+                        assert_eq!(
+                            result.unwrap().values.last(),
+                            Some(&SqlValue::BigInt(value))
+                        );
+                    }
+                    assert!(stage.next_row().is_none());
+                    if limit >= boundary {
+                        assert_eq!(trace.peak.lock().unwrap().unwrap().1, boundary);
+                    }
+                    assert!(trace.spool.lock().unwrap().is_empty());
+                    assert_eq!(budget.borrow().used_bytes(), 0);
+                    assert_eq!(directory.path().read_dir().unwrap().count(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_frame_literal_boundaries() {
+        let directory = tempfile::tempdir().unwrap();
+        // Each input row is 32 header + 4 INT + TEXT length.
+        let fixture: Vec<_> = [1, 2, 3, 4, 5, 6, 7]
+            .into_iter()
+            .map(|n| {
+                Row::new(
+                    n,
+                    vec![SqlValue::Integer(1), SqlValue::Text("x".repeat(n as usize))],
+                )
+            })
+            .collect();
+        let order = vec![SortExpr::asc(column(0, ResolvedType::Integer))];
+        let running = Some(rows(
+            WindowFrameBound::UnboundedPreceding,
+            WindowFrameBound::CurrentRow,
+        ));
+        let sliding = Some(rows(
+            WindowFrameBound::Preceding(2),
+            WindowFrameBound::Following(3),
+        ));
+        for (ordered, frame, agg, boundary, outputs, spool_files) in [
+            // At the widest row the running count needs 43 + 8. SUM also retains its BIGINT.
+            (
+                true,
+                running.clone(),
+                AggregateExpr::count_star(),
+                51,
+                vec![1, 2, 3, 4, 5, 6, 7],
+                0,
+            ),
+            (
+                true,
+                running,
+                AggregateExpr::sum(column(0, ResolvedType::Integer)),
+                59,
+                vec![1, 2, 3, 4, 5, 6, 7],
+                0,
+            ),
+            // The last six overlapping rows have widths 38 through 43.
+            (
+                true,
+                sliding,
+                AggregateExpr::count_star(),
+                243,
+                vec![4, 5, 6, 6, 5, 4, 3],
+                2,
+            ),
+            // Seven peer rows (280), peer key (28), completed COUNT (8).
+            (true, None, AggregateExpr::count_star(), 316, vec![7; 7], 1),
+            (false, None, AggregateExpr::count_star(), 288, vec![7; 7], 1),
+            (
+                false,
+                None,
+                AggregateExpr::sum(column(0, ResolvedType::Integer)),
+                296,
+                vec![7; 7],
+                1,
+            ),
+            (
+                true,
+                Some(rows(
+                    WindowFrameBound::CurrentRow,
+                    WindowFrameBound::UnboundedFollowing,
+                )),
+                AggregateExpr::count_star(),
+                280 + 7 * (8 + size_of::<SqlValue>() as u64 + 8),
+                vec![7, 6, 5, 4, 3, 2, 1],
+                2,
+            ),
+        ] {
+            let window = WindowExpr {
+                function: WindowFunction::Aggregate(agg),
+                partition_by: vec![],
+                order_by: if ordered { order.clone() } else { vec![] },
+                frame,
+                result_type: ResolvedType::BigInt,
+            };
+            for disk in [false, true] {
+                for limit in [boundary - 1, boundary, boundary + 1] {
+                    let trace = Arc::new(WindowTrace::default());
+                    let policy = MemoryPolicy::new(
+                        Some(limit),
+                        if disk {
+                            SpillPolicy::SpillToDisk {
+                                directory: directory.path().into(),
+                            }
+                        } else {
+                            SpillPolicy::FailFast
+                        },
+                    )
+                    .with_metrics(trace.clone());
+                    let iter = WindowIterator::new_with_ordering(
+                        VecIterator::new(fixture.clone(), vec![]),
+                        vec![window.clone()],
+                        WindowInputOrdering::ByExprs(order.clone()),
+                        Some(&policy),
+                    )
+                    .unwrap();
+                    let result = drain_window(iter);
+                    let (owner, peak) = trace.peak.lock().unwrap().unwrap();
+                    let spills = trace.spool.lock().unwrap();
+                    if limit < boundary && (!disk || spool_files == 0) {
+                        assert!(
+                            matches!(result,Err(ExecutorError::ResourceExhausted {ref message}) if message == &format!("query memory limit exceeded: {boundary} bytes (limit {limit})")),
+                            "{result:?}"
+                        );
+                    } else {
+                        let rows = result.unwrap();
+                        assert_eq!(
+                            rows.iter()
+                                .map(|r| r.values.last().unwrap().clone())
+                                .collect::<Vec<_>>(),
+                            outputs
+                                .iter()
+                                .copied()
+                                .map(SqlValue::BigInt)
+                                .collect::<Vec<_>>()
+                        );
+                        if limit >= boundary {
+                            assert_eq!(peak, boundary);
+                        }
+                    }
+                    if disk && limit < boundary && spool_files > 0 {
+                        // Indexed sliding spool starts at the second row after eviction;
+                        // each row stores 16 framing + 8 INT encoding + 5 TEXT tag/length.
+                        let bytes = if is_suffix_count(&window) {
+                            7 * (16 + 8 + 5 + 8) + 28
+                        } else if spool_files == 2 {
+                            6 * (16 + 8 + 5 + 8) + 27
+                        } else {
+                            7 * (16 + 8 + 5) + 28
+                        };
+                        assert_eq!(*spills, [(owner, bytes, spool_files)]);
+                    } else {
+                        assert!(spills.is_empty());
+                    }
+                    assert_eq!(directory.path().read_dir().unwrap().count(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_window_row_respects_physical_order_and_lookahead() {
+        use std::cell::Cell;
+        struct Counted {
+            input: VecIterator,
+            reads: Rc<Cell<usize>>,
+        }
+        impl RowIterator for Counted {
+            fn next_row(&mut self) -> Option<Result<Row>> {
+                let row = self.input.next_row();
+                if row.is_some() {
+                    self.reads.set(self.reads.get() + 1);
+                }
+                row
+            }
+            fn schema(&self) -> &[ColumnMetadata] {
+                self.input.schema()
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let order = vec![SortExpr::asc(column(0, ResolvedType::Integer))];
+        let fixtures = [
+            (WindowFunction::Rank, None, 1),
+            (
+                WindowFunction::Aggregate(AggregateExpr::count_star()),
+                Some(rows(
+                    WindowFrameBound::Preceding(2),
+                    WindowFrameBound::Following(3),
+                )),
+                4,
+            ),
+            (
+                WindowFunction::Aggregate(AggregateExpr::count_star()),
+                None,
+                5,
+            ),
+            (WindowFunction::PercentRank, None, 600),
+        ];
+        for (function, frame, first_reads) in fixtures {
+            for guaranteed in [true, false] {
+                let reads = Rc::new(Cell::new(0));
+                let input = Counted {
+                    reads: reads.clone(),
+                    input: VecIterator::new(
+                        (0..600)
+                            .map(|i| Row::new(i, vec![SqlValue::Integer((i / 4) as i32)]))
+                            .collect(),
+                        vec![],
+                    ),
+                };
+                let window = WindowExpr {
+                    function: function.clone(),
+                    partition_by: vec![],
+                    order_by: order.clone(),
+                    frame: frame.clone(),
+                    result_type: if matches!(function, WindowFunction::PercentRank) {
+                        ResolvedType::Double
+                    } else {
+                        ResolvedType::BigInt
+                    },
+                };
+                let policy = MemoryPolicy::new(
+                    Some(4096),
+                    SpillPolicy::SpillToDisk {
+                        directory: dir.path().into(),
+                    },
+                );
+                let ordering = if guaranteed {
+                    WindowInputOrdering::ByExprs(order.clone())
+                } else {
+                    WindowInputOrdering::None
+                };
+                let mut iter =
+                    WindowIterator::new_with_ordering(input, vec![window], ordering, Some(&policy))
+                        .unwrap();
+                assert!(iter.next_row().unwrap().is_ok());
+                assert_eq!(reads.get(), if guaranteed { first_reads } else { 600 });
+                if !guaranteed && first_reads == 1 {
+                    let names: Vec<_> = dir
+                        .path()
+                        .read_dir()
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name())
+                        .collect();
+                    assert!(!names.is_empty());
+                    assert!(
+                        names
+                            .iter()
+                            .all(|n| !n.to_string_lossy().starts_with("win_"))
+                    );
+                }
+                drop(iter);
+                assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_window_minimum_and_upstream_sort_denials() {
+        let dir = tempfile::tempdir().unwrap();
+        let order = vec![SortExpr::asc(column(0, ResolvedType::Integer))];
+        let fixture = || {
+            VecIterator::new(
+                (1..=5)
+                    .map(|n| Row::new(n, vec![SqlValue::Integer(n as i32)]))
+                    .collect(),
+                vec![],
+            )
+        };
+        let mut window = row_number_window();
+        window.order_by = order.clone();
+        window.function = WindowFunction::Ntile(TypedExpr {
+            kind: TypedExprKind::Literal(Literal::Number("2".into())),
+            resolved_type: ResolvedType::Integer,
+            span: Span::default(),
+        });
+        for limit in [0, 35, 36] {
+            let trace = Arc::new(WindowTrace::default());
+            let policy = MemoryPolicy::new(
+                Some(limit),
+                SpillPolicy::SpillToDisk {
+                    directory: dir.path().into(),
+                },
+            )
+            .with_metrics(trace.clone());
+            let result = WindowIterator::new_with_ordering(
+                fixture(),
+                vec![window.clone()],
+                WindowInputOrdering::ByExprs(order.clone()),
+                Some(&policy),
+            )
+            .and_then(drain_window);
+            if limit < 36 {
+                assert!(
+                    matches!(result,Err(ExecutorError::ResourceExhausted{message}) if message == format!("query memory limit exceeded: 36 bytes (limit {limit})"))
+                );
+                assert!(trace.spool.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(result.unwrap().len(), 5);
+                let (owner, peak) = trace.peak.lock().unwrap().unwrap();
+                assert_eq!(peak, 36);
+                assert_eq!(*trace.spool.lock().unwrap(), [(owner, 120, 1)]);
+            }
+            assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        }
+        window.function = WindowFunction::Rank;
+        for (guarantee, requested) in [
+            (WindowInputOrdering::ByExprs(order.clone()), 56),
+            (WindowInputOrdering::None, 64),
+        ] {
+            let policy = MemoryPolicy::new(Some(55), SpillPolicy::FailFast);
+            let result = WindowIterator::new_with_ordering(
+                fixture(),
+                vec![window.clone()],
+                guarantee,
+                Some(&policy),
+            )
+            .and_then(drain_window);
+            assert!(
+                matches!(result,Err(ExecutorError::ResourceExhausted{message}) if message==format!("query memory limit exceeded: {requested} bytes (limit 55)"))
+            );
         }
     }
 
