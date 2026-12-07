@@ -282,6 +282,14 @@ where
     }
 
     fn refill(&mut self) -> Result<bool> {
+        let selected = |idx| {
+            idx == self.column
+                || self
+                    .primary_key_indices
+                    .iter()
+                    .zip(&self.needed.primary_keys)
+                    .any(|(&pk, &needed)| needed && pk == idx)
+        };
         match &mut self.mode {
             FtsMode::Scan {
                 next_row_id,
@@ -292,11 +300,12 @@ where
                 }
                 let mut txn_ref = self.txn.borrow_mut();
                 if fts_bridge::admits_rows(txn_ref.mode(), &self.budget, &self.table) {
-                    let Some((row_id, mut values, bytes)) = fts_bridge::read_row(
+                    let Some((row_id, mut values, bytes)) = fts_bridge::read_projected_row(
                         &mut **txn_ref,
                         self.table.table_id,
                         *next_row_id,
                         RowLookup::FirstFrom,
+                        &selected,
                         &mut self.budget,
                     )?
                     else {
@@ -442,11 +451,12 @@ where
                     let table_row =
                         if fts_bridge::admits_rows(txn_ref.mode(), &self.budget, &self.table) {
                             let mut read = |budget: &mut CheckedMemoryBudget| {
-                                fts_bridge::read_row(
+                                fts_bridge::read_projected_row(
                                     &mut **txn_ref,
                                     self.table.table_id,
                                     row_id,
                                     RowLookup::Point,
+                                    &selected,
                                     budget,
                                 )
                             };

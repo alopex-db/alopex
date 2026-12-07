@@ -1649,19 +1649,19 @@ fn ordinary_budgeted_queries_preserve_sequence_writes() {
 }
 
 #[test]
-fn ordinary_decoder_denial_before_large_unused_column_and_limit() {
+fn fts_projected_decoder_skips_unused_text_and_blob() {
     let (_store, catalog, mut exec) = setup();
     run(
         &mut exec,
         &catalog,
-        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT, payload TEXT)",
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT, payload TEXT, binary_payload BLOB)",
     )
     .unwrap();
     run(
         &mut exec,
         &catalog,
         &format!(
-            "INSERT INTO docs VALUES(1,'token',''),(2,'token','{}')",
+            "INSERT INTO docs VALUES(1,'token','',CAST('' AS BLOB)),(2,'token','{0}',CAST('{0}' AS BLOB))",
             "x".repeat(65536)
         ),
     )
@@ -1687,11 +1687,26 @@ fn ordinary_decoder_denial_before_large_unused_column_and_limit() {
             },
         ] {
             let sql = "SELECT row_id FROM FTS_SEARCH('docs','body','token')";
-            let err = evaluate(sql, 4096, policy.clone()).unwrap_err();
-            assert!(
-                matches!(&err, ExecutorError::ResourceExhausted { .. }),
-                "{err}"
-            );
+            // Four ordinal slots, five document bytes, eleven query bytes,
+            // five output slots. The index also owns 133 bytes of posting state.
+            let peak = 4 * 48 + 5 + 11 + 5 * 48 + if indexed { 133 } else { 0 };
+            for limit in [peak - 1, peak] {
+                let rows = evaluate(sql, limit, policy.clone());
+                if limit < peak {
+                    assert!(
+                        matches!(rows, Err(ExecutorError::ResourceExhausted { message })
+                        if message == format!("query memory limit exceeded: {peak} bytes (limit {limit})"))
+                    );
+                } else {
+                    assert_eq!(rows.unwrap().len(), 2);
+                }
+            }
+            let wide = "SELECT row_id FROM FTS_SEARCH('docs','payload','token')";
+            let requested = 11 + 4 * 48 + 65536;
+            let err = evaluate(wide, 4096, policy.clone()).unwrap_err();
+            assert!(matches!(err, ExecutorError::ResourceExhausted { message }
+                if message == format!("query memory limit exceeded: {requested} bytes (limit 4096)")));
+            assert_eq!(evaluate(sql, 4096, policy.clone()).unwrap().len(), 2);
             let predicate = "SELECT id FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('token')";
             assert!(matches!(
                 evaluate(predicate, 4096, policy.clone()),
@@ -1702,27 +1717,9 @@ fn ordinary_decoder_denial_before_large_unused_column_and_limit() {
                 vec![vec![SqlValue::Integer(1)]]
             );
             assert_eq!(
-                evaluate(predicate, 131072, policy.clone()).unwrap().len(),
+                evaluate(predicate, 262144, policy.clone()).unwrap().len(),
                 2
             );
-            let decoder_peak = 11 + 3 * 48 + 5 + 65536 + if indexed { 133 } else { 0 };
-            assert!(
-                matches!(err,ExecutorError::ResourceExhausted { message } if message == format!("query memory limit exceeded: {decoder_peak} bytes (limit 4096)"))
-            );
-            let peak = decoder_peak + 5 * 48;
-            for limit in [peak - 1, peak, peak + 1] {
-                let result = evaluate(sql, limit, policy.clone());
-                if limit < peak {
-                    assert!(
-                        matches!(result,Err(ExecutorError::ResourceExhausted{message}) if message==format!("query memory limit exceeded: {peak} bytes (limit {limit})"))
-                    );
-                } else {
-                    assert_eq!(
-                        result.unwrap(),
-                        vec![vec![SqlValue::BigInt(1)], vec![SqlValue::BigInt(2)]]
-                    );
-                }
-            }
             assert_eq!(
                 evaluate(&format!("{sql} LIMIT 1"), 4096, policy.clone())
                     .unwrap()
@@ -1732,6 +1729,58 @@ fn ordinary_decoder_denial_before_large_unused_column_and_limit() {
             assert_eq!(evaluate(sql, 131072, policy).unwrap().len(), 2);
             assert_eq!(std::fs::read_dir(spill.path()).unwrap().count(), 0);
         }
+    }
+}
+
+#[test]
+fn fts_search_validates_unused_payload_after_early_limit() {
+    use alopex_core::kv::KVTransaction;
+    use alopex_sql::catalog::Catalog;
+    use alopex_sql::storage::{KeyEncoder, RowCodec, SqlTxn, StorageError};
+
+    let (store, catalog, mut exec) = setup();
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE docs(body TEXT, payload BLOB)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO docs VALUES ('token', CAST('a' AS BLOB)), ('token', CAST('b' AS BLOB))",
+    )
+    .unwrap();
+    let table = catalog.read().unwrap().get_table("docs").unwrap().table_id;
+    let bridge = TxnBridge::new(store);
+    let mut write = bridge.begin_write().unwrap();
+    let mut bytes = RowCodec::encode(&[SqlValue::Text("token".into()), SqlValue::Blob(vec![1])]);
+    bytes.pop();
+    write
+        .inner_mut()
+        .put(KeyEncoder::row_key(table, 2), bytes)
+        .unwrap();
+    write.commit().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for spill in [
+        SpillPolicy::FailFast,
+        SpillPolicy::SpillToDisk {
+            directory: dir.path().into(),
+        },
+    ] {
+        exec.set_memory_policy(Some(MemoryPolicy::new(Some(4096), spill)));
+        let sql = "SELECT row_id FROM FTS_SEARCH('docs','body','token')";
+        assert!(matches!(
+            run(&mut exec, &catalog, sql),
+            Err(ExecutorError::Storage(StorageError::CorruptedData { .. }))
+        ));
+        assert_eq!(
+            run(&mut exec, &catalog, &format!("{sql} LIMIT 1"))
+                .unwrap()
+                .unwrap()
+                .rows,
+            vec![vec![SqlValue::BigInt(1)]]
+        );
     }
 }
 

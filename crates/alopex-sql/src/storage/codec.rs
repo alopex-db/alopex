@@ -156,6 +156,9 @@ impl Capacity {
 #[cfg(test)]
 std::thread_local! { static MATERIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+#[cfg(test)]
+std::thread_local! { static COPIED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 impl RowCodec {
     #[cfg(test)]
     pub(crate) fn materializations() -> usize {
@@ -168,22 +171,56 @@ impl RowCodec {
         bytes: &[u8],
         admit: impl FnOnce(usize) -> alopex_core::Result<G>,
     ) -> PlanResult<AdmittedRow<G>> {
+        Self::decode_projected_admitted(bytes, &|_| true, admit)
+    }
+
+    /// Keep ordinal slots, replacing unselected fields with NULL. Each selected
+    /// ordinal has one owner. JSON (including skipped JSON) remains unsupported.
+    pub(crate) fn decode_projected_admitted<G>(
+        bytes: &[u8],
+        selected: &dyn Fn(usize) -> bool,
+        admit: impl FnOnce(usize) -> alopex_core::Result<G>,
+    ) -> PlanResult<AdmittedRow<G>> {
         let mut input = bytes;
         let count = u16::from_le_bytes(take(&mut input, 2)?.try_into().unwrap()) as usize;
         let bitmap = take(&mut input, count.div_ceil(8))?;
+        let payload = input;
         let mut plan = Capacity(0);
         plan.slots::<SqlValue>(count)?;
         for i in 0..count {
             if bitmap[i / 8] & (1 << (i % 8)) == 0 {
-                plan.value(&mut input, 0)?;
+                let mut field = Capacity(0);
+                field.value(&mut input, 0)?;
+                if selected(i) {
+                    plan.slots::<u8>(field.0)?;
+                }
             }
         }
         if !input.is_empty() {
             return Err(AdmittedDecodeError::Corrupt("trailing row bytes"));
         }
         let guard = admit(plan.0).map_err(AdmittedDecodeError::Admission)?;
+        #[cfg(test)]
+        MATERIALIZATIONS.with(|n| n.set(n.get() + 1));
+        let mut values = Vec::with_capacity(count);
+        let mut input = payload;
+        for i in 0..count {
+            let mut value = SqlValue::Null;
+            if bitmap[i / 8] & (1 << (i % 8)) == 0 {
+                if selected(i) {
+                    let tag = take(&mut input, 1)?[0];
+                    let mut cursor = 0;
+                    value = decode_value(tag, input, &mut cursor)
+                        .map_err(AdmittedDecodeError::Storage)?;
+                    input = &input[cursor..];
+                } else {
+                    Capacity(0).value(&mut input, 0)?;
+                }
+            }
+            values.push(value);
+        }
         Ok(AdmittedRow {
-            values: Self::decode(bytes).map_err(AdmittedDecodeError::Storage)?,
+            values,
             _guard: guard,
         })
     }
@@ -453,7 +490,10 @@ fn decode_value_depth(tag: u8, bytes: &[u8], cursor: &mut usize, depth: usize) -
                 });
             }
             let raw = take(len, "truncated Text payload")?;
-            let s = String::from_utf8(raw.to_vec()).map_err(|_| StorageError::CorruptedData {
+            let owned = raw.to_vec();
+            #[cfg(test)]
+            COPIED_BYTES.with(|n| n.set(n.get() + owned.capacity()));
+            let s = String::from_utf8(owned).map_err(|_| StorageError::CorruptedData {
                 reason: "invalid UTF-8 in Text".into(),
             })?;
             Ok(SqlValue::Text(s))
@@ -467,7 +507,10 @@ fn decode_value_depth(tag: u8, bytes: &[u8], cursor: &mut usize, depth: usize) -
                 });
             }
             let raw = take(len, "truncated Blob payload")?;
-            Ok(SqlValue::Blob(raw.to_vec()))
+            let owned = raw.to_vec();
+            #[cfg(test)]
+            COPIED_BYTES.with(|n| n.set(n.get() + owned.capacity()));
+            Ok(SqlValue::Blob(owned))
         }
         0x07 => {
             let raw = take(1, "truncated Boolean")?[0];
@@ -983,6 +1026,38 @@ mod admission_tests {
         );
         drop(decode());
         assert!(!live.get());
+    }
+
+    #[test]
+    fn projected_payload_copies_only_after_admission() {
+        let bytes =
+            RowCodec::encode(&[SqlValue::Text("abc".into()), SqlValue::Blob(vec![0; 65536])]);
+        COPIED_BYTES.with(|n| n.set(0));
+        let row = RowCodec::decode_projected_admitted(&bytes, &|i| i == 0, |n| {
+            assert_eq!(n, 99);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            row.as_ref(),
+            &[SqlValue::Text("abc".into()), SqlValue::Null]
+        );
+        assert_eq!(COPIED_BYTES.with(Cell::get), 3);
+        let denied = RowCodec::decode_projected_admitted::<()>(&bytes, &|i| i == 1, |requested| {
+            assert_eq!(requested, 65632);
+            Err(alopex_core::Error::MemoryLimitExceeded {
+                requested,
+                limit: 4096,
+            })
+        });
+        assert!(matches!(denied, Err(AdmittedDecodeError::Admission(_))));
+        assert_eq!(COPIED_BYTES.with(Cell::get), 3);
+        let mut corrupt = bytes;
+        corrupt.pop();
+        assert!(matches!(
+            RowCodec::decode_projected_admitted::<()>(&corrupt, &|i| i == 0, |_| panic!()),
+            Err(AdmittedDecodeError::Corrupt(_))
+        ));
     }
 
     #[test]

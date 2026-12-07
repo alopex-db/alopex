@@ -202,6 +202,17 @@ pub(crate) fn read_row<'txn, S: KVStore + 'txn>(
     lookup: RowLookup,
     budget: &mut CheckedMemoryBudget,
 ) -> Result<Option<(u64, Vec<SqlValue>, usize)>> {
+    read_projected_row(txn, table, row_id, lookup, &|_| true, budget)
+}
+
+pub(crate) fn read_projected_row<'txn, S: KVStore + 'txn>(
+    txn: &mut impl SqlTxn<'txn, S>,
+    table: u32,
+    row_id: u64,
+    lookup: RowLookup,
+    selected: &dyn Fn(usize) -> bool,
+    budget: &mut CheckedMemoryBudget,
+) -> Result<Option<(u64, Vec<SqlValue>, usize)>> {
     use crate::executor::memory::map_core_memory_error;
     use crate::storage::{RowCodec, codec::AdmittedDecodeError};
     let mut start = [0u8; 13];
@@ -223,7 +234,7 @@ pub(crate) fn read_row<'txn, S: KVStore + 'txn>(
                     alopex_core::CanonicalRowKey::decode(key).map_err(|_| VisitError::Visitor)?;
                 let bytes = value.ok_or(VisitError::Visitor)?;
                 let mut granted = 0;
-                outcome = match RowCodec::decode_admitted(bytes, |n| {
+                outcome = match RowCodec::decode_projected_admitted(bytes, selected, |n| {
                     admission.reserve(n)?;
                     granted = n;
                     Ok(n)
