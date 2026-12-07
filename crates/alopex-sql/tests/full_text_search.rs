@@ -655,6 +655,65 @@ fn japanese_inflected_verb_matches_lemma() {
 }
 
 #[test]
+#[ignore = "requires an external compiled graph-v2 IPADIC plugin"]
+fn japanese_review_contrasts_return_literal_ids_on_scan_and_index() {
+    let (mut executor, catalog) = setup();
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE TABLE traffic(id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO traffic VALUES (1, '東京都の交通政策'), (2, '東京都の天気');
+        CREATE TABLE compound(id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO compound VALUES (1, '新しい交通政策'), (2, '交通の安全と経済政策');
+        CREATE TABLE phrase(id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO phrase VALUES (1, '東京都交通政策'), (2, '東京交通政策と京都');
+        CREATE TABLE inflection(id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO inflection VALUES (1, '昨日走った'), (2, '昨日歩いた');
+        CREATE TABLE width(id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO width VALUES (1, 'ＡＩ技術の導入'), (2, 'IT技術の導入')",
+    )
+    .unwrap();
+
+    // These expected IDs are fixed from the #891 review's small Japanese
+    // contrasts, independently of the analyzer's observed output. The sixth,
+    // 100001-hit contrast is pinned by japanese_frequent_term_keeps_late_best_match.
+    for indexed in [false, true] {
+        if indexed {
+            run(
+                &mut executor,
+                &catalog,
+                "CREATE INDEX traffic_japanese_fts ON traffic(body) USING FTS WITH (config = japanese);
+                CREATE INDEX compound_japanese_fts ON compound(body) USING FTS WITH (config = japanese);
+                CREATE INDEX phrase_japanese_fts ON phrase(body) USING FTS WITH (config = japanese);
+                CREATE INDEX inflection_japanese_fts ON inflection(body) USING FTS WITH (config = japanese);
+                CREATE INDEX width_japanese_fts ON width(body) USING FTS WITH (config = japanese)",
+            )
+            .unwrap();
+        }
+        for (table, query, expected_ids) in [
+            ("traffic", "交通", vec![1]),
+            ("compound", "交通政策", vec![1]),
+            ("phrase", "東京都 <-> 交通政策", vec![1]),
+            ("inflection", "走る", vec![1]),
+            ("width", "AI技術", vec![1]),
+        ] {
+            let sql = format!(
+                "SELECT id FROM FTS_SEARCH('{table}','body','{query}','japanese') ORDER BY id"
+            );
+            let rows = run(&mut executor, &catalog, &sql).unwrap().unwrap().rows;
+            let ids: Vec<i32> = rows
+                .into_iter()
+                .map(|row| match row.as_slice() {
+                    [SqlValue::Integer(id)] => *id,
+                    other => panic!("unexpected row for {query:?}: {other:?}"),
+                })
+                .collect();
+            assert_eq!(ids, expected_ids, "indexed={indexed}, query={query:?}");
+        }
+    }
+}
+
+#[test]
 fn unconfigured_install_serves_simple_and_reports_missing_japanese_dictionary() {
     const CHILD: &str = "ALOPEX_TEST_EXTERNAL_DICTIONARY_CHILD";
     if std::env::var_os(CHILD).is_none() {
