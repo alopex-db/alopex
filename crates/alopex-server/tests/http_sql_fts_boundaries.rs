@@ -912,3 +912,95 @@ async fn fts_tcp_stream_emits_prefix_then_late_row_error_and_recovers() {
     task.abort();
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn fts_tcp_stream_emits_prefix_then_late_sql_budget_error_and_recovers() {
+    let (state, _dir) = test_state(8 * 1024 * 1024);
+    let app = http::router(Arc::clone(&state));
+    let later_tokens = (0..128)
+        .map(|index| format!("token{index}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    execute_fixture(
+        &app,
+        "/sql",
+        &format!(
+            "CREATE TABLE budget_docs(id INT PRIMARY KEY, body TEXT); \
+             INSERT INTO budget_docs VALUES \
+             (1, 'needle prefix'), \
+             (2, 'needle {later_tokens}')"
+        ),
+    )
+    .await;
+    // This is a SQL operator budget, separate from the tokenizer's 1 MiB and
+    // 65,536-token per-document input limits.
+    state.set_memory_policy(Some(
+        MemoryControlPolicy::from_env()
+            .with_limit_bytes(Some(512))
+            .with_output_limit_bytes(None),
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let request = |sql: &str| {
+        hyper::Request::post(format!("http://{addr}/sql"))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                json!({"sql":sql,"streaming":true}).to_string(),
+            )))
+            .unwrap()
+    };
+    let response = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.request(request(
+            "SELECT row_id FROM FTS_SEARCH('budget_docs','body','needle')",
+        )),
+    )
+    .await
+    .expect("stream response timed out")
+    .expect("HTTP request failed");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = tokio::time::timeout(Duration::from_secs(20), response.into_body().collect())
+        .await
+        .expect("stream body timed out")
+        .expect("stream body failed")
+        .to_bytes();
+    let frames = parse_jsonl(&body);
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_eq!(frames[0]["row"], json!([{"BigInt":1}]));
+    assert!(frames[0]["error"].is_null());
+    let error = &frames[1];
+    assert!(error["row"].is_null());
+    assert!(
+        error["error"]
+            .to_string()
+            .contains("query memory limit exceeded"),
+        "{frames:?}"
+    );
+    assert!(
+        !error["error"].to_string().contains("document exceeds"),
+        "operator budget failure must remain distinct from tokenizer rejection: {frames:?}"
+    );
+    assert!(frames
+        .iter()
+        .all(|frame| frame["done"] != Value::Bool(true)));
+
+    let response =
+        tokio::time::timeout(Duration::from_secs(20), client.request(request("SELECT 7")))
+            .await
+            .expect("recovery request timed out")
+            .expect("recovery HTTP request failed");
+    assert_eq!(response.status(), StatusCode::OK);
+    let recovered = response.into_body().collect().await.unwrap().to_bytes();
+    let recovered_frames = parse_jsonl(&recovered);
+    assert_eq!(recovered_frames[0]["row"], json!([{"Integer":7}]));
+    assert_eq!(recovered_frames.last().unwrap()["done"], Value::Bool(true));
+
+    task.abort();
+    let _ = task.await;
+}
