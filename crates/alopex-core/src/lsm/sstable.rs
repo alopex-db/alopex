@@ -1048,6 +1048,7 @@ impl<L> AdmittedSSTableReader<L> {
             let count = decode_u32(&block, &mut head)? as usize;
             let len = decode_u32(&block, &mut head)? as usize;
             let input = &block[head..crc_pos];
+            #[cfg(any(feature = "compression-lz4", feature = "compression-zstd"))]
             let mut decoded;
             let invalid =
                 || Error::InvalidFormat("SSTable decompressed length or payload invalid".into());
@@ -1057,23 +1058,28 @@ impl<L> AdmittedSSTableReader<L> {
                 }
                 input
             } else {
-                decoded = admitted_bytes(len, &admit)?;
-                let output = &mut decoded.0;
-                let written: usize = match self.compression {
-                    #[cfg(feature = "compression-lz4")]
-                    CompressionV2::Lz4 => lz4::block::decompress_to_buffer(input, None, output)
-                        .map_err(|_| invalid())?,
-                    #[cfg(feature = "compression-zstd")]
-                    CompressionV2::Zstd { .. } => {
-                        zstd::bulk::decompress_to_buffer(input, &mut output[..])
-                            .map_err(|_| invalid())?
+                #[cfg(not(any(feature = "compression-lz4", feature = "compression-zstd")))]
+                return Err(invalid());
+                #[cfg(any(feature = "compression-lz4", feature = "compression-zstd"))]
+                {
+                    decoded = admitted_bytes(len, &admit)?;
+                    let output = &mut decoded.0;
+                    let written: usize = match self.compression {
+                        #[cfg(feature = "compression-lz4")]
+                        CompressionV2::Lz4 => lz4::block::decompress_to_buffer(input, None, output)
+                            .map_err(|_| invalid())?,
+                        #[cfg(feature = "compression-zstd")]
+                        CompressionV2::Zstd { .. } => {
+                            zstd::bulk::decompress_to_buffer(input, &mut output[..])
+                                .map_err(|_| invalid())?
+                        }
+                        _ => return Err(invalid()),
+                    };
+                    if written != len {
+                        return Err(invalid());
                     }
-                    _ => return Err(invalid()),
-                };
-                if written != len {
-                    return Err(invalid());
+                    &output[..]
                 }
-                &output[..]
             };
             let mut previous = previous_tail;
             let mut running = Ok(true);

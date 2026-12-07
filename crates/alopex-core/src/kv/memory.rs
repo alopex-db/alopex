@@ -2451,12 +2451,13 @@ mod tests {
         let mut writer = manager.begin(TxnMode::ReadWrite).unwrap();
         writer.put(vec![0, 0], vec![9]).unwrap();
         let point = VisitSelection::Point(&[0, 0]);
-        writer
+        let flow = writer
             .visit_entries(point, true, &mut |_, v| {
                 assert_eq!(v, Some(&[9][..]));
                 Ok(VisitFlow::Break(()))
             })
             .unwrap();
+        assert_eq!(flow, VisitFlow::Break(()));
         manager.commit(writer).unwrap();
         let mut count = 0;
         let flow = reader
