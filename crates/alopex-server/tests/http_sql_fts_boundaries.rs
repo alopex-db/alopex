@@ -1,7 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alopex_server::config::ServerConfig;
 use alopex_server::http;
@@ -99,6 +99,22 @@ fn parse_jsonl(bytes: &[u8]) -> Vec<Value> {
     text.lines()
         .map(|l| serde_json::from_str::<Value>(l).expect("valid json line"))
         .collect()
+}
+
+fn take_jsonl_line(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let newline = buffer.iter().position(|byte| *byte == b'\n')?;
+    Some(buffer.drain(..=newline).collect())
+}
+
+#[test]
+fn jsonl_line_reader_handles_fragmented_and_coalesced_lines() {
+    let mut buffer = b"{\"row\":".to_vec();
+    assert!(take_jsonl_line(&mut buffer).is_none());
+
+    buffer.extend_from_slice(b"1}\n{\"done\":true}\npartial");
+    assert_eq!(take_jsonl_line(&mut buffer).unwrap(), b"{\"row\":1}\n");
+    assert_eq!(take_jsonl_line(&mut buffer).unwrap(), b"{\"done\":true}\n");
+    assert_eq!(buffer, b"partial");
 }
 
 #[tokio::test]
@@ -603,6 +619,123 @@ async fn real_http_sql_deadline_is_terminal_and_next_request_recovers() {
             let _ = task.await;
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_http_stream_delivers_row_then_deadline_error_and_recovers() {
+    let query_timeout = Duration::from_secs(2);
+    let directory = tempfile::tempdir().unwrap();
+    let config = ServerConfig {
+        data_dir: directory.path().join("data"),
+        query_timeout,
+        max_response_size: 1024 * 1024 * 1024,
+        audit_log_enabled: false,
+        tracing_enabled: false,
+        ..ServerConfig::default()
+    };
+    let server = Server::new(config).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = http::router(server.state.clone());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, serving).await.unwrap();
+    });
+
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let request = |sql: &str, streaming: bool| {
+        hyper::Request::post(format!("http://{addr}/sql"))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                json!({"sql":sql,"streaming":streaming}).to_string(),
+            )))
+            .unwrap()
+    };
+
+    // Receiving the first frame is the synchronization barrier: only after the
+    // successful row is observed do we let the absolute request deadline pass.
+    let request_started = Instant::now();
+    let response = tokio::time::timeout(
+        query_timeout,
+        client.request(request(
+            "SELECT g.n, REPEAT('x', 4096) FROM GENERATE_SERIES(1, 100000) AS g(n)",
+            true,
+        )),
+    )
+    .await
+    .expect("stream headers timed out")
+    .expect("HTTP request failed");
+    let headers_elapsed = request_started.elapsed();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first_line = tokio::time::timeout(query_timeout, async {
+        let mut buffered = Vec::new();
+        loop {
+            if let Some(line) = take_jsonl_line(&mut buffered) {
+                break (line, buffered);
+            }
+            let frame = body
+                .frame()
+                .await
+                .expect("stream ended before first row")
+                .expect("first body frame failed");
+            buffered.extend_from_slice(
+                &frame
+                    .into_data()
+                    .expect("first body frame must contain data"),
+            );
+        }
+    })
+    .await
+    .expect("first complete JSONL row timed out");
+    let first_line_elapsed = request_started.elapsed();
+    eprintln!(
+        "request_start_to_headers_ms={} request_start_to_first_complete_jsonl_ms={}",
+        headers_elapsed.as_millis(),
+        first_line_elapsed.as_millis()
+    );
+    let (first_line, buffered_remainder) = first_line;
+    let first_text = std::str::from_utf8(&first_line).unwrap();
+    let first: Value = serde_json::from_slice(&first_line).expect("complete JSONL row");
+    assert!(first["error"].is_null(), "{first_text}");
+    assert_eq!(first["row"][0], json!({"Integer":1}));
+
+    tokio::time::sleep(query_timeout + Duration::from_millis(50)).await;
+    let remainder = tokio::time::timeout(Duration::from_secs(10), body.collect())
+        .await
+        .expect("terminal stream frame timed out")
+        .expect("stream body failed")
+        .to_bytes();
+    let mut full_stream = first_line;
+    full_stream.extend_from_slice(&buffered_remainder);
+    full_stream.extend_from_slice(&remainder);
+    let all_frames = parse_jsonl(&full_stream);
+    let errors = all_frames
+        .iter()
+        .filter(|frame| !frame["error"].is_null())
+        .collect::<Vec<_>>();
+    assert_eq!(errors.len(), 1, "deadline must have one terminal error");
+    assert!(errors[0]["error"].to_string().contains("QUERY_TIMEOUT"));
+    assert!(all_frames
+        .iter()
+        .all(|frame| frame["done"] != Value::Bool(true)));
+    assert!(all_frames.last().unwrap()["error"]
+        .to_string()
+        .contains("QUERY_TIMEOUT"));
+
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.request(request("SELECT 7", true)),
+    )
+    .await
+    .expect("recovery request timed out")
+    .expect("recovery HTTP request failed");
+    assert_eq!(recovered.status(), StatusCode::OK);
+    let recovered_frames = parse_jsonl(&recovered.into_body().collect().await.unwrap().to_bytes());
+    assert_eq!(recovered_frames[0]["row"], json!([{"Integer":7}]));
+    assert_eq!(recovered_frames.last().unwrap()["done"], Value::Bool(true));
+
+    task.abort();
+    let _ = task.await;
 }
 
 #[tokio::test]
