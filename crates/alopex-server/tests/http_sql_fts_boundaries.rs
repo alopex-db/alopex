@@ -1,7 +1,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use alopex_server::config::ServerConfig;
 use alopex_server::http;
@@ -653,9 +653,10 @@ async fn real_http_stream_delivers_row_then_deadline_error_and_recovers() {
 
     // Receiving the first frame is the synchronization barrier: only after the
     // successful row is observed do we let the absolute request deadline pass.
-    let request_started = Instant::now();
-    let response = tokio::time::timeout(
-        query_timeout,
+    let request_started = tokio::time::Instant::now();
+    let request_deadline = request_started + query_timeout;
+    let response = tokio::time::timeout_at(
+        request_deadline,
         client.request(request(
             "SELECT g.n, REPEAT('x', 4096) FROM GENERATE_SERIES(1, 100000) AS g(n)",
             true,
@@ -667,9 +668,9 @@ async fn real_http_stream_delivers_row_then_deadline_error_and_recovers() {
     let headers_elapsed = request_started.elapsed();
     assert_eq!(response.status(), StatusCode::OK);
     let mut body = response.into_body();
-    let first_line = tokio::time::timeout(query_timeout, async {
+    let first_line = tokio::time::timeout_at(request_deadline, async {
         let mut buffered = Vec::new();
-        loop {
+        'read_first_line: loop {
             if let Some(line) = take_jsonl_line(&mut buffered) {
                 break (line, buffered);
             }
@@ -678,15 +679,22 @@ async fn real_http_stream_delivers_row_then_deadline_error_and_recovers() {
                 .await
                 .expect("stream ended before first row")
                 .expect("first body frame failed");
-            buffered.extend_from_slice(
-                &frame
-                    .into_data()
-                    .expect("first body frame must contain data"),
-            );
+            let data = frame
+                .into_data()
+                .expect("first body frame must contain data");
+            let mut offset = 0;
+            for fragment in data.chunks(17) {
+                buffered.extend_from_slice(fragment);
+                offset += fragment.len();
+                if let Some(line) = take_jsonl_line(&mut buffered) {
+                    buffered.extend_from_slice(&data[offset..]);
+                    break 'read_first_line (line, buffered);
+                }
+            }
         }
     })
     .await
-    .expect("first complete JSONL row timed out");
+    .expect("headers and first complete JSONL row exceeded the request deadline");
     let first_line_elapsed = request_started.elapsed();
     eprintln!(
         "request_start_to_headers_ms={} request_start_to_first_complete_jsonl_ms={}",
@@ -699,7 +707,7 @@ async fn real_http_stream_delivers_row_then_deadline_error_and_recovers() {
     assert!(first["error"].is_null(), "{first_text}");
     assert_eq!(first["row"][0], json!({"Integer":1}));
 
-    tokio::time::sleep(query_timeout + Duration::from_millis(50)).await;
+    tokio::time::sleep_until(request_deadline + Duration::from_millis(50)).await;
     let remainder = tokio::time::timeout(Duration::from_secs(10), body.collect())
         .await
         .expect("terminal stream frame timed out")
@@ -722,15 +730,16 @@ async fn real_http_stream_delivers_row_then_deadline_error_and_recovers() {
         .to_string()
         .contains("QUERY_TIMEOUT"));
 
-    let recovered = tokio::time::timeout(
-        Duration::from_secs(10),
-        client.request(request("SELECT 7", true)),
-    )
+    let recovered_frames = tokio::time::timeout(Duration::from_secs(10), async {
+        let recovered = client
+            .request(request("SELECT 7", true))
+            .await
+            .expect("recovery HTTP request failed");
+        assert_eq!(recovered.status(), StatusCode::OK);
+        parse_jsonl(&recovered.into_body().collect().await.unwrap().to_bytes())
+    })
     .await
-    .expect("recovery request timed out")
-    .expect("recovery HTTP request failed");
-    assert_eq!(recovered.status(), StatusCode::OK);
-    let recovered_frames = parse_jsonl(&recovered.into_body().collect().await.unwrap().to_bytes());
+    .expect("recovery response and body timed out");
     assert_eq!(recovered_frames[0]["row"], json!([{"Integer":7}]));
     assert_eq!(recovered_frames.last().unwrap()["done"], Value::Bool(true));
 
