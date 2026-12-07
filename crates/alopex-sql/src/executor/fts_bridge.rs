@@ -1,6 +1,10 @@
 use std::collections::BTreeSet;
 
-use alopex_core::kv::KVStore;
+use crate::executor::memory::{CheckedMemoryBudget, memory_limit_exceeded};
+use alopex_core::kv::{
+    KVStore, KVTransaction, ReadAdmission, VisitError, VisitFlow, VisitSelection,
+};
+use std::cell::RefCell;
 
 use crate::catalog::IndexMetadata;
 use crate::executor::{ExecutorError, Result};
@@ -138,14 +142,82 @@ pub(crate) fn index_candidate_terms(
     result.map(Some)
 }
 
+struct PostingAdmission<'a>(RefCell<&'a mut CheckedMemoryBudget>);
+
+impl ReadAdmission for PostingAdmission<'_> {
+    fn reserve(&self, bytes: usize) -> alopex_core::Result<()> {
+        let mut budget = self.0.borrow_mut();
+        budget
+            .try_reserve(bytes as u64)
+            .map_err(|_| alopex_core::Error::MemoryLimitExceeded {
+                limit: budget.limit_bytes().unwrap_or(u64::MAX) as usize,
+                requested: budget.used_bytes().saturating_add(bytes as u64) as usize,
+            })
+    }
+
+    fn release(&self, bytes: usize) {
+        self.0
+            .borrow_mut()
+            .release(bytes as u64)
+            .expect("paired storage admission");
+    }
+}
+
 pub(crate) fn lookup_term_postings_from<'txn, S: KVStore + 'txn>(
     txn: &mut impl SqlTxn<'txn, S>,
     index: &IndexMetadata,
     term: &str,
     start_row_id: u64,
     limit: usize,
+    budget: &mut CheckedMemoryBudget,
 ) -> Result<Vec<u64>> {
     validate_analyzer(index)?;
+    if txn.mode() == alopex_core::types::TxnMode::ReadOnly {
+        // Text index prefix: namespace, index ID, text tag, UTF-8 and terminator.
+        let key_len = 7 + term.len() + 8;
+        let bounds_bytes = (2 * key_len + 1) as u64;
+        budget.try_reserve(bounds_bytes)?;
+        let result = {
+            let mut start = Vec::with_capacity(key_len);
+            start.push(0x02);
+            start.extend_from_slice(&index.index_id.to_be_bytes());
+            start.push(0x05);
+            start.extend_from_slice(term.as_bytes());
+            start.push(0);
+            let mut end = Vec::with_capacity(key_len + 1);
+            end.extend_from_slice(&start);
+            end.extend_from_slice(&[0xff; 9]);
+            start.extend_from_slice(&start_row_id.to_be_bytes());
+            // Caller has already granted limit * sizeof(u64).
+            let mut ids = Vec::with_capacity(limit);
+            let visit = txn.inner_mut().visit_entries_admitted(
+                VisitSelection::Range(&start, &end),
+                false,
+                &PostingAdmission(RefCell::new(budget)),
+                &mut |key, _| {
+                    if key.len() == key_len {
+                        ids.push(u64::from_be_bytes(key[key_len - 8..].try_into().unwrap()));
+                    }
+                    Ok(if ids.len() == limit {
+                        VisitFlow::Break(())
+                    } else {
+                        VisitFlow::Continue(())
+                    })
+                },
+            );
+            visit.map(|_| ids)
+        };
+        budget.release(bounds_bytes)?;
+        match result {
+            Ok(ids) => return Ok(ids),
+            Err(VisitError::AdmissionDenied { limit, requested }) => {
+                return Err(memory_limit_exceeded(requested as u64, limit as u64));
+            }
+            Err(VisitError::Storage(err)) => return Err(err.into()),
+            Err(VisitError::Unsupported) if budget.limit_bytes().is_none() => (),
+            Err(err) => return Err(invalid(format!("FTS posting storage visit: {err:?}"))),
+        }
+    }
     let column = index.column_indices[0];
     let mut storage = txn.index_storage(index.index_id, false, vec![column]);
     Ok(storage.lookup_from(&SqlValue::Text(term.to_owned()), start_row_id, limit)?)

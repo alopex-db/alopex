@@ -19,8 +19,8 @@ fn plan_sql(catalog: &Arc<RwLock<MemoryCatalog>>, sql: &str) -> Vec<LogicalPlan>
         .collect()
 }
 
-fn run(
-    executor: &mut Executor<MemoryKV, MemoryCatalog>,
+fn run<S: alopex_core::kv::KVStore>(
+    executor: &mut Executor<S, MemoryCatalog>,
     catalog: &Arc<RwLock<MemoryCatalog>>,
     sql: &str,
 ) -> std::result::Result<Option<QueryResult>, ExecutorError> {
@@ -1568,5 +1568,69 @@ fn scalar_projection_keeps_prior_output_and_recovers_after_later_row_denial() {
             vec![vec![SqlValue::Double(1.0)]]
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn flushed_index_posting_read_denies_and_recovers() {
+    use alopex_core::{StorageFactory, StorageMode};
+    let dir = tempfile::tempdir().unwrap();
+    let spill = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        StorageFactory::create(StorageMode::Disk {
+            path: dir.path().to_owned(),
+            config: None,
+        })
+        .unwrap(),
+    );
+    let catalog = Arc::new(RwLock::new(MemoryCatalog::new()));
+    let mut exec = Executor::new(store.clone(), catalog.clone());
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+    )
+    .unwrap();
+    run(
+        &mut exec,
+        &catalog,
+        "INSERT INTO docs SELECT g.n, 'token' FROM GENERATE_SERIES(1, 1024) AS g(n);
+        CREATE INDEX docs_fts ON docs(body) USING FTS",
+    )
+    .unwrap();
+    store.flush().unwrap();
+    let query = "SELECT id FROM FTS_SEARCH('docs','body','token') LIMIT 1";
+    let bridge = TxnBridge::new(store);
+    let mut read = bridge.begin_read().unwrap();
+    let mut query_rows = |policy: Option<&MemoryPolicy>| {
+        let plan = plan_sql(&catalog, query).pop().unwrap();
+        let mut rows = alopex_sql::executor::query::execute_query_streaming_with_policy(
+            &mut read,
+            &*catalog.read().unwrap(),
+            plan,
+            policy,
+        )?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next_row()? {
+            result.push(row);
+        }
+        Ok::<_, ExecutorError>(result)
+    };
+    let expected = query_rows(None).unwrap();
+    assert_eq!(expected.len(), 1);
+    for policy in [
+        SpillPolicy::FailFast,
+        SpillPolicy::SpillToDisk {
+            directory: spill.path().to_owned(),
+        },
+    ] {
+        let tight = MemoryPolicy::new(Some(2048), policy.clone());
+        assert!(matches!(
+            query_rows(Some(&tight)),
+            Err(ExecutorError::ResourceExhausted { .. })
+        ));
+        let ample = MemoryPolicy::new(Some(1 << 20), policy);
+        assert_eq!(query_rows(Some(&ample)).unwrap(), expected);
+        assert_eq!(std::fs::read_dir(spill.path()).unwrap().count(), 0);
     }
 }

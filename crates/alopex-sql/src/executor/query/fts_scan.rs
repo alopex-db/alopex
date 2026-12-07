@@ -1172,6 +1172,7 @@ fn refill_cursor<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
         &cursor.term,
         cursor.next_row_id,
         fetch_cap,
+        budget,
     );
     budget.release((fetch_cap * size_of::<u64>()) as u64)?;
     let batch = batch?;
