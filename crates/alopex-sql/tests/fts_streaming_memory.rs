@@ -1,13 +1,13 @@
 use std::sync::{Arc, RwLock};
 
 use alopex_core::kv::memory::MemoryKV;
-use alopex_sql::catalog::MemoryCatalog;
+use alopex_sql::catalog::{Catalog, MemoryCatalog};
 use alopex_sql::dialect::AlopexDialect;
 use alopex_sql::executor::memory::{MemoryPolicy, SpillPolicy};
 use alopex_sql::executor::{ExecutionResult, Executor, ExecutorError, QueryResult};
 use alopex_sql::parser::Parser;
 use alopex_sql::planner::{LogicalPlan, Planner};
-use alopex_sql::storage::{SqlValue, TxnBridge};
+use alopex_sql::storage::{SqlTxn, SqlValue, TxnBridge};
 
 fn plan_sql(catalog: &Arc<RwLock<MemoryCatalog>>, sql: &str) -> Vec<LogicalPlan> {
     let stmts = Parser::parse_sql(&AlopexDialect, sql).expect("parse sql");
@@ -117,6 +117,91 @@ fn unindexed_fts_scan_after_disk_reopen_obeys_finite_budget_and_rank() {
             vec![SqlValue::Integer(2)],
         ]
     );
+}
+
+#[test]
+fn unindexed_fts_reuses_one_snapshot_cursor_across_limit_refills() {
+    use alopex_core::{StorageFactory, StorageMode, kv::AnyKV};
+
+    for row_count in [3usize, 4] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            StorageFactory::create(StorageMode::Disk {
+                path: dir.path().to_owned(),
+                config: None,
+            })
+            .unwrap(),
+        );
+        let catalog = Arc::new(RwLock::new(MemoryCatalog::new()));
+        let mut exec = Executor::new(store.clone(), catalog.clone());
+        run(
+            &mut exec,
+            &catalog,
+            "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)",
+        )
+        .unwrap();
+        for row_id in 1..=row_count {
+            run(
+                &mut exec,
+                &catalog,
+                &format!("INSERT INTO docs VALUES ({row_id}, 'token')"),
+            )
+            .unwrap();
+        }
+        store.flush().unwrap();
+        drop(exec);
+        drop(store);
+
+        let reopened = Arc::new(
+            StorageFactory::create(StorageMode::Disk {
+                path: dir.path().to_owned(),
+                config: None,
+            })
+            .unwrap(),
+        );
+        let AnyKV::Lsm(lsm) = &*reopened else {
+            panic!("expected reopened disk storage");
+        };
+        assert_eq!(
+            lsm.metrics().sstable_count_per_level.iter().sum::<usize>(),
+            1,
+            "fixture must contain one SSTable"
+        );
+        let table = catalog.read().unwrap().get_table("docs").unwrap().clone();
+
+        // Reproduce the previous per-refill behavior on this exact flushed fixture. A LIMIT
+        // scan with one-row refills makes one range open for every match plus the EOF probe.
+        lsm.test_reset_sstable_open_count();
+        let bridge = TxnBridge::new(reopened.clone());
+        let mut txn = bridge.begin_read().unwrap();
+        for _ in 0..=row_count {
+            let mut storage = txn.table_storage(&table);
+            let mut scan = storage.range_scan(0, u64::MAX).unwrap();
+            while scan.next().is_some() {}
+        }
+        assert_eq!(
+            lsm.test_sstable_open_count(),
+            row_count + 1,
+            "legacy scan reopen count for {row_count} rows"
+        );
+        drop(txn);
+
+        lsm.test_reset_sstable_open_count();
+        let mut exec = Executor::new(reopened.clone(), catalog.clone());
+        let result = run(
+            &mut exec,
+            &catalog,
+            "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(
+            lsm.test_sstable_open_count(),
+            1,
+            "owned snapshot scan should open one cursor independent of row count"
+        );
+    }
 }
 
 #[test]

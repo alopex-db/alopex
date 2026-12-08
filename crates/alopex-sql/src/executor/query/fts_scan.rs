@@ -58,10 +58,13 @@ struct TermPostingCursor {
     needs_refill: bool,
 }
 
-enum FtsMode {
+enum FtsMode<'txn> {
     Scan {
         next_row_id: u64,
         exhausted: bool,
+        owned_cursor: Option<crate::storage::table::TableScanCursor<'txn>>,
+        cursor_unavailable: bool,
+        pending_row: Option<(u64, Vec<SqlValue>)>,
     },
     Index {
         index: Box<IndexMetadata>,
@@ -86,7 +89,7 @@ where
     query: fts::Query,
     schema: Vec<ColumnMetadata>,
     needed: FtsNeededColumns,
-    mode: FtsMode,
+    mode: FtsMode<'txn>,
     row_buffer: VecDeque<Row>,
     pending_error: Option<ExecutorError>,
     batch_cap: usize,
@@ -212,11 +215,17 @@ where
                 None => FtsMode::Scan {
                     next_row_id: 0,
                     exhausted: false,
+                    owned_cursor: None,
+                    cursor_unavailable: false,
+                    pending_row: None,
                 },
             },
             None => FtsMode::Scan {
                 next_row_id: 0,
                 exhausted: false,
+                owned_cursor: None,
+                cursor_unavailable: false,
+                pending_row: None,
             },
         };
 
@@ -269,6 +278,9 @@ where
         self.mode = FtsMode::Scan {
             next_row_id: 0,
             exhausted: true,
+            owned_cursor: None,
+            cursor_unavailable: true,
+            pending_row: None,
         };
         self.config = String::new();
         self.query = fts::Query::Term {
@@ -294,6 +306,9 @@ where
             FtsMode::Scan {
                 next_row_id,
                 exhausted,
+                owned_cursor,
+                cursor_unavailable,
+                pending_row,
             } => {
                 if *exhausted {
                     return Ok(false);
@@ -336,6 +351,79 @@ where
                     }
                     return Ok(!*exhausted || !self.row_buffer.is_empty());
                 }
+                drop(txn_ref);
+                if owned_cursor.is_none() && !*cursor_unavailable {
+                    let opened = {
+                        let mut txn_ref = self.txn.borrow_mut();
+                        let mut storage = (**txn_ref).table_storage(&self.table);
+                        storage.range_scan_cursor(*next_row_id, u64::MAX)?
+                    };
+                    match opened {
+                        Some(cursor) => *owned_cursor = Some(cursor),
+                        None => *cursor_unavailable = true,
+                    }
+                }
+                if let Some(cursor) = owned_cursor.as_mut() {
+                    let mut scanned = 0usize;
+                    let max_scan = self.batch_cap.max(1);
+                    loop {
+                        let row = if let Some(row) = pending_row.take() {
+                            Some(row)
+                        } else {
+                            match cursor.next_row() {
+                                Ok(row) => row,
+                                Err(err) if !self.row_buffer.is_empty() => {
+                                    self.pending_error = Some(err.into());
+                                    break;
+                                }
+                                Err(err) => return Err(err.into()),
+                            }
+                        };
+                        let Some((row_id, mut table_row)) = row else {
+                            *exhausted = true;
+                            break;
+                        };
+                        scanned += 1;
+                        match Self::evaluate_row_fields(
+                            &mut self.budget,
+                            &mut self.row_buffer,
+                            &self.config,
+                            &self.query,
+                            self.column,
+                            &self.primary_key_indices,
+                            &self.needed,
+                            row_id,
+                            &mut table_row,
+                            None,
+                        ) {
+                            Ok(()) => (),
+                            Err(ExecutorError::ResourceExhausted { .. })
+                                if !self.row_buffer.is_empty() =>
+                            {
+                                *pending_row = Some((row_id, table_row));
+                                self.batch_cap = self.row_buffer.len();
+                                break;
+                            }
+                            Err(err) if !self.row_buffer.is_empty() => {
+                                self.pending_error = Some(err);
+                                break;
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        match row_id.checked_add(1) {
+                            Some(next) => *next_row_id = next,
+                            None => {
+                                *exhausted = true;
+                                break;
+                            }
+                        }
+                        if self.row_buffer.len() >= self.batch_cap || scanned >= max_scan {
+                            break;
+                        }
+                    }
+                    return Ok(!self.row_buffer.is_empty() || !*exhausted);
+                }
+                let mut txn_ref = self.txn.borrow_mut();
                 let mut storage = (**txn_ref).table_storage(&self.table);
                 let mut scanned = 0usize;
                 let max_scan = self.batch_cap.max(1);

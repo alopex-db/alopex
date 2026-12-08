@@ -25,6 +25,8 @@ pub mod wal;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod wal_capacity_tests;
 
+#[cfg(feature = "test-utils")]
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -36,7 +38,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::compaction::leveled::{KeyRange, LeveledCompactionConfig, SSTableMeta};
 use crate::error::{Error, Result};
-use crate::kv::{KVStore, KVTransaction, KeySearchCancellation, KeySearchPage, KeySearchRequest};
+use crate::kv::{
+    KVStore, KVTransaction, KeySearchCancellation, KeySearchPage, KeySearchRequest,
+    OwnedKVScan,
+};
 use crate::lsm::buffer_pool::{BufferPool, BufferPoolConfig};
 use crate::lsm::checkpoint::{load_checkpoint_meta, save_checkpoint_meta, CheckpointMeta};
 pub use crate::lsm::container::{ConvergePolicy, ConvergeResult};
@@ -179,6 +184,16 @@ const CONVERGE_WARN_BYTES: u64 = 1024 * 1024 * 1024;
 /// 同時に開いたままにする SSTable リーダーの上限（ファイルディスクリプタ保護）。
 const SSTABLE_READER_CACHE_LIMIT: usize = 256;
 
+#[cfg(feature = "test-utils")]
+thread_local! {
+    static TEST_SSTABLE_OPEN_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "test-utils")]
+fn record_test_sstable_open() {
+    TEST_SSTABLE_OPEN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+}
+
 /// Cache of opened SSTable readers, keyed by file id.
 ///
 /// [`SSTableReader::open`] re-reads the whole file to verify its CRC32, so
@@ -203,6 +218,8 @@ impl SSTableReaderCache {
             }
         }
 
+        #[cfg(feature = "test-utils")]
+        record_test_sstable_open();
         let opened = Arc::new(Mutex::new(SSTableReader::open(path)?));
         let mut cache = self
             .readers
@@ -1236,6 +1253,25 @@ impl LsmKV {
         self.buffer_pool.clear()
     }
 
+    /// Reset the current thread's test-only SSTable file-open counter and reader cache.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn test_reset_sstable_open_count(&self) {
+        TEST_SSTABLE_OPEN_COUNT.with(|count| count.set(0));
+        self.sstable_readers
+            .readers
+            .lock()
+            .expect("lsm sstable reader cache poisoned")
+            .clear();
+    }
+
+    /// Return the current thread's test-only SSTable file-open count.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn test_sstable_open_count(&self) -> usize {
+        TEST_SSTABLE_OPEN_COUNT.with(Cell::get)
+    }
+
     /// 推定ディスク使用量（バイト）を返す。
     pub fn disk_usage(&self) -> u64 {
         fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0)
@@ -1723,6 +1759,8 @@ impl LsmKV {
             {
                 continue;
             }
+            #[cfg(feature = "test-utils")]
+            record_test_sstable_open();
             cursors.push(SSTableCursor::open(
                 &path,
                 file_id,
@@ -2048,6 +2086,8 @@ impl LsmKV {
         for level in levels.iter() {
             for meta in level.iter() {
                 let path = self.sstable_path_for(meta.id);
+                #[cfg(feature = "test-utils")]
+                record_test_sstable_open();
                 let Ok(mut reader) = SSTableReader::open(&path) else {
                     continue;
                 };
@@ -2368,6 +2408,40 @@ struct LsmSearchState {
     last_key: Option<Key>,
 }
 
+/// Incremental read-only range cursor that owns a stable LSM source snapshot.
+struct LsmRangeScan<'a> {
+    store: &'a LsmKV,
+    read_timestamp: u64,
+    state: LsmSearchState,
+}
+
+impl OwnedKVScan for LsmRangeScan<'_> {
+    fn next_entry(&mut self) -> Result<Option<(Key, Value)>> {
+        loop {
+            let memory_key = self
+                .store
+                .owned_next_memtable_key_after(self.state.last_key.as_ref(), &self.state.bounds);
+            let table_key = self.state.table_candidate(self.store)?;
+            let key = match (memory_key, table_key) {
+                (Some(memory), Some(table)) => Some(memory.min(table)),
+                (Some(memory), None) => Some(memory),
+                (None, Some(table)) => Some(table),
+                (None, None) => None,
+            };
+            let Some(key) = key else {
+                return Ok(None);
+            };
+            self.state.last_key = Some(key.clone());
+            let Some(entry) = self.store.owned_visible_at(&key, self.read_timestamp)? else {
+                continue;
+            };
+            if let Some(value) = entry.value {
+                return Ok(Some((key, value)));
+            }
+        }
+    }
+}
+
 impl LsmSearchState {
     fn table_candidate(&mut self, store: &LsmKV) -> Result<Option<Key>> {
         let mut least = None;
@@ -2563,6 +2637,39 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
 
         let iter = map.into_iter().filter_map(|(k, v)| v.map(|vv| (k, vv)));
         Ok(Box::new(iter))
+    }
+
+    fn scan_range_cursor(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<Box<dyn OwnedKVScan + 'a>>> {
+        // The owned cursor is intended for a stable read-only snapshot. Staged writes and
+        // read-write conflict tracking stay on the legacy borrowed scan path.
+        if self.mode != TxnMode::ReadOnly || !self.write_set.is_empty() {
+            return Ok(None);
+        }
+        let bounds = OwnedLsmScanBounds::range(start.to_vec(), end.to_vec());
+        let snapshot = self.store.acquire_owned_snapshot_reader();
+        let tables = self
+            .store
+            .open_owned_sstable_cursors(&bounds)?
+            .into_iter()
+            .map(|cursor| LsmSearchTableCursor {
+                cursor,
+                candidate: None,
+            })
+            .collect();
+        Ok(Some(Box::new(LsmRangeScan {
+            store: self.store,
+            read_timestamp: self.start_ts,
+            state: LsmSearchState {
+                _snapshot: snapshot,
+                bounds,
+                tables,
+                last_key: None,
+            },
+        })))
     }
 
     fn search_keys_with_cancellation(

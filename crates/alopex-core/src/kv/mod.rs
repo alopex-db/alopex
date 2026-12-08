@@ -181,6 +181,20 @@ pub trait KVTransaction<'a> {
         end: &[u8],
     ) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>>;
 
+    /// Open a cursor whose backend state is owned independently from this mutable borrow.
+    ///
+    /// Long-lived consumers can retain the cursor across refills without retaining a borrow of
+    /// the transaction. Backends that cannot provide a snapshot-bound owned cursor may return
+    /// `None`; callers can then use the compatibility scan methods.
+    fn scan_range_cursor(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<Box<dyn crate::kv::OwnedKVScan + 'a>>> {
+        let _ = (start, end);
+        Ok(None)
+    }
+
     /// Scans all key-value pairs at or after `start`.
     fn scan_from(&mut self, start: &[u8]) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
         let _ = start;
