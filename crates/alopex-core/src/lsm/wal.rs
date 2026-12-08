@@ -28,7 +28,7 @@ thread_local! {
     static WAL_FAIL_AFTER_PREFIX: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(windows), not(target_arch = "wasm32")))]
 pub(crate) fn fail_next_wal_payload_after(prefix_bytes: usize) {
     WAL_FAIL_AFTER_PREFIX.with(|fault| fault.set(Some(prefix_bytes)));
 }
