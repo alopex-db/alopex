@@ -404,6 +404,53 @@ mod admitted_storage_tests {
     use alopex_core::kv::memory::MemoryKV;
     use std::sync::Arc;
 
+    fn dictionary_change_test_tokens(
+        _config: &str,
+        _text: &str,
+    ) -> std::result::Result<Vec<crate::fts::Token>, String> {
+        Ok(Vec::new())
+    }
+
+    fn index_with_options(options: Vec<(&str, &str)>) -> IndexMetadata {
+        let mut index = IndexMetadata::new(1, "docs_body_fts", "docs", vec!["body".into()]);
+        index.options = options
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into()))
+            .collect();
+        index
+    }
+
+    #[test]
+    fn legacy_builtin_indexes_without_analyzer_version_remain_compatible() {
+        for config in ["simple", "english"] {
+            let index = index_with_options(vec![("config", config)]);
+            validate_analyzer(&index).unwrap();
+        }
+    }
+
+    #[test]
+    fn changed_dictionary_version_requires_rebuilding_the_index() {
+        crate::fts::register_analyzer(
+            "dictionary_change_test",
+            "dictionary-v2",
+            dictionary_change_test_tokens,
+        )
+        .unwrap();
+        let old = index_with_options(vec![
+            ("config", "dictionary_change_test"),
+            ("fts_analyzer_version", "dictionary-v1"),
+        ]);
+        let error = validate_analyzer(&old).unwrap_err().to_string();
+        assert!(error.contains("incompatible analyzer 'dictionary_change_test'"));
+        assert!(error.contains("rebuild the FTS index"));
+
+        let current = index_with_options(vec![
+            ("config", "dictionary_change_test"),
+            ("fts_analyzer_version", "dictionary-v2"),
+        ]);
+        validate_analyzer(&current).unwrap();
+    }
+
     #[test]
     fn point_and_range_deny_before_row_materialization() {
         let bridge = TxnBridge::new(Arc::new(MemoryKV::new()));
