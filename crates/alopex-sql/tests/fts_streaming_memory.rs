@@ -7,7 +7,7 @@ use alopex_sql::executor::memory::{MemoryPolicy, SpillPolicy};
 use alopex_sql::executor::{ExecutionResult, Executor, ExecutorError, QueryResult};
 use alopex_sql::parser::Parser;
 use alopex_sql::planner::{LogicalPlan, Planner};
-use alopex_sql::storage::{SqlTxn, SqlValue, TxnBridge};
+use alopex_sql::storage::{SqlValue, TxnBridge};
 
 fn plan_sql(catalog: &Arc<RwLock<MemoryCatalog>>, sql: &str) -> Vec<LogicalPlan> {
     let stmts = Parser::parse_sql(&AlopexDialect, sql).expect("parse sql");
@@ -2247,7 +2247,12 @@ fn projected_table_winner_hydrates_only_selected_capacity() {
         run(&mut exec, &catalog, "DELETE FROM docs").unwrap();
         run(&mut exec,&catalog,&format!("INSERT INTO docs VALUES(9,'token','loser',CAST('loser' AS BLOB)),(17,'token','{}',CAST('{}' AS BLOB))","t".repeat(text_width),"b".repeat(blob_width))).unwrap();
         if column == "bin" {
-            run(&mut exec, &catalog, "CREATE INDEX docs_fts ON docs(body) USING FTS").unwrap();
+            run(
+                &mut exec,
+                &catalog,
+                "CREATE INDEX docs_fts ON docs(body) USING FTS",
+            )
+            .unwrap();
         }
         let query = format!(
             "SELECT {column} FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('token') ORDER BY id DESC LIMIT 1"
@@ -2362,7 +2367,12 @@ fn fts_search_winner_selects_only_deferred_key() {
         )
         .unwrap();
         if ty == "BLOB" {
-            run(&mut exec, &catalog, "CREATE INDEX docs_fts ON docs(body) USING FTS").unwrap();
+            run(
+                &mut exec,
+                &catalog,
+                "CREATE INDEX docs_fts ON docs(body) USING FTS",
+            )
+            .unwrap();
         }
         let sql =
             "SELECT payload FROM FTS_SEARCH('docs','body','token') ORDER BY row_id DESC LIMIT 1";

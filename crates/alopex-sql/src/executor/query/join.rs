@@ -337,14 +337,16 @@ pub(super) fn reserve_slot<T>(
 pub(super) fn admitted_join(
     left_rows: &[Row],
     right_rows: &[Row],
-    keys: (usize, usize),
-    condition: Option<&TypedExpr>,
-    join_type: JoinType,
-    left_width: usize,
-    right_width: usize,
+    plan: AdmittedJoinPlan<'_>,
     budget: &mut crate::executor::memory::CheckedMemoryBudget,
-) -> Result<(Vec<Row>, Vec<(u64, Option<u64>)>)> {
-    let (left_key, right_key) = keys;
+) -> Result<AdmittedJoinOutput> {
+    let AdmittedJoinPlan {
+        keys: (left_key, right_key),
+        condition,
+        join_type,
+        left_width,
+        right_width,
+    } = plan;
     let index_bytes = std::mem::size_of::<(i64, usize)>() as u64 * right_rows.len() as u64;
     budget.try_reserve(index_bytes)?;
     let mut index = Vec::with_capacity(right_rows.len());
@@ -397,3 +399,13 @@ pub(super) fn admitted_join(
     budget.release(index_bytes)?;
     Ok((rows, ids))
 }
+
+pub(super) struct AdmittedJoinPlan<'a> {
+    pub(super) keys: (usize, usize),
+    pub(super) condition: Option<&'a TypedExpr>,
+    pub(super) join_type: JoinType,
+    pub(super) left_width: usize,
+    pub(super) right_width: usize,
+}
+
+type AdmittedJoinOutput = (Vec<Row>, Vec<(u64, Option<u64>)>);

@@ -211,13 +211,12 @@ mod tests {
         }
         assert_eq!(w.usage().0, 4);
         let mut called = false;
-        assert!(
-            w.buffer(5, |_| {
+        assert!(w
+            .buffer(5, |_| {
                 called = true;
                 Ok(())
             })
-            .is_err()
-        );
+            .is_err());
         assert!(!called);
         assert!(w.buffer(4, |_| Err(w.denied(9))).is_err());
         assert_eq!(w.usage().0, 4);

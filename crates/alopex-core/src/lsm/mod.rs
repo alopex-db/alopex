@@ -39,8 +39,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::compaction::leveled::{KeyRange, LeveledCompactionConfig, SSTableMeta};
 use crate::error::{Error, Result};
 use crate::kv::{
-    KVStore, KVTransaction, KeySearchCancellation, KeySearchPage, KeySearchRequest,
-    OwnedKVScan,
+    KVStore, KVTransaction, KeySearchCancellation, KeySearchPage, KeySearchRequest, OwnedKVScan,
 };
 use crate::lsm::buffer_pool::{BufferPool, BufferPoolConfig};
 use crate::lsm::checkpoint::{load_checkpoint_meta, save_checkpoint_meta, CheckpointMeta};

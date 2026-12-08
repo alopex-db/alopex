@@ -21,11 +21,12 @@ fn write_sigma_context() {
             continue;
         }
         let cased = format!("{c}Σ").to_lowercase().ends_with('ς');
-        if let Some((_, end, prev)) = ranges.last_mut() {
-            if *end + 1 == value && *prev == cased {
-                *end = value;
-                continue;
-            }
+        if let Some((_, end, prev)) = ranges.last_mut()
+            && *end + 1 == value
+            && *prev == cased
+        {
+            *end = value;
+            continue;
         }
         ranges.push((value, value, cased));
     }

@@ -1,6 +1,6 @@
 use lindera::{dictionary::load_dictionary_from_path, mode::Mode, segmenter::Segmenter};
 use std::borrow::Cow;
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{c_char, c_void, CString};
 use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
@@ -87,9 +87,9 @@ extern "C" fn init(
                 Err("Japanese analyzer already initialized with a different dictionary")
             };
         }
-        let dictionary = load_dictionary_from_path(&path).map_err(
-            |_| "could not load external IPADIC dictionary; verify compiled dictionary files",
-        )?;
+        let dictionary = load_dictionary_from_path(&path).map_err(|_| {
+            "could not load external IPADIC dictionary; verify compiled dictionary files"
+        })?;
         ANALYZER
             .set(JapaneseAnalyzer {
                 normal: Segmenter::new(Mode::Normal, dictionary.clone(), None),
@@ -266,28 +266,6 @@ fn is_width_variant(ch: char) -> bool {
     matches!(ch, '\u{3000}' | '\u{ff01}'..='\u{ffef}')
 }
 
-#[cfg(test)]
-mod tests {
-    use super::fold_latin_width;
-
-    #[test]
-    fn folds_fullwidth_digits_and_halfwidth_voiced_katakana() {
-        let (folded, shifts) = fold_latin_width("ＡＩ４２ ｶﾞｲﾄﾞ");
-        assert_eq!(folded, "AI42 ガイド");
-        assert!(!shifts.is_empty());
-        assert!(folded.is_char_boundary(folded.len()));
-    }
-
-    #[test]
-    fn preserves_original_span_length_after_width_folding() {
-        let original = "番４２ｶﾞ";
-        let (folded, shifts) = fold_latin_width(original);
-        assert_eq!(folded, "番42ガ");
-        let (last_boundary, cumulative_shift) = shifts.last().copied().unwrap();
-        assert_eq!(last_boundary + cumulative_shift, original.len());
-    }
-}
-
 fn words(
     segmenter: &Segmenter,
     input: &str,
@@ -325,4 +303,26 @@ fn words(
         });
     }
     Ok(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fold_latin_width;
+
+    #[test]
+    fn folds_fullwidth_digits_and_halfwidth_voiced_katakana() {
+        let (folded, shifts) = fold_latin_width("ＡＩ４２ ｶﾞｲﾄﾞ");
+        assert_eq!(folded, "AI42 ガイド");
+        assert!(!shifts.is_empty());
+        assert!(folded.is_char_boundary(folded.len()));
+    }
+
+    #[test]
+    fn preserves_original_span_length_after_width_folding() {
+        let original = "番４２ｶﾞ";
+        let (folded, shifts) = fold_latin_width(original);
+        assert_eq!(folded, "番42ガ");
+        let (last_boundary, cumulative_shift) = shifts.last().copied().unwrap();
+        assert_eq!(last_boundary + cumulative_shift, original.len());
+    }
 }

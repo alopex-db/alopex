@@ -881,10 +881,12 @@ async fn literal_json_payload_boundaries_both_policies() {
         } else {
             escaped.to_owned()
         };
-        let rows = std::iter::repeat(format!("[{{\"Text\":\"{payload}\"}}]"))
-            .take(if count == 32768 { 1 } else { count })
-            .collect::<Vec<_>>()
-            .join(",");
+        let rows = std::iter::repeat_n(
+            format!("[{{\"Text\":\"{payload}\"}}]"),
+            if count == 32768 { 1 } else { count },
+        )
+        .collect::<Vec<_>>()
+        .join(",");
         let result = format!("\"columns\":[{{\"name\":\"payload\",\"data_type\":\"TEXT\"}}],\"rows\":[{rows}],\"affected_rows\":null");
         let diagnostics = r#"[{"schema_version":1,"update_epoch":0,"decision":"local_only","reason":"planning_input_unavailable","plan_id":"boundary:0","roles":[],"targets":[],"excluded_targets":[],"retry_summary":null}]"#;
         let wire = format!(

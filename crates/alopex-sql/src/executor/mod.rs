@@ -123,13 +123,9 @@ fn read_only_fts_plan(plan: &LogicalPlan) -> bool {
             left,
             right,
             condition,
-            join_type,
+            join_type: crate::planner::JoinType::Left | crate::planner::JoinType::Inner,
             ..
-        } if matches!(
-            join_type,
-            crate::planner::JoinType::Left | crate::planner::JoinType::Inner
-        ) =>
-        {
+        } => {
             condition.as_ref().is_none_or(pure)
                 && match (left.as_ref(), right.as_ref()) {
                     (

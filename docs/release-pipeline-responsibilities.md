@@ -53,10 +53,11 @@ job's owner.
 | `alopex-py-release.yml:linux` | RC Qualification | qualified Linux wheels |
 | `alopex-py-release.yml:macos` | RC Qualification | qualified macOS wheels |
 | `alopex-py-release.yml:windows` | RC Qualification | qualified Windows wheels |
+| `alopex-py-release.yml:japanese-bundle` | RC Qualification | verified offline Japanese analyzer bundles for Linux, macOS, and Windows |
 | `alopex-py-release.yml:sdist` | RC Qualification | qualified source distribution |
-| `alopex-py-release.yml:candidate-release` | RC Qualification | immutable qualified wheel/sdist attachment |
+| `alopex-py-release.yml:candidate-release` | RC Qualification | immutable qualified wheel, sdist, and three-target Japanese bundle attachment |
 | `alopex-py-release.yml:publish-pypi` | Stable Delivery | exact wheel/sdist publication |
-| `alopex-py-release.yml:github-release` | Stable Delivery | exact wheel/sdist promotion |
+| `alopex-py-release.yml:github-release` | Stable Delivery | exact wheel/sdist and Japanese bundle promotion |
 | `alopex-py-release.yml:final-release-join` | Stable Delivery | publication identity join |
 | `alopex-py.yml:rust-check` | Development CI | exact-SHA binding lint result |
 | `alopex-py.yml:test` | Development CI | exact-SHA binding behavior result |

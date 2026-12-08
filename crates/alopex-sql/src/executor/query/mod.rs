@@ -1971,7 +1971,7 @@ where
             {
                 enum IndexLookupKind {
                     Pk(Vec<Row>),
-                    Fts(crate::executor::dml::PreparedFtsMatchLookup),
+                    Fts(Box<crate::executor::dml::PreparedFtsMatchLookup>),
                     None,
                 }
                 let lookup_kind = {
@@ -1990,7 +1990,7 @@ where
                         &predicate,
                         memory,
                     )? {
-                        IndexLookupKind::Fts(fts_plan)
+                        IndexLookupKind::Fts(Box::new(fts_plan))
                     } else {
                         IndexLookupKind::None
                     }
@@ -2297,11 +2297,13 @@ where
                 let (rows, ids) = join::admitted_join(
                     &left_rows,
                     &right_rows,
-                    join_keys.expect("pruned join requires integer equality"),
-                    condition.as_ref(),
-                    join_type,
-                    left_width,
-                    right_width,
+                    join::AdmittedJoinPlan {
+                        keys: join_keys.expect("pruned join requires integer equality"),
+                        condition: condition.as_ref(),
+                        join_type,
+                        left_width,
+                        right_width,
+                    },
                     &mut budget,
                 )?;
                 drop(left_rows);

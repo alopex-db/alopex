@@ -972,9 +972,9 @@ impl<L> AdmittedSSTableReader<L> {
         file.seek(SeekFrom::Start(footer.index_offset))?;
         file.read_exact(index)?;
         let mut pos = 0;
-        let count = decode_u32(&index, &mut pos)?;
+        let count = decode_u32(index, &mut pos)?;
         for _ in 0..count {
-            let (off, n, first, last) = index_record(&index, &mut pos)?;
+            let (off, n, first, last) = index_record(index, &mut pos)?;
             if first > last
                 || n < 12
                 || off < HEADER_SIZE as u64
@@ -1051,8 +1051,8 @@ impl<L> AdmittedSSTableReader<L> {
                 return Err(Error::ChecksumMismatch);
             }
             let mut head = 0;
-            let count = decode_u32(&block, &mut head)? as usize;
-            let len = decode_u32(&block, &mut head)? as usize;
+            let count = decode_u32(block, &mut head)? as usize;
+            let len = decode_u32(block, &mut head)? as usize;
             let input = &block[head..crc_pos];
             #[cfg(any(feature = "compression-lz4", feature = "compression-zstd"))]
             let mut decoded;

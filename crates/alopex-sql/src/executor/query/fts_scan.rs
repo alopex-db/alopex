@@ -32,12 +32,23 @@ pub(crate) type SharedTxn<'a, T> = Rc<RefCell<&'a mut T>>;
 const DEFAULT_SCAN_BATCH_ROWS: usize = 256;
 const DEFAULT_POSTING_BATCH: usize = 256;
 
+type PostingHeap = BinaryHeap<Reverse<(u64, usize)>>;
+type PostingState = (Box<[TermPostingCursor]>, PostingHeap);
+
 /// Mask of payload columns required eagerly before late materialization in [`FtsSearchIterator`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FtsNeededColumns {
     pub(crate) document: bool,
     pub(crate) headline: bool,
     pub(crate) primary_keys: Vec<bool>,
+}
+
+struct FtsRowFields<'a> {
+    config: &'a str,
+    query: &'a fts::Query,
+    column: usize,
+    primary_key_indices: &'a [usize],
+    needed: &'a FtsNeededColumns,
 }
 
 impl FtsNeededColumns {
@@ -335,11 +346,13 @@ where
                     let evaluated = Self::evaluate_row_fields(
                         &mut self.budget,
                         &mut self.row_buffer,
-                        &self.config,
-                        &self.query,
-                        self.column,
-                        &self.primary_key_indices,
-                        &self.needed,
+                        FtsRowFields {
+                            config: &self.config,
+                            query: &self.query,
+                            column: self.column,
+                            primary_key_indices: &self.primary_key_indices,
+                            needed: &self.needed,
+                        },
                         row_id,
                         &mut values,
                         Some(bytes),
@@ -392,11 +405,13 @@ where
                         match Self::evaluate_row_fields(
                             &mut self.budget,
                             &mut self.row_buffer,
-                            &self.config,
-                            &self.query,
-                            self.column,
-                            &self.primary_key_indices,
-                            &self.needed,
+                            FtsRowFields {
+                                config: &self.config,
+                                query: &self.query,
+                                column: self.column,
+                                primary_key_indices: &self.primary_key_indices,
+                                needed: &self.needed,
+                            },
                             row_id,
                             &mut table_row,
                             None,
@@ -459,11 +474,13 @@ where
                     match Self::evaluate_row_fields(
                         &mut self.budget,
                         &mut self.row_buffer,
-                        &self.config,
-                        &self.query,
-                        self.column,
-                        &self.primary_key_indices,
-                        &self.needed,
+                        FtsRowFields {
+                            config: &self.config,
+                            query: &self.query,
+                            column: self.column,
+                            primary_key_indices: &self.primary_key_indices,
+                            needed: &self.needed,
+                        },
                         row_id,
                         &mut table_row,
                         None,
@@ -598,11 +615,13 @@ where
                         Self::evaluate_row_fields(
                             budget,
                             &mut self.row_buffer,
-                            &self.config,
-                            &self.query,
-                            self.column,
-                            &self.primary_key_indices,
-                            &self.needed,
+                            FtsRowFields {
+                                config: &self.config,
+                                query: &self.query,
+                                column: self.column,
+                                primary_key_indices: &self.primary_key_indices,
+                                needed: &self.needed,
+                            },
                             row_id,
                             &mut table_row,
                             prepaid,
@@ -640,11 +659,7 @@ where
     fn evaluate_row_fields(
         budget: &mut CheckedMemoryBudget,
         buffer: &mut VecDeque<Row>,
-        config: &str,
-        query: &fts::Query,
-        column: usize,
-        primary_key_indices: &[usize],
-        needed: &FtsNeededColumns,
+        fields: FtsRowFields<'_>,
         row_id: u64,
         table_row: &mut Vec<SqlValue>,
         prepaid: Option<usize>,
@@ -662,33 +677,33 @@ where
             budget.try_reserve(decoded as u64)?;
         }
         let result = (|| {
-            let SqlValue::Text(document) = &table_row[column] else {
+            let SqlValue::Text(document) = &table_row[fields.column] else {
                 return Ok(None);
             };
-            let score = document_score(budget, config, document, query)?;
+            let score = document_score(budget, fields.config, document, fields.query)?;
             let Some(score) = score else { return Ok(None) };
             let signed_row_id =
                 i64::try_from(row_id).map_err(|_| ExecutorError::InvalidOperation {
                     operation: "FTS_SEARCH".into(),
                     reason: "row id exceeds BIGINT".into(),
                 })?;
-            let headline_val = if needed.headline {
-                let text = admitted_headline(budget, config, document, query)?;
+            let headline_val = if fields.needed.headline {
+                let text = admitted_headline(budget, fields.config, document, fields.query)?;
                 SqlValue::Text(text)
             } else {
                 SqlValue::Null
             };
-            let value_count = 4 + primary_key_indices.len();
+            let value_count = 4 + fields.primary_key_indices.len();
             let mut payload = value_count * size_of::<SqlValue>();
             // Transfer selected storage allocations. Only a primary key also projected as the
             // document needs a second copy.
             let mut transferred = 0;
-            if needed.document {
+            if fields.needed.document {
                 transferred += document.capacity();
             }
-            for (i, &idx) in primary_key_indices.iter().enumerate() {
-                if needed.primary_keys[i] {
-                    if idx == column && needed.document {
+            for (i, &idx) in fields.primary_key_indices.iter().enumerate() {
+                if fields.needed.primary_keys[i] {
+                    if idx == fields.column && fields.needed.document {
                         payload += document.len();
                     } else {
                         transferred += table_row[idx].owned_heap_bytes();
@@ -720,17 +735,17 @@ where
             values.push(SqlValue::Null);
             values.push(SqlValue::Double(score));
             values.push(headline_val);
-            for (i, &idx) in primary_key_indices.iter().enumerate() {
-                values.push(if !needed.primary_keys[i] {
+            for (i, &idx) in fields.primary_key_indices.iter().enumerate() {
+                values.push(if !fields.needed.primary_keys[i] {
                     SqlValue::Null
-                } else if idx == column && needed.document {
+                } else if idx == fields.column && fields.needed.document {
                     table_row[idx].clone()
                 } else {
                     std::mem::replace(&mut table_row[idx], SqlValue::Null)
                 });
             }
-            if needed.document {
-                values[1] = std::mem::replace(&mut table_row[column], SqlValue::Null);
+            if fields.needed.document {
+                values[1] = std::mem::replace(&mut table_row[fields.column], SqlValue::Null);
             }
             Ok(Some((Row::new(row_id, values), transferred, new_cap)))
         })();
@@ -1714,10 +1729,7 @@ fn next_dedup_posting<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     Ok(Some(row_id))
 }
 
-fn posting_cursors(
-    terms: Vec<String>,
-    budget: &mut CheckedMemoryBudget,
-) -> Result<(Box<[TermPostingCursor]>, BinaryHeap<Reverse<(u64, usize)>>)> {
+fn posting_cursors(terms: Vec<String>, budget: &mut CheckedMemoryBudget) -> Result<PostingState> {
     let count = terms.len();
     let old_slots = terms.capacity() * size_of::<String>();
     let string_bytes: u64 = terms.iter().map(|s| s.capacity() as u64).sum();
