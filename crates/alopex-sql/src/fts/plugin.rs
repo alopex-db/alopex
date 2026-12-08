@@ -19,6 +19,8 @@ type Diagnostic = extern "C" fn(*mut c_void, *const u8, usize);
 type InitV2 = unsafe extern "C" fn(*const u8, usize, *mut c_void, Diagnostic) -> i32;
 type AnalyzeV2 =
     unsafe extern "C" fn(u32, *const u8, usize, *mut c_void, GraphEmit, Diagnostic) -> i32;
+const MAX_DIAGNOSTIC_BYTES: usize = 1024;
+const DIAGNOSTIC_TRUNCATION_MARKER: &str = "[truncated]";
 
 #[repr(C)]
 struct DescriptorHeader {
@@ -168,7 +170,7 @@ static PLUGINS: LazyLock<Registry> = LazyLock::new(|| {
         load_errors: Vec::new(),
     };
     if let Some(paths) = std::env::var_os("ALOPEX_FTS_PLUGIN_PATHS") {
-        for path in std::env::split_paths(&paths) {
+        for path in plugin_paths(&paths) {
             match load(&path) {
                 Ok((name, plugin)) => {
                     registry
@@ -183,6 +185,16 @@ static PLUGINS: LazyLock<Registry> = LazyLock::new(|| {
     }
     registry
 });
+
+fn plugin_paths(paths: &std::ffi::OsStr) -> Vec<std::path::PathBuf> {
+    std::env::split_paths(paths)
+        .filter(|path| !path.as_os_str().is_empty())
+        .collect()
+}
+
+pub(super) fn contains_name(name: &str) -> bool {
+    PLUGINS.named.contains_key(name)
+}
 
 pub(super) fn find(config: &str) -> Result<Option<Analyzer>, String> {
     if let Some((name, slot)) = PLUGINS.named.get_key_value(&config.to_ascii_lowercase()) {
@@ -227,12 +239,25 @@ impl Output {
 }
 
 extern "C" fn diagnostic(context: *mut c_void, data: *const u8, len: usize) {
-    if !data.is_null() && len <= 1024 {
+    if !data.is_null() {
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
-        if let Ok(message) = std::str::from_utf8(bytes) {
-            unsafe { &mut *context.cast::<Output>() }.diagnostic = Some(message.to_owned());
+        if let Some(message) = bounded_diagnostic(bytes) {
+            unsafe { &mut *context.cast::<Output>() }.diagnostic = Some(message);
         }
     }
+}
+
+fn bounded_diagnostic(bytes: &[u8]) -> Option<String> {
+    let message = std::str::from_utf8(bytes).ok()?;
+    if message.len() <= MAX_DIAGNOSTIC_BYTES {
+        return Some(message.to_owned());
+    }
+    let payload_limit = MAX_DIAGNOSTIC_BYTES - DIAGNOSTIC_TRUNCATION_MARKER.len();
+    let mut end = payload_limit.min(message.len());
+    while !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(format!("{}{DIAGNOSTIC_TRUNCATION_MARKER}", &message[..end]))
 }
 
 extern "C" fn emit(
@@ -320,4 +345,40 @@ fn run(name: &str, input: &str, purpose: TokenizePurpose) -> Result<Vec<Token>, 
     };
     output.check(name, status)?;
     Ok(output.tokens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_empty_plugin_path_elements() {
+        let paths = std::ffi::OsStr::new(":/tmp/first.so::/tmp/second.so:");
+        let collected = plugin_paths(paths);
+        assert_eq!(
+            collected,
+            vec![
+                std::path::PathBuf::from("/tmp/first.so"),
+                std::path::PathBuf::from("/tmp/second.so")
+            ]
+        );
+    }
+
+    #[test]
+    fn bounds_diagnostics_at_a_utf8_boundary_and_marks_truncation() {
+        let message = format!("{}終", "a".repeat(1022));
+        let bounded = bounded_diagnostic(message.as_bytes()).unwrap();
+        assert!(bounded.len() <= MAX_DIAGNOSTIC_BYTES);
+        assert!(bounded.is_char_boundary(bounded.len()));
+        assert!(bounded.ends_with("[truncated]"));
+    }
+
+    #[test]
+    fn preserves_short_diagnostic_and_rejects_invalid_utf8() {
+        assert_eq!(
+            bounded_diagnostic("辞書なし".as_bytes()).as_deref(),
+            Some("辞書なし")
+        );
+        assert_eq!(bounded_diagnostic(&[0xff]), None);
+    }
 }

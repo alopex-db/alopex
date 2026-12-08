@@ -302,7 +302,9 @@ fn register(name: &'static str, version: &'static str, tokens: AnalyzerFn) -> Re
     let mut extensions = EXTENSIONS
         .write()
         .map_err(|_| "analyzer registry unavailable")?;
-    if ANALYZERS.iter().any(|a| a.name == name) || extensions.contains_key(name) {
+    if ANALYZERS.iter().any(|a| a.name == name)
+        || has_registry_name_conflict(extensions.contains_key(name), plugin::contains_name(name))
+    {
         return Err(format!("analyzer '{name}' is already registered"));
     }
     extensions.insert(
@@ -314,6 +316,10 @@ fn register(name: &'static str, version: &'static str, tokens: AnalyzerFn) -> Re
         },
     );
     Ok(())
+}
+
+fn has_registry_name_conflict(extension_exists: bool, plugin_exists: bool) -> bool {
+    extension_exists || plugin_exists
 }
 
 fn analyzer(config: &str) -> Result<Analyzer, String> {
@@ -1394,6 +1400,13 @@ pub fn parse_tsvector(input: &str) -> Result<Vec<Token>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_rejects_names_already_owned_by_either_registry() {
+        assert!(has_registry_name_conflict(true, false));
+        assert!(has_registry_name_conflict(false, true));
+        assert!(!has_registry_name_conflict(false, false));
+    }
 
     #[test]
     fn compound_edge_preserves_phrase_adjacency() {
