@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+from types import SimpleNamespace
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 PERF_DIR = Path(__file__).resolve().parents[1]
@@ -81,6 +84,81 @@ def _sample_report(*, after_commit_ns: int = 100, before_commit_ns: int = 100):
 
 
 class Issue682HostedWalCostTests(unittest.TestCase):
+    def test_receipt_identity_matches_existing_full_export(self):
+        with tempfile.TemporaryDirectory() as temp:
+            stdout = io.StringIO()
+            packages = {arm: Path(temp) / arm for arm in mod.ARMS}
+            for package in packages.values():
+                package.mkdir()
+            quick = [
+                row for row in _sample_rows()
+                if (row["surface"], row["value_bytes"]) == mod.SHAPES[0]
+                and row["round"] < 4
+            ]
+            full = _sample_rows()
+            entries = {
+                arm: {
+                    "source_commit": mod.PINS[arm]["commit"],
+                    "source_tree": mod.PINS[arm]["tree"],
+                    "cargo_lock_sha256": mod.PINS[arm]["lock"],
+                    "parser_sha256": "1" * 64,
+                    "parser_record_sha256": "2" * 64,
+                    "native_sha256": ("a" if arm == "before" else "b") * 64,
+                    "python_tree_sha256": ("c" if arm == "before" else "d") * 64,
+                    "profile": "release",
+                    "ordinary_extension": True,
+                }
+                for arm in mod.ARMS
+            }
+            matrix = iter((quick, full))
+            env = {
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_REPOSITORY": "alopex-db/alopex",
+                "ISSUE_NUMBER": "682",
+                "RUNNER_ENVIRONMENT": "github-hosted",
+                "EXPECTED_CONTROLLER_SHA": "f" * 40,
+                "GITHUB_SHA": "f" * 40,
+                "EXPECTED_WAL_COST_SOURCE_TREE": "e" * 40,
+                "GITHUB_WORKSPACE": temp,
+                "RUNNER_TEMP": temp,
+                "ALOPEX_COST_INVOCATION_ID": "a" * 32,
+                "ALOPEX_COST_REQUEST_SHA256": "b" * 64,
+            }
+            with patch.dict(os.environ, env, clear=False), \
+                 patch.object(mod.scoped_storage, "make_manifest", return_value={}), \
+                 patch.object(mod.capacity, "HostStorageGuard", return_value=lambda **kwargs: None), \
+                 patch.object(mod.rust_preflight, "install_pinned_minimal"), \
+                 patch.object(mod, "_acquire_pair_sources", return_value=({arm: Path(temp) for arm in mod.ARMS}, {})), \
+                 patch.object(mod.nim_archive, "fetch_archive"), \
+                 patch.object(mod.nim_archive, "extract_archive", return_value=Path(temp)), \
+                 patch.object(mod.parser_tools, "verify_tools", return_value={"nim": Path(temp) / "nim", "nimble": Path(temp) / "nimble"}), \
+                 patch.object(mod.parser_seed, "acquire_seed", return_value=Path(temp)), \
+                 patch.object(mod, "_build_parser_for_candidate", return_value=Path(temp)), \
+                 patch.object(mod, "_stage_cargo_vendor"), \
+                 patch.object(mod, "_build_and_stage_arm", side_effect=[(packages[arm], entries[arm]) for arm in mod.ARMS]), \
+                 patch.object(mod, "_run_measurement_matrix", side_effect=lambda *args, **kwargs: next(matrix)), \
+                 patch.object(mod, "check_checkpoint_budget"), \
+                 patch.object(mod, "_write_private", side_effect=lambda path, data: path.write_bytes(data)), \
+                 redirect_stdout(stdout):
+                self.assertEqual(mod.run_hosted_job(mod.SHAPES[0], 2.0, True, pins=mod.PINS), 0)
+
+            emitted = [json.loads(line) for line in stdout.getvalue().splitlines()]
+            quick_event = next(event for event in emitted if event.get("stage") == "quick")
+            full_event = next(event for event in emitted if event.get("stage") == "compare_full")
+            final_event = next(event for event in emitted if "public_sha256" in event)
+            report_path = Path(temp) / "issue682-public-export" / "issue682-wal-cost-public.json"
+            raw = report_path.read_bytes()
+            self.assertEqual(quick_event["invocation_id"], "a" * 32)
+            self.assertEqual(full_event["invocation_id"], "a" * 32)
+            self.assertEqual(final_event["invocation_id"], "a" * 32)
+            self.assertEqual(quick_event["request_sha256"], "b" * 64)
+            self.assertEqual(full_event["request_sha256"], "b" * 64)
+            self.assertEqual(final_event["request_sha256"], "b" * 64)
+            self.assertEqual(full_event["status"], "passed")
+            self.assertGreaterEqual(quick_event["measure_seconds"], 0)
+            self.assertGreaterEqual(full_event["measure_seconds"], 0)
+            self.assertEqual(final_event["public_sha256"], hashlib.sha256(raw).hexdigest())
+
     def test_public_export_rejects_extra_files_and_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -425,6 +503,83 @@ class Issue682HostedWalCostTests(unittest.TestCase):
 
 
 class QuickOutcomeTests(unittest.TestCase):
+    def test_measurement_producer_emits_quick_rows_in_paired_round_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def fake_run(argv, **kwargs):
+                phase = argv[argv.index("--child") + 1]
+                surface = argv[argv.index("--surface") + 1]
+                size = int(argv[argv.index("--size") + 1])
+                digest = argv[argv.index("--native-sha") + 1]
+                data = {"phase": phase, "surface": surface, "value_bytes": size,
+                        "native_sha256": digest, "status": "passed", "verified": True,
+                        "open_ns": 10, "commit_ns": 10}
+                return SimpleNamespace(returncode=0, stdout=json.dumps(data))
+
+            with patch.object(mod.subprocess, "run", side_effect=fake_run), \
+                 patch.object(mod, "check_checkpoint_budget"):
+                rows = mod._run_measurement_matrix(
+                    {"before": root, "candidate": root},
+                    {"before": "a" * 64, "candidate": "b" * 64},
+                    root, lambda: None, 0.0, shapes=(mod.SHAPES[0],), rounds=4,
+                )
+            expected = [
+                (arm, rnd) for rnd in range(4)
+                for arm in (("before", "candidate") if rnd % 2 == 0 else ("candidate", "before"))
+            ]
+            self.assertEqual([(r["engine"], r["round"]) for r in rows], expected)
+
+    def test_quick_capture_requires_exact_measured_pairs_and_external_identity(self):
+        shape = mod.SHAPES[0]
+        rows = [row for row in _sample_rows()
+                if (row["surface"], row["value_bytes"]) == shape and row["round"] < 4]
+        producer_order = [
+            (arm, rnd) for rnd in range(4)
+            for arm in (("before", "candidate") if rnd % 2 == 0 else ("candidate", "before"))
+        ]
+        order = {pair: index for index, pair in enumerate(producer_order)}
+        rows.sort(key=lambda row: order[(row["engine"], row["round"])])
+        pins = _sample_report()["pins"]
+        invocation = "0123456789abcdef0123456789abcdef"
+        doc = mod._quick_capture_document(rows, pins, shape, invocation)
+        self.assertEqual([(r["engine"], r["round"]) for r in doc["rows"]], [
+            (arm, rnd) for rnd in (1, 2, 3)
+            for arm in (("before", "candidate") if rnd % 2 == 0 else ("candidate", "before"))
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "capture.json"
+            mod._write_private(path, mod._canonical(doc))
+            accepted = mod.read_quick_capture(
+                path, expected_pins=pins, expected_shape=shape,
+                expected_invocation_id=invocation,
+            )
+            self.assertEqual(len(accepted["rows"]), 6)
+            with self.assertRaises(ValueError):
+                mod.read_quick_capture(
+                    path, expected_pins=pins, expected_shape=shape,
+                    expected_invocation_id="f" * 32,
+                )
+            for extra in (
+                {"engine": "before", "surface": shape[0], "value_bytes": shape[1], "round": 0, "commit_ns": 1},
+                {"engine": "before", "surface": shape[0], "value_bytes": shape[1], "round": 4, "commit_ns": 1},
+            ):
+                bad = copy.deepcopy(doc)
+                bad["rows"].append(extra)
+                path.write_bytes(mod._canonical(bad))
+                with self.assertRaises(ValueError):
+                    mod.read_quick_capture(
+                        path, expected_pins=pins, expected_shape=shape,
+                        expected_invocation_id=invocation,
+                    )
+        with self.assertRaises(ValueError):
+            mod._quick_capture_document(rows + [dict(rows[0])], pins, shape, invocation)
+        with self.assertRaises(ValueError):
+            mod._quick_capture_document(rows[:-1], pins, shape, invocation)
+        reordered = list(rows)
+        reordered[0], reordered[1] = reordered[1], reordered[0]
+        with self.assertRaises(ValueError):
+            mod._quick_capture_document(reordered, pins, shape, invocation)
+
     def test_prior_export_invalidation_removes_only_known_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -491,6 +646,8 @@ class QuickOutcomeTests(unittest.TestCase):
                 "EXPECTED_WAL_COST_SOURCE_TREE": "e" * 40,
                 "GITHUB_WORKSPACE": str(workspace),
                 "RUNNER_TEMP": str(runner_temp),
+                "ALOPEX_COST_INVOCATION_ID": "a" * 32,
+                "ALOPEX_COST_REQUEST_SHA256": "b" * 64,
             }
             pin_entries = {
                 arm: {
@@ -514,6 +671,12 @@ class QuickOutcomeTests(unittest.TestCase):
                 if (row["surface"], row["value_bytes"]) == mod.SHAPES[0]
                 and row["round"] < 4
             ]
+            quick_order = [
+                (arm, rnd) for rnd in range(4)
+                for arm in (("before", "candidate") if rnd % 2 == 0 else ("candidate", "before"))
+            ]
+            quick_rank = {pair: index for index, pair in enumerate(quick_order)}
+            quick_rows.sort(key=lambda row: quick_rank[(row["engine"], row["round"])])
             for row in quick_rows:
                 if row["engine"] == "candidate" and row["round"] > 0:
                     row["commit_ns"] = 300
@@ -533,16 +696,25 @@ class QuickOutcomeTests(unittest.TestCase):
                  patch.object(mod, "_stage_cargo_vendor"), \
                  patch.object(mod, "_build_and_stage_arm", side_effect=[(packages[a], pin_entries[a]) for a in mod.ARMS]), \
                  patch.object(mod, "_run_measurement_matrix", side_effect=lambda *a, **k: next(matrix)), \
-                 patch.object(mod, "check_checkpoint_budget"), \
-                 patch.object(mod, "_write_private", side_effect=lambda path, data: path.write_bytes(data)):
+                 patch.object(mod, "check_checkpoint_budget"):
+                quick_capture = root / "quick.private.json"
                 exit_code = mod.run_hosted_job(
-                    mod.SHAPES[0], 2.0, True, pins=mod.PINS
+                    mod.SHAPES[0], 2.0, True, pins=mod.PINS,
+                    quick_capture_path=quick_capture,
                 )
 
             self.assertEqual(exit_code, 1)  # full report is emitted, quick gate remains a regression
             output = export_dir / "issue682-wal-cost-public.json"
-            self.assertEqual(audit_mod.main([str(export_dir)]), 0)
+            try:
+                audit_directory(export_dir)
+            except (OSError, ValueError) as error:
+                self.fail(f"public export rejected: {error}; entries={list(export_dir.iterdir())}")
             report = json.loads(output.read_bytes())
+            captured = mod.read_quick_capture(
+                quick_capture, expected_pins=pin_entries,
+                expected_shape=mod.SHAPES[0], expected_invocation_id="a" * 32,
+            )
+            self.assertEqual(len(captured["rows"]), 6)
             self.assertEqual(report["rounds"], mod.ROUNDS)
             self.assertEqual(report["writer_processes"], 48)
             self.assertEqual(report["reader_processes"], 96)

@@ -15,6 +15,10 @@ UC-V0817-682-WAL-COST-HOSTED-01:
   JSON; public artifact export contains only independently audited canonical
   public JSON (`issue682-wal-cost-public.json`). Zero `private-evidence.cms`,
   zero certificates, zero Docker, and zero host/path diagnostics.
+- UC-V0817-682-WAL-QUICK-PRIVATE-01 (opt-in): the operator may write actual
+  paired quick rows to a new mode-0600 local file. The private reader requires
+  the expected invocation ID, source pins, shape, and exactly six ordered
+  measured rows. Captures stay outside stdout and the public export.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import secrets
 import shutil
 import signal
 import stat
@@ -58,6 +63,7 @@ SCOPE = (
 CASE = "WAL_COST_682_PUBLIC"
 ERROR = "WAL_COST_682"
 SCHEMA = "alopex.issue682-wal-cost-public/v1"
+QUICK_CAPTURE_SCHEMA = "alopex.issue682-wal-cost-quick-private/v1"
 BOUNDARY_TAG = "hosted_release_public_allowlist_only"
 REPOSITORY = "https://github.com/alopex-db/alopex.git"
 REPOSITORY_SLUG = "alopex-db/alopex"
@@ -72,6 +78,7 @@ BASH = Path("/usr/bin/bash")
 PYTHON = Path("/usr/bin/python3")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+HEX32 = re.compile(r"^[0-9a-f]{32}$")
 
 PINS = {
     "before": {
@@ -1331,6 +1338,90 @@ def _quick_outcome(rows: list[dict[str, object]], limit: float) -> str:
     return "inconclusive" if slower else "passed"
 
 
+def _quick_capture_document(
+    rows: list[dict[str, object]],
+    pins: dict[str, dict[str, str]],
+    shape: tuple[str, int],
+    invocation_id: str,
+) -> dict[str, object]:
+    require(HEX32.fullmatch(invocation_id) is not None, "MEASURE_VERIFY")
+    require(shape in SHAPES and set(pins) == set(ARMS), "MEASURE_VERIFY")
+    expected_source = [
+        (arm, round_id)
+        for round_id in range(4)
+        for arm in (("before", "candidate") if round_id % 2 == 0 else ("candidate", "before"))
+    ]
+    require(
+        len(rows) == 8
+        and all((row.get("surface"), row.get("value_bytes")) == shape for row in rows)
+        and [(row.get("engine"), row.get("round")) for row in rows] == expected_source
+        and all(type(row.get("commit_ns")) is int and row["commit_ns"] > 0 for row in rows),
+        "MEASURE_VERIFY",
+    )
+    selected = [
+        {key: row[key] for key in ("engine", "surface", "value_bytes", "round", "commit_ns")}
+        for row in rows if row["round"] in (1, 2, 3)
+    ]
+    return {
+        "schema": QUICK_CAPTURE_SCHEMA,
+        "invocation_id": invocation_id,
+        "shape": {"surface": shape[0], "value_bytes": shape[1]},
+        "pins": pins,
+        "rows": selected,
+    }
+
+
+def read_quick_capture(
+    path: Path,
+    *,
+    expected_pins: dict[str, dict[str, str]],
+    expected_shape: tuple[str, int],
+    expected_invocation_id: str,
+) -> dict[str, object]:
+    """Read one private capture only for its externally supplied invocation."""
+    path = Path(path)
+    require(path.is_file() and not path.is_symlink(), "MEASURE_VERIFY")
+    try:
+        document = json.loads(path.read_bytes())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        require(False, "MEASURE_VERIFY")
+    require(
+        isinstance(document, dict)
+        and set(document) == {"schema", "invocation_id", "shape", "pins", "rows"}
+        and document.get("schema") == QUICK_CAPTURE_SCHEMA
+        and document.get("pins") == expected_pins
+        and document.get("shape") == {"surface": expected_shape[0], "value_bytes": expected_shape[1]}
+        and HEX32.fullmatch(expected_invocation_id) is not None
+        and document.get("invocation_id") == expected_invocation_id,
+        "MEASURE_VERIFY",
+    )
+    capture_rows = document["rows"]
+    expected_rows = [
+        (arm, round_id)
+        for round_id in (1, 2, 3)
+        for arm in (("before", "candidate") if round_id % 2 == 0 else ("candidate", "before"))
+    ]
+    require(
+        isinstance(capture_rows, list) and len(capture_rows) == 6
+        and all(isinstance(row, dict) and set(row) == {"engine", "surface", "value_bytes", "round", "commit_ns"} for row in capture_rows)
+        and all((row["surface"], row["value_bytes"]) == expected_shape for row in capture_rows)
+        and [(row["engine"], row["round"]) for row in capture_rows] == expected_rows
+        and all(type(row["commit_ns"]) is int and row["commit_ns"] > 0 for row in capture_rows),
+        "MEASURE_VERIFY",
+    )
+    return document
+
+
+def _write_quick_capture(
+    path: Path, rows: list[dict[str, object]], pins: dict[str, dict[str, str]],
+    shape: tuple[str, int], invocation_id: str,
+) -> None:
+    path = Path(path)
+    require(path.parent.is_dir() and not path.exists() and not path.is_symlink(), "MEASURE_VERIFY")
+    _write_private(path, _canonical(_quick_capture_document(rows, pins, shape, invocation_id)), mode=0o600)
+    require(path.stat().st_mode & 0o777 == 0o600, "MEASURE_VERIFY")
+
+
 def run_hosted_job(
     quick_shape: tuple[str, int] | None = None,
     regression_ratio: float | None = None,
@@ -1341,9 +1432,25 @@ def run_hosted_job(
     candidate_head: bool = False,
     before_override: dict[str, str] | None = None,
     candidate_override: dict[str, str] | None = None,
+    quick_capture_path: Path | None = None,
 ) -> int:
     env = os.environ
     job_started = time.monotonic()
+    invocation_id = env.get("ALOPEX_COST_INVOCATION_ID") or secrets.token_hex(16)
+    request_sha256 = env.get("ALOPEX_COST_REQUEST_SHA256")
+    require(HEX32.fullmatch(invocation_id) is not None, "PREFLIGHT_ENV")
+    require(
+        request_sha256 is None or HEX64.fullmatch(request_sha256) is not None,
+        "PREFLIGHT_ENV",
+    )
+    require(
+        ("ALOPEX_COST_INVOCATION_ID" in env)
+        == ("ALOPEX_COST_REQUEST_SHA256" in env),
+        "PREFLIGHT_ENV",
+    )
+    receipt_identity = {"invocation_id": invocation_id}
+    if request_sha256 is not None:
+        receipt_identity["request_sha256"] = request_sha256
     stages = {
         "preflight": "pending",
         "acquire": "pending",
@@ -1523,8 +1630,19 @@ def run_hosted_job(
             )
             require(regression_ratio is not None, "MEASURE_VERIFY")
             outcome = _quick_outcome(quick_rows, regression_ratio)
+            if quick_capture_path is not None:
+                private_path = Path(quick_capture_path).resolve(strict=False)
+                export_path = (runner_temp / "issue682-public-export").resolve(strict=False)
+                try:
+                    private_path.relative_to(export_path)
+                except ValueError:
+                    pass
+                else:
+                    require(False, "MEASURE_VERIFY")
+                _write_quick_capture(private_path, quick_rows, pins, quick_shape, invocation_id)
             _emit({
                 "case": CASE,
+                **receipt_identity,
                 "stage": "quick",
                 "outcome": outcome,
                 "setup_seconds": round(measure_started - job_started, 3),
@@ -1537,7 +1655,9 @@ def run_hosted_job(
                 )
                 _emit({
                     "case": CASE,
+                    **receipt_identity,
                     "stage": "compare_full",
+                    "status": "passed",
                     "measure_seconds": round(time.monotonic() - full_started, 3),
                 })
             else:
@@ -1585,6 +1705,7 @@ def run_hosted_job(
         stages["export"] = "passed"
         _emit({
             "case": CASE,
+            **receipt_identity,
             "outcome": outcome if quick_shape is not None else "passed",
             "boundary": BOUNDARY_TAG,
             "public_sha256": public_sha256,
@@ -1619,6 +1740,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quick", choices=tuple(f"{s}-{n}" for s, n in SHAPES))
     parser.add_argument("--regression-ratio", type=float)
     parser.add_argument("--compare-full", action="store_true")
+    parser.add_argument("--quick-capture", type=Path,
+                        help="opt in to a private local quick-pair capture (new file required)")
     parser.add_argument("--candidate-head", action="store_true")
     parser.add_argument("--pins-file", type=Path)
     parser.add_argument("--before-commit")
@@ -1674,9 +1797,12 @@ def main(argv: list[str] | None = None) -> int:
             candidate_head=args.candidate_head,
             before_override=before_override,
             candidate_override=candidate_override,
+            quick_capture_path=args.quick_capture,
         )
     if args.regression_ratio is not None or args.compare_full:
         parser.error("--regression-ratio and --compare-full require --quick")
+    if args.quick_capture is not None:
+        parser.error("--quick-capture requires --quick")
     if args.child:
         try:
             require(

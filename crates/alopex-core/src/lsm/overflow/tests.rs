@@ -85,6 +85,52 @@ fn small_inline_respects_copy_recovery_and_free_ring_boundaries() {
 }
 
 #[test]
+fn inline_wal_prefix_io_failure_keeps_only_committed_prefix_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) =
+        LsmKV::open_with_overflow(dir.path(), inline_config(), inline_options()).unwrap();
+    write(&store, &[(7, Some(b"committed".to_vec()))]).unwrap();
+    let committed_lsn = store.ts_oracle.current_timestamp();
+    let wal_path = dir.path().join(container::SIDECAR_WAL_FILE);
+    let before_failure = fs::read(&wal_path).unwrap();
+
+    wal::fail_next_wal_payload_after(5);
+    let failed = write(&store, &[(8, Some(vec![0xA5; 64]))]);
+    assert!(
+        failed.is_err(),
+        "the injected post-prefix I/O failure must reach commit"
+    );
+    let after_failure = fs::read(&wal_path).unwrap();
+    assert_ne!(
+        before_failure, after_failure,
+        "the WAL file must contain the written prefix"
+    );
+
+    let crash = tempfile::tempdir().unwrap();
+    copy_tree(dir.path(), crash.path());
+    drop(store);
+    let (reopened, recovery) =
+        LsmKV::open_with_overflow(crash.path(), inline_config(), inline_options()).unwrap();
+    // Read-only transactions also reserve timestamps; capture the recovery LSN
+    // before the value assertions advance the reopened oracle.
+    assert_eq!(reopened.ts_oracle.current_timestamp(), committed_lsn);
+    assert_eq!(value(&reopened, 7), Some(b"committed".to_vec()));
+    assert_eq!(
+        value(&reopened, 8),
+        None,
+        "the incomplete commit must stay invisible"
+    );
+    assert_eq!(recovery.entries_recovered, 1);
+    drop(reopened);
+
+    let (cleaned, second_recovery) =
+        LsmKV::open_with_overflow(crash.path(), inline_config(), inline_options()).unwrap();
+    assert_eq!(value(&cleaned, 7), Some(b"committed".to_vec()));
+    assert_eq!(value(&cleaned, 8), None);
+    assert!(second_recovery.stop_reason.is_none());
+}
+
+#[test]
 fn small_inline_charges_live_versions_before_replay_budget_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let mut options = inline_options();
