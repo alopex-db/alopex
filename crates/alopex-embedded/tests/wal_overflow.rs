@@ -238,4 +238,79 @@ mod failure_acceptance {
     fn commit_foreign_spool_path_returns_format_error_without_deleting_it() {
         failed_inventory_preserves_prior_commit(true);
     }
+
+    #[test]
+    fn independent_commit_observes_retained_directory_usage_after_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capacity.alopex");
+        let constrained = options();
+        let db = Database::open_with_options(&path, constrained.clone()).unwrap();
+        // A separate successful commit creates a real sealed spool.
+        let mut seed = db.begin(TxnMode::ReadWrite).unwrap();
+        seed.put(b"seed", &[1; 65]).unwrap();
+        seed.commit().unwrap();
+        let before = db.wal_overflow_stats().unwrap().unwrap();
+        assert!(before.directory_bytes > 0);
+        let overflow_dir = path.with_extension("alopex.d").join("overflow");
+        let spool_bytes = before.directory_bytes;
+        // Unknown files are charged by directory_usage and intentionally
+        // survive GC. Leave room for the first spool but not a second one.
+        let foreign_bytes = before.directory_limit_bytes - spool_bytes + 1;
+        std::fs::write(
+            overflow_dir.join("operator-owned.keep"),
+            vec![0; foreign_bytes as usize],
+        )
+        .unwrap();
+        let after_foreign = db.wal_overflow_stats().unwrap().unwrap();
+        assert_eq!(after_foreign.directory_bytes, spool_bytes + foreign_bytes);
+
+        // A distinct commit passes put validation; commit checkpoints the
+        // prior spool, but the unknown file remains charged and denies publish.
+        let mut tx = db.begin(TxnMode::ReadWrite).unwrap();
+        tx.put(b"next", &[8; 65]).unwrap();
+        let error = tx.commit().unwrap_err();
+        assert!(matches!(
+            error,
+            alopex_embedded::Error::Core(alopex_core::Error::WalCapacityExceeded { .. })
+        ));
+        let after = db.wal_overflow_stats().unwrap().unwrap();
+        assert_eq!(after.directory_bytes, foreign_bytes);
+        assert_eq!(
+            std::fs::read(overflow_dir.join("operator-owned.keep"))
+                .unwrap()
+                .len(),
+            foreign_bytes as usize
+        );
+        db.close().unwrap();
+        drop(db);
+
+        let db = Database::open_with_options(&path, constrained.clone()).unwrap();
+        let mut read = db.begin(TxnMode::ReadOnly).unwrap();
+        assert_eq!(read.get(b"seed").unwrap(), Some(vec![1; 65]));
+        assert_eq!(read.get(b"next").unwrap(), None);
+        read.rollback().unwrap();
+        db.close().unwrap();
+        drop(db);
+
+        // Remove only the exact fixture created above while the database is
+        // closed, then retry through the same public API and unchanged limits.
+        match std::fs::remove_file(overflow_dir.join("operator-owned.keep")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("failed to remove capacity fixture: {error}"),
+        }
+        let db = Database::open_with_options(&path, constrained.clone()).unwrap();
+        let mut retry = db.begin(TxnMode::ReadWrite).unwrap();
+        retry.put(b"next", &[8; 65]).unwrap();
+        retry.commit().unwrap();
+        db.close().unwrap();
+        drop(db);
+
+        let db = Database::open_with_options(&path, constrained).unwrap();
+        let mut read = db.begin(TxnMode::ReadOnly).unwrap();
+        assert_eq!(read.get(b"seed").unwrap(), Some(vec![1; 65]));
+        assert_eq!(read.get(b"next").unwrap(), Some(vec![8; 65]));
+        read.rollback().unwrap();
+        db.close().unwrap();
+    }
 }
