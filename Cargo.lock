@@ -346,6 +346,7 @@ version = "0.8.17"
 dependencies = [
  "lindera",
  "sha2",
+ "unicode-normalization",
 ]
 
 [[package]]

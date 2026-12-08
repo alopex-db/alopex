@@ -353,13 +353,20 @@ mod tests {
 
     #[test]
     fn skips_empty_plugin_path_elements() {
-        let paths = std::ffi::OsStr::new(":/tmp/first.so::/tmp/second.so:");
-        let collected = plugin_paths(paths);
+        let paths = std::env::join_paths([
+            std::path::Path::new(""),
+            std::path::Path::new("first.so"),
+            std::path::Path::new(""),
+            std::path::Path::new("second.so"),
+            std::path::Path::new(""),
+        ])
+        .unwrap();
+        let collected = plugin_paths(&paths);
         assert_eq!(
             collected,
             vec![
-                std::path::PathBuf::from("/tmp/first.so"),
-                std::path::PathBuf::from("/tmp/second.so")
+                std::path::PathBuf::from("first.so"),
+                std::path::PathBuf::from("second.so")
             ]
         );
     }

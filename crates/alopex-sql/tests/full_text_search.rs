@@ -714,6 +714,62 @@ fn japanese_review_contrasts_return_literal_ids_on_scan_and_index() {
 }
 
 #[test]
+#[ignore = "requires an external compiled graph-v2 IPADIC plugin"]
+fn japanese_query_constructors_preserve_compound_semantics_and_width_folding() {
+    use alopex_sql::fts::{
+        TokenizePurpose, matches_query, parse_tsquery, plainto_tsquery, tokenize_for,
+        websearch_to_tsquery,
+    };
+
+    let separated = tokenize_for(
+        "japanese",
+        "交通の安全と経済政策",
+        TokenizePurpose::Document,
+    )
+    .unwrap();
+    let compound = tokenize_for("japanese", "新しい交通政策", TokenizePurpose::Document).unwrap();
+
+    let plain = plainto_tsquery("japanese", "交通政策").unwrap();
+    assert!(matches_query(&compound, &plain));
+    assert!(
+        !matches_query(&separated, &plain),
+        "PLAINTO_TSQUERY must not match separated terms in an unrelated compound"
+    );
+    let web = websearch_to_tsquery("japanese", "交通政策").unwrap();
+    assert!(matches_query(&compound, &web));
+    assert!(
+        !matches_query(&separated, &web),
+        "WEBSEARCH_TO_TSQUERY must preserve compound phrase semantics"
+    );
+    let negative = websearch_to_tsquery("japanese", "-交通政策").unwrap();
+    assert!(matches_query(&separated, &negative));
+    let natural_punctuation = parse_tsquery("japanese", "東京都・交通");
+    assert!(natural_punctuation.is_ok(), "{natural_punctuation:?}");
+
+    let ascii_digits = tokenize_for("japanese", "番号42", TokenizePurpose::Query).unwrap();
+    let fullwidth_digits = tokenize_for("japanese", "番号４２", TokenizePurpose::Query).unwrap();
+    assert!(matches_query(
+        &ascii_digits,
+        &plainto_tsquery("japanese", "番号４２").unwrap()
+    ));
+    assert!(matches_query(
+        &fullwidth_digits,
+        &plainto_tsquery("japanese", "番号42").unwrap()
+    ));
+
+    let halfwidth_kana = tokenize_for("japanese", "ｶﾞｲﾄﾞ", TokenizePurpose::Query).unwrap();
+    let fullwidth_kana = tokenize_for("japanese", "ガイド", TokenizePurpose::Query).unwrap();
+    assert!(matches_query(
+        &halfwidth_kana,
+        &plainto_tsquery("japanese", "ガイド").unwrap()
+    ));
+    assert!(matches_query(
+        &fullwidth_kana,
+        &plainto_tsquery("japanese", "ｶﾞｲﾄﾞ").unwrap()
+    ));
+}
+
+#[test]
 fn unconfigured_install_serves_simple_and_reports_missing_japanese_dictionary() {
     const CHILD: &str = "ALOPEX_TEST_EXTERNAL_DICTIONARY_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -747,6 +803,27 @@ fn unconfigured_install_serves_simple_and_reports_missing_japanese_dictionary() 
             "SELECT TO_TSVECTOR('simple','Tokyo')"
         )
         .is_ok()
+    );
+}
+
+#[test]
+#[ignore = "requires an external native analyzer plugin"]
+fn registered_analyzer_cannot_shadow_an_external_plugin() {
+    use alopex_sql::fts::{Token, register_analyzer};
+
+    let result = register_analyzer("japanese", "shadow-v1", |_, _| {
+        Ok(vec![Token {
+            text: "shadow".into(),
+            position: 1,
+            position_length: 1,
+            start: 0,
+            end: 1,
+        }])
+    });
+    assert!(
+        result
+            .unwrap_err()
+            .contains("analyzer 'japanese' is already registered")
     );
 }
 

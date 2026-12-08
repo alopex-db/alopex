@@ -1,7 +1,8 @@
 use lindera::{dictionary::load_dictionary_from_path, mode::Mode, segmenter::Segmenter};
 use std::borrow::Cow;
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::{CString, c_char, c_void};
 use std::sync::OnceLock;
+use unicode_normalization::UnicodeNormalization;
 
 static ANALYZER: OnceLock<JapaneseAnalyzer> = OnceLock::new();
 
@@ -86,9 +87,9 @@ extern "C" fn init(
                 Err("Japanese analyzer already initialized with a different dictionary")
             };
         }
-        let dictionary = load_dictionary_from_path(&path).map_err(|_| {
-            "could not load external IPADIC dictionary; verify compiled dictionary files"
-        })?;
+        let dictionary = load_dictionary_from_path(&path).map_err(
+            |_| "could not load external IPADIC dictionary; verify compiled dictionary files",
+        )?;
         ANALYZER
             .set(JapaneseAnalyzer {
                 normal: Segmenter::new(Mode::Normal, dictionary.clone(), None),
@@ -229,23 +230,62 @@ impl Word {
 
 // Segment the folded text, but emit byte spans into the original document.
 fn fold_latin_width(input: &str) -> (Cow<'_, str>, Vec<(usize, usize)>) {
-    if !input
-        .chars()
-        .any(|ch| matches!(ch, 'Ａ'..='Ｚ' | 'ａ'..='ｚ'))
-    {
+    if !input.chars().any(is_width_variant) {
         return (Cow::Borrowed(input), Vec::new());
     }
     let mut folded = String::with_capacity(input.len());
     let mut shifts = Vec::new();
-    for (offset, ch) in input.char_indices() {
-        if matches!(ch, 'Ａ'..='Ｚ' | 'ａ'..='ｚ') {
-            folded.push(char::from_u32(ch as u32 - 0xfee0).unwrap());
-            shifts.push((folded.len(), offset + ch.len_utf8() - folded.len()));
-        } else {
-            folded.push(ch);
+    let mut chars = input.char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        let mut original_end = offset + ch.len_utf8();
+        let mut unit = String::new();
+        unit.push(ch);
+        if matches!(ch, '\u{ff66}'..='\u{ff9d}')
+            && chars
+                .peek()
+                .is_some_and(|(_, next)| matches!(next, '\u{ff9e}' | '\u{ff9f}'))
+        {
+            let (mark_offset, mark) = chars.next().unwrap();
+            unit.push(mark);
+            original_end = mark_offset + mark.len_utf8();
+        }
+        let normalized = unit.nfkc().collect::<String>();
+        folded.push_str(&normalized);
+        if normalized != unit {
+            shifts.push((folded.len(), original_end - folded.len()));
         }
     }
-    (Cow::Owned(folded), shifts)
+    if folded == input {
+        (Cow::Borrowed(input), Vec::new())
+    } else {
+        (Cow::Owned(folded), shifts)
+    }
+}
+
+fn is_width_variant(ch: char) -> bool {
+    matches!(ch, '\u{3000}' | '\u{ff01}'..='\u{ffef}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fold_latin_width;
+
+    #[test]
+    fn folds_fullwidth_digits_and_halfwidth_voiced_katakana() {
+        let (folded, shifts) = fold_latin_width("ＡＩ４２ ｶﾞｲﾄﾞ");
+        assert_eq!(folded, "AI42 ガイド");
+        assert!(!shifts.is_empty());
+        assert!(folded.is_char_boundary(folded.len()));
+    }
+
+    #[test]
+    fn preserves_original_span_length_after_width_folding() {
+        let original = "番４２ｶﾞ";
+        let (folded, shifts) = fold_latin_width(original);
+        assert_eq!(folded, "番42ガ");
+        let (last_boundary, cumulative_shift) = shifts.last().copied().unwrap();
+        assert_eq!(last_boundary + cumulative_shift, original.len());
+    }
 }
 
 fn words(

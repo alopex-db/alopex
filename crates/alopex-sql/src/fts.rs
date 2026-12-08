@@ -624,26 +624,32 @@ fn position_queries(tokens: &[Token], phrase: bool) -> Result<Query, String> {
     if tokens.len() > MAX_QUERY_TERMS {
         return Err("TSQUERY exceeds 1024 terms".into());
     }
-    tokens
+    let mut groups = tokens
         .chunk_by(|a, b| a.position == b.position)
         .map(|group| {
-            group
+            let alternatives = group
                 .iter()
                 .map(|t| Query::Term {
                     text: t.text.clone(),
                     prefix: false,
                 })
                 .reduce(|a, b| Query::Or(Box::new(a), Box::new(b)))
-                .unwrap()
-        })
-        .reduce(|a, b| {
-            if phrase {
-                Query::Phrase(Box::new(a), Box::new(b))
-            } else {
-                Query::And(Box::new(a), Box::new(b))
-            }
-        })
-        .ok_or_else(|| "TSQUERY is empty".into())
+                .unwrap();
+            let start = group.iter().map(|token| token.start).min().unwrap();
+            let end = group.iter().map(|token| token.end).max().unwrap();
+            (alternatives, start, end)
+        });
+    let (mut query, _, mut previous_end) =
+        groups.next().ok_or_else(|| "TSQUERY is empty".to_owned())?;
+    for (next, start, end) in groups {
+        query = if phrase || previous_end == start {
+            Query::Phrase(Box::new(query), Box::new(next))
+        } else {
+            Query::And(Box::new(query), Box::new(next))
+        };
+        previous_end = end;
+    }
+    Ok(query)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -664,28 +670,34 @@ enum Lexeme<'a> {
 
 fn query_lexemes(mut input: &str) -> impl Iterator<Item = Result<Lexeme<'_>, String>> {
     std::iter::from_fn(move || {
-        input = input.trim_start();
-        let ch = input.chars().next()?;
-        if ch.is_alphanumeric() || ch == '_' {
-            let end = input
-                .find(|c: char| !c.is_alphanumeric() && c != '_')
-                .unwrap_or(input.len());
-            let (term, rest) = input.split_at(end);
-            let prefix = rest.starts_with(":*");
-            input = if prefix { &rest[2..] } else { rest };
-            return Some(Ok(Lexeme::Term(term, prefix)));
+        loop {
+            input = input.trim_start();
+            let ch = input.chars().next()?;
+            if ch.is_alphanumeric() || ch == '_' {
+                let end = input
+                    .find(|c: char| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(input.len());
+                let (term, rest) = input.split_at(end);
+                let prefix = rest.starts_with(":*");
+                input = if prefix { &rest[2..] } else { rest };
+                return Some(Ok(Lexeme::Term(term, prefix)));
+            }
+            let phrase = input.starts_with("<->");
+            if phrase || matches!(ch, '&' | '|' | '!' | '(' | ')') {
+                input = &input[if phrase { 3 } else { ch.len_utf8() }..];
+                return Some(Ok(Lexeme::Operator(match ch {
+                    '&' => QueryToken::And,
+                    '|' => QueryToken::Or,
+                    '!' => QueryToken::Not,
+                    '(' => QueryToken::Left,
+                    ')' => QueryToken::Right,
+                    '<' => QueryToken::Phrase,
+                    _ => unreachable!(),
+                })));
+            }
+            // Japanese punctuation and other non-operator symbols separate terms.
+            input = &input[ch.len_utf8()..];
         }
-        let phrase = input.starts_with("<->");
-        input = &input[if phrase { 3 } else { ch.len_utf8() }..];
-        Some(match ch {
-            '&' => Ok(Lexeme::Operator(QueryToken::And)),
-            '|' => Ok(Lexeme::Operator(QueryToken::Or)),
-            '!' => Ok(Lexeme::Operator(QueryToken::Not)),
-            '(' => Ok(Lexeme::Operator(QueryToken::Left)),
-            ')' => Ok(Lexeme::Operator(QueryToken::Right)),
-            '<' if phrase => Ok(Lexeme::Operator(QueryToken::Phrase)),
-            _ => Err(format!("TSQUERY contains unsupported character '{ch}'")),
-        })
     })
 }
 
@@ -819,6 +831,12 @@ fn lex_query(config: &str, input: &str) -> Result<Vec<QueryToken>, String> {
         match lexeme? {
             Lexeme::Operator(token) => output.push(token),
             Lexeme::Term(raw, prefix) => {
+                if matches!(
+                    output.last(),
+                    Some(QueryToken::Term(_, _) | QueryToken::Right)
+                ) {
+                    output.push(QueryToken::And);
+                }
                 let mut terms = tokenize_for(
                     config,
                     raw,

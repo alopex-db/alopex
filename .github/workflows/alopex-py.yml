@@ -248,31 +248,72 @@ jobs:
       - name: Maturin develop
         if: ${{ !env.ACT || (matrix.os == 'ubuntu-latest' && matrix.python == '3.11') }}
         run: maturin develop -m crates/alopex-py/Cargo.toml
-      - name: Japanese SQL search with external IPADIC
-        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.11' && matrix.numpy_runtime == 'with-numpy'
+      - name: Build and fresh-install Japanese analyzer bundle
+        if: ${{ matrix.numpy_runtime == 'with-numpy' && (!env.ACT || matrix.os == 'ubuntu-latest') }}
         run: |
-          dict_dir=$(mktemp -d)
+          set -euo pipefail
+          dict_dir="$PWD/.tmp/japanese-bundle"
+          rm -rf "$dict_dir"
+          mkdir -p "$dict_dir/source" "$dict_dir/installed"
           archive="$dict_dir/ipadic.tar.gz"
           curl --fail --location --retry 2 https://lindera.dev/mecab-ipadic-2.7.0-20070801.tar.gz -o "$archive"
-          echo "099e46e80d55e7c0d6906783aff713748e1ae90f46c5ef96ec153bbf09bf5550  $archive" | sha256sum --check
-          tar -xzf "$archive" -C "$dict_dir"
-          export ALOPEX_FTS_IPADIC_DIR="$dict_dir/compiled"
-          cargo run --locked -p alopex-fts-japanese --example build_test_dictionary -- "$dict_dir/mecab-ipadic-2.7.0-20070801" "$ALOPEX_FTS_IPADIC_DIR"
+          python - "$archive" <<'PY'
+          import hashlib, pathlib, sys
+          expected = "099e46e80d55e7c0d6906783aff713748e1ae90f46c5ef96ec153bbf09bf5550"
+          actual = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+          if actual != expected:
+              raise SystemExit(f"IPADIC source digest mismatch: {actual}")
+          PY
+          tar -xzf "$archive" -C "$dict_dir/source"
+          cargo run --locked -p alopex-fts-japanese --example build_test_dictionary -- \
+            "$dict_dir/source/mecab-ipadic-2.7.0-20070801" "$dict_dir/compiled"
           cargo build --locked -p alopex-fts-japanese --lib
-          target=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
-          export ALOPEX_FTS_PLUGIN_PATHS="$target/debug/libalopex_fts_japanese.so"
-          python plugins/alopex-fts-japanese/package_offline.py "$ALOPEX_FTS_PLUGIN_PATHS" "$ALOPEX_FTS_IPADIC_DIR" "$dict_dir/plugin.tgz"
-          mkdir "$dict_dir/installed"
+          case "$RUNNER_OS" in
+            Linux) module="libalopex_fts_japanese.so" ;;
+            macOS) module="libalopex_fts_japanese.dylib" ;;
+            Windows) module="alopex_fts_japanese.dll" ;;
+            *) echo "unsupported runner OS: $RUNNER_OS" >&2; exit 2 ;;
+          esac
+          library="$PWD/target/debug/$module"
+          test -s "$library"
+          python plugins/alopex-fts-japanese/package_offline.py \
+            "$library" "$dict_dir/compiled" "$dict_dir/plugin.tgz"
           tar -xzf "$dict_dir/plugin.tgz" -C "$dict_dir/installed"
+          python - "$dict_dir/installed" "$module" <<'PY'
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          required = [sys.argv[2], *(f"ipadic/{name}" for name in (
+              "char_def.bin", "dict.da", "dict.vals", "dict.words",
+              "dict.wordsidx", "matrix.mtx", "unk.bin"))]
+          missing = [name for name in required if not (root / name).is_file()]
+          if missing:
+              raise SystemExit(f"fresh bundle is incomplete: {missing}")
+          PY
+          module_path="$dict_dir/installed/$module"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            module_path="$(cygpath -w "$module_path")"
+          fi
+          export ALOPEX_FTS_PLUGIN_PATHS="$module_path"
           unset ALOPEX_FTS_IPADIC_DIR
-          export ALOPEX_FTS_PLUGIN_PATHS="$dict_dir/installed/libalopex_fts_japanese.so"
+          echo "ALOPEX_FTS_PLUGIN_PATHS=$module_path" >> "$GITHUB_ENV"
+          cargo test --locked -p alopex-sql --test full_text_search japanese_ -- --ignored
+          cargo test --locked -p alopex-sql --test full_text_search \
+            registered_analyzer_cannot_shadow_an_external_plugin -- --ignored --exact
+          cargo test --locked -p alopex-server --test http_sql_fts_boundaries japanese_ -- --ignored
           python plugins/tests/japanese_corpus.py
-          cc -shared -fPIC -Iplugins/include plugins/tests/purpose.c -o "$dict_dir/purpose.so"
-          ALOPEX_FTS_PLUGIN_PATHS="$dict_dir/purpose.so" python plugins/tests/purpose_contract.py
-          cc -shared -fPIC -Iplugins/include plugins/tests/positions.c -o "$dict_dir/positions.so"
-          ALOPEX_FTS_PLUGIN_PATHS="$dict_dir/positions.so" python plugins/tests/positions.py
-          cc -shared -fPIC -Iplugins/include plugins/tests/graph.c -o "$dict_dir/graph.so"
-          ALOPEX_FTS_PLUGIN_PATHS="$dict_dir/graph.so" python plugins/tests/graph.py
+          python -m pytest -q crates/alopex-py/tests/test_fts_japanese.py
+      - name: Native C plugin ABI contract tests
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.11' && matrix.numpy_runtime == 'with-numpy'
+        run: |
+          set -euo pipefail
+          abi_dir="$PWD/.tmp/plugin-abi-contract"
+          mkdir -p "$abi_dir"
+          cc -shared -fPIC -Iplugins/include plugins/tests/purpose.c -o "$abi_dir/purpose.so"
+          ALOPEX_FTS_PLUGIN_PATHS="$abi_dir/purpose.so" python plugins/tests/purpose_contract.py
+          cc -shared -fPIC -Iplugins/include plugins/tests/positions.c -o "$abi_dir/positions.so"
+          ALOPEX_FTS_PLUGIN_PATHS="$abi_dir/positions.so" python plugins/tests/positions.py
+          cc -shared -fPIC -Iplugins/include plugins/tests/graph.c -o "$abi_dir/graph.so"
+          ALOPEX_FTS_PLUGIN_PATHS="$abi_dir/graph.so" python plugins/tests/graph.py
       - name: Run pytest
         if: ${{ !env.ACT || (matrix.os == 'ubuntu-latest' && matrix.python == '3.11') }}
         run: |

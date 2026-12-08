@@ -1,20 +1,43 @@
 """Candidate-level Python API parity for Japanese FTS.
 
-Requires an explicitly configured Japanese plugin and IPADIC dictionary. These
-checks exercise the public ``Database.execute_sql`` surface; Rust SQL coverage
-pins the same contrast corpus in ``alopex-sql/tests/full_text_search.rs``.
+These checks exercise the public ``Database.execute_sql`` surface against an
+explicitly configured plugin with either an override dictionary or the bundled
+adjacent IPADIC directory. Rust SQL coverage pins the same corpus.
 """
 
 import os
+from pathlib import Path
 
 import pytest
 from alopex import Database
 
 
-_HAS_JAPANESE_RUNTIME = bool(
-    os.environ.get("ALOPEX_FTS_PLUGIN_PATHS")
-    and os.environ.get("ALOPEX_FTS_IPADIC_DIR")
+_IPADIC_FILES = (
+    "char_def.bin",
+    "dict.da",
+    "dict.vals",
+    "dict.words",
+    "dict.wordsidx",
+    "matrix.mtx",
+    "unk.bin",
 )
+
+
+def _has_japanese_runtime():
+    plugin_paths = os.environ.get("ALOPEX_FTS_PLUGIN_PATHS", "")
+    if not plugin_paths:
+        return False
+    explicit_dictionary = os.environ.get("ALOPEX_FTS_IPADIC_DIR")
+    if explicit_dictionary:
+        return all((Path(explicit_dictionary) / name).is_file() for name in _IPADIC_FILES)
+    return any(
+        all((Path(plugin).parent / "ipadic" / name).is_file() for name in _IPADIC_FILES)
+        for plugin in plugin_paths.split(os.pathsep)
+        if plugin
+    )
+
+
+_HAS_JAPANESE_RUNTIME = _has_japanese_runtime()
 
 
 def _ids(db, table, query):
@@ -26,7 +49,7 @@ def _ids(db, table, query):
 
 @pytest.mark.skipif(
     not _HAS_JAPANESE_RUNTIME,
-    reason="requires ALOPEX_FTS_PLUGIN_PATHS and ALOPEX_FTS_IPADIC_DIR",
+    reason="requires a Japanese plugin with an adjacent or explicitly configured IPADIC dictionary",
 )
 def test_japanese_contrasts_ranking_and_index_dml_through_public_python_api():
     for indexed in (False, True):
@@ -41,7 +64,9 @@ def test_japanese_contrasts_ranking_and_index_dml_through_public_python_api():
             "CREATE TABLE inflection(id INTEGER PRIMARY KEY, body TEXT);"
             "INSERT INTO inflection VALUES (1,'昨日走った'),(2,'昨日歩いた');"
             "CREATE TABLE width(id INTEGER PRIMARY KEY, body TEXT);"
-            "INSERT INTO width VALUES (1,'ＡＩ技術の導入'),(2,'IT技術の導入')"
+            "INSERT INTO width VALUES "
+            "(1,'ＡＩ技術の導入'),(2,'IT技術の導入'),"
+            "(3,'番号４２'),(4,'ｶﾞｲﾄﾞ'),(5,'番号24'),(6,'カイド')"
         )
         if indexed:
             for table in ("traffic", "compound", "phrase", "inflection", "width"):
@@ -57,6 +82,8 @@ def test_japanese_contrasts_ranking_and_index_dml_through_public_python_api():
             ("phrase", "東京都 <-> 交通政策", [1]),
             ("inflection", "走る", [1]),
             ("width", "AI技術", [1]),
+            ("width", "42", [3]),
+            ("width", "ガイド", [4]),
             ("traffic", "交通 & !政策", []),
         ):
             assert _ids(db, table, query) == expected, (

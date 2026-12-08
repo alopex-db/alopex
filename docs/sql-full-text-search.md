@@ -33,19 +33,26 @@ index with the same configuration and otherwise performs an equivalent scan.
   supported as deterministic Unicode runs; v0.8.10 does not claim dictionary
   segmentation or morphological analysis.
 - `english` adds deterministic ASCII suffix reduction.
-- `japanese` uses Lindera with an externally installed, compiled IPADIC dictionary.
-  Install the separately built `alopex-fts-japanese` shared library. Set
-  `ALOPEX_FTS_PLUGIN_PATHS` to its absolute path and restart the process. The module reads the compiled dictionary
-  from the adjacent `ipadic/` directory. An explicit `ALOPEX_FTS_IPADIC_DIR`
-  overrides that directory. To prepare the separate offline installation archive,
-  run `python3 plugins/alopex-fts-japanese/package_offline.py LIBRARY COMPILED_IPADIC ARCHIVE`
-  and extract it on a compatible OS and architecture. Multiple module
-  paths use the platform path-list separator. Removing a path and restarting
-  disables that module. A query cannot select a library by filesystem path.
-  The server ships without a Japanese dictionary.
+- `japanese` uses Lindera and compiled IPADIC. Official Japanese analyzer
+  distribution archives include both the native `alopex-fts-japanese` module
+  and the adjacent `ipadic/` dictionary, so the installed bundle works offline.
+  Official release assets provide Linux x86_64, macOS arm64, and Windows x86_64
+  bundles named `alopex-fts-japanese-{version}-{target}.tar.gz`.
+  Set `ALOPEX_FTS_PLUGIN_PATHS` to the absolute module path and restart the
+  process. An explicit `ALOPEX_FTS_IPADIC_DIR` can select a different compiled
+  dictionary. To prepare an offline archive, run
+  `python3 plugins/alopex-fts-japanese/package_offline.py LIBRARY COMPILED_IPADIC ARCHIVE`
+  and extract it on a supported OS and architecture. Multiple module paths use
+  the platform path-list separator. Removing a path and restarting disables
+  that module. A query cannot select a library by filesystem path.
   Known words are matched by dictionary form; unknown words use their surface.
-  Highlighting uses byte ranges in the original UTF-8 document. Select the same configuration for indexing
-  and querying:
+  The analyzer keeps particles and auxiliary verbs in the index. Queries over
+  adjacent Japanese text preserve token adjacency as a phrase; whitespace or
+  punctuation separates terms and combines them with AND. No particle stop list
+  is applied, so users can search particles explicitly and headlines can mark
+  them. Fullwidth Latin letters/digits and halfwidth Katakana are compatibility
+  folded for matching while headlines retain the original UTF-8 byte spans.
+  Select the same configuration for indexing and querying:
 
   ```sql
   CREATE INDEX articles_body ON articles(body) USING FTS WITH (config = japanese);
