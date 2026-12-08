@@ -1013,7 +1013,12 @@ async fn execute_non_session_statements_with_routing_inner(
                 }
             }
         };
-        let mut txn = match wait_until_deadline(deadline, state.begin_sql_txn()).await {
+        let mut txn = match wait_until_deadline(
+            deadline,
+            state.begin_sql_txn_with_mode(sql_transaction_mode(is_write_sql(&sql))),
+        )
+        .await
+        {
             SqlDeadline::Completed(Ok(txn)) => txn,
             SqlDeadline::Completed(Err(err)) => {
                 let _ = response_tx.take().expect("response sender").send(Err(err));
@@ -2522,11 +2527,7 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                         }
                     }
                 };
-                let txn_mode = if requires_write {
-                    TxnMode::ReadWrite
-                } else {
-                    TxnMode::ReadOnly
-                };
+                let txn_mode = sql_transaction_mode(requires_write);
                 match wait_for_stream_start(
                     &sender,
                     deadline,
@@ -2979,6 +2980,14 @@ fn is_write_sql(sql: &str) -> bool {
         return false;
     };
     statements.iter().any(|stmt| stmt.kind.requires_write())
+}
+
+fn sql_transaction_mode(requires_write: bool) -> TxnMode {
+    if requires_write {
+        TxnMode::ReadWrite
+    } else {
+        TxnMode::ReadOnly
+    }
 }
 
 #[cfg(test)]
@@ -4098,7 +4107,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn non_session_streaming_fts_select_uses_read_only_transaction() {
+    async fn non_session_fts_selects_use_read_only_transactions() {
         let (_temp_dir, state) = catalog_guard_test_server();
         for sql in [
             "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)",
@@ -4113,6 +4122,34 @@ mod tests {
             .await
             .expect("fixture SQL");
         }
+
+        let response = handle(
+            Extension(state.clone()),
+            Extension(RequestContext {
+                correlation_id: "non-session-fts-json".into(),
+                actor: None,
+            }),
+            Json(SqlRequest {
+                sql: "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1"
+                    .into(),
+                session_id: None,
+                streaming: false,
+            }),
+        )
+        .await;
+        assert!(
+            response.status().is_success(),
+            "HTTP response: {:?}",
+            response.status()
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("JSON response body");
+        let body = String::from_utf8(body.to_vec()).expect("JSON response text");
+        assert!(
+            body.contains("\"BigInt\":1"),
+            "unexpected non-streaming FTS response: {body}"
+        );
 
         let response = handle(
             Extension(state.clone()),
