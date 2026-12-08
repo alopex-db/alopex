@@ -51,7 +51,7 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
             self.publish,
         )
 
-    def test_docs_pulls_immutable_pair_without_cross_repo_secret(self):
+    def test_report_sender_dispatches_event_and_bounds_confirmation(self):
         self.assertIn(
             "if: ${{ always() && needs.verify.result != 'cancelled' && inputs.baseline_run_id == '' && inputs.publication_run_id == '' }}",
             self.publish,
@@ -61,18 +61,34 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn('git add "${report_path}.md" "${report_path}.json"', self.publish)
         self.assertIn("refusing to overwrite immutable report", self.publish)
         self.assertIn("cmp -s", self.publish)
-        self.assertNotIn("DOCS_REPO_TOKEN", self.publish)
-        self.assertNotIn("repos/alopex-db/docs/dispatches", self.publish)
+        self.assertIn("DOCS_REPO_TOKEN", self.publish)
+        self.assertIn("dispatch_docs_ingestion.py", self.publish)
+        self.assertIn('for attempt in $(seq 1 20); do', self.publish)
+        self.assertIn('sleep 15', self.publish)
+        self.assertLess(self.publish.index("Dispatch docs ingestion"), self.publish.index("Wait for identical bytes"))
+        self.assertLess(self.publish.index("Wait for identical bytes"), self.publish.index("Cleanup publication branch"))
         self.assertNotIn("git push --force", self.publish)
 
-    def test_publication_failure_cannot_change_package_result(self):
+    def test_failure_bundle_is_retained_dispatched_and_confirmed_before_cleanup(self):
         fallback = self.text.split("  publish-publication-failure-report:\n", 1)[
             1
         ].split("  notify-publication-failure:\n", 1)[0]
         self.assertIn("report-publication-recovery-", fallback)
-        self.assertNotIn("DOCS_REPO_TOKEN", fallback)
-        self.assertNotIn("report.py record", fallback)
+        self.assertIn("publication_failure.py prepare", fallback)
+        self.assertIn('publication_failure.py" retain', fallback)
+        self.assertIn("dispatch_docs_ingestion.py", fallback)
+        self.assertIn('publication_failure.py" confirm', fallback)
+        self.assertIn('publication_failure.py" cleanup', fallback)
+        self.assertLess(fallback.index("Preserve original and publication-failure evidence"), fallback.index("Retain immutable failure branch"))
+        self.assertLess(fallback.index("Verify every public failure bundle byte"), fallback.index("Clean source branches only after public hash confirmation"))
         self.assertIn("needs.publish.result == 'failure'", self.text)
+
+    def test_report_json_and_markdown_keep_raw_logs_private(self):
+        reporter = (ROOT / "scripts/release/verify-release/report.py").read_text()
+        self.assertIn('"log_excerpt": []', reporter)
+        self.assertIn('"diagnostics": []', reporter)
+        self.assertIn('step.get("log_excerpt", []) != []', reporter)
+        self.assertIn('step.get("diagnostics", []) != []', reporter)
 
     def test_serialized_registry_builds_share_target_and_clear_parser_overrides(self):
         script = (ROOT / "scripts/release/verify-release/run.sh").read_text()

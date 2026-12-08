@@ -28,10 +28,10 @@ bash "${repo}/scripts/release/verify-release/run.sh" --report-only "${results}" 
   --report-dir "${output}"
 report="${output}/v0.8.5.md"
 grep -Fxq '> 総合結果: **❌ 失敗あり**' "${report}"
-grep -Fq 'SKIP early diagnostic' "${report}"
-grep -Fq 'ERROR final diagnostic' "${report}"
-grep -Fq 'ordinary line 1' "${report}"
-grep -Fq 'ordinary line 70' "${report}"
+if grep -Eq 'SKIP early diagnostic|ERROR final diagnostic|ordinary line 1|ordinary line 70' "${report}"; then
+  echo "public Markdown must not expose verifier logs" >&2
+  exit 1
+fi
 grep -Fq '| Commit | `deadbeef` |' "${report}"
 grep -Fq '| Run | `123` / attempt `2` |' "${report}"
 grep -Fq '| 失敗段階 | demo |' "${report}"
@@ -55,6 +55,8 @@ assert payload["completed_at"].endswith("Z")
 assert payload["identity"]["run_id"] == "123"
 assert payload["identity"]["run_attempt"] == 2
 assert payload["steps"][0]["duration_ms"] == 1234
+assert payload["steps"][0]["log_excerpt"] == []
+assert payload["steps"][0]["diagnostics"] == []
 PY
 
 complete="${scratch}/complete.json"

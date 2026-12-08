@@ -30,6 +30,9 @@ on:
         description: 'Reviewed baseline JSON SHA-256'
         required: true
         type: string
+    secrets:
+      DOCS_REPO_TOKEN:
+        required: false
 
 jobs:
   verify:
@@ -113,3 +116,5 @@ jobs:
     with:
       artifact_run_id: ${{ github.run_id }}
       artifact_name: ${{ needs.verify.outputs.report_artifact }}
+    secrets:
+      DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}

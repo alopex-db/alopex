@@ -40,7 +40,8 @@ class RecheckTests(unittest.TestCase):
                     "name": f"scenario-{i}",
                     "status": "success",
                     "duration_ms": i,
-                    "log_excerpt": [str(i)],
+                    "log_excerpt": [],
+                    "diagnostics": [],
                 }
                 for i in range(16)
             ]
@@ -48,7 +49,8 @@ class RecheckTests(unittest.TestCase):
                 {
                     "name": "v0.8.16 Embedded API 全シナリオ",
                     "status": "failure",
-                    "log_excerpt": ["failed golden assertion"],
+                    "log_excerpt": [],
+                    "diagnostics": [],
                 }
             ],
         }
@@ -172,7 +174,8 @@ class RecheckTests(unittest.TestCase):
         publisher = (workflows / "publish-public-report.yml").read_text()
         self.assertIn("ref: main", publisher)
         self.assertIn('origin["head_sha"] == payload["verifier_commit"]', publisher)
-        self.assertNotIn("DOCS_REPO_TOKEN", publisher)
+        self.assertIn("DOCS_REPO_TOKEN", publisher)
+        self.assertIn("dispatch_docs_ingestion.py", publisher)
 
 
 if __name__ == "__main__":

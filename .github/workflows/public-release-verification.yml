@@ -94,6 +94,8 @@ jobs:
     with:
       artifact_run_id: ${{ inputs.publication_run_id }}
       artifact_name: release-verification-${{ inputs.publication_run_id }}-${{ inputs.publication_attempt }}
+    secrets:
+      DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
 
   recheck:
     if: inputs.baseline_run_id != '' && inputs.publication_run_id == ''
@@ -105,6 +107,8 @@ jobs:
       baseline_run_id: ${{ inputs.baseline_run_id }}
       baseline_attempt: ${{ inputs.baseline_attempt }}
       baseline_sha256: ${{ inputs.baseline_sha256 }}
+    secrets:
+      DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
 
   verify:
     if: inputs.baseline_run_id == '' && inputs.publication_run_id == ''
@@ -359,6 +363,8 @@ jobs:
     with:
       artifact_run_id: ${{ github.run_id }}
       artifact_name: ${{ needs.verify.outputs.report_artifact }}
+    secrets:
+      DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
 
   publish-vector-benchmark:
     name: Publish reviewed vector benchmark snapshot
@@ -524,28 +530,94 @@ jobs:
           fi
 
   publish-publication-failure-report:
-    name: Retain report-publication failure evidence
-    needs: [verify, publish]
-    if: always() && needs.publish.result == 'failure'
+    name: Retain and recover publication failure evidence
+    needs: [verify, publish, publish-retained]
+    if: >-
+      always() && (needs.publish.result == 'failure' ||
+      needs.publish-retained.result == 'failure')
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      actions: read
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: ${{ needs.verify.outputs.report_artifact }}
+          ref: main
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        id: download_original
+        continue-on-error: true
+        with:
+          name: ${{ inputs.publication_run_id != '' && format('release-verification-{0}-{1}', inputs.publication_run_id, inputs.publication_attempt) || needs.verify.outputs.report_artifact }}
+          run-id: ${{ inputs.publication_run_id || github.run_id }}
+          github-token: ${{ github.token }}
           path: release-verification-output
-      - name: Retain original verification result without changing its outcome
+      - name: Prepare separate failure record and bundle
+        id: prepare_failure
+        if: always()
+        env:
+          RUN_ID: ${{ inputs.publication_run_id || github.run_id }}
+          ATTEMPT: ${{ inputs.publication_run_id != '' && inputs.publication_attempt || github.run_attempt }}
+          VERSION: ${{ needs.verify.outputs.version || inputs.version || 'unknown' }}
+          FAILURE_STAGE: ${{ needs.publish.outputs.failure_stage || needs.publish-retained.outputs.failure_stage || 'artifact_download' }}
+          PUBLISHER_COMMIT: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          stage="${FAILURE_STAGE}"
+          case "$stage" in artifact_download|report_validation|source_retention|docs_ingestion|branch_cleanup|orchestration) ;; *) stage=orchestration ;; esac
+          python3 scripts/release/publication_failure.py prepare \
+            --root release-verification-output --run-id "$RUN_ID" \
+            --attempt "$ATTEMPT" --version "$VERSION" \
+            --publisher-commit "$PUBLISHER_COMMIT" --stage "$stage" \
+            --output publication-failure-bundle
+          mkdir -p "${RUNNER_TEMP}/issue431-recovery"
+          cp scripts/release/publication_failure.py scripts/release/publication_record.py \
+            "${RUNNER_TEMP}/issue431-recovery/"
+          cp scripts/release/dispatch_docs_ingestion.py \
+            "${RUNNER_TEMP}/issue431-recovery/"
+      - name: Preserve original and publication-failure evidence
+        id: recovery_artifact
+        if: always() && steps.prepare_failure.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: report-publication-recovery-${{ github.run_id }}-${{ github.run_attempt }}
-          path: release-verification-output
+          name: report-publication-recovery-${{ inputs.publication_run_id || github.run_id }}-${{ inputs.publication_run_id != '' && inputs.publication_attempt || github.run_attempt }}
+          path: |
+            release-verification-output/v*.json
+            release-verification-output/v*.md
+            publication-failure-bundle/**
           if-no-files-found: error
+      - name: Retain immutable failure branch
+        id: retain_failure
+        if: always() && steps.recovery_artifact.outcome == 'success'
+        run: python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" retain --root publication-failure-bundle
+      - name: Dispatch docs recovery
+        id: dispatch_failure
+        if: always() && steps.retain_failure.outcome == 'success'
+        env:
+          DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
+        run: |
+          VERSION="$(python3 - <<'PY'
+          import json
+          from pathlib import Path
+          record = next(Path("publication-failure-bundle").rglob("*-publication-failure.json"))
+          print(json.loads(record.read_text(encoding="utf-8"))["version"])
+          PY
+          )"
+          python3 "${RUNNER_TEMP}/issue431-recovery/dispatch_docs_ingestion.py" "$VERSION"
+      - name: Verify every public failure bundle byte
+        id: verify_failure
+        if: always() && steps.dispatch_failure.outcome == 'success'
+        run: python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" confirm --root publication-failure-bundle
+      - name: Clean source branches only after public hash confirmation
+        if: success() && steps.verify_failure.outcome == 'success'
+        run: python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" cleanup --root publication-failure-bundle
 
   notify-publication-failure:
     name: Notify immutable report publication failure
-    needs: [verify, publish, publish-publication-failure-report]
-    if: always() && needs.publish.result == 'failure'
+    needs: [verify, publish, publish-retained, publish-publication-failure-report]
+    if: >-
+      always() && (needs.publish.result == 'failure' ||
+      needs.publish-retained.result == 'failure')
     runs-on: ubuntu-latest
     permissions:
       issues: write
