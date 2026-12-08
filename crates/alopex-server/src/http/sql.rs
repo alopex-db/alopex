@@ -2522,7 +2522,18 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                         }
                     }
                 };
-                match wait_for_stream_start(&sender, deadline, state_clone.begin_sql_txn()).await {
+                let txn_mode = if requires_write {
+                    TxnMode::ReadWrite
+                } else {
+                    TxnMode::ReadOnly
+                };
+                match wait_for_stream_start(
+                    &sender,
+                    deadline,
+                    state_clone.begin_sql_txn_with_mode(txn_mode),
+                )
+                .await
+                {
                     StreamStart::Completed(Ok(txn)) => StreamSource::Txn {
                         txn,
                         _catalog_txn_operation: catalog_txn_operation,
@@ -4084,6 +4095,96 @@ mod tests {
             .await
             .expect("session rollback");
         foreign_read.expect("a completed session SELECT stream must not retain a catalog writer");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_session_streaming_fts_select_uses_read_only_transaction() {
+        let (_temp_dir, state) = catalog_guard_test_server();
+        for sql in [
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)",
+            "INSERT INTO docs VALUES (1, 'token'), (2, 'other'), (3, 'other')",
+        ] {
+            execute_non_session_statements_with_routing(
+                state.clone(),
+                sql,
+                "streaming-fts-fixture",
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("fixture SQL");
+        }
+
+        let response = handle(
+            Extension(state.clone()),
+            Extension(RequestContext {
+                correlation_id: "non-session-fts-stream".into(),
+                actor: None,
+            }),
+            Json(SqlRequest {
+                sql: "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1"
+                    .into(),
+                session_id: None,
+                streaming: true,
+            }),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("stream response body");
+        let body = String::from_utf8(body.to_vec()).expect("stream text");
+        assert!(
+            body.contains("\"BigInt\":1"),
+            "unexpected FTS response: {body}"
+        );
+        assert!(
+            body.contains("\"done\":true"),
+            "stream did not complete: {body}"
+        );
+
+        state.set_memory_policy(Some(
+            crate::ops::memory::MemoryControlPolicy::from_env().with_limit_bytes(None),
+        ));
+        let response = handle(
+            Extension(state.clone()),
+            Extension(RequestContext {
+                correlation_id: "non-session-fts-stream-owned-cursor".into(),
+                actor: None,
+            }),
+            Json(SqlRequest {
+                sql: "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1"
+                    .into(),
+                session_id: None,
+                streaming: true,
+            }),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("unlimited-policy stream body");
+        let body = String::from_utf8(body.to_vec()).expect("unlimited-policy stream text");
+        assert!(
+            body.contains("\"BigInt\":1") && body.contains("\"done\":true"),
+            "unexpected owned-cursor FTS response: {body}"
+        );
+
+        let read_only = state
+            .begin_sql_txn_with_mode(TxnMode::ReadOnly)
+            .await
+            .expect("read-only transaction");
+        assert_eq!(read_only.mode(), TxnMode::ReadOnly);
+        read_only
+            .async_rollback()
+            .await
+            .expect("read-only rollback");
+        let read_write = state
+            .begin_sql_txn_with_mode(TxnMode::ReadWrite)
+            .await
+            .expect("read-write transaction");
+        assert_eq!(read_write.mode(), TxnMode::ReadWrite);
+        read_write
+            .async_rollback()
+            .await
+            .expect("read-write rollback");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

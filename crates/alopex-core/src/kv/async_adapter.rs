@@ -38,6 +38,28 @@ impl<S> AsyncKVStoreAdapter<S> {
             default_mode,
         }
     }
+
+    /// Begins an async transaction using an explicit access mode.
+    pub fn begin_async_with_mode<'a>(
+        &'a self,
+        mode: TxnMode,
+    ) -> BoxFuture<'a, Result<AsyncKVTransactionAdapter>>
+    where
+        S: KVStore + Send + Sync + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            let (command_tx, command_rx) = tokio::sync::mpsc::channel(32);
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || run_worker(store, mode, command_rx, ready_tx));
+
+            match ready_rx.await {
+                Ok(Ok(())) => Ok(AsyncKVTransactionAdapter::new(command_tx)),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(Error::TxnClosed),
+            }
+        })
+    }
 }
 
 impl<S> AsyncKVStore for AsyncKVStoreAdapter<S>
@@ -50,19 +72,7 @@ where
         S: 'a;
 
     fn begin_async<'a>(&'a self) -> BoxFuture<'a, Result<Self::Transaction<'a>>> {
-        let store = Arc::clone(&self.store);
-        let mode = self.default_mode;
-        Box::pin(async move {
-            let (command_tx, command_rx) = tokio::sync::mpsc::channel(32);
-            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            tokio::task::spawn_blocking(move || run_worker(store, mode, command_rx, ready_tx));
-
-            match ready_rx.await {
-                Ok(Ok(())) => Ok(AsyncKVTransactionAdapter::new(command_tx)),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err(Error::TxnClosed),
-            }
-        })
+        self.begin_async_with_mode(self.default_mode)
     }
 }
 
@@ -451,6 +461,24 @@ mod tests {
         fn begin(&self, _mode: TxnMode) -> Result<Self::Transaction<'_>> {
             Ok(RollbackCountingTransaction(Arc::clone(&self.0)))
         }
+    }
+
+    #[tokio::test]
+    async fn async_begin_with_mode_opens_the_requested_transaction_mode() {
+        let store =
+            AsyncKVStoreAdapter::with_mode(crate::kv::memory::MemoryKV::new(), TxnMode::ReadWrite);
+        let mut txn = store
+            .begin_async_with_mode(TxnMode::ReadOnly)
+            .await
+            .expect("read-only transaction");
+        let result = txn
+            .async_worker_task(Box::new(|raw| Box::new(raw.mode())))
+            .await
+            .expect("worker task")
+            .downcast::<TxnMode>()
+            .unwrap_or_else(|_| panic!("transaction mode response type"));
+        assert_eq!(*result, TxnMode::ReadOnly);
+        txn.async_rollback().await.expect("rollback");
     }
 
     #[tokio::test]

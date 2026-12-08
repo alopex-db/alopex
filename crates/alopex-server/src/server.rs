@@ -604,9 +604,15 @@ impl ServerState {
     pub async fn begin_sql_txn(
         &self,
     ) -> Result<AsyncTxnBridge<'static, AsyncKVTransactionAdapter>> {
-        let txn = self.async_store.begin_async().await?;
-        let mut bridge =
-            AsyncTxnBridge::with_catalog(txn, TxnMode::ReadWrite, self.catalog.clone());
+        self.begin_sql_txn_with_mode(TxnMode::ReadWrite).await
+    }
+
+    pub async fn begin_sql_txn_with_mode(
+        &self,
+        mode: TxnMode,
+    ) -> Result<AsyncTxnBridge<'static, AsyncKVTransactionAdapter>> {
+        let txn = self.async_store.begin_async_with_mode(mode).await?;
+        let mut bridge = AsyncTxnBridge::with_catalog(txn, mode, self.catalog.clone());
         let policy = self.effective_memory_policy().sql_policy();
         bridge.set_memory_policy(policy);
         bridge.set_copy_security(self.config.copy_security_config()?);
