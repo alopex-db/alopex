@@ -186,21 +186,44 @@ fn unindexed_fts_reuses_one_snapshot_cursor_across_limit_refills() {
         );
         drop(txn);
 
-        lsm.test_reset_sstable_open_count();
-        let mut exec = Executor::new(reopened.clone(), catalog.clone());
-        let result = run(
-            &mut exec,
-            &catalog,
-            "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1",
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(result.rows.len(), 1);
-        assert_eq!(
-            lsm.test_sstable_open_count(),
-            1,
-            "owned snapshot scan should open one cursor independent of row count"
-        );
+        let sql = "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1";
+        for limit_bytes in [None, Some(16 * 1024)] {
+            let plan = plan_sql(&catalog, sql).pop().unwrap();
+            assert!(matches!(
+                &plan,
+                LogicalPlan::Project { input, .. }
+                    if matches!(input.as_ref(), LogicalPlan::Limit { input, .. }
+                        if matches!(input.as_ref(), LogicalPlan::Sort { input, .. }
+                            if matches!(input.as_ref(), LogicalPlan::TableFunction {
+                                function: alopex_sql::planner::TableFunctionKind::FtsSearch,
+                                ..
+                            })))
+            ));
+            let mut exec = Executor::new(reopened.clone(), catalog.clone());
+            if let Some(limit_bytes) = limit_bytes {
+                exec.set_memory_policy(Some(MemoryPolicy::new(
+                    Some(limit_bytes),
+                    SpillPolicy::FailFast,
+                )));
+            }
+            lsm.test_reset_sstable_open_count();
+            let ExecutionResult::Query(result) = exec.execute(plan).unwrap() else {
+                panic!("expected query result");
+            };
+            assert_eq!(result.rows, vec![vec![SqlValue::BigInt(1)]]);
+            let opens = lsm.test_sstable_open_count();
+            if limit_bytes.is_none() {
+                assert_eq!(
+                    opens, 1,
+                    "unbounded standalone query must reuse one owned cursor for {row_count} rows"
+                );
+            } else {
+                assert!(
+                    opens <= 1,
+                    "finite-memory path must not reopen a range per refill for {row_count} rows: {opens}"
+                );
+            }
+        }
     }
 }
 
@@ -226,7 +249,7 @@ fn unindexed_fts_late_winner_100001_has_exact_bounded_rank() {
     )
     .unwrap();
     let policy = MemoryPolicy::new(Some(16 * 1024 * 1024), SpillPolicy::FailFast);
-    let bridge = TxnBridge::new(store);
+    let bridge = TxnBridge::new(store.clone());
 
     let count_plan = plan_sql(
         &catalog,
@@ -270,6 +293,44 @@ fn unindexed_fts_late_winner_100001_has_exact_bounded_rank() {
         .chain((1..=9).map(|id| vec![SqlValue::Integer(id)]))
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
+
+    for limit_bytes in [None, Some(16 * 1024 * 1024)] {
+        let mut query_exec = Executor::new(store.clone(), catalog.clone());
+        query_exec.set_memory_policy(
+            limit_bytes.map(|bytes| MemoryPolicy::new(Some(bytes), SpillPolicy::FailFast)),
+        );
+        assert_eq!(
+            run(
+                &mut query_exec,
+                &catalog,
+                "SELECT COUNT(*) FROM FTS_SEARCH('docs','body','token')",
+            )
+            .unwrap()
+            .unwrap()
+            .rows,
+            vec![vec![SqlValue::BigInt(100_001)]]
+        );
+        assert_eq!(
+            run(
+                &mut query_exec,
+                &catalog,
+                "SELECT id, rank FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC, row_id ASC LIMIT 10",
+            )
+            .unwrap()
+            .unwrap()
+            .rows,
+            expected
+                .iter()
+                .enumerate()
+                .map(|(index, row)| {
+                    vec![
+                        row[0].clone(),
+                        SqlValue::Double(if index == 0 { 1.0 } else { 0.5 }),
+                    ]
+                })
+                .collect::<Vec<_>>()
+        );
+    }
 }
 
 #[test]
@@ -2066,6 +2127,19 @@ fn fts_search_validates_unused_payload_after_early_limit() {
             vec![vec![SqlValue::BigInt(1)]]
         );
     }
+    exec.set_memory_policy(None);
+    let sql = "SELECT row_id FROM FTS_SEARCH('docs','body','token')";
+    assert!(matches!(
+        run(&mut exec, &catalog, sql),
+        Err(ExecutorError::Storage(StorageError::CorruptedData { .. }))
+    ));
+    assert_eq!(
+        run(&mut exec, &catalog, &format!("{sql} LIMIT 1"))
+            .unwrap()
+            .unwrap()
+            .rows,
+        vec![vec![SqlValue::BigInt(1)]]
+    );
 }
 
 #[test]

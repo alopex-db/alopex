@@ -314,7 +314,12 @@ where
                     return Ok(false);
                 }
                 let mut txn_ref = self.txn.borrow_mut();
-                if fts_bridge::admits_rows(txn_ref.mode(), &self.budget, &self.table) {
+                // Bounded queries use projected point reads when one decoded row fits the
+                // budget. Unbounded standalone reads keep the owned range cursor instead of
+                // reopening the SSTable for each refill.
+                if self.budget.limit_bytes().is_some()
+                    && fts_bridge::admits_rows(txn_ref.mode(), &self.budget, &self.table)
+                {
                     let Some((row_id, mut values, bytes)) = fts_bridge::read_projected_row(
                         &mut **txn_ref,
                         self.table.table_id,

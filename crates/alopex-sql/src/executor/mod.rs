@@ -165,6 +165,19 @@ fn read_only_fts_plan(plan: &LogicalPlan) -> bool {
     }
 }
 
+fn contains_limit(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Limit { .. } => true,
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Sort { input, .. } => contains_limit(input),
+        LogicalPlan::Join { left, right, .. } | LogicalPlan::LateralJoin { left, right, .. } => {
+            contains_limit(left) || contains_limit(right)
+        }
+        _ => false,
+    }
+}
+
 /// Returns whether a plan requires direct access to the backing KV store.
 pub fn is_store_direct_plan(plan: &LogicalPlan) -> bool {
     system::is_store_direct_plan(plan)
@@ -1008,11 +1021,12 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
         }
         let memory_policy = self.memory_policy.clone();
         let catalog = self.catalog.read().expect("catalog lock poisoned");
-        let txn = if memory_policy
-            .as_ref()
-            .and_then(MemoryPolicy::limit_bytes)
-            .is_some()
-            && read_only_fts_plan(&plan)
+        let txn = if read_only_fts_plan(&plan)
+            && (memory_policy
+                .as_ref()
+                .and_then(MemoryPolicy::limit_bytes)
+                .is_some()
+                || contains_limit(&plan))
         {
             self.bridge.begin_read()?
         } else {

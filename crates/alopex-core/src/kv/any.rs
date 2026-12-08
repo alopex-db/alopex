@@ -862,6 +862,18 @@ impl<'a> KVTransaction<'a> for AnyKVTransaction<'a> {
         }
     }
 
+    fn scan_range_cursor(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<Box<dyn crate::kv::OwnedKVScan + 'a>>> {
+        match self {
+            Self::Memory(tx) => tx.scan_range_cursor(start, end),
+            Self::Lsm(tx) => tx.scan_range_cursor(start, end),
+            Self::Owned(tx) => tx.scan_range_cursor(start, end),
+        }
+    }
+
     fn scan_from(
         &mut self,
         start: &[u8],
