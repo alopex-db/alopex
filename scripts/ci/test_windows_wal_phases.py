@@ -24,6 +24,21 @@ COSINE_RESULTS = "".join(
         "tails_unaligned_slices_and_zero_norm_preserve_bits",
     )
 ) + "HNSW_COSINE_KERNEL=avx\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 682 filtered out\n"
+PUBLIC_OVERFLOW_NAMES = (
+    "memory_mode_rejects_disk_overflow_options",
+    "invalid_or_unsupported_overflow_open_does_not_create_storage",
+    "invalid_overflow_budget_preserves_existing_file",
+    "failure_acceptance::dropped_transaction_preserves_prior_commit_without_creating_spool",
+    "public_overflow_creates_nested_ancestors_and_reopens",
+    "failure_acceptance::commit_missing_spool_directory_returns_io_and_preserves_prior_commit",
+    "failure_acceptance::commit_foreign_spool_path_returns_format_error_without_deleting_it",
+    "public_sql_rows_and_unique_index_survive_overflow_commit_and_reopen",
+    "failure_acceptance::explicit_rollback_preserves_prior_commit_without_creating_spool",
+    "failure_acceptance::independent_commit_observes_retained_directory_usage_after_gc",
+)
+PUBLIC_OVERFLOW_RESULTS = "".join(
+    f"test {name} ... ok\n" for name in PUBLIC_OVERFLOW_NAMES
+) + "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
 
 
 class WindowsPhaseTests(unittest.TestCase):
@@ -46,6 +61,7 @@ class WindowsPhaseTests(unittest.TestCase):
                 "test vector::hnsw::graph::scoring_dispatch_tests::layer_scoring_matches_dynamic_distance_bits_order_and_statistics ... ok\n"
                 "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 681 filtered out\n"
             ),
+            "public-overflow": PUBLIC_OVERFLOW_RESULTS,
             **(output_overrides or {}),
         }
         with tempfile.TemporaryDirectory(prefix="alopex-phase-") as directory:
@@ -53,6 +69,8 @@ class WindowsPhaseTests(unittest.TestCase):
             script = root / "scripts/ci" / SCRIPT.name
             script.parent.mkdir(parents=True)
             shutil.copyfile(SCRIPT, script)
+            shutil.copyfile(SCRIPT.with_name("windows_wal_console.py"),
+                            script.with_name("windows_wal_console.py"))
 
             def run(command, *, cwd, stdout, stderr):
                 self.assertEqual(Path(cwd), root)
@@ -70,6 +88,7 @@ class WindowsPhaseTests(unittest.TestCase):
                  patch.dict(os.environ, {"RUNNER_ENVIRONMENT": "github-hosted" if hosted else "self-hosted"}), \
                  patch.object(subprocess, "check_output", return_value="source-identity\n"), \
                  patch.object(subprocess, "run", side_effect=run), \
+                 patch.object(sys, "path", [str(script.parent), *sys.path]), \
                  io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as console, \
                  redirect_stdout(console), redirect_stderr(io.StringIO()):
                 try:
@@ -202,6 +221,31 @@ class WindowsPhaseTests(unittest.TestCase):
                     'lowlevel-writer': valid.replace(before, after, 1)})
                 self.assertEqual(error, 'lowlevel-writer: expected native tests did not run')
                 self.assertEqual(calls[-1][0], 'lowlevel-writer')
+
+    def test_public_overflow_requires_exact_ten_and_unique_retained_usage_regression(self):
+        calls, error = self.execute("wal-contracts")
+        self.assertIsNone(error)
+        self.assertIn(("public-overflow", ["cargo", "test", "--release", "--locked", "-p",
+                                           "alopex-embedded", "--test", "wal_overflow"]), calls)
+        invalid = (
+            PUBLIC_OVERFLOW_RESULTS.replace("10 passed", "9 passed", 1),
+            PUBLIC_OVERFLOW_RESULTS.replace("0 ignored", "1 ignored", 1),
+            PUBLIC_OVERFLOW_RESULTS.replace("0 measured", "1 measured", 1),
+            PUBLIC_OVERFLOW_RESULTS.replace("0 filtered out", "1 filtered out", 1),
+            PUBLIC_OVERFLOW_RESULTS.replace(
+                "independent_commit_observes_retained_directory_usage_after_gc", "missing_case", 1),
+            PUBLIC_OVERFLOW_RESULTS.replace(
+                "test result:", f"test {PUBLIC_OVERFLOW_NAMES[-1]} ... ok\ntest result:", 1),
+            PUBLIC_OVERFLOW_RESULTS.replace(
+                "test result: ok.", "test result: FAILED.", 1),
+        )
+        for log in invalid:
+            with self.subTest(log=log[-100:]):
+                calls, error = self.execute("wal-contracts", output_overrides={
+                    "public-overflow": log,
+                })
+                self.assertEqual(error, "public-overflow: expected exactly ten successful public tests")
+                self.assertEqual(calls[-1][0], "public-overflow")
 
     def test_cosine_requires_all_named_cases_and_runtime_kernel(self):
         name = "hnsw-cosine-kernel"

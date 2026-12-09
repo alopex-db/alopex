@@ -1,5 +1,14 @@
 """Run the existing release build and tiny Windows WAL contracts serially.
 
+UC-V0817-682-WAL-PUBLIC-GATE-01 (fixed 2026-12-09): a release operator runs
+the hosted Windows WAL contract phase against this checkout; the runner returns
+per-command logs and fails if the public overflow integration set is not exactly
+the reviewed ten successful cases. Test names/counts are inputs from Cargo's
+runner output; malformed, missing, duplicated, ignored, filtered, or failed
+cases fail closed. Acceptance: the named retained-directory-after-GC regression
+appears once, all ten tests pass, and failed/ignored/measured/filtered are zero.
+This gate does not assert that Windows execution occurred on another platform.
+
 Hosted Windows only; not a self-hosted/WSL inventory substitute. Additional
 storage is bounded to 20 GB per command, 40 GB host stop, using one target.
 Build, WAL/LSM, and HNSW phases share one target but have separate workflow
@@ -134,8 +143,22 @@ for name, command in commands:
         passed = re.findall(r"^test (\S+) \.\.\. ok\s*$", contents, re.M)
         if summaries != [("ok", str(len(expected)), "0", "0", "0")] or sorted(passed) != sorted(expected):
             raise SystemExit(f"{name}: expected native tests did not run")
-        if name == "hnsw-cosine-kernel" and re.findall(r"^HNSW_COSINE_KERNEL=(avx|scalar)$", contents, re.M) not in (["avx"], ["scalar"]):
-            raise SystemExit(f"{name}: runtime kernel evidence missing")
+    if name == "public-overflow":
+        regression = (
+            "failure_acceptance::independent_commit_observes_retained_directory_usage_after_gc"
+        )
+        summaries = re.findall(
+            r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
+            r"(\d+) measured; (\d+) filtered out$",
+            contents, re.M,
+        )
+        passed = re.findall(r"^test (\S+) \.\.\. ok\s*$", contents, re.M)
+        if (summaries != [("ok", "10", "0", "0", "0", "0")]
+                or len(passed) != 10
+                or passed.count(regression) != 1):
+            raise SystemExit(f"{name}: expected exactly ten successful public tests")
+    if name == "hnsw-cosine-kernel" and re.findall(r"^HNSW_COSINE_KERNEL=(avx|scalar)$", contents, re.M) not in (["avx"], ["scalar"]):
+        raise SystemExit(f"{name}: runtime kernel evidence missing")
     if name == "lowlevel-writer":
         regression = "lsm::wal::overflow::tests::append_spool_rejects_retired_identity_without_mutation"
         if (re.findall(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;", contents, re.M)
@@ -148,7 +171,7 @@ for name, command in commands:
                 "container-fence": "11 passed; 0 failed", "directory-publication": "8 passed; 0 failed",
                 "large-container-reopen": "1 passed; 0 failed; 0 ignored",
                 "overflow-garbage": "17 passed; 0 failed", "overflow-lifecycle": "4 passed; 0 failed",
-                "public-overflow": "9 passed; 0 failed; 0 ignored",
+                "public-overflow": "10 passed; 0 failed; 0 ignored",
                 "public-journal": "2 passed; 0 failed; 0 ignored",
                 "lsm-borrowed-journal": "4 passed; 0 failed; 0 ignored",
                 "lsm-owned-journal": "3 passed; 0 failed; 0 ignored",
