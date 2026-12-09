@@ -758,7 +758,7 @@ where
                 return Err(err);
             }
         };
-        *table_row = Vec::new();
+        drop(std::mem::take(table_row));
         let Some((row, transferred, new_cap)) = next else {
             return budget.release(decoded as u64);
         };
