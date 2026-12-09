@@ -149,13 +149,25 @@ for name, command in commands:
         )
         summaries = re.findall(
             r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
-            r"(\d+) measured; (\d+) filtered out$",
+            r"(\d+) measured; (\d+) filtered out(?:; finished in \d+(?:\.\d+)?s)?$",
             contents, re.M,
         )
         passed = re.findall(r"^test (\S+) \.\.\. ok\s*$", contents, re.M)
+        expected = [
+            "memory_mode_rejects_disk_overflow_options",
+            "invalid_or_unsupported_overflow_open_does_not_create_storage",
+            "invalid_overflow_budget_preserves_existing_file",
+            "failure_acceptance::dropped_transaction_preserves_prior_commit_without_creating_spool",
+            "public_overflow_creates_nested_ancestors_and_reopens",
+            "failure_acceptance::commit_missing_spool_directory_returns_io_and_preserves_prior_commit",
+            "failure_acceptance::commit_foreign_spool_path_returns_format_error_without_deleting_it",
+            "public_sql_rows_and_unique_index_survive_overflow_commit_and_reopen",
+            "failure_acceptance::explicit_rollback_preserves_prior_commit_without_creating_spool",
+            regression,
+        ]
         if (summaries != [("ok", "10", "0", "0", "0", "0")]
                 or len(passed) != 10
-                or passed.count(regression) != 1):
+                or sorted(passed) != sorted(expected)):
             raise SystemExit(f"{name}: expected exactly ten successful public tests")
     if name == "hnsw-cosine-kernel" and re.findall(r"^HNSW_COSINE_KERNEL=(avx|scalar)$", contents, re.M) not in (["avx"], ["scalar"]):
         raise SystemExit(f"{name}: runtime kernel evidence missing")

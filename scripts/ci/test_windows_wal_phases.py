@@ -235,6 +235,9 @@ class WindowsPhaseTests(unittest.TestCase):
             PUBLIC_OVERFLOW_RESULTS.replace(
                 "independent_commit_observes_retained_directory_usage_after_gc", "missing_case", 1),
             PUBLIC_OVERFLOW_RESULTS.replace(
+                "memory_mode_rejects_disk_overflow_options",
+                "invalid_or_unsupported_overflow_open_does_not_create_storage", 1),
+            PUBLIC_OVERFLOW_RESULTS.replace(
                 "test result:", f"test {PUBLIC_OVERFLOW_NAMES[-1]} ... ok\ntest result:", 1),
             PUBLIC_OVERFLOW_RESULTS.replace(
                 "test result: ok.", "test result: FAILED.", 1),
@@ -246,6 +249,13 @@ class WindowsPhaseTests(unittest.TestCase):
                 })
                 self.assertEqual(error, "public-overflow: expected exactly ten successful public tests")
                 self.assertEqual(calls[-1][0], "public-overflow")
+
+    def test_public_overflow_accepts_real_cargo_duration_footer(self):
+        log = PUBLIC_OVERFLOW_RESULTS.replace(
+            "0 filtered out\n", "0 filtered out; finished in 0.77s\n", 1)
+        calls, error = self.execute("wal-contracts", output_overrides={"public-overflow": log})
+        self.assertIsNone(error)
+        self.assertGreater(len(calls), 1)
 
     def test_cosine_requires_all_named_cases_and_runtime_kernel(self):
         name = "hnsw-cosine-kernel"
