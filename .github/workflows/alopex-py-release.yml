@@ -584,15 +584,16 @@ jobs:
             "$library" "$bundle_root/dictionary" "$archive"
           python - "$archive" "$MODULE" <<'PY'
           import sys, tarfile
-          required = {sys.argv[2], "licenses/IPADIC-COPYING", "licenses/Apache-2.0"}
+          required = {sys.argv[2], "licenses/IPADIC-COPYING", "licenses/Lindera-MIT", "licenses/Apache-2.0"}
           required.update(f"ipadic/{name}" for name in (
               "char_def.bin", "dict.da", "dict.vals", "dict.words",
               "dict.wordsidx", "matrix.mtx", "unk.bin"))
           with tarfile.open(sys.argv[1], "r:gz") as package:
-              members = {name for name in package.getnames() if not name.endswith("/")}
-          missing = sorted(required - members)
-          if missing:
-              raise SystemExit(f"offline Japanese bundle is incomplete: {missing}")
+              members = {member.name: member for member in package.getmembers() if member.isfile()}
+              missing = sorted(required - members.keys())
+              empty = sorted(name for name in required & members.keys() if members[name].size == 0)
+          if missing or empty:
+              raise SystemExit(f"offline Japanese bundle is incomplete: missing={missing}, empty={empty}")
           PY
       - name: Retain official Japanese offline bundle
         uses: actions/upload-artifact@v4
