@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import subprocess
 import time
 
 import storage
@@ -157,8 +158,22 @@ class PublicAcceptance:
         current_runtime_sha256 = pair["current_sha256"]
         asset = self.state.get("ordinary_asset")
         legacy_wheel = self.state.get("legacy_wheel_sha256")
-        if (not isinstance(asset, dict) or asset.get("source_sha") != self.state.get("supplied_binding", {}).get("request", {}).get("source_sha")
-                or legacy_wheel != OLD_WHEEL_SHA256
+        binding = self.state.get("supplied_binding")
+        request = binding.get("request") if isinstance(binding, dict) else None
+        source_sha = (asset.get("source_sha") if isinstance(asset, dict) else None)
+        if source_sha is None and isinstance(request, dict):
+            source_sha = request.get("source_sha")
+        # Regular hosted runs do not have a supplied release asset. Their source
+        # identity comes from the checked-out candidate; supplied runs remain
+        # bound to the independently admitted request above.
+        if source_sha is None:
+            source_sha = os.environ.get("GITHUB_SHA") or subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
+        if isinstance(binding, dict) and (
+                not isinstance(asset, dict) or not isinstance(request, dict)
+                or asset.get("source_sha") != request.get("source_sha")):
+            raise EvidenceError("CASE")
+        if (legacy_wheel != OLD_WHEEL_SHA256
                 or not re.fullmatch(r"[0-9a-f]{64}", str(legacy_runtime_sha256))
                 or not re.fullmatch(r"[0-9a-f]{64}", str(current_runtime_sha256))):
             raise EvidenceError("CASE")
@@ -174,9 +189,9 @@ class PublicAcceptance:
         identities[group] = pair
         receipts.append({
             "case": case,
-            "source_sha": asset["source_sha"],
+            "source_sha": source_sha,
             "legacy_wheel_sha256": legacy_wheel,
-            "current_wheel_sha256": asset["wheel_sha256"],
+            "current_wheel_sha256": asset.get("wheel_sha256") if isinstance(asset, dict) else None,
             "legacy_runtime_sha256": legacy_runtime_sha256,
             "current_runtime_sha256": current_runtime_sha256,
             "result": "pass",

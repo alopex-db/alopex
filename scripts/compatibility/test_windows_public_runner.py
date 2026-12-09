@@ -205,6 +205,28 @@ class PublicCommandTests(unittest.TestCase):
             cases.ordinary(skip_runner, {})
         self.assertEqual(skip_runner.recorded, [])
 
+    def test_regular_hosted_legacy_case_does_not_require_supplied_asset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy = root / "legacy-runtime.pyd"
+            current = root / "candidate-runtime.pyd"
+            legacy.write_bytes(b"legacy runtime fixture")
+            current.write_bytes(b"candidate runtime fixture")
+            runner = public.PublicAcceptance.__new__(public.PublicAcceptance)
+            runner.repo = public.REPO
+            runner.state = {"legacy_wheel_sha256": OLD_WHEEL_SHA256}
+
+            public.PublicAcceptance.record_legacy_compatibility_case(
+                runner, "container:legacy-write", legacy, current)
+
+            case, = runner.state["legacy_compatibility_cases"]
+            self.assertEqual(case["source_sha"], subprocess.check_output(
+                ["git", "-C", str(public.REPO), "rev-parse", "HEAD"], text=True).strip())
+            self.assertIsNone(case["current_wheel_sha256"])
+            self.assertEqual(case["result"], "pass")
+            self.assertEqual(runner.state["legacy_runtime_identities"]["container"],
+                             cases.runtime_pair(legacy, current))
+
 
 if __name__ == "__main__":
     unittest.main()
