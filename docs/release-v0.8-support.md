@@ -128,13 +128,25 @@ failure and incomplete execution. Each report is stored under a version and
 GitHub run/attempt identity, so a later success cannot overwrite or conceal an
 earlier failure. The report records the commit, tag, run ID/attempt, start/end
 times, responsibility layer, outcome, failure stage, run URL, and diagnostics.
-The publisher checks out `alopex-db/docs`
-directly and writes both files there; it does not rely on an `alopex` branch
-being imported elsewhere. Report publication itself is separately observable:
-a primary publication failure is appended to the run's JSON/Markdown and saved
-by an independent docs-writing job. Only if that independent write also fails
-does the workflow create an issue as the remaining visibility signal; an issue
-never substitutes for the required docs evidence.
+The source publisher retains immutable report branches and sends
+`release-verification-ready`; the docs receiver validates the report-only
+commits and publishes them to `alopex-db/docs` `main`. The sender fetches the
+public bytes and removes source branches only after exact JSON/Markdown matches.
+For Issue 431 recovery on candidate code, the saved-artifact replay dispatches
+the docs candidate workflow on the existing
+`fix/431-report-failure-ingest` branch. That branch-only check imports the exact
+run/attempt bundle, compares every public byte, and leaves docs `main` unchanged.
+The branch is part of the public docs repository, so the report bytes and commit
+remain globally visible. This branch path proves the selected workflow
+dispatch, candidate receiver, immutable import, byte check, and cleanup
+boundaries; it does not claim to exercise the production `repository_dispatch`
+event. No test-only public repository is created.
+
+Report publication failure is separately recorded and preserved. The recovery
+artifact includes the original report pair when it passed the public allowlist,
+plus the independent publication-failure pair. A failure at dispatch, import,
+byte verification, or cleanup leaves the source evidence branches intact for
+replay; an issue never substitutes for the required docs evidence.
 
 For local review, run the verifier with `--results-file` and `--report-dir`.
 `--report-only RESULTS.json` regenerates Markdown without rerunning Docker or

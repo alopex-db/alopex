@@ -53,7 +53,7 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
 
     def test_report_sender_dispatches_event_and_bounds_confirmation(self):
         self.assertIn(
-            "if: ${{ always() && needs.verify.result != 'cancelled' && inputs.baseline_run_id == '' && inputs.publication_run_id == '' && inputs.publication_recovery_run_id == '' }}",
+            "if: ${{ always() && needs.validate-request.result == 'success' && needs.verify.result != 'cancelled' && inputs.baseline_run_id == '' && inputs.publication_run_id == '' && inputs.publication_recovery_run_id == '' }}",
             self.publish,
         )
         self.assertIn("report.py validate-report", self.publish)
@@ -62,10 +62,8 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("refusing to overwrite immutable report", self.publish)
         self.assertIn("cmp -s", self.publish)
         self.assertIn("DOCS_REPO_TOKEN", self.publish)
-        self.assertIn("DOCS_E2E_REPO_TOKEN", self.publish)
-        self.assertIn("DOCS_E2E_REPO_TOKEN", self.text)
+        self.assertNotIn("docs-431-e2e", self.publish)
         self.assertIn("dispatch_docs_ingestion.py", self.publish)
-        self.assertIn("docs_repository: ${{ inputs.docs_repository }}", self.publish)
         self.assertIn("raw.githubusercontent.com/${DOCS_REPOSITORY}/main/", self.publish)
         self.assertIn('for attempt in $(seq 1 20); do', self.publish)
         self.assertIn('sleep 15', self.publish)
@@ -85,6 +83,14 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn('publication_failure.py" cleanup', fallback)
         self.assertLess(fallback.index("Preserve original and publication-failure evidence"), fallback.index("Retain immutable failure branch"))
         self.assertLess(fallback.index("Verify every public failure bundle byte"), fallback.index("Clean source branches only after public hash confirmation"))
+        failure_job = self.text.split("  publish-publication-failure-report:\n", 1)[1].split(
+            "  recover-publication:\n", 1
+        )[0]
+        self.assertIn("needs.validate-request.result == 'success'", failure_job)
+        notification_job = self.text.split("  notify-publication-failure:\n", 1)[1].split(
+            "  notify-scheduled-failure:\n", 1
+        )[0]
+        self.assertIn("needs.validate-request.result == 'success'", notification_job)
         self.assertIn("needs.publish.result == 'failure'", self.text)
 
     def test_retained_recovery_artifact_can_replay_without_product_verification(self):
@@ -92,14 +98,35 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
             "  notify-publication-failure:\n", 1
         )[0]
         self.assertIn("publication_recovery_run_id", self.text)
-        self.assertIn("report-publication-recovery-${{ inputs.publication_recovery_run_id }}-${{ inputs.publication_recovery_attempt }}", replay)
+        self.assertIn("release-verification-${{ inputs.publication_recovery_run_id }}-${{ inputs.publication_recovery_attempt }}", replay)
+        self.assertIn("path: retained-source-report", replay)
+        self.assertIn("find retained-source-report -type f -name 'v*.json'", replay)
+        self.assertIn('"${report_count}" == 1', replay)
+        self.assertIn("identity.get(\"run_id\")", replay)
+        self.assertIn("publication_failure.py prepare", replay)
+        self.assertIn("--stage docs_ingestion", replay)
+        self.assertIn("storage.jsonl", replay)
+        self.assertIn('"${bundle_file_count}" == 4', replay)
+        self.assertIn("exact four-file public bundle", replay)
         self.assertIn("publication_failure.py\" retain", replay)
         self.assertIn("dispatch_docs_ingestion.py\"", replay)
+        self.assertIn("DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}", replay)
+        self.assertIn("DOCS_BRANCH: ${{ needs.validate-request.outputs.docs_branch }}", replay)
+        self.assertIn('args+=("${DOCS_BRANCH}" "${RUN_ID}" "${ATTEMPT}")', replay)
         self.assertIn("publication_failure.py\" confirm", replay)
         self.assertIn("publication_failure.py\" cleanup", replay)
         self.assertIn("RUN_ID: ${{ inputs.publication_recovery_run_id }}", replay)
-        self.assertIn('record.get("run_id") != os.environ["RUN_ID"]', replay)
         self.assertLess(replay.index("Verify every public recovery byte"), replay.index("Clean source branches only after exact public match"))
+        self.assertIn('"fix/431-report-failure-ingest"', self.text)
+        self.assertIn('"refs/heads/fix/v0817-431-current-ingestion"', self.text)
+        self.assertIn("needs: validate-request", replay)
+        self.assertIn("Record public docs main before branch recovery", replay)
+        self.assertIn("Verify public docs main stayed unchanged", replay)
+        self.assertNotIn("docs-431-e2e", self.text)
+        self.assertNotIn("DOCS_E2E_REPO_TOKEN", self.text)
+        self.assertNotIn("DOCS_BRANCH_E2E_TOKEN", self.text)
+        self.assertLess(replay.index("Verify every public recovery byte"), replay.index("Verify public docs main stayed unchanged"))
+        self.assertLess(replay.index("Verify public docs main stayed unchanged"), replay.index("Clean source branches only after exact public match"))
         verify = self.text.split("  verify:\n", 1)[1].split("  publish:\n", 1)[0]
         self.assertIn("inputs.publication_recovery_run_id == ''", verify)
 
@@ -169,7 +196,7 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         benchmark = self.text.split("  publish-vector-benchmark:\n", 1)[1].split(
             "  publish-publication-failure-report:\n", 1
         )[0]
-        self.assertIn("needs: [verify, publish]", benchmark)
+        self.assertIn("needs: [validate-request, verify, publish]", benchmark)
         self.assertIn("actions: read", benchmark)
         self.assertIn("PARITY_RUN_ID: ${{ inputs.parity_run_id || '' }}", benchmark)
         self.assertNotIn("actions/workflows/parity-performance.yml/runs", benchmark)

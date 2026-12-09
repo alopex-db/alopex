@@ -9,14 +9,8 @@ on:
       artifact_name:
         required: true
         type: string
-      docs_repository:
-        required: false
-        default: "alopex-db/docs"
-        type: string
     secrets:
       DOCS_REPO_TOKEN:
-        required: false
-      DOCS_E2E_REPO_TOKEN:
         required: false
     # Expose the failed phase to the caller so its independent failure recorder
     # can distinguish artifact, validation, retention and docs-ingestion errors.
@@ -147,20 +141,19 @@ jobs:
       - name: Dispatch docs ingestion
         id: dispatch
         env:
-          DOCS_REPO_TOKEN: ${{ inputs.docs_repository == 'alopex-db/docs' && secrets.DOCS_REPO_TOKEN || secrets.DOCS_E2E_REPO_TOKEN }}
-          DOCS_REPOSITORY: ${{ inputs.docs_repository }}
-        run: python3 scripts/release/dispatch_docs_ingestion.py "${VERSION}" "${DOCS_REPOSITORY}"
+          DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
+          DOCS_REPOSITORY: alopex-db/docs
+        run: python3 scripts/release/dispatch_docs_ingestion.py "${VERSION}"
 
       # The event removes the old 15-minute cron race. Keep a bounded poll to
       # confirm the receiver has committed the exact immutable pair.
       - name: Wait for identical bytes on docs main
         id: ingestion
         env:
-          DOCS_REPOSITORY: ${{ inputs.docs_repository }}
+          DOCS_REPOSITORY: alopex-db/docs
         shell: bash
         run: |
           set -euo pipefail
-          [[ "${DOCS_REPOSITORY}" == "alopex-db/docs" || "${DOCS_REPOSITORY}" == "alopex-db/docs-431-e2e" ]]
           for attempt in $(seq 1 20); do
             matched=true
             for ext in md json; do

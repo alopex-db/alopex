@@ -24,15 +24,36 @@ class DispatchDocsIngestionTests(unittest.TestCase):
             })
             self.assertEqual(request.get_header("Authorization"), "Bearer token")
 
-    def test_can_dispatch_to_isolated_receiver_repository(self):
+    def test_branch_e2e_dispatches_to_existing_docs_candidate_workflow(self):
         with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:
             urlopen.return_value.__enter__.return_value.status = 204
-            dispatch_docs.dispatch("0.8.16", "token", "alopex-db/docs-431-e2e")
+            dispatch_docs.dispatch(
+                "0.8.16", "token", "alopex-db/docs",
+                "fix/431-report-failure-ingest", "47833218844", "1",
+            )
             request = urlopen.call_args.args[0]
             self.assertEqual(
                 request.full_url,
-                "https://api.github.com/repos/alopex-db/docs-431-e2e/dispatches",
+                "https://api.github.com/repos/alopex-db/docs/actions/workflows/"
+                "publish-release-verification.yml/dispatches",
             )
+            self.assertEqual(json.loads(request.data), {
+                "ref": "fix/431-report-failure-ingest",
+                "inputs": {
+                    "version": "0.8.16",
+                    "failure_run_id": "47833218844",
+                    "failure_attempt": "1",
+                },
+            })
+
+    def test_branch_e2e_requires_exact_branch_and_failure_identity(self):
+        with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:
+            with self.assertRaisesRegex(ValueError, "invalid docs branch"):
+                dispatch_docs.dispatch("0.8.16", "token", "alopex-db/docs", "main")
+            with self.assertRaisesRegex(ValueError, "valid failure run ID"):
+                dispatch_docs.dispatch("0.8.16", "token", "alopex-db/docs",
+                                       "fix/431-report-failure-ingest", "", "1")
+            urlopen.assert_not_called()
 
     def test_rejects_invalid_repository_before_network_call(self):
         with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:

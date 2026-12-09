@@ -90,6 +90,7 @@ original run/attempt and verifier identity.
 | `parity-performance.yml:performance` | Extended Verification | exact-SHA canonical benchmark JSON/Markdown and raw evidence |
 | `parity-performance.yml:retain-run-outcome` | Extended Verification | runner-independent exact-SHA terminal run outcome |
 | `public-release-verification.yml:verify` | Post-release Verification | full seventeen-step published-package scenarios tied to public tag and verifier SHA |
+| `public-release-verification.yml:validate-request` | Stable Delivery | select and constrain the branch-scoped Issue 431 recovery route before any publisher runs |
 | `public-release-verification.yml:recheck` | Post-release Verification | dispatch a source-bound focused Embedded recheck independently of a full run's publisher |
 | `public-release-embedded-recheck.yml:verify` | Post-release Verification | reviewed baseline digest, sixteen retained successes and eleven rechecked Embedded scenarios |
 | `public-release-embedded-recheck.yml:publish` | Stable Delivery | immutable composed JSON/Markdown with per-step execution provenance |

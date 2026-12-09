@@ -63,6 +63,22 @@ class PublicationFailureTests(unittest.TestCase):
             self.assertEqual(blobs[original + ".json"], (artifact / "v0.8.17.json").read_bytes())
             self.assertNotIn(b"private verifier log", blobs[original + ".json"])
 
+    def test_recovery_artifact_storage_jsonl_is_not_added_to_public_bundle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            artifact = self.write_report(root)
+            (artifact.parent / "storage.jsonl").write_text(
+                '{"private_path":"/runner/private/cache"}\n', encoding="utf-8"
+            )
+            out = root / "bundle"
+            with patch.object(failure, "source_commit", return_value="a" * 40):
+                failure.prepare(artifact, "123", 1, "0.8.17", "a" * 40,
+                                "docs_ingestion", out)
+            _, blobs = failure.load_bundle(out)
+            self.assertEqual(len(blobs), 4)
+            self.assertFalse(any("storage.jsonl" in path for path in blobs))
+            self.assertNotIn(b"private_path", b"".join(blobs.values()))
+
     def test_private_original_is_sanitized_before_public_bundle(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -114,7 +130,7 @@ class PublicationFailureTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     failure.confirm(out, attempts=1, interval=0)
 
-    def test_confirmation_can_read_from_isolated_public_receiver(self):
+    def test_confirmation_can_read_from_existing_docs_candidate_branch(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             artifact = self.write_report(root)
@@ -127,15 +143,28 @@ class PublicationFailureTests(unittest.TestCase):
 
             def public_bytes(url, timeout=15):
                 seen.append(url)
-                path = urllib.parse.urlparse(url).path.split("/main/", 1)[1]
+                path = urllib.parse.urlparse(url).path.split(
+                    "/fix/431-report-failure-ingest/", 1
+                )[1]
                 return io.BytesIO(blobs[path])
 
-            with patch.dict(os.environ, {"DOCS_REPOSITORY": "alopex-db/docs-431-e2e"}):
-                with patch.object(failure.urllib.request, "urlopen", side_effect=public_bytes):
-                    failure.confirm(out, attempts=1, interval=0)
+            with patch.object(failure.urllib.request, "urlopen", side_effect=public_bytes):
+                failure.confirm(out, attempts=1, interval=0,
+                                branch="fix/431-report-failure-ingest")
             self.assertEqual(len(seen), len(blobs))
-            self.assertTrue(all("raw.githubusercontent.com/alopex-db/docs-431-e2e/main/" in url
+            self.assertTrue(all("raw.githubusercontent.com/alopex-db/docs/fix/431-report-failure-ingest/" in url
                                 for url in seen))
+
+    def test_confirmation_rejects_unapproved_public_branch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            artifact = self.write_report(root)
+            out = root / "bundle"
+            with patch.object(failure, "source_commit", return_value="a" * 40):
+                failure.prepare(artifact, "123", 1, "0.8.17", "a" * 40,
+                                "docs_ingestion", out)
+            with self.assertRaisesRegex(ValueError, "invalid docs branch"):
+                failure.confirm(out, attempts=1, interval=0, branch="main")
 
 
 if __name__ == "__main__":

@@ -197,15 +197,18 @@ def retain(root: Path) -> str:
     return branch
 
 
-def confirm(root: Path, attempts=20, interval=15):
+def confirm(root: Path, attempts=20, interval=15, branch=""):
     _, blobs = load_bundle(root)
     repository = os.environ.get("DOCS_REPOSITORY", "alopex-db/docs")
-    if repository not in {"alopex-db/docs", "alopex-db/docs-431-e2e"}:
+    if repository != "alopex-db/docs":
         raise ValueError("invalid docs repository")
+    if branch and branch != "fix/431-report-failure-ingest":
+        raise ValueError("invalid docs branch")
+    ref = branch or "main"
     for attempt in range(attempts):
         try:
             for path, expected in blobs.items():
-                url = (f"https://raw.githubusercontent.com/{repository}/main/{path}"
+                url = (f"https://raw.githubusercontent.com/{repository}/{ref}/{path}"
                        f"?publication={attempt}-{hashlib.sha256(expected).hexdigest()[:12]}")
                 with urllib.request.urlopen(url, timeout=15) as response:
                     actual = response.read(contract.MAX_BYTES + 1)
@@ -243,7 +246,10 @@ def main():
     p.add_argument("--stage", choices=sorted(contract.STAGES), required=True)
     p.add_argument("--output", type=Path, required=True)
     for name in ("retain", "confirm", "cleanup"):
-        sub.add_parser(name).add_argument("--root", type=Path, required=True)
+        command = sub.add_parser(name)
+        command.add_argument("--root", type=Path, required=True)
+        if name == "confirm":
+            command.add_argument("--branch", default="")
     args = parser.parse_args()
     if args.command == "prepare":
         prepare(args.root, args.run_id, args.attempt, args.version,
@@ -251,7 +257,7 @@ def main():
     elif args.command == "retain":
         print(retain(args.root))
     elif args.command == "confirm":
-        confirm(args.root)
+        confirm(args.root, branch=args.branch)
     else:
         cleanup(args.root)
 
