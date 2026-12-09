@@ -16,12 +16,32 @@ from windows_overflow_debug import (
     STAGES, EvidenceError,
     pilot_peak_allocated_bytes, pilot_projected_seconds, projected_full_time,
     require_runner, validate_python_report,
-    validate_pytest, validate_rust_log,
+    validate_container_receipts, validate_pytest, validate_rust_log,
     native_git_bash, retry_readonly,
 )
 
 
 class AcceptanceGuardTests(unittest.TestCase):
+    def test_archived_container_receipt_rejects_refusal_digest_change(self):
+        archived = json.loads((acceptance.REPO / "docs/build-performance/v0.8.17/windows-overflow-public.json")
+                              .read_text(encoding="utf-8"))["container"]
+        genuine = copy.deepcopy(archived)
+        validate_container_receipts(genuine)
+
+        altered = copy.deepcopy(archived)
+        files = altered["legacy-reject"]["files"]["legacy.alopex"]
+        files["sha256"] = "0" * 64 if files["sha256"] != "0" * 64 else "1" * 64
+        with self.assertRaisesRegex(RuntimeError, "changed upgraded database bytes"):
+            validate_container_receipts(altered)
+
+    def test_empty_matching_inventories_do_not_prove_preservation(self):
+        archived = json.loads((acceptance.REPO / "docs/build-performance/v0.8.17/windows-overflow-public.json")
+                              .read_text(encoding="utf-8"))["container"]
+        for phase in ("upgrade", "legacy-reject"):
+            archived[phase]["files"] = {}
+        with self.assertRaisesRegex(RuntimeError, "missing upgraded database inventory"):
+            validate_container_receipts(archived)
+
     def test_pilot_and_full_gate_physical_volumes_before_acquisition(self):
         workflow = (acceptance.REPO / ".github/workflows/compatibility.yml").read_text()
         pilot = workflow.split("  windows-overflow-pilot:\n", 1)[1].split(
