@@ -1,5 +1,6 @@
 import json
 import io
+import os
 from pathlib import Path
 import tempfile
 import sys
@@ -112,6 +113,29 @@ class PublicationFailureTests(unittest.TestCase):
             with patch.object(failure.urllib.request, "urlopen", return_value=io.BytesIO(b"wrong")):
                 with self.assertRaises(RuntimeError):
                     failure.confirm(out, attempts=1, interval=0)
+
+    def test_confirmation_can_read_from_isolated_public_receiver(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            artifact = self.write_report(root)
+            out = root / "bundle"
+            with patch.object(failure, "source_commit", return_value="a" * 40):
+                failure.prepare(artifact, "123", 1, "0.8.17", "a" * 40,
+                                "docs_ingestion", out)
+            _, blobs = failure.load_bundle(out)
+            seen = []
+
+            def public_bytes(url, timeout=15):
+                seen.append(url)
+                path = urllib.parse.urlparse(url).path.split("/main/", 1)[1]
+                return io.BytesIO(blobs[path])
+
+            with patch.dict(os.environ, {"DOCS_REPOSITORY": "alopex-db/docs-431-e2e"}):
+                with patch.object(failure.urllib.request, "urlopen", side_effect=public_bytes):
+                    failure.confirm(out, attempts=1, interval=0)
+            self.assertEqual(len(seen), len(blobs))
+            self.assertTrue(all("raw.githubusercontent.com/alopex-db/docs-431-e2e/main/" in url
+                                for url in seen))
 
 
 if __name__ == "__main__":

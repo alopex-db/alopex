@@ -7,10 +7,17 @@ import re
 import sys
 import urllib.request
 
-API_URL = "https://api.github.com/repos/alopex-db/docs/dispatches"
+DEFAULT_REPOSITORY = "alopex-db/docs"
+E2E_REPOSITORY = "alopex-db/docs-431-e2e"
 
 
-def dispatch(version: str, token: str) -> None:
+def dispatch_url(repository: str) -> str:
+    if repository not in {DEFAULT_REPOSITORY, E2E_REPOSITORY}:
+        raise ValueError("invalid docs repository")
+    return f"https://api.github.com/repos/{repository}/dispatches"
+
+
+def dispatch(version: str, token: str, repository: str = DEFAULT_REPOSITORY) -> None:
     if not re.fullmatch(r"(?:[0-9]+\.[0-9]+\.[0-9]+|unknown)", version):
         raise ValueError("invalid report version")
     if not token:
@@ -20,7 +27,7 @@ def dispatch(version: str, token: str) -> None:
         "client_payload": {"version": version},
     }).encode()
     request = urllib.request.Request(
-        API_URL,
+        dispatch_url(repository),
         data=body,
         headers={
             "Accept": "application/vnd.github+json",
@@ -38,6 +45,7 @@ def dispatch(version: str, token: str) -> None:
 if __name__ == "__main__":
     import os
 
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: dispatch_docs_ingestion.py VERSION")
-    dispatch(sys.argv[1], os.environ.get("DOCS_REPO_TOKEN", ""))
+    if len(sys.argv) not in {2, 3}:
+        raise SystemExit("usage: dispatch_docs_ingestion.py VERSION [OWNER/REPOSITORY]")
+    dispatch(sys.argv[1], os.environ.get("DOCS_REPO_TOKEN", ""),
+             sys.argv[2] if len(sys.argv) == 3 else DEFAULT_REPOSITORY)

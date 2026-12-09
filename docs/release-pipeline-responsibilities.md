@@ -99,6 +99,7 @@ original run/attempt and verifier identity.
 | `public-release-verification.yml:publish-vector-benchmark` | Stable Delivery | validated projection of retained exact-SHA evidence into public docs |
 | `public-release-verification.yml:notify-vector-benchmark-failure` | Stable Delivery | version-scoped benchmark publication failure notification |
 | `public-release-verification.yml:publish-publication-failure-report` | Stable Delivery | retain original verification artifact after report publication failure without rewriting its outcome |
+| `public-release-verification.yml:recover-publication` | Stable Delivery | replay a preserved publication-recovery artifact through the docs receiver and clean source branches only after every public byte matches |
 | `public-release-verification.yml:notify-publication-failure` | Stable Delivery | report-publication failure notification |
 | `public-release-verification.yml:notify-scheduled-failure` | Post-release Verification | scheduled public-package scenario failure notification |
 | `release-process.yml:contract` | Development CI | workflow contract tests |

@@ -17,12 +17,28 @@ class DispatchDocsIngestionTests(unittest.TestCase):
             urlopen.return_value.__enter__.return_value.status = 204
             dispatch_docs.dispatch("unknown", "token")
             request = urlopen.call_args.args[0]
-            self.assertEqual(request.full_url, dispatch_docs.API_URL)
+            self.assertEqual(request.full_url, dispatch_docs.dispatch_url("alopex-db/docs"))
             self.assertEqual(json.loads(request.data), {
                 "event_type": "release-verification-ready",
                 "client_payload": {"version": "unknown"},
             })
             self.assertEqual(request.get_header("Authorization"), "Bearer token")
+
+    def test_can_dispatch_to_isolated_receiver_repository(self):
+        with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value.status = 204
+            dispatch_docs.dispatch("0.8.16", "token", "alopex-db/docs-431-e2e")
+            request = urlopen.call_args.args[0]
+            self.assertEqual(
+                request.full_url,
+                "https://api.github.com/repos/alopex-db/docs-431-e2e/dispatches",
+            )
+
+    def test_rejects_invalid_repository_before_network_call(self):
+        with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:
+            with self.assertRaisesRegex(ValueError, "invalid docs repository"):
+                dispatch_docs.dispatch("0.8.16", "token", "alopex-db/other-repo")
+            urlopen.assert_not_called()
 
     def test_rejects_invalid_version_before_network_call(self):
         with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:

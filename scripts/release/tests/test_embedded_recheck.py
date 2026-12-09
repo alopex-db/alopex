@@ -172,7 +172,7 @@ class RecheckTests(unittest.TestCase):
                 "artifact_name: ${{ needs.verify.outputs.report_artifact }}", text
             )
         publisher = (workflows / "publish-public-report.yml").read_text()
-        self.assertIn("ref: main", publisher)
+        self.assertIn("ref: ${{ github.ref }}", publisher)
         self.assertIn('origin["head_sha"] == payload["verifier_commit"]', publisher)
         self.assertIn("DOCS_REPO_TOKEN", publisher)
         self.assertIn("dispatch_docs_ingestion.py", publisher)

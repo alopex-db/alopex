@@ -53,7 +53,7 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
 
     def test_report_sender_dispatches_event_and_bounds_confirmation(self):
         self.assertIn(
-            "if: ${{ always() && needs.verify.result != 'cancelled' && inputs.baseline_run_id == '' && inputs.publication_run_id == '' }}",
+            "if: ${{ always() && needs.verify.result != 'cancelled' && inputs.baseline_run_id == '' && inputs.publication_run_id == '' && inputs.publication_recovery_run_id == '' }}",
             self.publish,
         )
         self.assertIn("report.py validate-report", self.publish)
@@ -62,7 +62,11 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("refusing to overwrite immutable report", self.publish)
         self.assertIn("cmp -s", self.publish)
         self.assertIn("DOCS_REPO_TOKEN", self.publish)
+        self.assertIn("DOCS_E2E_REPO_TOKEN", self.publish)
+        self.assertIn("DOCS_E2E_REPO_TOKEN", self.text)
         self.assertIn("dispatch_docs_ingestion.py", self.publish)
+        self.assertIn("docs_repository: ${{ inputs.docs_repository }}", self.publish)
+        self.assertIn("raw.githubusercontent.com/${DOCS_REPOSITORY}/main/", self.publish)
         self.assertIn('for attempt in $(seq 1 20); do', self.publish)
         self.assertIn('sleep 15', self.publish)
         self.assertLess(self.publish.index("Dispatch docs ingestion"), self.publish.index("Wait for identical bytes"))
@@ -82,6 +86,22 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         self.assertLess(fallback.index("Preserve original and publication-failure evidence"), fallback.index("Retain immutable failure branch"))
         self.assertLess(fallback.index("Verify every public failure bundle byte"), fallback.index("Clean source branches only after public hash confirmation"))
         self.assertIn("needs.publish.result == 'failure'", self.text)
+
+    def test_retained_recovery_artifact_can_replay_without_product_verification(self):
+        replay = self.text.split("  recover-publication:\n", 1)[1].split(
+            "  notify-publication-failure:\n", 1
+        )[0]
+        self.assertIn("publication_recovery_run_id", self.text)
+        self.assertIn("report-publication-recovery-${{ inputs.publication_recovery_run_id }}-${{ inputs.publication_recovery_attempt }}", replay)
+        self.assertIn("publication_failure.py\" retain", replay)
+        self.assertIn("dispatch_docs_ingestion.py\"", replay)
+        self.assertIn("publication_failure.py\" confirm", replay)
+        self.assertIn("publication_failure.py\" cleanup", replay)
+        self.assertIn("RUN_ID: ${{ inputs.publication_recovery_run_id }}", replay)
+        self.assertIn('record.get("run_id") != os.environ["RUN_ID"]', replay)
+        self.assertLess(replay.index("Verify every public recovery byte"), replay.index("Clean source branches only after exact public match"))
+        verify = self.text.split("  verify:\n", 1)[1].split("  publish:\n", 1)[0]
+        self.assertIn("inputs.publication_recovery_run_id == ''", verify)
 
     def test_report_json_and_markdown_keep_raw_logs_private(self):
         reporter = (ROOT / "scripts/release/verify-release/report.py").read_text()

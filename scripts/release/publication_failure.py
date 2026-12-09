@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -198,10 +199,13 @@ def retain(root: Path) -> str:
 
 def confirm(root: Path, attempts=20, interval=15):
     _, blobs = load_bundle(root)
+    repository = os.environ.get("DOCS_REPOSITORY", "alopex-db/docs")
+    if repository not in {"alopex-db/docs", "alopex-db/docs-431-e2e"}:
+        raise ValueError("invalid docs repository")
     for attempt in range(attempts):
         try:
             for path, expected in blobs.items():
-                url = (f"https://raw.githubusercontent.com/alopex-db/docs/main/{path}"
+                url = (f"https://raw.githubusercontent.com/{repository}/main/{path}"
                        f"?publication={attempt}-{hashlib.sha256(expected).hexdigest()[:12]}")
                 with urllib.request.urlopen(url, timeout=15) as response:
                     actual = response.read(contract.MAX_BYTES + 1)
