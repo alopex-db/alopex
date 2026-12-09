@@ -163,11 +163,12 @@ class PublicAcceptance:
         source_sha = (asset.get("source_sha") if isinstance(asset, dict) else None)
         if source_sha is None and isinstance(request, dict):
             source_sha = request.get("source_sha")
-        # Regular hosted runs do not have a supplied release asset. Their source
-        # identity comes from the checked-out candidate; supplied runs remain
-        # bound to the independently admitted request above.
+        # Regular hosted runs do not have a supplied release asset. Bind their
+        # receipt to the actual checkout; event metadata alone cannot establish
+        # which source produced the tested binaries. Supplied runs remain bound
+        # to the independently admitted request above.
         if source_sha is None:
-            source_sha = os.environ.get("GITHUB_SHA") or subprocess.check_output(
+            source_sha = subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
         if isinstance(binding, dict) and (
                 not isinstance(asset, dict) or not isinstance(request, dict)

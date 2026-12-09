@@ -205,6 +205,37 @@ class PublicCommandTests(unittest.TestCase):
             cases.ordinary(skip_runner, {})
         self.assertEqual(skip_runner.recorded, [])
 
+    def test_regular_hosted_legacy_case_uses_checkout_sha_not_event_sha(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy = root / "legacy-runtime.pyd"
+            current = root / "candidate-runtime.pyd"
+            legacy.write_bytes(b"legacy runtime fixture")
+            current.write_bytes(b"candidate runtime fixture")
+            runner = public.PublicAcceptance.__new__(public.PublicAcceptance)
+            runner.repo = public.REPO
+            runner.state = {"legacy_wheel_sha256": OLD_WHEEL_SHA256}
+            checkout_sha = subprocess.check_output(
+                ["git", "-C", str(public.REPO), "rev-parse", "HEAD"], text=True).strip()
+            event_sha = "0" * 40
+            self.assertNotEqual(event_sha, checkout_sha)
+
+            with patch.dict(os.environ, {"GITHUB_SHA": event_sha}):
+                public.PublicAcceptance.record_legacy_compatibility_case(
+                    runner, "container:legacy-write", legacy, current)
+
+            case, = runner.state["legacy_compatibility_cases"]
+            self.assertEqual(case["source_sha"], checkout_sha)
+
+            matching_runner = public.PublicAcceptance.__new__(public.PublicAcceptance)
+            matching_runner.repo = public.REPO
+            matching_runner.state = {"legacy_wheel_sha256": OLD_WHEEL_SHA256}
+            with patch.dict(os.environ, {"GITHUB_SHA": checkout_sha}):
+                public.PublicAcceptance.record_legacy_compatibility_case(
+                    matching_runner, "container:legacy-write", legacy, current)
+            matching_case, = matching_runner.state["legacy_compatibility_cases"]
+            self.assertEqual(matching_case["source_sha"], checkout_sha)
+
     def test_regular_hosted_legacy_case_does_not_require_supplied_asset(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
