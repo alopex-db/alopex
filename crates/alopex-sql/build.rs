@@ -5,7 +5,37 @@ use std::path::PathBuf;
 
 use build_support::resolve_native_library;
 
+// Build the Final_Sigma context classes from this toolchain's Unicode data.
+// Only run characters can appear in a token. In A<c>Σ, an ignorable c
+// preserves A's context. A cased, non-ignorable c supplies its own context.
+fn write_sigma_context() {
+    let mut ranges = Vec::<(u32, u32, bool)>::new();
+    for value in 0..=char::MAX as u32 {
+        let Some(c) = char::from_u32(value) else {
+            continue;
+        };
+        if !c.is_alphanumeric() {
+            continue;
+        }
+        if !format!("A{c}Σ").to_lowercase().ends_with('ς') {
+            continue;
+        }
+        let cased = format!("{c}Σ").to_lowercase().ends_with('ς');
+        if let Some((_, end, prev)) = ranges.last_mut()
+            && *end + 1 == value
+            && *prev == cased
+        {
+            *end = value;
+            continue;
+        }
+        ranges.push((value, value, cased));
+    }
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("sigma_context.rs");
+    std::fs::write(output, format!("&{ranges:?}")).unwrap();
+}
+
 fn main() {
+    write_sigma_context();
     println!("cargo:rerun-if-env-changed=NIM_SQL_PARSER_LIB_DIR");
     println!(
         "cargo:rerun-if-env-changed={}",

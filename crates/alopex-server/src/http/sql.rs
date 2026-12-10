@@ -28,16 +28,15 @@ use axum::Json;
 use bincode::Options;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
-use crate::http::{error_response, json_response, RequestContext};
+use crate::http::{error_response, json_response, json_response_with_output_limit, RequestContext};
 use crate::ops::distributed_read::{
     PreparedReadLease, ReadCancellation, ReadExecutionOutcome, ReadExecutionSummary,
 };
-use crate::ops::memory::MemoryControlPolicy;
 use crate::server::{CatalogTxnOperation, ServerState};
 use crate::session::{
     CatalogRollbackEffect, CatalogTableState, SessionCatalogTxnGuardKind, SessionId, TxnHandle,
@@ -336,8 +335,14 @@ pub async fn handle(
     let result = execute_non_streaming(state.clone(), &request, &ctx).await;
     log_sql_timing(trace_id, "execute_and_map", started.elapsed());
     let response_started = Instant::now();
+    let memory_policy = state.effective_memory_policy();
     let response = match result {
-        Ok(response) => json_response(response, state.config.max_response_size, &ctx),
+        Ok(response) => json_response_with_output_limit(
+            response,
+            state.config.max_response_size,
+            &memory_policy,
+            &ctx,
+        ),
         Err(err) => error_response(err, &ctx),
     };
     log_sql_timing(trace_id, "response_build", response_started.elapsed());
@@ -1008,7 +1013,12 @@ async fn execute_non_session_statements_with_routing_inner(
                 }
             }
         };
-        let mut txn = match wait_until_deadline(deadline, state.begin_sql_txn()).await {
+        let mut txn = match wait_until_deadline(
+            deadline,
+            state.begin_sql_txn_with_mode(sql_transaction_mode(is_write_sql(&sql))),
+        )
+        .await
+        {
             SqlDeadline::Completed(Ok(txn)) => txn,
             SqlDeadline::Completed(Err(err)) => {
                 let _ = response_tx.take().expect("response sender").send(Err(err));
@@ -1298,8 +1308,107 @@ enum StreamStart<T> {
     Closed,
 }
 
+// Queue payload only: excludes decoded rows and bytes handed to HTTP transport.
+#[derive(Default)]
+struct QueueAllocationObservation {
+    current: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+struct QueueAllocationGuard {
+    observation: Arc<QueueAllocationObservation>,
+    bytes: usize,
+}
+impl Drop for QueueAllocationGuard {
+    fn drop(&mut self) {
+        self.observation
+            .current
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl EncodedStreamFrame {
+    fn observe_queue_allocation(&mut self, observation: Arc<QueueAllocationObservation>) {
+        let bytes = self.bytes.len();
+        let current = observation
+            .current
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst)
+            + bytes;
+        observation
+            .peak
+            .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+        self._allocation = Some(QueueAllocationGuard { observation, bytes });
+    }
+}
+
+struct EncodedStreamFrame {
+    bytes: axum::body::Bytes,
+    is_terminal: bool,
+    _queue_permit: Option<OwnedSemaphorePermit>,
+    _allocation: Option<QueueAllocationGuard>,
+}
+
+// Count before reserving: no encoded payload is staged outside the queue budget.
+fn stream_frame_len(item: &StreamItem) -> std::result::Result<usize, serde_json::Error> {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("stream frame length overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(1); // JSONL newline
+    serde_json::to_writer(&mut counter, item)?;
+    Ok(counter.0)
+}
+
+fn encode_stream_frame_bytes(
+    item: &StreamItem,
+) -> std::result::Result<axum::body::Bytes, serde_json::Error> {
+    encode_stream_frame_sized(item, stream_frame_len(item)?)
+}
+
+// A fixed slice writer cannot grow beyond the reservation, even if the count
+// and serialization ever disagree. Bytes owns the boxed allocation directly.
+fn encode_stream_frame_sized(
+    item: &StreamItem,
+    expected: usize,
+) -> std::result::Result<axum::body::Bytes, serde_json::Error> {
+    use std::io::Write;
+    let mut storage = vec![0u8; expected].into_boxed_slice();
+    let mut writer = std::io::Cursor::new(storage.as_mut());
+    serde_json::to_writer(&mut writer, item)?;
+    writer.write_all(b"\n").map_err(serde_json::Error::io)?;
+    if writer.position() != expected as u64 {
+        return Err(serde_json::Error::io(std::io::Error::other(
+            "stream frame count mismatch",
+        )));
+    }
+    Ok(axum::body::Bytes::from_owner(storage))
+}
+
+fn encode_stream_error_frame(err: ServerError, correlation_id: &str) -> EncodedStreamFrame {
+    let item = stream_item_error(err, correlation_id);
+    let bytes = encode_stream_frame_bytes(&item).unwrap_or_else(|_| {
+        axum::body::Bytes::from_static(
+            br#"{"row":null,"error":{"code":"INTERNAL","message":"stream error serialization failed","correlation_id":""},"done":false}
+"#,
+        )
+    });
+    EncodedStreamFrame {
+        bytes,
+        is_terminal: true,
+        _queue_permit: None,
+        _allocation: None,
+    }
+}
+
 async fn wait_for_stream_start<F>(
-    sender: &mpsc::Sender<StreamItem>,
+    sender: &mpsc::Sender<EncodedStreamFrame>,
     deadline: tokio::time::Instant,
     future: F,
 ) -> StreamStart<F::Output>
@@ -1318,8 +1427,8 @@ where
 }
 
 async fn send_stream_item_until(
-    sender: &mpsc::Sender<StreamItem>,
-    item: StreamItem,
+    sender: &mpsc::Sender<EncodedStreamFrame>,
+    item: EncodedStreamFrame,
     deadline: tokio::time::Instant,
 ) -> bool {
     tokio::select! {
@@ -1331,19 +1440,55 @@ async fn send_stream_item_until(
 }
 
 async fn send_stream_error_until(
-    sender: &mpsc::Sender<StreamItem>,
+    sender: &mpsc::Sender<EncodedStreamFrame>,
     err: ServerError,
     correlation_id: &str,
     deadline: tokio::time::Instant,
 ) {
-    let _ = send_stream_item_until(sender, stream_item_error(err, correlation_id), deadline).await;
+    let _ = send_stream_item_until(
+        sender,
+        encode_stream_error_frame(err, correlation_id),
+        deadline,
+    )
+    .await;
+}
+
+enum QueuePermitWait {
+    Acquired(OwnedSemaphorePermit),
+    Closed,
+    TimedOut,
+}
+
+async fn acquire_stream_queue_permit(
+    queue_bytes_sem: &Arc<Semaphore>,
+    sender: &mpsc::Sender<EncodedStreamFrame>,
+    permits: u32,
+    deadline: tokio::time::Instant,
+    metrics: &crate::metrics::Metrics,
+) -> QueuePermitWait {
+    if sender.is_closed() {
+        return QueuePermitWait::Closed;
+    }
+    if let Ok(permit) = queue_bytes_sem.clone().try_acquire_many_owned(permits) {
+        return QueuePermitWait::Acquired(permit);
+    }
+    metrics.record_backpressure();
+    tokio::select! {
+        biased;
+        _ = sender.closed() => QueuePermitWait::Closed,
+        _ = tokio::time::sleep_until(deadline) => QueuePermitWait::TimedOut,
+        result = queue_bytes_sem.clone().acquire_many_owned(permits) => match result {
+            Ok(permit) => QueuePermitWait::Acquired(permit),
+            Err(_) => QueuePermitWait::Closed,
+        },
+    }
 }
 
 fn response_stream_until(
-    receiver: mpsc::Receiver<StreamItem>,
+    receiver: mpsc::Receiver<EncodedStreamFrame>,
     deadline: tokio::time::Instant,
     correlation_id: String,
-) -> impl futures::Stream<Item = StreamItem> + Send + 'static {
+) -> impl futures::Stream<Item = axum::body::Bytes> + Send + 'static {
     futures::stream::unfold(Some(receiver), move |receiver| {
         let correlation_id = correlation_id.clone();
         async move {
@@ -1351,18 +1496,15 @@ fn response_stream_until(
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => Some((
-                    stream_item_error(
+                    encode_stream_error_frame(
                         ServerError::Timeout("query timeout".into()),
                         &correlation_id,
-                    ),
+                    ).bytes,
                     None,
                 )),
-                item = receiver.recv() => item.map(|item| {
-                    let timeout = item.error.as_ref().is_some_and(|error| {
-                        error.code == ServerError::Timeout("query timeout".into()).error_code()
-                    });
-                    let next = (!item.done && !timeout).then_some(receiver);
-                    (item, next)
+                item = receiver.recv() => item.map(|frame| {
+                    let next = (!frame.is_terminal).then_some(receiver);
+                    (frame.bytes, next)
                 }),
             }
         }
@@ -2140,12 +2282,23 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
             return error_response(err, ctx);
         }
     }
-    let (sender, receiver) = mpsc::channel(32);
+    let (sender, receiver) = mpsc::channel::<EncodedStreamFrame>(256);
     let sql = request.sql.clone();
     let correlation_id = ctx.correlation_id.clone();
     let max_response_size = state.config.max_response_size;
     let timeout = state.config.query_timeout;
-    let memory_policy = MemoryControlPolicy::from_env();
+    let memory_policy = state.effective_memory_policy();
+    let queue_max_bytes = memory_policy.stream_queue_max_bytes();
+    let queue_bytes_sem = Arc::new(Semaphore::new(queue_max_bytes));
+    let done_bytes = encode_stream_frame_bytes(&StreamItem {
+        row: None,
+        error: None,
+        done: true,
+    })
+    .unwrap_or_else(|_| {
+        axum::body::Bytes::from_static(b"{\"row\":null,\"error\":null,\"done\":true}\n")
+    });
+    let done_len = done_bytes.len();
     let metrics = state.metrics.clone();
     let actor = ctx.actor.clone();
     let mut audit = None;
@@ -2164,6 +2317,7 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
             return;
         }
         let mut bytes_sent = 0usize;
+        let queue_observation = Arc::new(QueueAllocationObservation::default());
         let mut success = true;
         let mut source = match session_id {
             Some(id) => {
@@ -2373,7 +2527,14 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                         }
                     }
                 };
-                match wait_for_stream_start(&sender, deadline, state_clone.begin_sql_txn()).await {
+                let txn_mode = sql_transaction_mode(requires_write);
+                match wait_for_stream_start(
+                    &sender,
+                    deadline,
+                    state_clone.begin_sql_txn_with_mode(txn_mode),
+                )
+                .await
+                {
                     StreamStart::Completed(Ok(txn)) => StreamSource::Txn {
                         txn,
                         _catalog_txn_operation: catalog_txn_operation,
@@ -2451,36 +2612,8 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                                 error: None,
                                 done: false,
                             };
-                            match serde_json::to_vec(&item) {
-                                Ok(bytes) => {
-                                    bytes_sent += bytes.len();
-                                    if let Err(err) =
-                                        memory_policy.enforce_output_bytes(bytes_sent as u64)
-                                    {
-                                        send_stream_error_until(
-                                            &sender,
-                                            err,
-                                            &correlation_id,
-                                            deadline,
-                                        )
-                                        .await;
-                                        success = false;
-                                        break;
-                                    }
-                                    if bytes_sent > max_response_size {
-                                        send_stream_error_until(
-                                            &sender,
-                                            ServerError::PayloadTooLarge(
-                                                "response size exceeds limit".into(),
-                                            ),
-                                            &correlation_id,
-                                            deadline,
-                                        )
-                                        .await;
-                                        success = false;
-                                        break;
-                                    }
-                                }
+                            let frame_len = match stream_frame_len(&item) {
+                                Ok(bytes) => bytes,
                                 Err(err) => {
                                     send_stream_error_until(
                                         &sender,
@@ -2492,12 +2625,107 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                                     success = false;
                                     break;
                                 }
+                            };
+                            if frame_len > queue_max_bytes || frame_len > u32::MAX as usize {
+                                send_stream_error_until(
+                                    &sender,
+                                    ServerError::PayloadTooLarge("stream frame exceeds queue byte limit".into()),
+                                    &correlation_id,
+                                    deadline,
+                                ).await;
+                                success = false;
+                                break;
                             }
-                            match sender.try_send(item) {
+                            let projected_total = bytes_sent
+                                .checked_add(frame_len)
+                                .and_then(|total| total.checked_add(done_len));
+                            let Some(projected_total) = projected_total else {
+                                send_stream_error_until(
+                                    &sender,
+                                    ServerError::PayloadTooLarge("response size exceeds limit".into()),
+                                    &correlation_id,
+                                    deadline,
+                                )
+                                .await;
+                                success = false;
+                                break;
+                            };
+                            if let Err(err) =
+                                memory_policy.enforce_output_bytes(projected_total as u64)
+                            {
+                                send_stream_error_until(
+                                    &sender,
+                                    err,
+                                    &correlation_id,
+                                    deadline,
+                                )
+                                .await;
+                                success = false;
+                                break;
+                            }
+                            if projected_total > max_response_size {
+                                send_stream_error_until(
+                                    &sender,
+                                    ServerError::PayloadTooLarge(
+                                        "response size exceeds limit".into(),
+                                    ),
+                                    &correlation_id,
+                                    deadline,
+                                )
+                                .await;
+                                success = false;
+                                break;
+                            }
+                            let permits = u32::try_from(frame_len)
+                                .unwrap_or(u32::MAX);
+                            let permit = match acquire_stream_queue_permit(
+                                &queue_bytes_sem,
+                                &sender,
+                                permits,
+                                deadline,
+                                &metrics,
+                            )
+                            .await
+                            {
+                                QueuePermitWait::Acquired(permit) => permit,
+                                QueuePermitWait::Closed => {
+                                    success = false;
+                                    break;
+                                }
+                                QueuePermitWait::TimedOut => {
+                                    send_stream_error_until(
+                                        &sender,
+                                        ServerError::Timeout("query timeout".into()),
+                                        &correlation_id,
+                                        deadline,
+                                    )
+                                    .await;
+                                    success = false;
+                                    break;
+                                }
+                            };
+                            let frame_bytes = match encode_stream_frame_bytes(&item) {
+                                Ok(bytes) => bytes,
+                                Err(err) => {
+                                    drop(permit);
+                                    send_stream_error_until(&sender, ServerError::Internal(err.to_string()), &correlation_id, deadline).await;
+                                    success = false;
+                                    break;
+                                }
+                            };
+                            bytes_sent += frame_len;
+                            let mut frame = EncodedStreamFrame {
+                                bytes: frame_bytes,
+                                is_terminal: false,
+                                _queue_permit: Some(permit),
+                                _allocation: None,
+                            };
+                            frame.observe_queue_allocation(queue_observation.clone());
+                            match sender.try_send(frame) {
                                 Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(item)) => {
+                                Err(mpsc::error::TrySendError::Full(frame)) => {
                                     metrics.record_backpressure();
-                                    if !send_stream_item_until(&sender, item, deadline).await {
+                                    if !send_stream_item_until(&sender, frame, deadline).await {
                                         success = false;
                                         break;
                                     }
@@ -2555,22 +2783,36 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
             logger.log_ddl(&sql, actor.as_deref(), &correlation_id);
         }
         metrics.record_query(start.elapsed(), success);
-        let _ = send_stream_item_until(
-            &sender,
-            StreamItem {
-                row: None,
-                error: None,
-                done: true,
-            },
-            deadline,
-        )
-        .await;
+        if success && !sender.is_closed() {
+            let final_total = bytes_sent.saturating_add(done_len);
+            if let Err(err) = memory_policy.enforce_output_bytes(final_total as u64) {
+                send_stream_error_until(&sender, err, &correlation_id, deadline).await;
+            } else if final_total > max_response_size {
+                send_stream_error_until(
+                    &sender,
+                    ServerError::PayloadTooLarge("response size exceeds limit".into()),
+                    &correlation_id,
+                    deadline,
+                )
+                .await;
+            } else {
+                let _ = send_stream_item_until(
+                    &sender,
+                    EncodedStreamFrame {
+                        bytes: done_bytes,
+                        is_terminal: true,
+                        _queue_permit: None,
+                        _allocation: None,
+                    },
+                    deadline,
+                )
+                .await;
+            }
+        }
     });
 
-    let stream = response_stream_until(receiver, deadline, response_correlation_id).map(|item| {
-        let json = serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string());
-        Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(json + "\n"))
-    });
+    let stream = response_stream_until(receiver, deadline, response_correlation_id)
+        .map(Ok::<axum::body::Bytes, Infallible>);
 
     let body = axum::body::Body::from_stream(stream);
     axum::response::Response::builder()
@@ -2740,6 +2982,14 @@ fn is_write_sql(sql: &str) -> bool {
     statements.iter().any(|stmt| stmt.kind.requires_write())
 }
 
+fn sql_transaction_mode(requires_write: bool) -> TxnMode {
+    if requires_write {
+        TxnMode::ReadWrite
+    } else {
+        TxnMode::ReadOnly
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2784,12 +3034,143 @@ mod tests {
         }
     }
 
-    fn done_stream_item() -> StreamItem {
-        StreamItem {
+    fn done_stream_item() -> EncodedStreamFrame {
+        EncodedStreamFrame {
+            bytes: encode_stream_frame_bytes(&StreamItem {
+                row: None,
+                error: None,
+                done: true,
+            })
+            .expect("done json"),
+            is_terminal: true,
+            _queue_permit: None,
+            _allocation: None,
+        }
+    }
+
+    #[test]
+    fn fixed_stream_encoder_rejects_count_mismatch() {
+        let item = StreamItem {
             row: None,
             error: None,
             done: true,
+        };
+        let wire = b"{\"row\":null,\"error\":null,\"done\":true}\n";
+        assert!(encode_stream_frame_sized(&item, 0).is_err());
+        assert!(encode_stream_frame_sized(&item, wire.len() - 1).is_err());
+        assert_eq!(
+            encode_stream_frame_sized(&item, wire.len())
+                .unwrap()
+                .as_ref(),
+            wire
+        );
+        assert!(encode_stream_frame_sized(&item, wire.len() + 1).is_err());
+    }
+
+    #[test]
+    fn stream_frame_count_matches_independent_jsonl_wire() {
+        // Literal wire contract, independent of the production encoder.
+        let item = StreamItem {
+            row: None,
+            error: None,
+            done: true,
+        };
+        let wire = b"{\"row\":null,\"error\":null,\"done\":true}\n";
+        assert_eq!(stream_frame_len(&item).unwrap(), wire.len());
+        assert_eq!(encode_stream_frame_bytes(&item).unwrap().as_ref(), wire);
+    }
+
+    #[tokio::test]
+    async fn fixed_queue_allocation_peak_and_release() {
+        // Exact boxed storage has no spare capacity; only queue-owned payload is measured.
+        let sem = Arc::new(Semaphore::new(256));
+        let (tx, rx) = mpsc::channel(8);
+        let literal = b"{\"row\":null,\"error\":null,\"done\":true}\n";
+        let observation = Arc::new(QueueAllocationObservation::default());
+        for n in 1..=4 {
+            let mut frame = done_stream_item();
+            assert_eq!(frame.bytes.as_ref(), literal);
+            frame._queue_permit = Some(
+                sem.clone()
+                    .acquire_many_owned(literal.len() as u32)
+                    .await
+                    .unwrap(),
+            );
+            frame.observe_queue_allocation(observation.clone());
+            tx.send(frame)
+                .await
+                .unwrap_or_else(|_| panic!("receiver open"));
+            let owned = observation
+                .current
+                .load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(owned, n * literal.len());
         }
+        assert_eq!(
+            observation.peak.load(std::sync::atomic::Ordering::SeqCst),
+            4 * literal.len()
+        );
+        drop(rx);
+        assert_eq!(
+            observation
+                .current
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(sem.available_permits(), 256);
+    }
+
+    #[tokio::test]
+    async fn queue_retained_bytes_release_and_blocked_wait_termination() {
+        let sem = Arc::new(Semaphore::new(128));
+        let (sender, receiver) = mpsc::channel(2);
+        let permit = sem.clone().acquire_many_owned(100).await.unwrap();
+        let mut frame = done_stream_item();
+        frame._queue_permit = Some(permit);
+        sender
+            .send(frame)
+            .await
+            .unwrap_or_else(|_| panic!("open receiver"));
+        assert_eq!(sem.available_permits(), 28, "queued bytes remain reserved");
+        let (_dir, state) = catalog_guard_test_server();
+        assert!(matches!(
+            acquire_stream_queue_permit(
+                &sem,
+                &sender,
+                29,
+                tokio::time::Instant::now(),
+                &state.metrics
+            )
+            .await,
+            QueuePermitWait::TimedOut
+        ));
+        assert_eq!(
+            sem.available_permits(),
+            28,
+            "timeout cannot leak a reservation"
+        );
+        drop(receiver);
+        assert_eq!(
+            sem.available_permits(),
+            128,
+            "disconnect drops queued reservations"
+        );
+        assert!(matches!(
+            acquire_stream_queue_permit(
+                &sem,
+                &sender,
+                1,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                &state.metrics
+            )
+            .await,
+            QueuePermitWait::Closed
+        ));
+        let recovered = sem
+            .clone()
+            .try_acquire_many_owned(128)
+            .expect("full capacity reusable");
+        drop(recovered);
+        assert_eq!(sem.available_permits(), 128);
     }
 
     #[tokio::test]
@@ -2831,9 +3212,14 @@ mod tests {
             tokio::time::advance(Duration::from_secs(5)).await;
             next.await.expect("timeout item")
         };
+        let timeout: serde_json::Value = serde_json::from_slice(&timeout).expect("timeout json");
         assert_eq!(
-            timeout.error.expect("timeout error").code,
-            ServerError::Timeout("query timeout".into()).error_code()
+            timeout["error"]["code"].as_str(),
+            Some(
+                ServerError::Timeout("query timeout".into())
+                    .error_code()
+                    .as_str()
+            )
         );
         cleanup_started_rx
             .await
@@ -3718,6 +4104,124 @@ mod tests {
             .await
             .expect("session rollback");
         foreign_read.expect("a completed session SELECT stream must not retain a catalog writer");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_session_fts_selects_use_read_only_transactions() {
+        let (_temp_dir, state) = catalog_guard_test_server();
+        for sql in [
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)",
+            "INSERT INTO docs VALUES (1, 'token'), (2, 'other'), (3, 'other')",
+        ] {
+            execute_non_session_statements_with_routing(
+                state.clone(),
+                sql,
+                "streaming-fts-fixture",
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("fixture SQL");
+        }
+
+        let response = handle(
+            Extension(state.clone()),
+            Extension(RequestContext {
+                correlation_id: "non-session-fts-json".into(),
+                actor: None,
+            }),
+            Json(SqlRequest {
+                sql: "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1"
+                    .into(),
+                session_id: None,
+                streaming: false,
+            }),
+        )
+        .await;
+        assert!(
+            response.status().is_success(),
+            "HTTP response: {:?}",
+            response.status()
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("JSON response body");
+        let body = String::from_utf8(body.to_vec()).expect("JSON response text");
+        assert!(
+            body.contains("\"BigInt\":1"),
+            "unexpected non-streaming FTS response: {body}"
+        );
+
+        let response = handle(
+            Extension(state.clone()),
+            Extension(RequestContext {
+                correlation_id: "non-session-fts-stream".into(),
+                actor: None,
+            }),
+            Json(SqlRequest {
+                sql: "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1"
+                    .into(),
+                session_id: None,
+                streaming: true,
+            }),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("stream response body");
+        let body = String::from_utf8(body.to_vec()).expect("stream text");
+        assert!(
+            body.contains("\"BigInt\":1"),
+            "unexpected FTS response: {body}"
+        );
+        assert!(
+            body.contains("\"done\":true"),
+            "stream did not complete: {body}"
+        );
+
+        state.set_memory_policy(Some(
+            crate::ops::memory::MemoryControlPolicy::from_env().with_limit_bytes(None),
+        ));
+        let response = handle(
+            Extension(state.clone()),
+            Extension(RequestContext {
+                correlation_id: "non-session-fts-stream-owned-cursor".into(),
+                actor: None,
+            }),
+            Json(SqlRequest {
+                sql: "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1"
+                    .into(),
+                session_id: None,
+                streaming: true,
+            }),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("unlimited-policy stream body");
+        let body = String::from_utf8(body.to_vec()).expect("unlimited-policy stream text");
+        assert!(
+            body.contains("\"BigInt\":1") && body.contains("\"done\":true"),
+            "unexpected owned-cursor FTS response: {body}"
+        );
+
+        let read_only = state
+            .begin_sql_txn_with_mode(TxnMode::ReadOnly)
+            .await
+            .expect("read-only transaction");
+        assert_eq!(read_only.mode(), TxnMode::ReadOnly);
+        read_only
+            .async_rollback()
+            .await
+            .expect("read-only rollback");
+        let read_write = state
+            .begin_sql_txn_with_mode(TxnMode::ReadWrite)
+            .await
+            .expect("read-write transaction");
+        assert_eq!(read_write.mode(), TxnMode::ReadWrite);
+        read_write
+            .async_rollback()
+            .await
+            .expect("read-write rollback");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

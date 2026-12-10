@@ -24,6 +24,12 @@ pub enum SpillPolicy {
 pub trait SpillMetricsSink: Send + Sync {
     /// Record the total bytes and file count written by a spill operation.
     fn record_spill(&self, bytes: u64, files: u64);
+    /// Record a completed spill for the owner used in memory observations.
+    fn record_owned_spill(&self, _stage: &'static str, _owner: u64, bytes: u64, files: u64) {
+        self.record_spill(bytes, files);
+    }
+    /// Observe successful owned reservations; owner distinguishes independent trackers.
+    fn record_memory(&self, _stage: &'static str, _owner: u64, _used: u64, _peak: u64) {}
 }
 
 /// Values that can report an estimated in-memory byte footprint.
@@ -60,6 +66,11 @@ impl MemoryPolicy {
         &self.spill_policy
     }
 
+    /// Access the observer for operator-specific events.
+    pub fn metrics_sink(&self) -> Option<&Arc<dyn SpillMetricsSink>> {
+        self.metrics.as_ref()
+    }
+
     /// Attach a metrics sink to this policy.
     pub fn with_metrics(mut self, metrics: Arc<dyn SpillMetricsSink>) -> Self {
         self.metrics = Some(metrics);
@@ -78,6 +89,12 @@ impl MemoryPolicy {
     pub fn record_spill(&self, bytes: u64, files: u64) {
         if let Some(metrics) = &self.metrics {
             metrics.record_spill(bytes, files);
+        }
+    }
+
+    pub(crate) fn record_memory_event(&self, event: (&'static str, u64, u64, u64)) {
+        if let Some(sink) = &self.metrics {
+            sink.record_memory(event.0, event.1, event.2, event.3);
         }
     }
 
@@ -115,11 +132,50 @@ impl std::fmt::Debug for MemoryPolicy {
     }
 }
 
+static NEXT_MEMORY_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Independent reservation observation state.
+#[derive(Debug)]
+pub struct MemoryObservation {
+    stage: &'static str,
+    owner: u64,
+    peak: u64,
+}
+impl Clone for MemoryObservation {
+    fn clone(&self) -> Self {
+        Self::new(self.stage)
+    }
+}
+impl MemoryObservation {
+    /// Create an independent stage owner.
+    pub fn new(stage: &'static str) -> Self {
+        Self {
+            stage,
+            owner: NEXT_MEMORY_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            peak: 0,
+        }
+    }
+    /// Identity shared by reservation and spill events.
+    pub fn identity(&self) -> (&'static str, u64) {
+        (self.stage, self.owner)
+    }
+    /// Observe successfully retained bytes.
+    pub fn observe(&mut self, policy: &MemoryPolicy, used: u64) {
+        policy.record_memory_event(self.event(used));
+    }
+
+    pub(crate) fn event(&mut self, used: u64) -> (&'static str, u64, u64, u64) {
+        self.peak = self.peak.max(used);
+        (self.stage, self.owner, used, self.peak)
+    }
+}
+
 /// Tracks estimated memory usage for a streaming operator.
 #[derive(Clone, Debug)]
 pub struct MemoryTracker {
     policy: MemoryPolicy,
     used_bytes: u64,
+    observation: MemoryObservation,
 }
 
 impl MemoryTracker {
@@ -128,7 +184,14 @@ impl MemoryTracker {
         Self {
             policy,
             used_bytes: 0,
+            observation: MemoryObservation::new("unspecified"),
         }
+    }
+
+    /// Assign this tracker to an operator stage.
+    pub fn with_stage(mut self, stage: &'static str) -> Self {
+        self.observation = MemoryObservation::new(stage);
+        self
     }
 
     /// Return the currently tracked byte count.
@@ -149,12 +212,22 @@ impl MemoryTracker {
     /// Reset tracked memory to zero after a successful spill or drain.
     pub fn reset(&mut self) {
         self.used_bytes = 0;
+        self.observation.observe(&self.policy, 0);
     }
 
     /// Add a raw byte estimate and enforce the policy.
     pub fn add_bytes(&mut self, bytes: u64) -> Result<()> {
-        self.used_bytes = self.used_bytes.saturating_add(bytes);
-        self.policy.enforce(self.used_bytes)
+        let next = self
+            .used_bytes
+            .checked_add(bytes)
+            .ok_or(Error::MemoryLimitExceeded {
+                limit: saturating_usize(self.policy.limit_bytes().unwrap_or(u64::MAX)),
+                requested: usize::MAX,
+            })?;
+        self.policy.enforce(next)?;
+        self.used_bytes = next;
+        self.observation.observe(&self.policy, next);
+        Ok(())
     }
 
     /// Add a row-like slice of byte-sized values.
@@ -164,7 +237,14 @@ impl MemoryTracker {
 
     /// Add a slice of byte-sized values.
     pub fn add_values<T: ByteSized>(&mut self, values: &[T]) -> Result<()> {
-        let bytes: u64 = values.iter().map(ByteSized::estimated_bytes).sum();
+        let bytes = values.iter().try_fold(0u64, |total, value| {
+            total
+                .checked_add(value.estimated_bytes())
+                .ok_or(Error::MemoryLimitExceeded {
+                    limit: saturating_usize(self.policy.limit_bytes().unwrap_or(u64::MAX)),
+                    requested: usize::MAX,
+                })
+        })?;
         self.add_bytes(bytes)
     }
 
@@ -200,8 +280,8 @@ mod tests {
         tracker.add_value(&TestValue(6)).unwrap();
         let err = tracker.add_value(&TestValue(5)).unwrap_err();
 
-        assert!(tracker.over_limit());
-        assert_eq!(tracker.used_bytes(), 11);
+        assert!(!tracker.over_limit());
+        assert_eq!(tracker.used_bytes(), 6);
         assert!(matches!(
             err,
             Error::MemoryLimitExceeded {
@@ -228,5 +308,37 @@ mod tests {
         assert_eq!(tracker.used_bytes(), 5);
         tracker.reset();
         assert_eq!(tracker.used_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
+mod observation_regression {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<(u64, u64)>>);
+    impl SpillMetricsSink for Sink {
+        fn record_spill(&self, _: u64, _: u64) {}
+        fn record_memory(&self, _: &'static str, _: u64, used: u64, peak: u64) {
+            self.0.lock().unwrap().push((used, peak));
+        }
+    }
+    #[test]
+    fn literal_reservation_edges() {
+        for limit in [7, 8, 9] {
+            let sink = Arc::new(Sink::default());
+            let p =
+                MemoryPolicy::new(Some(limit), SpillPolicy::FailFast).with_metrics(sink.clone());
+            let mut b = MemoryTracker::new(p).with_stage("aggregate");
+            let result = b.add_bytes(8);
+            assert_eq!(result.is_ok(), limit >= 8);
+            assert_eq!(b.used_bytes(), if limit >= 8 { 8 } else { 0 });
+            if limit >= 8 {
+                b.reset();
+                assert_eq!(*sink.0.lock().unwrap(), vec![(8, 8), (0, 8)]);
+            } else {
+                assert!(sink.0.lock().unwrap().is_empty());
+            }
+        }
     }
 }

@@ -48,6 +48,29 @@ pub trait OwnedKVTransaction: Send {
     /// Return whether this transaction permits writes.
     fn mode(&self) -> TxnMode;
 
+    /// Lend visible entries without allocating producer buffers. A missing point invokes no callback.
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let _ = (selection, include_value, visitor);
+        Err(crate::kv::VisitError::Unsupported)
+    }
+
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let _ = admission;
+        self.visit_entries(selection, include_value, visitor)
+    }
+
     /// Read one key at the transaction's snapshot.
     fn get(&mut self, key: &Key) -> Result<Option<Value>>;
 
@@ -196,6 +219,28 @@ impl<'a> KVTransaction<'a> for OwnedKVTransactionAdapter<'a> {
 
     fn mode(&self) -> TxnMode {
         self.transaction.mode()
+    }
+
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        self.transaction
+            .visit_entries(selection, include_value, visitor)
+    }
+
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        self.transaction
+            .visit_entries_admitted(selection, include_value, admission, visitor)
     }
 
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {

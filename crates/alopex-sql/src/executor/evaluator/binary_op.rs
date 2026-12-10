@@ -13,6 +13,14 @@ pub fn eval_binary_op(
     result_type: &crate::planner::ResolvedType,
     ctx: &super::EvalContext<'_>,
 ) -> Result<SqlValue> {
+    if matches!(op, BinaryOp::TsMatch)
+        && let Some(source) = &ctx.source
+    {
+        if let Some(vector_args) = super::fts::vector_arguments(left) {
+            return super::fts::eval_builtin_vector_query(false, vector_args, right, ctx, source);
+        }
+        return super::fts::eval_vector_text(false, left, right, ctx, source);
+    }
     let l = evaluate(left, ctx)?;
     let r = evaluate(right, ctx)?;
     eval_binary_values_with_type(op, l, r, Some(result_type))

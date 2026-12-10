@@ -1204,6 +1204,54 @@ impl<'a> KVTransaction<'a> for MemoryTransaction<'a> {
         self.mode
     }
 
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        self.ensure_active()
+            .map_err(crate::kv::VisitError::Storage)?;
+        use crate::kv::{VisitError, VisitFlow, VisitSelection};
+        if let VisitSelection::Point(key) = selection {
+            if let Some(staged) = self.writes.get(key) {
+                return match staged {
+                    Some(value) => visitor(key, include_value.then_some(value.as_slice())),
+                    None => Ok(VisitFlow::Continue(())),
+                };
+            }
+        }
+        if self.mode != TxnMode::ReadOnly {
+            // Observing a committed key can grow the retained conflict set.
+            return Err(VisitError::Unsupported);
+        }
+        let data = self.manager.state.data.read().unwrap();
+        self.ensure_active().map_err(VisitError::Storage)?;
+        let mut visit = |key: &[u8], entry: &VersionedValue| match entry
+            .at(self.start_version)
+            .and_then(|version| version.value.as_deref())
+        {
+            Some(value) => visitor(key, include_value.then_some(value)),
+            None => Ok(VisitFlow::Continue(())),
+        };
+        match selection {
+            VisitSelection::Point(key) => {
+                if let Some(entry) = data.get(key) {
+                    return visit(key, entry);
+                }
+            }
+            VisitSelection::Range(start, end) if start < end => {
+                for (key, entry) in data.range::<[u8], _>((Included(start), Excluded(end))) {
+                    if visit(key, entry)?.is_break() {
+                        return Ok(VisitFlow::Break(()));
+                    }
+                }
+            }
+            VisitSelection::Range(_, _) => {}
+        }
+        Ok(VisitFlow::Continue(()))
+    }
+
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {
         self.ensure_active()?;
 
@@ -1462,6 +1510,57 @@ impl OwnedKVTransaction for OwnedMemoryTransaction {
             .lock()
             .expect("owned memory transaction mutex poisoned")
             .mode
+    }
+
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let state = self
+            .state
+            .lock()
+            .expect("owned memory transaction mutex poisoned");
+        Self::ensure_active(&state).map_err(crate::kv::VisitError::Storage)?;
+        use crate::kv::{VisitError, VisitFlow, VisitSelection};
+        if let VisitSelection::Point(key) = selection {
+            if let Some(staged) = state.writes.get(key) {
+                return match staged {
+                    Some(value) => visitor(key, include_value.then_some(value.as_slice())),
+                    None => Ok(VisitFlow::Continue(())),
+                };
+            }
+        }
+        if state.mode != TxnMode::ReadOnly {
+            // Observing a committed key can grow the retained conflict set.
+            return Err(VisitError::Unsupported);
+        }
+        let data = self.manager.state.data.read().unwrap();
+        Self::ensure_active(&state).map_err(VisitError::Storage)?;
+        let mut visit = |key: &[u8], entry: &VersionedValue| match entry
+            .at(state.start_version)
+            .and_then(|version| version.value.as_deref())
+        {
+            Some(value) => visitor(key, include_value.then_some(value)),
+            None => Ok(VisitFlow::Continue(())),
+        };
+        match selection {
+            VisitSelection::Point(key) => {
+                if let Some(entry) = data.get(key) {
+                    return visit(key, entry);
+                }
+            }
+            VisitSelection::Range(start, end) if start < end => {
+                for (key, entry) in data.range::<[u8], _>((Included(start), Excluded(end))) {
+                    if visit(key, entry)?.is_break() {
+                        return Ok(VisitFlow::Break(()));
+                    }
+                }
+            }
+            VisitSelection::Range(_, _) => {}
+        }
+        Ok(VisitFlow::Continue(()))
     }
 
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {
@@ -2335,6 +2434,50 @@ mod tests {
             results,
             vec![(key("p:1"), value("new1")), (key("p:3"), value("new3"))]
         );
+    }
+
+    #[test]
+    fn visit_stops_at_first_snapshot_key_and_recovers_after_denial() {
+        use crate::kv::{VisitError, VisitFlow, VisitSelection};
+        let store = MemoryKV::new();
+        let manager = store.txn_manager();
+        let mut seed = manager.begin(TxnMode::ReadWrite).unwrap();
+        seed.put(vec![0, 0], vec![7; 65536]).unwrap();
+        for i in 1u16..4096 {
+            seed.put(i.to_be_bytes().to_vec(), vec![1]).unwrap();
+        }
+        manager.commit(seed).unwrap();
+        let mut reader = manager.begin(TxnMode::ReadOnly).unwrap();
+        let mut writer = manager.begin(TxnMode::ReadWrite).unwrap();
+        writer.put(vec![0, 0], vec![9]).unwrap();
+        let point = VisitSelection::Point(&[0, 0]);
+        let flow = writer
+            .visit_entries(point, true, &mut |_, v| {
+                assert_eq!(v, Some(&[9][..]));
+                Ok(VisitFlow::Break(()))
+            })
+            .unwrap();
+        assert_eq!(flow, VisitFlow::Break(()));
+        manager.commit(writer).unwrap();
+        let mut count = 0;
+        let flow = reader
+            .visit_entries(VisitSelection::Range(&[], &[255]), false, &mut |k, v| {
+                assert_eq!(k, &[0, 0]);
+                assert!(v.is_none());
+                count += 1;
+                Ok(VisitFlow::Break(()))
+            })
+            .unwrap();
+        assert!(flow.is_break());
+        assert_eq!(count, 1);
+        assert!(matches!(
+            reader.visit_entries(point, true, &mut |_, v| {
+                assert_eq!(v.unwrap().len(), 65536);
+                Err(VisitError::MemoryDenied)
+            }),
+            Err(VisitError::MemoryDenied)
+        ));
+        assert_eq!(reader.get(&vec![0, 0]).unwrap().unwrap()[0], 7);
     }
 
     #[test]

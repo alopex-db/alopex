@@ -25,6 +25,8 @@ pub mod wal;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod wal_capacity_tests;
 
+#[cfg(feature = "test-utils")]
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -36,7 +38,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::compaction::leveled::{KeyRange, LeveledCompactionConfig, SSTableMeta};
 use crate::error::{Error, Result};
-use crate::kv::{KVStore, KVTransaction, KeySearchCancellation, KeySearchPage, KeySearchRequest};
+use crate::kv::{
+    KVStore, KVTransaction, KeySearchCancellation, KeySearchPage, KeySearchRequest, OwnedKVScan,
+};
 use crate::lsm::buffer_pool::{BufferPool, BufferPoolConfig};
 use crate::lsm::checkpoint::{load_checkpoint_meta, save_checkpoint_meta, CheckpointMeta};
 pub use crate::lsm::container::{ConvergePolicy, ConvergeResult};
@@ -179,6 +183,16 @@ const CONVERGE_WARN_BYTES: u64 = 1024 * 1024 * 1024;
 /// 同時に開いたままにする SSTable リーダーの上限（ファイルディスクリプタ保護）。
 const SSTABLE_READER_CACHE_LIMIT: usize = 256;
 
+#[cfg(feature = "test-utils")]
+thread_local! {
+    static TEST_SSTABLE_OPEN_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "test-utils")]
+fn record_test_sstable_open() {
+    TEST_SSTABLE_OPEN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+}
+
 /// Cache of opened SSTable readers, keyed by file id.
 ///
 /// [`SSTableReader::open`] re-reads the whole file to verify its CRC32, so
@@ -203,6 +217,8 @@ impl SSTableReaderCache {
             }
         }
 
+        #[cfg(feature = "test-utils")]
+        record_test_sstable_open();
         let opened = Arc::new(Mutex::new(SSTableReader::open(path)?));
         let mut cache = self
             .readers
@@ -1236,6 +1252,25 @@ impl LsmKV {
         self.buffer_pool.clear()
     }
 
+    /// Reset the current thread's test-only SSTable file-open counter and reader cache.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn test_reset_sstable_open_count(&self) {
+        TEST_SSTABLE_OPEN_COUNT.with(|count| count.set(0));
+        self.sstable_readers
+            .readers
+            .lock()
+            .expect("lsm sstable reader cache poisoned")
+            .clear();
+    }
+
+    /// Return the current thread's test-only SSTable file-open count.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn test_sstable_open_count(&self) -> usize {
+        TEST_SSTABLE_OPEN_COUNT.with(Cell::get)
+    }
+
     /// 推定ディスク使用量（バイト）を返す。
     pub fn disk_usage(&self) -> u64 {
         fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0)
@@ -1368,6 +1403,188 @@ impl LsmKV {
             .sum::<u64>();
         self.metrics
             .set_memtable_size_bytes(active_bytes.saturating_add(imm_bytes));
+    }
+
+    pub(crate) fn visit_admitted(
+        &self,
+        ts: u64,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        use crate::kv::{VisitError, VisitFlow, VisitSelection};
+        struct Lease<'a>(&'a dyn crate::kv::ReadAdmission, usize);
+        impl Drop for Lease<'_> {
+            fn drop(&mut self) {
+                self.0.release(self.1);
+            }
+        }
+        let admit = |n| {
+            admission.reserve(n)?;
+            Ok(Lease(admission, n))
+        };
+        let err = |e| match e {
+            Error::MemoryLimitExceeded { limit, requested } => {
+                VisitError::AdmissionDenied { limit, requested }
+            }
+            e => VisitError::Storage(e),
+        };
+        // A commit may already have a timestamp while it publishes its writes.
+        // Wait for publication and pin the source layout across the whole visit.
+        let _snapshot = self.acquire_owned_snapshot_reader();
+        let active = self.active_memtable.read().expect("active lock poisoned");
+        let imm = self
+            .immutable_memtables
+            .read()
+            .expect("immutable lock poisoned");
+        let levels = self.levels.read().expect("levels lock poisoned");
+        let tables = levels.iter().flatten().filter(|m| match selection {
+            VisitSelection::Point(k) => m.key_range.contains(k),
+            VisitSelection::Range(s, e) => {
+                s < e
+                    && m.key_range.last_key.as_slice() >= s
+                    && m.key_range.first_key.as_slice() < e
+            }
+        });
+        let count = tables.clone().count();
+        if count == 0 {
+            return active.visit_visible(&imm, selection, ts, include_value, visitor);
+        }
+        let overflow = || VisitError::MemoryDenied;
+        let _slots = admit(
+            count
+                .checked_mul(std::mem::size_of::<sstable::AdmittedSSTableReader<Lease<'_>>>())
+                .ok_or_else(overflow)?,
+        )
+        .map_err(err)?;
+        let mut readers = Vec::with_capacity(count);
+        for meta in tables {
+            // A u64 filename occupies at most 20 digits plus ".sst".
+            let mut name = [0u8; 24];
+            let mut output = std::io::Cursor::new(&mut name[..]);
+            std::io::Write::write_fmt(&mut output, format_args!("{}.sst", meta.id))
+                .map_err(|e| VisitError::Storage(e.into()))?;
+            let used = output.position() as usize;
+            let capacity = self
+                .sst_dir
+                .as_os_str()
+                .len()
+                .checked_add(1 + used)
+                .ok_or_else(overflow)?;
+            let _path_lease = admit(capacity).map_err(err)?;
+            let mut path = std::path::PathBuf::with_capacity(capacity);
+            path.push(&self.sst_dir);
+            path.push(std::str::from_utf8(&name[..used]).expect("ASCII table name"));
+            readers.push(sstable::AdmittedSSTableReader::open(&path, admit).map_err(err)?);
+        }
+        let mut lower: Option<(Vec<u8>, Lease<'_>)> = None;
+        loop {
+            let current = match selection {
+                VisitSelection::Range(start, end) => {
+                    VisitSelection::Range(lower.as_ref().map_or(start, |b| b.0.as_slice()), end)
+                }
+                point => point,
+            };
+            struct Candidate<'a> {
+                key: Vec<u8>,
+                value: Option<Vec<u8>>,
+                version: (u64, u64),
+                _lease: Lease<'a>,
+            }
+            let mut best: Option<Candidate<'_>> = None;
+            let mut consider =
+                |key: &[u8], value: Option<&[u8]>, timestamp, sequence| -> Result<bool> {
+                    let version = (timestamp, sequence);
+                    if best.as_ref().is_none_or(|b| {
+                        key < b.key.as_slice() || (key == b.key && version > b.version)
+                    }) {
+                        let bytes = key
+                            .len()
+                            .checked_add(if include_value {
+                                value.map_or(0, |v| v.len())
+                            } else {
+                                0
+                            })
+                            .ok_or(Error::MemoryLimitExceeded {
+                                limit: usize::MAX,
+                                requested: usize::MAX,
+                            })?;
+                        let lease = admit(bytes)?;
+                        best = Some(Candidate {
+                            key: key.to_vec(),
+                            value: value.map(|v| {
+                                if include_value {
+                                    v.to_vec()
+                                } else {
+                                    Vec::new()
+                                }
+                            }),
+                            version,
+                            _lease: lease,
+                        });
+                    }
+                    Ok(false)
+                };
+            active.first_visible(&imm, current, ts, |k, e| {
+                consider(k, e.value.as_deref(), e.timestamp, e.sequence)
+                    .map(|_| ())
+                    .map_err(err)
+            })?;
+            for reader in &mut readers {
+                match current {
+                    VisitSelection::Point(k) => reader.visit_point(k, ts, admit, &mut consider),
+                    VisitSelection::Range(s, e) => {
+                        reader.visit_range(s, Some(e), ts, admit, &mut consider)
+                    }
+                }
+                .map_err(err)?;
+            }
+            let Some(best) = best else { break };
+            if let Some(v) = best.value.as_deref() {
+                if visitor(&best.key, include_value.then_some(v))?.is_break() {
+                    return Ok(VisitFlow::Break(()));
+                }
+            }
+            if matches!(selection, VisitSelection::Point(_)) {
+                break;
+            }
+            let len = best.key.len().checked_add(1).ok_or_else(overflow)?;
+            let lease = admit(len).map_err(err)?;
+            let mut next = Vec::with_capacity(len);
+            next.extend_from_slice(&best.key);
+            next.push(0);
+            lower = Some((next, lease));
+        }
+        Ok(VisitFlow::Continue(()))
+    }
+
+    pub(crate) fn visit_memtables(
+        &self,
+        ts: u64,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let active = self
+            .active_memtable
+            .read()
+            .expect("lsm active_memtable lock poisoned");
+        let imm = self
+            .immutable_memtables
+            .read()
+            .expect("lsm immutable_memtables lock poisoned");
+        let levels = self.levels.read().expect("lsm levels lock poisoned");
+        if levels.iter().flatten().any(|meta| match selection {
+            crate::kv::VisitSelection::Point(k) => meta.key_range.contains(k),
+            crate::kv::VisitSelection::Range(start, end) => {
+                meta.key_range.last_key.as_slice() >= start
+                    && meta.key_range.first_key.as_slice() < end
+            }
+        }) {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        active.visit_visible(&imm, selection, ts, include_value, visitor)
     }
 
     fn get_visible_at(
@@ -1541,6 +1758,8 @@ impl LsmKV {
             {
                 continue;
             }
+            #[cfg(feature = "test-utils")]
+            record_test_sstable_open();
             cursors.push(SSTableCursor::open(
                 &path,
                 file_id,
@@ -1866,6 +2085,8 @@ impl LsmKV {
         for level in levels.iter() {
             for meta in level.iter() {
                 let path = self.sstable_path_for(meta.id);
+                #[cfg(feature = "test-utils")]
+                record_test_sstable_open();
                 let Ok(mut reader) = SSTableReader::open(&path) else {
                     continue;
                 };
@@ -2186,6 +2407,40 @@ struct LsmSearchState {
     last_key: Option<Key>,
 }
 
+/// Incremental read-only range cursor that owns a stable LSM source snapshot.
+struct LsmRangeScan<'a> {
+    store: &'a LsmKV,
+    read_timestamp: u64,
+    state: LsmSearchState,
+}
+
+impl OwnedKVScan for LsmRangeScan<'_> {
+    fn next_entry(&mut self) -> Result<Option<(Key, Value)>> {
+        loop {
+            let memory_key = self
+                .store
+                .owned_next_memtable_key_after(self.state.last_key.as_ref(), &self.state.bounds);
+            let table_key = self.state.table_candidate(self.store)?;
+            let key = match (memory_key, table_key) {
+                (Some(memory), Some(table)) => Some(memory.min(table)),
+                (Some(memory), None) => Some(memory),
+                (None, Some(table)) => Some(table),
+                (None, None) => None,
+            };
+            let Some(key) = key else {
+                return Ok(None);
+            };
+            self.state.last_key = Some(key.clone());
+            let Some(entry) = self.store.owned_visible_at(&key, self.read_timestamp)? else {
+                continue;
+            };
+            if let Some(value) = entry.value {
+                return Ok(Some((key, value)));
+            }
+        }
+    }
+}
+
 impl LsmSearchState {
     fn table_candidate(&mut self, store: &LsmKV) -> Result<Option<Key>> {
         let mut least = None;
@@ -2228,6 +2483,49 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         self.mode
     }
 
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        if let crate::kv::VisitSelection::Point(k) = selection {
+            if let Some(staged) = self.write_set.get(k) {
+                return match staged {
+                    Some(v) => visitor(k, include_value.then_some(v.as_slice())),
+                    None => Ok(crate::kv::VisitFlow::Continue(())),
+                };
+            }
+        }
+        if self.mode != TxnMode::ReadOnly {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        self.store
+            .visit_memtables(self.start_ts, selection, include_value, visitor)
+    }
+
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        if let crate::kv::VisitSelection::Point(k) = selection {
+            if let Some(staged) = self.write_set.get(k) {
+                return match staged {
+                    Some(v) => visitor(k, include_value.then_some(v.as_slice())),
+                    None => Ok(crate::kv::VisitFlow::Continue(())),
+                };
+            }
+        }
+        if self.mode != TxnMode::ReadOnly {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        self.store
+            .visit_admitted(self.start_ts, selection, include_value, admission, visitor)
+    }
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {
         if let Some(v) = self.write_set.get(key) {
             return Ok(v.clone());
@@ -2338,6 +2636,39 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
 
         let iter = map.into_iter().filter_map(|(k, v)| v.map(|vv| (k, vv)));
         Ok(Box::new(iter))
+    }
+
+    fn scan_range_cursor(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<Box<dyn OwnedKVScan + 'a>>> {
+        // The owned cursor is intended for a stable read-only snapshot. Staged writes and
+        // read-write conflict tracking stay on the legacy borrowed scan path.
+        if self.mode != TxnMode::ReadOnly || !self.write_set.is_empty() {
+            return Ok(None);
+        }
+        let bounds = OwnedLsmScanBounds::range(start.to_vec(), end.to_vec());
+        let snapshot = self.store.acquire_owned_snapshot_reader();
+        let tables = self
+            .store
+            .open_owned_sstable_cursors(&bounds)?
+            .into_iter()
+            .map(|cursor| LsmSearchTableCursor {
+                cursor,
+                candidate: None,
+            })
+            .collect();
+        Ok(Some(Box::new(LsmRangeScan {
+            store: self.store,
+            read_timestamp: self.start_ts,
+            state: LsmSearchState {
+                _snapshot: snapshot,
+                bounds,
+                tables,
+                last_key: None,
+            },
+        })))
     }
 
     fn search_keys_with_cancellation(
@@ -2765,6 +3096,69 @@ mod methods {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn admitted_native_combines_immutable_active_and_cached_disk() {
+        use crate::kv::{ReadAdmission, VisitError, VisitFlow, VisitSelection};
+        struct Account;
+        impl ReadAdmission for Account {
+            fn reserve(&self, _: usize) -> Result<()> {
+                Ok(())
+            }
+            fn release(&self, _: usize) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = LsmKV::open_with_config(dir.path(), test_config()).unwrap();
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        for key in [b"a", b"b", b"d"] {
+            tx.put(key.to_vec(), vec![1]).unwrap();
+        }
+        tx.commit_self().unwrap();
+        store.flush().unwrap();
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        tx.delete(b"b".to_vec()).unwrap();
+        tx.put(b"c".to_vec(), vec![2]).unwrap();
+        assert!(tx
+            .visit_entries_admitted(VisitSelection::Point(b"c"), true, &Account, &mut |_, v| {
+                assert_eq!(v, Some([2].as_slice()));
+                Ok(VisitFlow::Break(()))
+            })
+            .unwrap()
+            .is_break());
+        assert!(matches!(
+            tx.visit_entries_admitted(
+                VisitSelection::Point(b"d"),
+                true,
+                &Account,
+                &mut |_, _| panic!()
+            ),
+            Err(VisitError::Unsupported)
+        ));
+        tx.commit_self().unwrap();
+        store.flush_inner().unwrap();
+        assert!(!store.immutable_memtables.read().unwrap().is_empty());
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        tx.put(b"a".to_vec(), vec![3]).unwrap();
+        tx.commit_self().unwrap();
+        let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+        assert_eq!(tx.get(&b"d".to_vec()).unwrap(), Some(vec![1]));
+        let mut rows = Vec::new();
+        assert!(tx
+            .visit_entries_admitted(
+                VisitSelection::Range(b"a", b"e"),
+                true,
+                &Account,
+                &mut |k, v| {
+                    assert_eq!(store.owned_snapshot_gate.state.lock().unwrap().readers, 1);
+                    rows.push((k[0], v.unwrap()[0]));
+                    Ok(VisitFlow::Continue(()))
+                }
+            )
+            .unwrap()
+            .is_continue());
+        assert_eq!(rows, [(b'a', 3), (b'c', 2), (b'd', 1)]);
+        assert_eq!(store.owned_snapshot_gate.state.lock().unwrap().readers, 0);
     }
 
     #[test]

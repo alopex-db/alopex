@@ -64,6 +64,54 @@ pub type JournalPendingWrite = (Key, Option<Value>, Option<Value>);
 #[cfg(feature = "s3")]
 pub use s3::{S3Config, S3KV};
 
+/// Selection for an allocation-free transaction visit.
+#[derive(Clone, Copy)]
+pub enum VisitSelection<'a> {
+    /// One exact key.
+    Point(&'a [u8]),
+    /// Inclusive start and exclusive end.
+    Range(&'a [u8], &'a [u8]),
+}
+
+/// Result of a bounded storage visit.
+#[derive(Debug)]
+pub enum VisitError {
+    /// The producer cannot guarantee allocation-free access in this transaction.
+    Unsupported,
+    /// Transaction or engine failure.
+    Storage(crate::error::Error),
+    /// The callback reported failure.
+    Visitor,
+    /// The consumer denied a requested copy before allocating it.
+    MemoryDenied,
+    /// Producer allocation exceeded the caller's estimated-byte limit.
+    AdmissionDenied {
+        /// Configured byte ceiling.
+        limit: usize,
+        /// Estimated live bytes including the denied allocation.
+        requested: usize,
+    },
+}
+
+/// Continue scanning or stop immediately. Errors travel separately.
+pub type VisitFlow = std::ops::ControlFlow<()>;
+/// Callback under the engine guard. Do not reenter storage from this callback.
+pub type EntryVisitor<'a> =
+    dyn FnMut(&[u8], Option<&[u8]>) -> std::result::Result<VisitFlow, VisitError> + 'a;
+
+/// Shared estimated-byte account for transaction-owned storage read buffers.
+/// Implementations may use interior mutability to share the live total with
+/// the visitor. A failed reservation must leave the live total unchanged.
+/// Return `Error::MemoryLimitExceeded` to propagate the ceiling and request
+/// through `VisitError::AdmissionDenied`. Each successful reserve is paired
+/// with a release after the corresponding buffer is dropped.
+pub trait ReadAdmission {
+    /// Reject a reservation before its allocation.
+    fn reserve(&self, bytes: usize) -> crate::error::Result<()>;
+    /// Return a previously granted reservation.
+    fn release(&self, bytes: usize);
+}
+
 /// A transaction for interacting with the key-value store.
 ///
 /// Transactions provide snapshot isolation.
@@ -73,6 +121,29 @@ pub trait KVTransaction<'a> {
 
     /// Returns the transaction's mode (ReadOnly or ReadWrite).
     fn mode(&self) -> TxnMode;
+
+    /// Lend visible entries without allocating producer buffers. A missing point invokes no callback.
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let _ = (selection, include_value, visitor);
+        Err(crate::kv::VisitError::Unsupported)
+    }
+
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let _ = admission;
+        self.visit_entries(selection, include_value, visitor)
+    }
 
     /// Retrieves the value for a given key.
     fn get(&mut self, key: &Key) -> Result<Option<Value>>;
@@ -109,6 +180,20 @@ pub trait KVTransaction<'a> {
         start: &[u8],
         end: &[u8],
     ) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>>;
+
+    /// Open a cursor whose backend state is owned independently from this mutable borrow.
+    ///
+    /// Long-lived consumers can retain the cursor across refills without retaining a borrow of
+    /// the transaction. Backends that cannot provide a snapshot-bound owned cursor may return
+    /// `None`; callers can then use the compatibility scan methods.
+    fn scan_range_cursor(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<Box<dyn crate::kv::OwnedKVScan + 'a>>> {
+        let _ = (start, end);
+        Ok(None)
+    }
 
     /// Scans all key-value pairs at or after `start`.
     fn scan_from(&mut self, start: &[u8]) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>> {

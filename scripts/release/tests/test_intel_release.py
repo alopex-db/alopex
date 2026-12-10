@@ -250,7 +250,12 @@ class IndependentIntelWorkflowTests(unittest.TestCase):
         self.assertEqual(set(targets), required)
         self.assertEqual(re.findall(r"^            target_triple: (\S+)", python["macos"], re.M), ["aarch64-apple-darwin"])
         self.assertIn("needs: [ci-gate, build-release]", core["create-release"])
-        self.assertIn("needs: [linux, macos, windows, sdist]", python["candidate-release"])
+        self.assertIn(
+            "needs: [linux, macos, windows, japanese-bundle, sdist]",
+            python["candidate-release"],
+        )
+        self.assertIn('name: japanese-bundle-${{ matrix.target }}', python["japanese-bundle"])
+        self.assertIn('test "$(find japanese-bundles -maxdepth 1 -type f | wc -l', python["candidate-release"])
         for state in ("queued", "in_progress", "failure", "cancelled", "success"):
             # GitHub's matrix needs gate requires all matrix children to succeed.
             results = dict.fromkeys(required, "success") | {intel.TARGET: state}

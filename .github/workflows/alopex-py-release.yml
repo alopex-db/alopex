@@ -526,6 +526,82 @@ jobs:
           if-no-files-found: error
 
 
+  japanese-bundle:
+    timeout-minutes: 90
+    name: Japanese offline bundle (${{ matrix.target }})
+    if: ${{ inputs.mode == 'qualification' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            module: libalopex_fts_japanese.so
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            module: libalopex_fts_japanese.dylib
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            module: alopex_fts_japanese.dll
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build and package offline Japanese analyzer
+        env:
+          MODULE: ${{ matrix.module }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bundle_root="$PWD/.tmp/japanese-release"
+          rm -rf "$bundle_root"
+          mkdir -p "$bundle_root/source" dist
+          source_archive="$bundle_root/ipadic-source.tar.gz"
+          curl --fail --location --retry 2 \
+            https://lindera.dev/mecab-ipadic-2.7.0-20070801.tar.gz -o "$source_archive"
+          python - "$source_archive" <<'PY'
+          import hashlib, pathlib, sys
+          expected = "099e46e80d55e7c0d6906783aff713748e1ae90f46c5ef96ec153bbf09bf5550"
+          actual = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+          if actual != expected:
+              raise SystemExit(f"IPADIC source digest mismatch: {actual}")
+          PY
+          tar -xzf "$source_archive" -C "$bundle_root/source"
+          cargo run --locked -p alopex-fts-japanese --example build_test_dictionary -- \
+            "$bundle_root/source/mecab-ipadic-2.7.0-20070801" "$bundle_root/dictionary"
+          cargo build --locked --release -p alopex-fts-japanese --lib
+          library="$PWD/target/release/$MODULE"
+          test -s "$library"
+          version="$(sed -n 's/^version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)"
+          archive="dist/alopex-fts-japanese-${version}-${TARGET}.tar.gz"
+          python plugins/alopex-fts-japanese/package_offline.py \
+            "$library" "$bundle_root/dictionary" "$archive"
+          python - "$archive" "$MODULE" <<'PY'
+          import sys, tarfile
+          required = {sys.argv[2], "licenses/IPADIC-COPYING", "licenses/Lindera-MIT", "licenses/Apache-2.0"}
+          required.update(f"ipadic/{name}" for name in (
+              "char_def.bin", "dict.da", "dict.vals", "dict.words",
+              "dict.wordsidx", "matrix.mtx", "unk.bin"))
+          with tarfile.open(sys.argv[1], "r:gz") as package:
+              members = {member.name: member for member in package.getmembers() if member.isfile()}
+              missing = sorted(required - members.keys())
+              empty = sorted(name for name in required & members.keys() if members[name].size == 0)
+          if missing or empty:
+              raise SystemExit(f"offline Japanese bundle is incomplete: missing={missing}, empty={empty}")
+          PY
+      - name: Retain official Japanese offline bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: japanese-bundle-${{ matrix.target }}
+          path: dist/alopex-fts-japanese-*.tar.gz
+          if-no-files-found: error
+
   sdist:
     timeout-minutes: 30
     name: sdist
@@ -591,9 +667,9 @@ jobs:
 
 
   candidate-release:
-    name: Attach qualified Python artifacts
+    name: Attach qualified Python and Japanese artifacts
     runs-on: ubuntu-latest
-    needs: [linux, macos, windows, sdist]
+    needs: [linux, macos, windows, japanese-bundle, sdist]
     if: ${{ inputs.mode == 'qualification' }}
     permissions:
       contents: write
@@ -611,14 +687,18 @@ jobs:
           CORE_TAG: ${{ inputs.core_tag }}
         run: |
           set -euo pipefail
-          mkdir -p wheels
-          find dist -name "*.whl" -exec cp {} wheels/ \;
-          find dist -name "*.tar.gz" -exec cp {} wheels/ \;
+          mkdir -p python-wheels japanese-bundles release-assets
           test -n "${CORE_TAG}"
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-          python3 scripts/release/primary_distributions.py --version "$version" --directory wheels
+          find dist -name "*.whl" -exec cp {} python-wheels/ \;
+          find dist -name "alopex-${version}.tar.gz" -exec cp {} python-wheels/ \;
+          find dist -name "alopex-fts-japanese-${version}-*.tar.gz" -exec cp {} japanese-bundles/ \;
+          test "$(find japanese-bundles -maxdepth 1 -type f | wc -l | tr -d ' ')" -eq 3
+          python3 scripts/release/primary_distributions.py --version "$version" --directory python-wheels
+          cp python-wheels/* release-assets/
+          cp japanese-bundles/* release-assets/
           python3 scripts/release/release_asset_retry.py \
-            --repo "${GITHUB_REPOSITORY}" --tag "${CORE_TAG}" --directory wheels
+            --repo "${GITHUB_REPOSITORY}" --tag "${CORE_TAG}" --directory release-assets
 
   publish-pypi:
     name: publish-pypi
@@ -673,14 +753,16 @@ jobs:
           mkdir -p wheels
           gh release download "${CANDIDATE_TAG}" --repo "${GITHUB_REPOSITORY}" \
             --pattern "alopex-${version}-*.whl" --pattern "alopex-${version}.tar.gz" \
+            --pattern "alopex-fts-japanese-${version}-*.tar.gz" \
             --dir wheels --clobber
+          test "$(find wheels -maxdepth 1 -name "alopex-fts-japanese-${version}-*.tar.gz" | wc -l | tr -d ' ')" -eq 3
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.source_ref || github.ref_name }}
           make_latest: "false"
           overwrite_files: false
-      - name: Attach immutable Python release assets
+      - name: Attach immutable Python and Japanese release assets
         env:
           GH_TOKEN: ${{ github.token }}
           PYTHON_RELEASE_TAG: ${{ inputs.source_ref || github.ref_name }}
