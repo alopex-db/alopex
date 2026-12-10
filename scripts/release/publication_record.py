@@ -65,6 +65,17 @@ def original_stem(record):
             f"run-{record['run_id']}-{original['producing_attempt']}")
 
 
+def original_snapshot_stem(record):
+    """Path for exact source bytes when the immutable run path is occupied."""
+    validate(record)
+    original = record["verification"]
+    if original is None:
+        return None
+    return (f"reports/release-verification/v{record['version']}/publication-failure-snapshots/"
+            f"run-{record['run_id']}-{original['producing_attempt']}-"
+            f"publication-{record['publication_attempt']}")
+
+
 def render(record):
     validate(record)
     lines = [f"# Report publication failure: v{record['version']}", "",
@@ -79,7 +90,9 @@ def render(record):
         lines += ["- Original verification: unavailable or rejected; no success is inferred."]
     else:
         lines += [f"- Original verification outcome: {verification['outcome']}",
-                  f"- Original report: {original_stem(record)}"]
+                  f"- Original report: {original_stem(record)}",
+                  "- If that immutable path contains different bytes, exact incoming bytes are retained at:",
+                  f"  {original_snapshot_stem(record)}"]
         lines += [f"- Original {ext} SHA-256: {verification['sha256'][ext]}" for ext in ("json", "md")]
     return ("\n".join(lines) + "\n").encode()
 
