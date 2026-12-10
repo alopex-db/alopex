@@ -20,6 +20,52 @@ from windows_overflow_common import EvidenceError, OLD_WHEEL_SHA256, quiet_comma
 
 
 class PublicCommandTests(unittest.TestCase):
+    def test_legacy_count_advances_only_after_receipt_is_recorded(self):
+        class StubRunner:
+            env = {}
+            python = "python"
+            work = Path(".")
+
+            def __init__(self):
+                self.counts = []
+                self.fail_receipt = True
+
+            def run(self, *_args, capture=False, **_kwargs):
+                return "a" * 64 if capture else ""
+
+            def record_legacy_compatibility_case(self, *_args):
+                if self.fail_receipt:
+                    raise EvidenceError("CASE")
+
+            def record_count(self, key, value):
+                self.counts.append((key, value))
+
+        runner = StubRunner()
+        with patch.object(cases, "load_legacy", return_value="legacy-python"), \
+             patch.object(cases, "runtime_module", side_effect=[Path("legacy.pyd"), Path("current.pyd")]), \
+             patch.object(cases, "runtime_pair", return_value={
+                 "legacy_sha256": "a" * 64, "current_sha256": "b" * 64,
+             }):
+            with self.assertRaises(EvidenceError):
+                cases.legacy(runner, current_env={})
+
+        self.assertEqual(runner.counts, [])
+
+        passing_runner = StubRunner()
+        passing_runner.fail_receipt = False
+        with patch.object(cases, "load_legacy", return_value="legacy-python"), \
+             patch.object(cases, "runtime_module", side_effect=[Path("legacy.pyd"), Path("current.pyd")]), \
+             patch.object(cases, "runtime_pair", return_value={
+                 "legacy_sha256": "a" * 64, "current_sha256": "b" * 64,
+             }), \
+             patch.object(cases, "live_cases"):
+            cases.legacy(passing_runner, current_env={})
+
+        self.assertEqual(passing_runner.counts, [
+            ("legacy_container", 1), ("legacy_container", 2),
+            ("legacy_container", 3), ("legacy_container", 4),
+        ])
+
     def test_success_failure_and_oversized_output_do_not_create_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

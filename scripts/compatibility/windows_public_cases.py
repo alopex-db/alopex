@@ -185,9 +185,9 @@ def legacy(r, *, current_env=None):
             fingerprint = value.strip()
             require(re.fullmatch("[0-9a-f]{64}", fingerprint))
         done += 1
-        r.record_count("legacy_container", done)
         r.record_legacy_compatibility_case(
             f"container:{phase}", legacy_runtime, current_runtime)
+        r.record_count("legacy_container", done)
     require(done == 4)
     for name in ("wal-v0816", "wal-current"):
         r.run(["cargo", "build", "--locked", "--manifest-path", HERE / name / "Cargo.toml"],
