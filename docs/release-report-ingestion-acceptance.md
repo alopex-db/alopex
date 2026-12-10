@@ -39,16 +39,32 @@ absent from both public files.
 Then confirm the real route in this order:
 
 1. The Alopex publisher validates the artifact against its producing run,
-   writes the immutable report branch, and receives HTTP 204 after sending the
-   fixed `release-verification-ready` repository event.
-2. The docs receiver runs from that event, selects the exact version, validates
-   the normal and any failure branch, and imports JSON and Markdown together.
+   writes the immutable report branch, and sends the fixed
+   `release-verification-ready` repository event with the exact `version`,
+   `run_id`, `run_attempt`, and report kind (`verification` or
+   `publication_failure`). It must receive HTTP 204.
+2. The docs receiver validates the event identity, selects only the one report
+   or publication-failure branch named by that event, validates its source
+   identity, and imports the JSON/Markdown pair together. A successful full
+   scenario report may also update the canonical pair; otherwise the event
+   produces only the per-run pair. A repository event must never fan out to
+   every pending branch for the version: unrelated stale
+   or unsafe report branches must not block or enter a run-bound publication.
+   Scheduled and explicitly unscoped maintenance scans may retain the
+   all-pending behavior.
 3. The docs main commit contains both per-run files, and each file's SHA-256
    equals the corresponding public artifact hash byte for byte.
 4. Unauthenticated HTTP GETs of both committed raw files return those same
    bytes and hashes.
 5. Only after all checks above succeed does the Alopex publisher delete the
    source report branch.
+
+The saved-artifact recovery workflow defaults to the existing docs candidate
+branch. Its explicit `main` destination exercises the same
+`repository_dispatch` contract after the receiver change is on docs main; it
+records the pre-run main SHA, publishes only the event-bound failure bundle,
+checks every public byte, and removes the temporary Alopex evidence branch
+only after confirmation.
 
 ## Publication failure and recovery
 

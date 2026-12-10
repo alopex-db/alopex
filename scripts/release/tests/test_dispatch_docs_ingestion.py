@@ -12,15 +12,17 @@ SPEC.loader.exec_module(dispatch_docs)
 
 
 class DispatchDocsIngestionTests(unittest.TestCase):
-    def test_sends_fixed_version_event(self):
+    def test_sends_exact_source_event(self):
         with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:
             urlopen.return_value.__enter__.return_value.status = 204
-            dispatch_docs.dispatch("unknown", "token")
+            dispatch_docs.dispatch("unknown", "token", run_id="123", run_attempt="2",
+                                   record_kind="verification")
             request = urlopen.call_args.args[0]
             self.assertEqual(request.full_url, dispatch_docs.dispatch_url("alopex-db/docs"))
             self.assertEqual(json.loads(request.data), {
                 "event_type": "release-verification-ready",
-                "client_payload": {"version": "unknown"},
+                "client_payload": {"version": "unknown", "run_id": "123",
+                                   "run_attempt": "2", "record_kind": "verification"},
             })
             self.assertEqual(request.get_header("Authorization"), "Bearer token")
 
@@ -55,6 +57,17 @@ class DispatchDocsIngestionTests(unittest.TestCase):
                                        "fix/431-report-failure-ingest", "", "1")
             urlopen.assert_not_called()
 
+    def test_repository_event_requires_exact_identity_and_supported_kind(self):
+        with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:
+            for kwargs in (
+                {},
+                {"run_id": "123", "run_attempt": "0", "record_kind": "verification"},
+                {"run_id": "123", "run_attempt": "1", "record_kind": "unknown"},
+            ):
+                with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                    dispatch_docs.dispatch("0.8.17", "token", **kwargs)
+            urlopen.assert_not_called()
+
     def test_rejects_invalid_repository_before_network_call(self):
         with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:
             with self.assertRaisesRegex(ValueError, "invalid docs repository"):
@@ -78,7 +91,8 @@ class DispatchDocsIngestionTests(unittest.TestCase):
                                          "Forbidden", {}, None)
         with patch.object(dispatch_docs.urllib.request, "urlopen", side_effect=failure):
             with self.assertRaises(urllib.error.HTTPError):
-                dispatch_docs.dispatch("0.8.17", "token")
+                dispatch_docs.dispatch("0.8.17", "token", run_id="123",
+                                       run_attempt="1", record_kind="verification")
 
 
 if __name__ == "__main__":

@@ -143,7 +143,10 @@ jobs:
         env:
           DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
           DOCS_REPOSITORY: alopex-db/docs
-        run: python3 scripts/release/dispatch_docs_ingestion.py "${VERSION}"
+        run: >-
+          python3 scripts/release/dispatch_docs_ingestion.py "${VERSION}"
+          --run-id "${REPORT_RUN_ID}" --run-attempt "${REPORT_RUN_ATTEMPT}"
+          --record-kind verification
 
       # The event removes the old 15-minute cron race. Keep a bounded poll to
       # confirm the receiver has committed the exact immutable pair.

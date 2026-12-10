@@ -23,6 +23,11 @@ on:
         required: false
         default: '1'
         type: string
+      publication_recovery_destination:
+        description: 'Issue 431 destination: existing candidate branch for isolated replay or docs main for the normal event route'
+        required: false
+        default: candidate
+        type: string
       baseline_run_id:
         description: 'Optional full run whose sole failed Embedded scenario should be rechecked'
         required: false
@@ -72,6 +77,14 @@ on:
         required: false
         default: '1'
         type: string
+      publication_recovery_destination:
+        description: 'Issue 431 destination: existing candidate branch for isolated replay or docs main for the normal event route'
+        required: false
+        default: candidate
+        type: choice
+        options:
+          - candidate
+          - main
       baseline_run_id:
         description: 'Optional full run whose sole failed Embedded scenario should be rechecked'
         required: false
@@ -110,6 +123,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs_branch: ${{ steps.scope.outputs.docs_branch }}
+      docs_destination: ${{ steps.scope.outputs.docs_destination }}
     steps:
       - name: Select the existing docs branch for the approved recovery path
         id: scope
@@ -119,17 +133,30 @@ jobs:
           BASELINE_RUN_ID: ${{ inputs.baseline_run_id || '' }}
           EVENT_NAME: ${{ github.event_name }}
           SOURCE_REF: ${{ github.ref }}
+          DESTINATION: ${{ inputs.publication_recovery_destination || 'candidate' }}
         shell: bash
         run: |
           set -euo pipefail
           docs_branch=""
-          if [[ "${SOURCE_REF}" == "refs/heads/fix/v0817-431-current-ingestion" && -n "${RECOVERY_RUN_ID}" ]]; then
+          docs_destination=""
+          if [[ -n "${RECOVERY_RUN_ID}" ]]; then
             [[ "${EVENT_NAME}" == "workflow_dispatch" ]]
             [[ "${RECOVERY_RUN_ID}" =~ ^[1-9][0-9]*$ ]]
             [[ -z "${PUBLISH_RUN_ID}" && -z "${BASELINE_RUN_ID}" ]]
-            docs_branch="fix/431-report-failure-ingest"
+            [[ "${SOURCE_REF}" == "refs/heads/fix/v0817-431-current-ingestion" ]]
+            case "${DESTINATION}" in
+              candidate)
+                docs_branch="fix/431-report-failure-ingest"
+                docs_destination=candidate
+                ;;
+              main)
+                docs_destination=main
+                ;;
+              *) echo "unsupported recovery destination" >&2; exit 1 ;;
+            esac
           fi
           echo "docs_branch=${docs_branch}" >> "${GITHUB_OUTPUT}"
+          echo "docs_destination=${docs_destination}" >> "${GITHUB_OUTPUT}"
 
   publish-retained:
     needs: validate-request
@@ -646,6 +673,8 @@ jobs:
         env:
           DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
           DOCS_REPOSITORY: alopex-db/docs
+          RUN_ID: ${{ inputs.publication_run_id || github.run_id }}
+          ATTEMPT: ${{ inputs.publication_run_id != '' && inputs.publication_attempt || github.run_attempt }}
         run: |
           VERSION="$(python3 - <<'PY'
           import json
@@ -654,7 +683,9 @@ jobs:
           print(json.loads(record.read_text(encoding="utf-8"))["version"])
           PY
           )"
-          python3 "${RUNNER_TEMP}/issue431-recovery/dispatch_docs_ingestion.py" "$VERSION" "$DOCS_REPOSITORY"
+          python3 "${RUNNER_TEMP}/issue431-recovery/dispatch_docs_ingestion.py" "$VERSION" \
+            --repository "$DOCS_REPOSITORY" --run-id "$RUN_ID" \
+            --run-attempt "$ATTEMPT" --record-kind publication_failure
       - name: Verify every public failure bundle byte
         id: verify_failure
         if: always() && steps.dispatch_failure.outcome == 'success'
@@ -690,6 +721,7 @@ jobs:
           RUN_ID: ${{ inputs.publication_recovery_run_id }}
           ATTEMPT: ${{ inputs.publication_recovery_attempt }}
           DOCS_BRANCH: ${{ needs.validate-request.outputs.docs_branch }}
+          DOCS_DESTINATION: ${{ needs.validate-request.outputs.docs_destination }}
           EVENT_NAME: ${{ github.event_name }}
           SOURCE_REF: ${{ github.ref }}
         shell: bash
@@ -697,13 +729,18 @@ jobs:
           set -euo pipefail
           [[ "${RUN_ID}" =~ ^[1-9][0-9]*$ ]]
           [[ "${ATTEMPT}" =~ ^[1-9][0-9]*$ ]]
-          if [[ -n "${DOCS_BRANCH}" ]]; then
-            [[ "${DOCS_BRANCH}" == "fix/431-report-failure-ingest" ]]
+          if [[ -n "${DOCS_DESTINATION}" ]]; then
             [[ "${EVENT_NAME}" == "workflow_dispatch" ]]
             [[ "${SOURCE_REF}" == "refs/heads/fix/v0817-431-current-ingestion" ]]
+            [[ "${DOCS_DESTINATION}" == "candidate" || "${DOCS_DESTINATION}" == "main" ]]
+            if [[ "${DOCS_DESTINATION}" == "candidate" ]]; then
+              [[ "${DOCS_BRANCH}" == "fix/431-report-failure-ingest" ]]
+            else
+              [[ -z "${DOCS_BRANCH}" ]]
+            fi
           fi
       - name: Record public docs main before branch recovery
-        if: needs.validate-request.outputs.docs_branch != ''
+        if: needs.validate-request.outputs.docs_destination != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -775,15 +812,21 @@ jobs:
           DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
           DOCS_REPOSITORY: alopex-db/docs
           DOCS_BRANCH: ${{ needs.validate-request.outputs.docs_branch }}
+          DOCS_DESTINATION: ${{ needs.validate-request.outputs.docs_destination }}
           RUN_ID: ${{ inputs.publication_recovery_run_id }}
           ATTEMPT: ${{ inputs.publication_recovery_attempt }}
         shell: bash
         run: |
           set -euo pipefail
           version="$(cat "${RUNNER_TEMP}/issue431-recovery/version")"
-          args=("${version}" "${DOCS_REPOSITORY}")
-          if [[ -n "${DOCS_BRANCH}" ]]; then
-            args+=("${DOCS_BRANCH}" "${RUN_ID}" "${ATTEMPT}")
+          args=("${version}" --repository "${DOCS_REPOSITORY}")
+          if [[ "${DOCS_DESTINATION}" == "candidate" ]]; then
+            args+=(--branch "${DOCS_BRANCH}" --failure-run-id "${RUN_ID}"
+              --failure-attempt "${ATTEMPT}")
+          else
+            [[ "${DOCS_DESTINATION}" == "main" ]]
+            args+=(--run-id "${RUN_ID}" --run-attempt "${ATTEMPT}"
+              --record-kind publication_failure)
           fi
           python3 "${RUNNER_TEMP}/issue431-recovery/dispatch_docs_ingestion.py" "${args[@]}"
       - name: Verify every public recovery byte
@@ -797,7 +840,7 @@ jobs:
           python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" confirm \
             --root "${bundle}" --branch "${DOCS_BRANCH}"
       - name: Verify public docs main stayed unchanged
-        if: success() && needs.validate-request.outputs.docs_branch != ''
+        if: success() && needs.validate-request.outputs.docs_destination == 'candidate'
         shell: bash
         run: |
           set -euo pipefail

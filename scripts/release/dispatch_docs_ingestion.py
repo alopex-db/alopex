@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 import urllib.request
 
 DEFAULT_REPOSITORY = "alopex-db/docs"
@@ -25,13 +24,16 @@ def dispatch_url(repository: str, branch: str = "") -> str:
 
 def dispatch(version: str, token: str, repository: str = DEFAULT_REPOSITORY,
              branch: str = "", failure_run_id: str = "",
-             failure_attempt: str = "") -> None:
+             failure_attempt: str = "", run_id: str = "",
+             run_attempt: str = "", record_kind: str = "") -> None:
     if not re.fullmatch(r"(?:[0-9]+\.[0-9]+\.[0-9]+|unknown)", version):
         raise ValueError("invalid report version")
     if not token:
         raise RuntimeError("DOCS_REPO_TOKEN is required to trigger docs ingestion")
     url = dispatch_url(repository, branch)
     if branch:
+        if run_id or run_attempt or record_kind:
+            raise ValueError("candidate branch dispatch uses failure identity only")
         if (not re.fullmatch(r"[1-9][0-9]*", failure_run_id)
                 or not re.fullmatch(r"[1-9][0-9]*", failure_attempt)):
             raise ValueError("branch E2E requires a valid failure run ID and attempt")
@@ -43,9 +45,19 @@ def dispatch(version: str, token: str, repository: str = DEFAULT_REPOSITORY,
     else:
         if failure_run_id or failure_attempt:
             raise ValueError("failure identity is only valid for the branch E2E route")
+        if (not re.fullmatch(r"[1-9][0-9]*", run_id)
+                or not re.fullmatch(r"[1-9][0-9]*", run_attempt)):
+            raise ValueError("repository dispatch requires a valid source run ID and attempt")
+        if record_kind not in {"verification", "publication_failure"}:
+            raise ValueError("repository dispatch requires a supported record kind")
         payload = {
             "event_type": "release-verification-ready",
-            "client_payload": {"version": version},
+            "client_payload": {
+                "version": version,
+                "run_id": run_id,
+                "run_attempt": run_attempt,
+                "record_kind": record_kind,
+            },
         }
     body = json.dumps(payload).encode()
     request = urllib.request.Request(
@@ -66,15 +78,19 @@ def dispatch(version: str, token: str, repository: str = DEFAULT_REPOSITORY,
 
 if __name__ == "__main__":
     import os
+    import argparse
 
-    if len(sys.argv) not in {2, 3, 4, 6}:
-        raise SystemExit(
-            "usage: dispatch_docs_ingestion.py VERSION [OWNER/REPOSITORY] "
-            "[DOCS_BRANCH FAILURE_RUN_ID FAILURE_ATTEMPT]"
-        )
-    repository = sys.argv[2] if len(sys.argv) >= 3 else DEFAULT_REPOSITORY
-    if len(sys.argv) == 4:
-        raise SystemExit("branch E2E arguments require branch, run ID, and attempt")
-    branch, run_id, attempt = (sys.argv[3:6] if len(sys.argv) == 6 else ("", "", ""))
-    dispatch(sys.argv[1], os.environ.get("DOCS_REPO_TOKEN", ""),
-             repository, branch, run_id, attempt)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("version")
+    parser.add_argument("--repository", default=DEFAULT_REPOSITORY)
+    parser.add_argument("--branch", default="")
+    parser.add_argument("--failure-run-id", default="")
+    parser.add_argument("--failure-attempt", default="")
+    parser.add_argument("--run-id", default="")
+    parser.add_argument("--run-attempt", default="")
+    parser.add_argument("--record-kind", default="")
+    args = parser.parse_args()
+    dispatch(args.version, os.environ.get("DOCS_REPO_TOKEN", ""),
+             args.repository, args.branch, args.failure_run_id,
+             args.failure_attempt, args.run_id, args.run_attempt,
+             args.record_kind)
