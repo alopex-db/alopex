@@ -12,7 +12,7 @@ SPEC.loader.exec_module(dispatch_docs)
 
 
 class DispatchDocsIngestionTests(unittest.TestCase):
-    def test_sends_exact_source_event(self):
+    def test_sends_exact_source_workflow_dispatch(self):
         with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:
             urlopen.return_value.__enter__.return_value.status = 204
             dispatch_docs.dispatch("unknown", "token", run_id="123", run_attempt="2",
@@ -20,9 +20,9 @@ class DispatchDocsIngestionTests(unittest.TestCase):
             request = urlopen.call_args.args[0]
             self.assertEqual(request.full_url, dispatch_docs.dispatch_url("alopex-db/docs"))
             self.assertEqual(json.loads(request.data), {
-                "event_type": "release-verification-ready",
-                "client_payload": {"version": "unknown", "run_id": "123",
-                                   "run_attempt": "2", "record_kind": "verification"},
+                "ref": "main",
+                "inputs": {"version": "unknown", "run_id": "123",
+                            "run_attempt": "2", "record_kind": "verification"},
             })
             self.assertEqual(request.get_header("Authorization"), "Bearer token")
 
@@ -51,7 +51,7 @@ class DispatchDocsIngestionTests(unittest.TestCase):
     def test_branch_e2e_requires_exact_branch_and_failure_identity(self):
         with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:
             with self.assertRaisesRegex(ValueError, "invalid docs branch"):
-                dispatch_docs.dispatch("0.8.16", "token", "alopex-db/docs", "main")
+                dispatch_docs.dispatch("0.8.16", "token", "alopex-db/docs", "other")
             with self.assertRaisesRegex(ValueError, "valid failure run ID"):
                 dispatch_docs.dispatch("0.8.16", "token", "alopex-db/docs",
                                        "fix/431-report-failure-ingest", "", "1")

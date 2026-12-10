@@ -139,7 +139,7 @@ run/attempt bundle, compares every public byte, and leaves docs `main` unchanged
 The branch is part of the public docs repository, so the report bytes and commit
 remain globally visible. This branch path proves the selected workflow
 dispatch, candidate receiver, immutable import, byte check, and cleanup
-boundaries; it does not claim to exercise the production `repository_dispatch`
+boundaries; it does not claim to exercise the production main-ref workflow dispatch
 event. No test-only public repository is created.
 
 Report publication failure is separately recorded and preserved. The recovery

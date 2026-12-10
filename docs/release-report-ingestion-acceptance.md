@@ -12,7 +12,7 @@ source. Keep the original artifact private. Derive the allowlisted public JSON
 and Markdown pair, preserving run identity and verification outcome, and check
 that their SHA-256 values match the exact bytes supplied to the receiver
 contract. The local Alopex and docs contract tests must also pass, including
-event payload construction, strict schema/path/inventory checks, idempotent
+workflow input construction, strict schema/path/inventory checks, idempotent
 same-byte retry, and rejection of changed bytes, partial pairs, unsafe
 diagnostics and run/attempt mismatches.
 
@@ -21,13 +21,12 @@ to docs main. It is not the cross-repository Actions E2E gate below.
 
 ## Normal production-route integration gate
 
-GitHub runs `repository_dispatch` workflows from the receiver repository's
-default branch. Therefore this gate exercises the new docs receiver only after
-that receiver code is integrated into `alopex-db/docs` main. This is a docs
-integration requirement, not a product release requirement. If main integration
-is out of scope, do not claim this gate has run; use a separate staging receiver
-whose default branch contains the candidate code to run a real pre-merge
-cross-repository E2E.
+The Alopex publisher starts the docs receiver with `workflow_dispatch` on the
+explicit `main` ref. The fine-grained token therefore needs only Actions write
+permission on `alopex-db/docs`; no Contents write permission is needed for the
+dispatch API. This gate exercises the new docs receiver only after that receiver
+code is integrated into docs main. This is a docs integration requirement, not a
+product release requirement.
 
 ## Normal route
 
@@ -39,15 +38,14 @@ absent from both public files.
 Then confirm the real route in this order:
 
 1. The Alopex publisher validates the artifact against its producing run,
-   writes the immutable report branch, and sends the fixed
-   `release-verification-ready` repository event with the exact `version`,
-   `run_id`, `run_attempt`, and report kind (`verification` or
-   `publication_failure`). It must receive HTTP 204.
+   writes the immutable report branch, and dispatches the docs workflow on
+   `main` with exact `version`, `run_id`, `run_attempt`, and report kind
+   (`verification` or `publication_failure`). It must receive HTTP 204.
 2. The docs receiver validates the event identity, selects only the one report
    or publication-failure branch named by that event, validates its source
    identity, and imports the JSON/Markdown pair together. A successful full
    scenario report may also update the canonical pair; otherwise the event
-   produces only the per-run pair. A repository event must never fan out to
+   produces only the per-run pair. An event-bound workflow run must never fan out to
    every pending branch for the version: unrelated stale
    or unsafe report branches must not block or enter a run-bound publication.
    Scheduled and explicitly unscoped maintenance scans may retain the
@@ -61,7 +59,7 @@ Then confirm the real route in this order:
 
 The saved-artifact recovery workflow defaults to the existing docs candidate
 branch. Its explicit `main` destination exercises the same
-`repository_dispatch` contract after the receiver change is on docs main; it
+`workflow_dispatch` contract after the receiver change is on docs main; it
 records the pre-run main SHA, publishes only the event-bound failure bundle,
 checks every public byte, and removes the temporary Alopex evidence branch
 only after confirmation.

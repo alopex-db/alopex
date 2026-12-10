@@ -11,15 +11,13 @@ E2E_BRANCH = "fix/431-report-failure-ingest"
 DOCS_WORKFLOW = "publish-release-verification.yml"
 
 
-def dispatch_url(repository: str, branch: str = "") -> str:
+def dispatch_url(repository: str, branch: str = "main") -> str:
     if repository != DEFAULT_REPOSITORY:
         raise ValueError("invalid docs repository")
-    if branch and branch != E2E_BRANCH:
+    if branch not in {"main", E2E_BRANCH}:
         raise ValueError("invalid docs branch")
-    if branch:
-        return (f"https://api.github.com/repos/{repository}/actions/workflows/"
-                f"{DOCS_WORKFLOW}/dispatches")
-    return f"https://api.github.com/repos/{repository}/dispatches"
+    return (f"https://api.github.com/repos/{repository}/actions/workflows/"
+            f"{DOCS_WORKFLOW}/dispatches")
 
 
 def dispatch(version: str, token: str, repository: str = DEFAULT_REPOSITORY,
@@ -30,14 +28,15 @@ def dispatch(version: str, token: str, repository: str = DEFAULT_REPOSITORY,
         raise ValueError("invalid report version")
     if not token:
         raise RuntimeError("DOCS_REPO_TOKEN is required to trigger docs ingestion")
-    url = dispatch_url(repository, branch)
-    if branch:
+    destination = branch or "main"
+    url = dispatch_url(repository, destination)
+    if destination == E2E_BRANCH:
         if run_id or run_attempt or record_kind:
             raise ValueError("candidate branch dispatch uses failure identity only")
         if (not re.fullmatch(r"[1-9][0-9]*", failure_run_id)
                 or not re.fullmatch(r"[1-9][0-9]*", failure_attempt)):
             raise ValueError("branch E2E requires a valid failure run ID and attempt")
-        payload = {"ref": branch, "inputs": {
+        payload = {"ref": destination, "inputs": {
             "version": version,
             "failure_run_id": failure_run_id,
             "failure_attempt": failure_attempt,
@@ -47,12 +46,12 @@ def dispatch(version: str, token: str, repository: str = DEFAULT_REPOSITORY,
             raise ValueError("failure identity is only valid for the branch E2E route")
         if (not re.fullmatch(r"[1-9][0-9]*", run_id)
                 or not re.fullmatch(r"[1-9][0-9]*", run_attempt)):
-            raise ValueError("repository dispatch requires a valid source run ID and attempt")
+            raise ValueError("docs workflow dispatch requires a valid source run ID and attempt")
         if record_kind not in {"verification", "publication_failure"}:
-            raise ValueError("repository dispatch requires a supported record kind")
+            raise ValueError("docs workflow dispatch requires a supported record kind")
         payload = {
-            "event_type": "release-verification-ready",
-            "client_payload": {
+            "ref": destination,
+            "inputs": {
                 "version": version,
                 "run_id": run_id,
                 "run_attempt": run_attempt,
@@ -73,7 +72,7 @@ def dispatch(version: str, token: str, repository: str = DEFAULT_REPOSITORY,
     )
     with urllib.request.urlopen(request, timeout=15) as response:
         if response.status not in {200, 204}:
-            raise RuntimeError(f"docs repository dispatch returned HTTP {response.status}")
+            raise RuntimeError(f"docs workflow dispatch returned HTTP {response.status}")
 
 
 if __name__ == "__main__":
