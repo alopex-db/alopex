@@ -198,22 +198,41 @@ def retain(root: Path) -> str:
 
 
 def confirm(root: Path, attempts=20, interval=15, branch=""):
-    _, blobs = load_bundle(root)
+    record, blobs = load_bundle(root)
     repository = os.environ.get("DOCS_REPOSITORY", "alopex-db/docs")
     if repository != "alopex-db/docs":
         raise ValueError("invalid docs repository")
     if branch and branch != "fix/431-report-failure-ingest":
         raise ValueError("invalid docs branch")
     ref = branch or "main"
+    original = contract.original_stem(record)
+    original_paths = ({f"{original}.{ext}" for ext in ("json", "md")}
+                      if original else set())
+    snapshot = contract.original_snapshot_stem(record) if original else None
+
+    def public_bytes(path, expected, attempt):
+        url = (f"https://raw.githubusercontent.com/{repository}/{ref}/{path}"
+               f"?publication={attempt}-{hashlib.sha256(expected).hexdigest()[:12]}")
+        with urllib.request.urlopen(url, timeout=15) as response:
+            return response.read(contract.MAX_BYTES + 1)
+
     for attempt in range(attempts):
         try:
             for path, expected in blobs.items():
-                url = (f"https://raw.githubusercontent.com/{repository}/{ref}/{path}"
-                       f"?publication={attempt}-{hashlib.sha256(expected).hexdigest()[:12]}")
-                with urllib.request.urlopen(url, timeout=15) as response:
-                    actual = response.read(contract.MAX_BYTES + 1)
-                if actual != expected:
+                if path in original_paths:
+                    continue
+                if public_bytes(path, expected, attempt) != expected:
                     raise ValueError("public bytes differ")
+            if original:
+                canonical = {f"{original}.{ext}": blobs[f"{original}.{ext}"]
+                             for ext in ("json", "md")}
+                if not all(public_bytes(path, expected, attempt) == expected
+                           for path, expected in canonical.items()):
+                    snapshot_pair = {f"{snapshot}.{ext}": canonical[f"{original}.{ext}"]
+                                     for ext in ("json", "md")}
+                    if not all(public_bytes(path, expected, attempt) == expected
+                               for path, expected in snapshot_pair.items()):
+                        raise ValueError("public original verification bytes differ")
             return
         except (urllib.error.URLError, TimeoutError, ValueError):
             if attempt + 1 < attempts:

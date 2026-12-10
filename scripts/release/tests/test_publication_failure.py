@@ -155,6 +155,61 @@ class PublicationFailureTests(unittest.TestCase):
             self.assertTrue(all("raw.githubusercontent.com/alopex-db/docs/fix/431-report-failure-ingest/" in url
                                 for url in seen))
 
+    def test_confirmation_uses_snapshot_when_canonical_original_is_occupied(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            artifact = self.write_report(root)
+            out = root / "bundle"
+            with patch.object(failure, "source_commit", return_value="a" * 40):
+                failure.prepare(artifact, "123", 1, "0.8.17", "a" * 40,
+                                "docs_ingestion", out)
+            record, blobs = failure.load_bundle(out)
+            original = contract.original_stem(record)
+            snapshot = contract.original_snapshot_stem(record)
+            occupied = {f"{original}.{ext}": b"existing-main-bytes"
+                        for ext in ("json", "md")}
+            seen = []
+
+            def public_bytes(url, timeout=15):
+                path = urllib.parse.urlparse(url).path.split(
+                    "/fix/431-report-failure-ingest/", 1
+                )[1]
+                seen.append(path)
+                if path in occupied:
+                    return io.BytesIO(occupied[path])
+                if path.startswith(snapshot):
+                    return io.BytesIO(blobs[f"{original}.{path.rsplit('.', 1)[1]}"])
+                return io.BytesIO(blobs[path])
+
+            with patch.object(failure.urllib.request, "urlopen", side_effect=public_bytes):
+                failure.confirm(out, attempts=1, interval=0,
+                                branch="fix/431-report-failure-ingest")
+            self.assertEqual({path for path in seen if path.startswith(snapshot)},
+                             {f"{snapshot}.json", f"{snapshot}.md"})
+
+    def test_confirmation_prefers_exact_canonical_original_without_snapshot_fetch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            artifact = self.write_report(root)
+            out = root / "bundle"
+            with patch.object(failure, "source_commit", return_value="a" * 40):
+                failure.prepare(artifact, "123", 1, "0.8.17", "a" * 40,
+                                "docs_ingestion", out)
+            _, blobs = failure.load_bundle(out)
+            seen = []
+
+            def public_bytes(url, timeout=15):
+                path = urllib.parse.urlparse(url).path.split("/main/", 1)[1]
+                seen.append(path)
+                if "publication-failure-snapshots/" in path:
+                    raise AssertionError("snapshot should not be fetched")
+                return io.BytesIO(blobs[path])
+
+            with patch.object(failure.urllib.request, "urlopen", side_effect=public_bytes):
+                failure.confirm(out, attempts=1, interval=0)
+            self.assertFalse(any("publication-failure-snapshots/" in path
+                                 for path in seen))
+
     def test_confirmation_rejects_unapproved_public_branch(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
