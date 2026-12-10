@@ -182,6 +182,22 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn('echo "FAIL: Unexpected exit code: $EXIT_CODE" >&2', signal_step)
         self.assertIn("exit 1", signal_step)
 
+    def test_windows_toolchain_bootstrap_uses_pinned_python_archive_path(self) -> None:
+        action = (WORKFLOW_DIR.parent / "actions/setup-nim-parser-toolchain/action.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("runner.os != 'Windows'", action)
+        self.assertIn("runner.os == 'Windows'", action)
+        self.assertIn('python "${{ github.action_path }}/windows_bootstrap.py"', action)
+        bootstrap = (WORKFLOW_DIR.parent / "actions/setup-nim-parser-toolchain/windows_bootstrap.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('URL = "https://nim-lang.org/download/nim-2.2.10_x64.zip"', bootstrap)
+        self.assertIn('SHA256 = "fe0686a9b298e5b13d0a983df37e002a8c6320f8b16cc45a51d15cf4046a109f"', bootstrap)
+        self.assertIn("source.open(info)", bootstrap)
+        self.assertIn('target.open("xb")', bootstrap)
+        self.assertIn('"GITHUB_PATH"', bootstrap)
+
     def test_exact_toolchain_pins_the_immutable_nimble_registry_snapshot(self) -> None:
         action = (WORKFLOW_DIR.parent / "actions/setup-nim-parser-toolchain/action.yml").read_text(
             encoding="utf-8"

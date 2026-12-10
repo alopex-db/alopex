@@ -50,6 +50,7 @@ runs:
   steps:
     - name: Install exact Nim 2.2.10
       if: >-
+        runner.os != 'Windows' &&
         inputs.nimble-source-dir == '' &&
         inputs.nimble-package-seed-dir == '' &&
         inputs.nimble-binary == '' &&
@@ -58,6 +59,16 @@ runs:
       with:
         nim-version: '2.2.10'
         repo-token: ${{ github.token }}
+
+    - name: Install exact Nim 2.2.10 (Windows)
+      if: >-
+        runner.os == 'Windows' &&
+        inputs.nimble-source-dir == '' &&
+        inputs.nimble-package-seed-dir == '' &&
+        inputs.nimble-binary == '' &&
+        inputs.nim-binary == ''
+      shell: pwsh
+      run: python "${{ github.action_path }}/windows_bootstrap.py"
 
     - name: Build and isolate exact Nimble 0.22.3
       id: toolchain
