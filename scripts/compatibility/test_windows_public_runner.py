@@ -20,6 +20,52 @@ from windows_overflow_common import EvidenceError, OLD_WHEEL_SHA256, quiet_comma
 
 
 class PublicCommandTests(unittest.TestCase):
+    def test_legacy_count_advances_only_after_receipt_is_recorded(self):
+        class StubRunner:
+            env = {}
+            python = "python"
+            work = Path(".")
+
+            def __init__(self):
+                self.counts = []
+                self.fail_receipt = True
+
+            def run(self, *_args, capture=False, **_kwargs):
+                return "a" * 64 if capture else ""
+
+            def record_legacy_compatibility_case(self, *_args):
+                if self.fail_receipt:
+                    raise EvidenceError("CASE")
+
+            def record_count(self, key, value):
+                self.counts.append((key, value))
+
+        runner = StubRunner()
+        with patch.object(cases, "load_legacy", return_value="legacy-python"), \
+             patch.object(cases, "runtime_module", side_effect=[Path("legacy.pyd"), Path("current.pyd")]), \
+             patch.object(cases, "runtime_pair", return_value={
+                 "legacy_sha256": "a" * 64, "current_sha256": "b" * 64,
+             }):
+            with self.assertRaises(EvidenceError):
+                cases.legacy(runner, current_env={})
+
+        self.assertEqual(runner.counts, [])
+
+        passing_runner = StubRunner()
+        passing_runner.fail_receipt = False
+        with patch.object(cases, "load_legacy", return_value="legacy-python"), \
+             patch.object(cases, "runtime_module", side_effect=[Path("legacy.pyd"), Path("current.pyd")]), \
+             patch.object(cases, "runtime_pair", return_value={
+                 "legacy_sha256": "a" * 64, "current_sha256": "b" * 64,
+             }), \
+             patch.object(cases, "live_cases"):
+            cases.legacy(passing_runner, current_env={})
+
+        self.assertEqual(passing_runner.counts, [
+            ("legacy_container", 1), ("legacy_container", 2),
+            ("legacy_container", 3), ("legacy_container", 4),
+        ])
+
     def test_success_failure_and_oversized_output_do_not_create_diagnostics(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -204,6 +250,59 @@ class PublicCommandTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cases.ordinary(skip_runner, {})
         self.assertEqual(skip_runner.recorded, [])
+
+    def test_regular_hosted_legacy_case_uses_checkout_sha_not_event_sha(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy = root / "legacy-runtime.pyd"
+            current = root / "candidate-runtime.pyd"
+            legacy.write_bytes(b"legacy runtime fixture")
+            current.write_bytes(b"candidate runtime fixture")
+            runner = public.PublicAcceptance.__new__(public.PublicAcceptance)
+            runner.repo = public.REPO
+            runner.state = {"legacy_wheel_sha256": OLD_WHEEL_SHA256}
+            checkout_sha = subprocess.check_output(
+                ["git", "-C", str(public.REPO), "rev-parse", "HEAD"], text=True).strip()
+            event_sha = "0" * 40
+            self.assertNotEqual(event_sha, checkout_sha)
+
+            with patch.dict(os.environ, {"GITHUB_SHA": event_sha}):
+                public.PublicAcceptance.record_legacy_compatibility_case(
+                    runner, "container:legacy-write", legacy, current)
+
+            case, = runner.state["legacy_compatibility_cases"]
+            self.assertEqual(case["source_sha"], checkout_sha)
+
+            matching_runner = public.PublicAcceptance.__new__(public.PublicAcceptance)
+            matching_runner.repo = public.REPO
+            matching_runner.state = {"legacy_wheel_sha256": OLD_WHEEL_SHA256}
+            with patch.dict(os.environ, {"GITHUB_SHA": checkout_sha}):
+                public.PublicAcceptance.record_legacy_compatibility_case(
+                    matching_runner, "container:legacy-write", legacy, current)
+            matching_case, = matching_runner.state["legacy_compatibility_cases"]
+            self.assertEqual(matching_case["source_sha"], checkout_sha)
+
+    def test_regular_hosted_legacy_case_does_not_require_supplied_asset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            legacy = root / "legacy-runtime.pyd"
+            current = root / "candidate-runtime.pyd"
+            legacy.write_bytes(b"legacy runtime fixture")
+            current.write_bytes(b"candidate runtime fixture")
+            runner = public.PublicAcceptance.__new__(public.PublicAcceptance)
+            runner.repo = public.REPO
+            runner.state = {"legacy_wheel_sha256": OLD_WHEEL_SHA256}
+
+            public.PublicAcceptance.record_legacy_compatibility_case(
+                runner, "container:legacy-write", legacy, current)
+
+            case, = runner.state["legacy_compatibility_cases"]
+            self.assertEqual(case["source_sha"], subprocess.check_output(
+                ["git", "-C", str(public.REPO), "rev-parse", "HEAD"], text=True).strip())
+            self.assertIsNone(case["current_wheel_sha256"])
+            self.assertEqual(case["result"], "pass")
+            self.assertEqual(runner.state["legacy_runtime_identities"]["container"],
+                             cases.runtime_pair(legacy, current))
 
 
 if __name__ == "__main__":

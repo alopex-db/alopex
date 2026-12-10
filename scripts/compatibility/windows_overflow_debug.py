@@ -80,6 +80,32 @@ def validate_pytest(path):
             "expected 15 successful ordinary Python overflow cases, no skips")
 
 
+def validate_container_receipts(phases):
+    """Audit the four phase receipts, including old-reader byte preservation."""
+    expected = ("legacy-write", "upgrade", "legacy-reject", "reopen")
+    require(isinstance(phases, dict) and set(phases) == set(expected),
+            "incomplete container acceptance receipts")
+    for name in expected:
+        receipt = phases[name]
+        require(isinstance(receipt, dict) and receipt.get("phase") == name
+                and receipt.get("result") == "pass",
+                "incomplete container acceptance")
+    refusal = phases["legacy-reject"]
+    require(isinstance(refusal.get("error"), str)
+            and "incompatible version:" in refusal["error"].lower(),
+            "legacy reader did not report incompatible version")
+    files = phases["upgrade"].get("files")
+    require(isinstance(files, dict) and "legacy.alopex" in files,
+            "missing upgraded database inventory")
+    for entry in files.values():
+        require(isinstance(entry, dict) and type(entry.get("bytes")) is int
+                and entry["bytes"] >= 0 and isinstance(entry.get("sha256"), str)
+                and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"]),
+                "invalid upgraded database inventory")
+    require(files["legacy.alopex"]["bytes"] > 0 and refusal.get("files") == files,
+            "legacy refusal changed upgraded database bytes")
+
+
 def pilot_peak_allocated_bytes(path):
     """Parse storage.jsonl and return peak allocated_bytes, failing closed on errors."""
     try:
@@ -515,9 +541,9 @@ class Acceptance:
                                                     text=True,
                                                     stderr=subprocess.STDOUT).strip():
             raise EvidenceError("SOURCE")
-        for phase in ("legacy-write", "upgrade", "legacy-reject", "reopen"):
-            require(json.loads((self.output / f"container/{phase}.json").read_text())["result"] == "pass",
-                    "incomplete container acceptance")
+        container = {phase: json.loads((self.output / f"container/{phase}.json").read_text())
+                     for phase in ("legacy-write", "upgrade", "legacy-reject", "reopen")}
+        validate_container_receipts(container)
         live = json.loads((self.output / "live-wal/receipt.json").read_text())
         if live["result"] != "pass" or len(live["phases"]) != 6:
             raise EvidenceError("CASE")

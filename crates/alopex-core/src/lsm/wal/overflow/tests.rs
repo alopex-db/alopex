@@ -634,6 +634,25 @@ fn duplicate_identity_never_overwrites_a_sealed_spool() {
 }
 
 #[test]
+fn append_spool_rejects_retired_identity_without_mutation() {
+    let f = Fixture::new();
+    let mut writer = f.writer();
+    let sealed = spool_path(&f.spools, id(1));
+    let retired = f.spools.join(format!(
+        ".gc-0000000000000010-{}",
+        sealed.file_name().unwrap().to_string_lossy()
+    ));
+    fs::write(&retired, b"preserved retired spool").unwrap();
+    let wal_before = fs::read(&f.wal).unwrap();
+    assert!(append(&mut writer, &f, 1).is_err());
+    assert_eq!(fs::read(&retired).unwrap(), b"preserved retired spool");
+    assert_eq!(fs::read(&f.wal).unwrap(), wal_before);
+    assert!(!sealed.exists());
+    assert!(!sealed.with_extension("tmp").exists());
+    append(&mut writer, &f, 2).unwrap();
+}
+
+#[test]
 fn repeated_lsn_is_a_hard_error_not_duplicate_replay() {
     let f = Fixture::new();
     let mut writer = f.writer();

@@ -20,6 +20,21 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def runtime_pair(legacy_path, current_path):
+    """Read both runtime identities from the exact files selected for the case."""
+    return {"legacy_sha256": digest(Path(legacy_path)),
+            "current_sha256": digest(Path(current_path))}
+
+
+def runtime_module(r, python, env=None):
+    """Resolve the native extension imported by a runtime executable."""
+    output = r.run([python, "-c", "from alopex import _alopex;print(_alopex.__file__)"],
+                   env=env, capture=True).strip()
+    path = Path(output).resolve(strict=True)
+    require(path.is_file())
+    return path
+
+
 def require(ok):
     if not ok:
         raise ValueError("CASE")
@@ -65,7 +80,10 @@ def build_extension(r, env, reserve):
     r.run(["cargo", "build", "--locked", "-p", "alopex-py"], env=env, additional=reserve)
 
 
-def normal(r):
+def normal(r, *, release_input=None):
+    if release_input is not None:
+        import release_runtime
+        return release_runtime.ordinary(r, release_input)
     setup_runtime(r)
     install_pytest(r)
     build_extension(r, r.env, 12_000_000_000)
@@ -147,10 +165,15 @@ def pilot(r):
         raise contract.EvidenceError("TIME_BUDGET")
 
 
-def legacy(r):
+def legacy(r, *, current_env=None):
     old = load_legacy(r, lambda _name, fn: fn())
-    current_env = dict(r.env, PYTHONPATH=str(r.work / "normal"))
-    native = package_digest(current_env)
+    if current_env is None:
+        current_env = dict(r.env, PYTHONPATH=str(r.work / "normal"))
+    legacy_runtime = runtime_module(r, old, r.env)
+    current_runtime = runtime_module(r, r.python, current_env)
+    runtimes = runtime_pair(legacy_runtime, current_runtime)
+    legacy_native, native = runtimes["legacy_sha256"], runtimes["current_sha256"]
+    require(all(re.fullmatch("[0-9a-f]{64}", value) for value in runtimes.values()))
     db = r.work / "legacy.alopex"
     fingerprint = ""
     done = 0
@@ -162,6 +185,8 @@ def legacy(r):
             fingerprint = value.strip()
             require(re.fullmatch("[0-9a-f]{64}", fingerprint))
         done += 1
+        r.record_legacy_compatibility_case(
+            f"container:{phase}", legacy_runtime, current_runtime)
         r.record_count("legacy_container", done)
     require(done == 4)
     for name in ("wal-v0816", "wal-current"):
@@ -182,6 +207,9 @@ def live_cases(r):
 
     def on_phase(*_args):
         nonlocal executed
+        phase = ("legacy-write", "current-read", "upgrade", "legacy-reject", "reopen", "reopen")[executed]
+        r.record_legacy_compatibility_case(
+            f"wal:{executed}:{phase}", old, current)
         executed += 1
         r.record_count("legacy_live_wal", executed)
 
