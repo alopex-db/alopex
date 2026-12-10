@@ -14,12 +14,17 @@ SPEC.loader.exec_module(dispatch_docs)
 class DispatchDocsIngestionTests(unittest.TestCase):
     def test_sends_exact_source_workflow_dispatch(self):
         with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:
-            urlopen.return_value.__enter__.return_value.status = 204
+            response = urlopen.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b'{"workflow_run_id": 42}'
+            wait = self.enterContext(patch.object(dispatch_docs, "wait_for_receiver"))
             dispatch_docs.dispatch("unknown", "token", run_id="123", run_attempt="2",
                                    record_kind="verification")
+            wait.assert_called_once_with("alopex-db/docs", json.loads(urlopen.call_args.args[0].data)["ref"], "token", 42)
             request = urlopen.call_args.args[0]
             self.assertEqual(request.full_url, dispatch_docs.dispatch_url("alopex-db/docs"))
             self.assertEqual(json.loads(request.data), {
+                "return_run_details": True,
                 "ref": "main",
                 "inputs": {"version": "unknown", "run_id": "123",
                             "run_attempt": "2", "record_kind": "verification"},
@@ -28,11 +33,15 @@ class DispatchDocsIngestionTests(unittest.TestCase):
 
     def test_branch_e2e_dispatches_to_existing_docs_candidate_workflow(self):
         with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:
-            urlopen.return_value.__enter__.return_value.status = 204
+            response = urlopen.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b'{"workflow_run_id": 42}'
+            wait = self.enterContext(patch.object(dispatch_docs, "wait_for_receiver"))
             dispatch_docs.dispatch(
                 "0.8.16", "token", "alopex-db/docs",
                 "fix/431-report-failure-ingest", "47833218844", "1",
             )
+            wait.assert_called_once_with("alopex-db/docs", json.loads(urlopen.call_args.args[0].data)["ref"], "token", 42)
             request = urlopen.call_args.args[0]
             self.assertEqual(
                 request.full_url,
@@ -40,6 +49,7 @@ class DispatchDocsIngestionTests(unittest.TestCase):
                 "publish-release-verification.yml/dispatches",
             )
             self.assertEqual(json.loads(request.data), {
+                "return_run_details": True,
                 "ref": "fix/431-report-failure-ingest",
                 "inputs": {
                     "version": "0.8.16",
@@ -47,6 +57,16 @@ class DispatchDocsIngestionTests(unittest.TestCase):
                     "failure_attempt": "1",
                 },
             })
+
+    def test_receiver_failure_prevents_publication_cleanup(self):
+        with patch.object(dispatch_docs.urllib.request, "urlopen") as opened:
+            response = opened.return_value.__enter__.return_value
+            response.read.return_value = json.dumps({
+                "id": 42, "head_branch": "main", "event": "workflow_dispatch",
+                "status": "completed", "conclusion": "failure",
+            }).encode()
+            with self.assertRaisesRegex(RuntimeError, "ended with failure"):
+                dispatch_docs.wait_for_receiver("alopex-db/docs", "main", "token", 42)
 
     def test_branch_e2e_requires_exact_branch_and_failure_identity(self):
         with patch.object(dispatch_docs.urllib.request, "urlopen") as urlopen:
