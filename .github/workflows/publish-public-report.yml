@@ -9,12 +9,24 @@ on:
       artifact_name:
         required: true
         type: string
+    secrets:
+      DOCS_REPO_TOKEN:
+        required: false
+    # Expose the failed phase to the caller so its independent failure recorder
+    # can distinguish artifact, validation, retention and docs-ingestion errors.
+    outputs:
+      failure_stage:
+        description: First failed publication phase
+        value: ${{ jobs.publish.outputs.failure_stage }}
 
 jobs:
   publish:
     name: Publish immutable verification report
     # Publish both successful and failed terminal verification reports.
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      failure_stage: ${{ steps.failure_stage.outputs.stage }}
     permissions:
       contents: write
       actions: read
@@ -23,10 +35,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.ref }}
           fetch-depth: 0
 
       - name: Download reviewed verification result
+        id: download
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.artifact_name }}
@@ -35,6 +48,7 @@ jobs:
           path: ${{ env.REPORT_ROOT }}
 
       - name: Select downloaded verification report
+        id: select
         shell: bash
         run: |
           set -euo pipefail
@@ -59,6 +73,7 @@ jobs:
           PY_ENV
 
       - name: Validate complete publication report
+        id: validate
         shell: bash
         run: |
           set -euo pipefail
@@ -66,6 +81,7 @@ jobs:
             --results "${REPORT_ROOT}/v${VERSION}.json"
 
       - name: Bind report to its actual source run
+        id: bind
         env:
           ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
           ARTIFACT_NAME: ${{ inputs.artifact_name }}
@@ -122,17 +138,30 @@ jobs:
           git push origin "${branch}"
           echo "branch=${branch}" >> "${GITHUB_OUTPUT}"
 
-      # docs imports public report branches on its schedule (or workflow_dispatch).
-      # No cross-repository PAT or repository_dispatch is required.
+      - name: Dispatch docs ingestion and wait for receiver
+        id: dispatch
+        env:
+          DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
+          DOCS_REPOSITORY: alopex-db/docs
+        run: >-
+          python3 scripts/release/dispatch_docs_ingestion.py "${VERSION}"
+          --run-id "${REPORT_RUN_ID}" --run-attempt "${REPORT_RUN_ATTEMPT}"
+          --record-kind verification
+
+      # The event removes the old 15-minute cron race. Keep a bounded poll to
+      # confirm the receiver has committed the exact immutable pair.
       - name: Wait for identical bytes on docs main
+        id: ingestion
+        env:
+          DOCS_REPOSITORY: alopex-db/docs
         shell: bash
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 90); do
+          for attempt in $(seq 1 20); do
             matched=true
             for ext in md json; do
               if ! curl -fsSL \
-                "https://raw.githubusercontent.com/alopex-db/docs/main/${REPORT_PATH}.${ext}?cachebust=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${attempt}" \
+                "https://raw.githubusercontent.com/${DOCS_REPOSITORY}/main/${REPORT_PATH}.${ext}?cachebust=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${attempt}" \
                 -o "${RUNNER_TEMP}/docs-report.${ext}" || \
                 ! cmp -s "${REPORT_ROOT}/v${VERSION}.${ext}" "${RUNNER_TEMP}/docs-report.${ext}"; then
                 matched=false
@@ -140,15 +169,39 @@ jobs:
               fi
             done
             if [[ "${matched}" == true ]]; then exit 0; fi
-            sleep 30
+            sleep 15
           done
           echo "docs main did not publish the exact report bytes" >&2
           exit 1
 
       - name: Cleanup publication branch
+        id: cleanup
         if: success() && steps.publish.outputs.branch != ''
         env:
           BRANCH: ${{ steps.publish.outputs.branch }}
         shell: bash
         run: git push origin --delete "${BRANCH}"
+
+      - name: Record publication failure stage
+        id: failure_stage
+        if: always()
+        env:
+          DOWNLOAD: ${{ steps.download.outcome }}
+          SELECTED: ${{ steps.select.outcome }}
+          VALIDATED: ${{ steps.validate.outcome }}
+          BOUND: ${{ steps.bind.outcome }}
+          RETAINED: ${{ steps.publish.outcome }}
+          DISPATCHED: ${{ steps.dispatch.outcome }}
+          INGESTED: ${{ steps.ingestion.outcome }}
+          CLEANED: ${{ steps.cleanup.outcome }}
+        shell: bash
+        run: |
+          stage=orchestration
+          if [[ "$DOWNLOAD" != success ]]; then stage=artifact_download
+          elif [[ "$SELECTED" != success || "$VALIDATED" != success || "$BOUND" != success ]]; then stage=report_validation
+          elif [[ "$RETAINED" != success ]]; then stage=source_retention
+          elif [[ "$DISPATCHED" != success || "$INGESTED" != success ]]; then stage=docs_ingestion
+          elif [[ "$CLEANED" == failure ]]; then stage=branch_cleanup
+          fi
+          echo "stage=${stage}" >> "$GITHUB_OUTPUT"
 

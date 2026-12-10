@@ -13,6 +13,21 @@ on:
         required: false
         default: '1'
         type: string
+      publication_recovery_run_id:
+        description: 'Replay a retained publication-recovery artifact without rerunning product verification'
+        required: false
+        default: ''
+        type: string
+      publication_recovery_attempt:
+        description: 'Exact attempt for the retained publication-recovery artifact'
+        required: false
+        default: '1'
+        type: string
+      publication_recovery_destination:
+        description: 'Issue 431 destination: existing candidate branch for isolated replay or docs main for the normal event route'
+        required: false
+        default: candidate
+        type: string
       baseline_run_id:
         description: 'Optional full run whose sole failed Embedded scenario should be rechecked'
         required: false
@@ -52,6 +67,24 @@ on:
         required: false
         default: '1'
         type: string
+      publication_recovery_run_id:
+        description: 'Replay a retained publication-recovery artifact without rerunning product verification'
+        required: false
+        default: ''
+        type: string
+      publication_recovery_attempt:
+        description: 'Exact attempt for the retained publication-recovery artifact'
+        required: false
+        default: '1'
+        type: string
+      publication_recovery_destination:
+        description: 'Issue 431 destination: existing candidate branch for isolated replay or docs main for the normal event route'
+        required: false
+        default: candidate
+        type: choice
+        options:
+          - candidate
+          - main
       baseline_run_id:
         description: 'Optional full run whose sole failed Embedded scenario should be rechecked'
         required: false
@@ -81,12 +114,53 @@ on:
     - cron: "23 3 * * 1"
 
 concurrency:
-  group: public-release-verification-${{ inputs.publication_run_id && format('publish-{0}-{1}', inputs.publication_run_id, inputs.publication_attempt) || inputs.baseline_run_id && format('recheck-{0}-{1}', inputs.baseline_run_id, inputs.baseline_attempt) || inputs.version || 'latest' }}
+  group: public-release-verification-${{ inputs.publication_recovery_run_id && format('recover-{0}-{1}', inputs.publication_recovery_run_id, inputs.publication_recovery_attempt) || inputs.publication_run_id && format('publish-{0}-{1}', inputs.publication_run_id, inputs.publication_attempt) || inputs.baseline_run_id && format('recheck-{0}-{1}', inputs.baseline_run_id, inputs.baseline_attempt) || inputs.version || 'latest' }}
   cancel-in-progress: false
 
 jobs:
+  validate-request:
+    name: Validate report destination scope
+    runs-on: ubuntu-latest
+    outputs:
+      docs_branch: ${{ steps.scope.outputs.docs_branch }}
+      docs_destination: ${{ steps.scope.outputs.docs_destination }}
+    steps:
+      - name: Select the existing docs branch for the approved recovery path
+        id: scope
+        env:
+          RECOVERY_RUN_ID: ${{ inputs.publication_recovery_run_id || '' }}
+          PUBLISH_RUN_ID: ${{ inputs.publication_run_id || '' }}
+          BASELINE_RUN_ID: ${{ inputs.baseline_run_id || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_REF: ${{ github.ref }}
+          DESTINATION: ${{ inputs.publication_recovery_destination || 'candidate' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docs_branch=""
+          docs_destination=""
+          if [[ -n "${RECOVERY_RUN_ID}" ]]; then
+            [[ "${EVENT_NAME}" == "workflow_dispatch" ]]
+            [[ "${RECOVERY_RUN_ID}" =~ ^[1-9][0-9]*$ ]]
+            [[ -z "${PUBLISH_RUN_ID}" && -z "${BASELINE_RUN_ID}" ]]
+            [[ "${SOURCE_REF}" == "refs/heads/fix/v0817-431-current-ingestion" ]]
+            case "${DESTINATION}" in
+              candidate)
+                docs_branch="fix/431-report-failure-ingest"
+                docs_destination=candidate
+                ;;
+              main)
+                docs_destination=main
+                ;;
+              *) echo "unsupported recovery destination" >&2; exit 1 ;;
+            esac
+          fi
+          echo "docs_branch=${docs_branch}" >> "${GITHUB_OUTPUT}"
+          echo "docs_destination=${docs_destination}" >> "${GITHUB_OUTPUT}"
+
   publish-retained:
-    if: inputs.publication_run_id != ''
+    needs: validate-request
+    if: inputs.publication_run_id != '' && inputs.publication_recovery_run_id == ''
     uses: ./.github/workflows/publish-public-report.yml
     permissions:
       contents: write
@@ -94,9 +168,12 @@ jobs:
     with:
       artifact_run_id: ${{ inputs.publication_run_id }}
       artifact_name: release-verification-${{ inputs.publication_run_id }}-${{ inputs.publication_attempt }}
+    secrets:
+      DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
 
   recheck:
-    if: inputs.baseline_run_id != '' && inputs.publication_run_id == ''
+    needs: validate-request
+    if: inputs.baseline_run_id != '' && inputs.publication_run_id == '' && inputs.publication_recovery_run_id == ''
     uses: ./.github/workflows/public-release-embedded-recheck.yml
     permissions:
       contents: write
@@ -105,9 +182,12 @@ jobs:
       baseline_run_id: ${{ inputs.baseline_run_id }}
       baseline_attempt: ${{ inputs.baseline_attempt }}
       baseline_sha256: ${{ inputs.baseline_sha256 }}
+    secrets:
+      DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
 
   verify:
-    if: inputs.baseline_run_id == '' && inputs.publication_run_id == ''
+    needs: validate-request
+    if: inputs.baseline_run_id == '' && inputs.publication_run_id == '' && inputs.publication_recovery_run_id == ''
     name: Verify public package scenarios
     timeout-minutes: 90
     runs-on: ubuntu-latest
@@ -350,8 +430,8 @@ jobs:
             "${RUNNER_TEMP}/pypi-install-v${{ steps.release.outputs.version }}"
 
   publish:
-    needs: verify
-    if: ${{ always() && needs.verify.result != 'cancelled' && inputs.baseline_run_id == '' && inputs.publication_run_id == '' }}
+    needs: [validate-request, verify]
+    if: ${{ always() && needs.validate-request.result == 'success' && needs.verify.result != 'cancelled' && inputs.baseline_run_id == '' && inputs.publication_run_id == '' && inputs.publication_recovery_run_id == '' }}
     uses: ./.github/workflows/publish-public-report.yml
     permissions:
       contents: write
@@ -359,10 +439,12 @@ jobs:
     with:
       artifact_run_id: ${{ github.run_id }}
       artifact_name: ${{ needs.verify.outputs.report_artifact }}
+    secrets:
+      DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
 
   publish-vector-benchmark:
     name: Publish reviewed vector benchmark snapshot
-    needs: [verify, publish]
+    needs: [validate-request, verify, publish]
     if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -498,8 +580,8 @@ jobs:
 
   notify-vector-benchmark-failure:
     name: Notify vector benchmark publication failure
-    needs: [verify, publish-vector-benchmark]
-    if: always() && needs.verify.result == 'success' && needs.publish-vector-benchmark.result == 'failure'
+    needs: [validate-request, verify, publish-vector-benchmark]
+    if: always() && needs.validate-request.result == 'success' && needs.verify.result == 'success' && needs.publish-vector-benchmark.result == 'failure'
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -524,28 +606,263 @@ jobs:
           fi
 
   publish-publication-failure-report:
-    name: Retain report-publication failure evidence
-    needs: [verify, publish]
-    if: always() && needs.publish.result == 'failure'
+    name: Retain and recover publication failure evidence
+    needs: [validate-request, verify, publish, publish-retained]
+    if: >-
+      always() && needs.validate-request.result == 'success' &&
+      (needs.publish.result == 'failure' ||
+      needs.publish-retained.result == 'failure')
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     permissions:
-      contents: read
+      actions: read
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: ${{ needs.verify.outputs.report_artifact }}
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        id: download_original
+        continue-on-error: true
+        with:
+          name: ${{ inputs.publication_run_id != '' && format('release-verification-{0}-{1}', inputs.publication_run_id, inputs.publication_attempt) || needs.verify.outputs.report_artifact }}
+          run-id: ${{ inputs.publication_run_id || github.run_id }}
+          github-token: ${{ github.token }}
           path: release-verification-output
-      - name: Retain original verification result without changing its outcome
+      - name: Prepare separate failure record and bundle
+        id: prepare_failure
+        if: always()
+        env:
+          RUN_ID: ${{ inputs.publication_run_id || github.run_id }}
+          ATTEMPT: ${{ inputs.publication_run_id != '' && inputs.publication_attempt || github.run_attempt }}
+          VERSION: ${{ needs.verify.outputs.version || inputs.version || 'unknown' }}
+          FAILURE_STAGE: ${{ needs.publish.outputs.failure_stage || needs.publish-retained.outputs.failure_stage || 'artifact_download' }}
+          PUBLISHER_COMMIT: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          stage="${FAILURE_STAGE}"
+          case "$stage" in artifact_download|report_validation|source_retention|docs_ingestion|branch_cleanup|orchestration) ;; *) stage=orchestration ;; esac
+          python3 scripts/release/publication_failure.py prepare \
+            --root release-verification-output --run-id "$RUN_ID" \
+            --attempt "$ATTEMPT" --version "$VERSION" \
+            --publisher-commit "$PUBLISHER_COMMIT" --stage "$stage" \
+            --output publication-failure-bundle
+          mkdir -p "${RUNNER_TEMP}/issue431-recovery"
+          cp scripts/release/publication_failure.py scripts/release/publication_record.py \
+            "${RUNNER_TEMP}/issue431-recovery/"
+          cp scripts/release/dispatch_docs_ingestion.py \
+            "${RUNNER_TEMP}/issue431-recovery/"
+      - name: Preserve original and publication-failure evidence
+        id: recovery_artifact
+        if: always() && steps.prepare_failure.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: report-publication-recovery-${{ github.run_id }}-${{ github.run_attempt }}
-          path: release-verification-output
+          name: report-publication-recovery-${{ inputs.publication_run_id || github.run_id }}-${{ inputs.publication_run_id != '' && inputs.publication_attempt || github.run_attempt }}
+          path: |
+            release-verification-output/v*.json
+            release-verification-output/v*.md
+            publication-failure-bundle/**
           if-no-files-found: error
+      - name: Retain immutable failure branch
+        id: retain_failure
+        if: always() && steps.recovery_artifact.outcome == 'success'
+        run: python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" retain --root publication-failure-bundle
+      - name: Dispatch docs recovery and wait for receiver
+        id: dispatch_failure
+        if: always() && steps.retain_failure.outcome == 'success'
+        env:
+          DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
+          DOCS_REPOSITORY: alopex-db/docs
+          RUN_ID: ${{ inputs.publication_run_id || github.run_id }}
+          ATTEMPT: ${{ inputs.publication_run_id != '' && inputs.publication_attempt || github.run_attempt }}
+        run: |
+          VERSION="$(python3 - <<'PY'
+          import json
+          from pathlib import Path
+          record = next(Path("publication-failure-bundle").rglob("*-publication-failure.json"))
+          print(json.loads(record.read_text(encoding="utf-8"))["version"])
+          PY
+          )"
+          python3 "${RUNNER_TEMP}/issue431-recovery/dispatch_docs_ingestion.py" "$VERSION" \
+            --repository "$DOCS_REPOSITORY" --run-id "$RUN_ID" \
+            --run-attempt "$ATTEMPT" --record-kind publication_failure
+      - name: Verify every public failure bundle byte
+        id: verify_failure
+        if: always() && steps.dispatch_failure.outcome == 'success'
+        env:
+          DOCS_REPOSITORY: alopex-db/docs
+        run: python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" confirm --root publication-failure-bundle
+      - name: Clean source branches only after public hash confirmation
+        if: success() && steps.verify_failure.outcome == 'success'
+        run: python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" cleanup --root publication-failure-bundle
+
+  recover-publication:
+    needs: validate-request
+    if: inputs.publication_recovery_run_id != ''
+    name: Replay retained publication recovery evidence
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-verification-${{ inputs.publication_recovery_run_id }}-${{ inputs.publication_recovery_attempt }}
+          run-id: ${{ inputs.publication_recovery_run_id }}
+          github-token: ${{ github.token }}
+          path: retained-source-report
+      - name: Validate exact recovery artifact identity
+        env:
+          RUN_ID: ${{ inputs.publication_recovery_run_id }}
+          ATTEMPT: ${{ inputs.publication_recovery_attempt }}
+          DOCS_BRANCH: ${{ needs.validate-request.outputs.docs_branch }}
+          DOCS_DESTINATION: ${{ needs.validate-request.outputs.docs_destination }}
+          EVENT_NAME: ${{ github.event_name }}
+          SOURCE_REF: ${{ github.ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${RUN_ID}" =~ ^[1-9][0-9]*$ ]]
+          [[ "${ATTEMPT}" =~ ^[1-9][0-9]*$ ]]
+          if [[ -n "${DOCS_DESTINATION}" ]]; then
+            [[ "${EVENT_NAME}" == "workflow_dispatch" ]]
+            [[ "${SOURCE_REF}" == "refs/heads/fix/v0817-431-current-ingestion" ]]
+            [[ "${DOCS_DESTINATION}" == "candidate" || "${DOCS_DESTINATION}" == "main" ]]
+            if [[ "${DOCS_DESTINATION}" == "candidate" ]]; then
+              [[ "${DOCS_BRANCH}" == "fix/431-report-failure-ingest" ]]
+            else
+              [[ -z "${DOCS_BRANCH}" ]]
+            fi
+          fi
+      - name: Record public docs main before branch recovery
+        if: needs.validate-request.outputs.docs_destination != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/issue431-recovery"
+          git ls-remote --exit-code https://github.com/alopex-db/docs.git refs/heads/main \
+            | cut -f1 > "${RUNNER_TEMP}/issue431-recovery/docs-main-before.sha"
+      - name: Rebuild the failure bundle from the exact source report artifact
+        env:
+          RUN_ID: ${{ inputs.publication_recovery_run_id }}
+          ATTEMPT: ${{ inputs.publication_recovery_attempt }}
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/issue431-recovery"
+          cp scripts/release/publication_failure.py scripts/release/publication_record.py \
+            scripts/release/dispatch_docs_ingestion.py "${RUNNER_TEMP}/issue431-recovery/"
+          report_count="$(find retained-source-report -type f -name 'v*.json' -print | wc -l | tr -d ' ')"
+          [[ "${report_count}" == 1 ]] || {
+            echo "source artifact must contain one versioned JSON report" >&2
+            exit 1
+          }
+          report_json="$(find retained-source-report -type f -name 'v*.json' -print)"
+          report_md="${report_json%.json}.md"
+          [[ -f "${report_md}" && ! -L "${report_json}" && ! -L "${report_md}" ]]
+          report_dir="$(dirname "${report_json}")"
+          version="$(python3 - "${report_json}" "${RUN_ID}" "${ATTEMPT}" <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+          report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          version = report.get("version", "")
+          identity = report.get("identity", {})
+          if (not re.fullmatch(r"(?:[0-9]+\.[0-9]+\.[0-9]+|unknown)", version)
+                  or identity.get("run_id") != sys.argv[2]
+                  or str(identity.get("run_attempt")) != sys.argv[3]):
+              raise SystemExit("source report run/attempt identity mismatch")
+          if pathlib.Path(sys.argv[1]).name != f"v{version}.json":
+              raise SystemExit("source report filename/version mismatch")
+          print(version)
+          PY
+          )"
+          bundle="publication-failure-bundle"
+          python3 scripts/release/publication_failure.py prepare \
+            --root "${report_dir}" --run-id "${RUN_ID}" --attempt "${ATTEMPT}" \
+            --version "${version}" --publisher-commit "${SOURCE_SHA}" \
+            --stage docs_ingestion --output "${bundle}"
+          bundle_file_count="$(find "${bundle}" -type f -print | wc -l | tr -d ' ')"
+          [[ "${bundle_file_count}" == 4 ]] || {
+            echo "source report did not yield the exact four-file public bundle" >&2
+            exit 1
+          }
+          if find "${bundle}" -type f -name storage.jsonl -print -quit | grep -q .; then
+            echo "private storage evidence cannot be included in the public bundle" >&2
+            exit 1
+          fi
+          printf '%s\n' "${bundle}" > "${RUNNER_TEMP}/issue431-recovery/bundle-path.txt"
+          printf '%s\n' "${version}" > "${RUNNER_TEMP}/issue431-recovery/version"
+      - name: Retain the exact source report bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$(cat "${RUNNER_TEMP}/issue431-recovery/bundle-path.txt")"
+          python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" retain --root "${bundle}"
+      - name: Dispatch docs recovery and wait for receiver
+        env:
+          DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
+          DOCS_REPOSITORY: alopex-db/docs
+          DOCS_BRANCH: ${{ needs.validate-request.outputs.docs_branch }}
+          DOCS_DESTINATION: ${{ needs.validate-request.outputs.docs_destination }}
+          RUN_ID: ${{ inputs.publication_recovery_run_id }}
+          ATTEMPT: ${{ inputs.publication_recovery_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cat "${RUNNER_TEMP}/issue431-recovery/version")"
+          args=("${version}" --repository "${DOCS_REPOSITORY}")
+          if [[ "${DOCS_DESTINATION}" == "candidate" ]]; then
+            args+=(--branch "${DOCS_BRANCH}" --failure-run-id "${RUN_ID}"
+              --failure-attempt "${ATTEMPT}")
+          else
+            [[ "${DOCS_DESTINATION}" == "main" ]]
+            args+=(--run-id "${RUN_ID}" --run-attempt "${ATTEMPT}"
+              --record-kind publication_failure)
+          fi
+          python3 "${RUNNER_TEMP}/issue431-recovery/dispatch_docs_ingestion.py" "${args[@]}"
+      - name: Verify every public recovery byte
+        env:
+          DOCS_REPOSITORY: alopex-db/docs
+          DOCS_BRANCH: ${{ needs.validate-request.outputs.docs_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$(cat "${RUNNER_TEMP}/issue431-recovery/bundle-path.txt")"
+          python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" confirm \
+            --root "${bundle}" --branch "${DOCS_BRANCH}"
+      - name: Verify public docs main stayed unchanged
+        if: success() && needs.validate-request.outputs.docs_destination == 'candidate'
+        shell: bash
+        run: |
+          set -euo pipefail
+          before="$(cat "${RUNNER_TEMP}/issue431-recovery/docs-main-before.sha")"
+          after="$(git ls-remote --exit-code https://github.com/alopex-db/docs.git refs/heads/main | cut -f1)"
+          [[ "${before}" =~ ^[0-9a-f]{40}$ && "${after}" == "${before}" ]]
+      - name: Clean source branches only after exact public match
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$(cat "${RUNNER_TEMP}/issue431-recovery/bundle-path.txt")"
+          python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" cleanup --root "${bundle}"
 
   notify-publication-failure:
     name: Notify immutable report publication failure
-    needs: [verify, publish, publish-publication-failure-report]
-    if: always() && needs.publish.result == 'failure'
+    needs: [validate-request, verify, publish, publish-retained, publish-publication-failure-report]
+    if: >-
+      always() && needs.validate-request.result == 'success' &&
+      (needs.publish.result == 'failure' ||
+      needs.publish-retained.result == 'failure')
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -571,8 +888,8 @@ jobs:
 
   notify-scheduled-failure:
     name: Notify scheduled verification failure
-    needs: verify
-    if: always() && github.event_name == 'schedule' && needs.verify.result == 'failure'
+    needs: [validate-request, verify]
+    if: always() && needs.validate-request.result == 'success' && github.event_name == 'schedule' && needs.verify.result == 'failure'
     runs-on: ubuntu-latest
     permissions:
       issues: write

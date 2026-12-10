@@ -77,6 +77,21 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def cleanup_api_workdirs(output, owner):
+    """Drop one completed API replay's pytest scratch while retaining its report."""
+    if owner not in {"old", "candidate"}:
+        raise ValueError("invalid API replay owner")
+    output = Path(output)
+    for suffix in ("api-temp", "api-cache"):
+        path = output / f"{owner}-{suffix}"
+        if path.is_symlink():
+            raise ValueError("refusing to remove a symlinked API work directory")
+        if path.exists() and not path.is_dir():
+            raise ValueError("refusing to remove a non-directory API work path")
+        if path.is_dir():
+            shutil.rmtree(path)
+
+
 def assert_complete(output, rust=True):
     """A pass requires every matrix result, not just the easiest Arrow case."""
     expected = [
@@ -324,6 +339,15 @@ print(json.dumps({'version':m.version('alopex'),'native_sha256':digest,
                 "--output",
                 output / (owner + "-api.json"),
             )
+            report_path = output / (owner + "-api.json")
+            if report_path.is_symlink() or not report_path.is_file():
+                raise RuntimeError(f"{owner} API replay did not write its report")
+            replay_report = json.loads(report_path.read_text())
+            if replay_report.get("exit_code") != 0:
+                raise RuntimeError(f"{owner} API replay report is not successful")
+            # API replay reports are durable evidence; pytest DBs and caches are
+            # scratch. Remove them before the next replay can double the peak.
+            cleanup_api_workdirs(output, owner)
         old_surface = json.loads((output / "old-surface.json").read_text())
         new_surface = json.loads((output / "candidate-surface.json").read_text())
         errors = api.compare_surfaces(old_surface, new_surface)
@@ -437,13 +461,11 @@ print(json.dumps({'version':m.version('alopex'),'native_sha256':digest,
                 shutil.rmtree(path)
                 removed.append(str(path.relative_to(output)))
         report["removed_databases"] = removed
-        for path in [
-            output / "baseline-source",
-            *output.glob("*-api-temp"),
-            *output.glob("*-api-cache"),
-        ]:
+        for path in [output / "baseline-source"]:
             if path.is_dir():
                 shutil.rmtree(path)
+        for owner in ("old", "candidate"):
+            cleanup_api_workdirs(output, owner)
         (output / "summary.json").write_text(
             json.dumps(report, indent=2, ensure_ascii=False) + "\n"
         )

@@ -90,6 +90,7 @@ original run/attempt and verifier identity.
 | `parity-performance.yml:performance` | Extended Verification | exact-SHA canonical benchmark JSON/Markdown and raw evidence |
 | `parity-performance.yml:retain-run-outcome` | Extended Verification | runner-independent exact-SHA terminal run outcome |
 | `public-release-verification.yml:verify` | Post-release Verification | full seventeen-step published-package scenarios tied to public tag and verifier SHA |
+| `public-release-verification.yml:validate-request` | Stable Delivery | select and constrain the branch-scoped Issue 431 recovery route before any publisher runs |
 | `public-release-verification.yml:recheck` | Post-release Verification | dispatch a source-bound focused Embedded recheck independently of a full run's publisher |
 | `public-release-embedded-recheck.yml:verify` | Post-release Verification | reviewed baseline digest, sixteen retained successes and eleven rechecked Embedded scenarios |
 | `public-release-embedded-recheck.yml:publish` | Stable Delivery | immutable composed JSON/Markdown with per-step execution provenance |
@@ -99,6 +100,7 @@ original run/attempt and verifier identity.
 | `public-release-verification.yml:publish-vector-benchmark` | Stable Delivery | validated projection of retained exact-SHA evidence into public docs |
 | `public-release-verification.yml:notify-vector-benchmark-failure` | Stable Delivery | version-scoped benchmark publication failure notification |
 | `public-release-verification.yml:publish-publication-failure-report` | Stable Delivery | retain original verification artifact after report publication failure without rewriting its outcome |
+| `public-release-verification.yml:recover-publication` | Stable Delivery | replay a preserved publication-recovery artifact through the docs receiver and clean source branches only after every public byte matches |
 | `public-release-verification.yml:notify-publication-failure` | Stable Delivery | report-publication failure notification |
 | `public-release-verification.yml:notify-scheduled-failure` | Post-release Verification | scheduled public-package scenario failure notification |
 | `release-process.yml:contract` | Development CI | workflow contract tests |

@@ -156,7 +156,10 @@ The driver runs children serially, with a 300-second fail-closed timeout per
 phase, and no retries. The CI wrapper caps additional storage at 2 GB and stops
 at the host's 40 GB threshold. Timeouts, aborts and missing receipts fail the run.
 Native logs flush before and after create/write/flush/close/open/read/reopen.
-DBs are removed in the driver's finally block; compact logs and receipts remain.
+Each API replay's pytest database/cache directories are removed immediately
+after its behavior report is recorded, before the next replay begins. Other
+generated DBs are removed in the driver's finally block; compact logs and
+receipts remain.
 Builds use the existing wheel and one shared Cargo target, not one build per case.
 
 To investigate a single contract after preparing environments, set

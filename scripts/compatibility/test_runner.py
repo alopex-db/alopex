@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from scripts.compatibility.run import assert_complete
+from scripts.compatibility.run import assert_complete, cleanup_api_workdirs
 from scripts.compatibility.storage import allocated_bytes
 
 
@@ -119,6 +119,41 @@ class MatrixAcceptanceTests(unittest.TestCase):
         self.assertEqual(total, allocated_bytes([self.root, payload]))
         self.assertEqual(
             total, self.root.stat().st_blocks * 512 + payload.stat().st_blocks * 512
+        )
+
+    def test_api_replay_cleanup_is_scoped_and_keeps_compact_reports(self):
+        output = self.root / "results"
+        for name in [
+            "old-api-temp/database",
+            "old-api-cache",
+            "candidate-api-temp/database",
+        ]:
+            (output / name).mkdir(parents=True)
+            (output / name / "payload").write_text("scratch")
+        report = output / "old-api.json"
+        report.write_text('{"exit_code": 0}')
+
+        cleanup_api_workdirs(output, "old")
+
+        self.assertFalse((output / "old-api-temp").exists())
+        self.assertFalse((output / "old-api-cache").exists())
+        self.assertTrue((output / "candidate-api-temp/database/payload").exists())
+        self.assertTrue(report.exists())
+        cleanup_api_workdirs(output, "old")  # interrupted cleanup is safely retryable
+        self.assertTrue(report.exists())
+
+    def test_api_replay_cleanup_rejects_unowned_path_names(self):
+        with self.assertRaisesRegex(ValueError, "invalid API replay owner"):
+            cleanup_api_workdirs(self.root, "unrelated")
+
+    def test_api_replay_cleanup_rejects_non_directory_work_path(self):
+        output = self.root / "results"
+        output.mkdir()
+        (output / "old-api-temp").write_text("preserve unexpected file")
+        with self.assertRaisesRegex(ValueError, "non-directory API work path"):
+            cleanup_api_workdirs(output, "old")
+        self.assertEqual(
+            (output / "old-api-temp").read_text(), "preserve unexpected file"
         )
 
 

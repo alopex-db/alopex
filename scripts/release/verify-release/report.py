@@ -94,8 +94,10 @@ def record(args: argparse.Namespace) -> None:
             "status": status,
             "description": args.description,
             "duration_ms": args.duration_ms,
-            "log_excerpt": lines,
-            "diagnostics": diagnostics,
+            # Keep raw verifier output in the private Actions job logs only.
+            # The retained JSON/Markdown pair is a public report contract.
+            "log_excerpt": [],
+            "diagnostics": [],
         }
     )
     payload["outcome"] = "incomplete"
@@ -144,7 +146,7 @@ def render(args: argparse.Namespace) -> None:
             [
                 f"v{version} の crates.io / PyPI 公開パッケージを使い、下記の全シナリオを実行した。",
                 "ライブラリ、ファイル永続化、CLI、HTTP、gRPC、単一メンバーのcluster-aware経路を確認した。",
-                "各ステップの説明と実測ログを以下に示す。",
+                "各ステップの結果と実行時間を以下に示す。",
             ]
         )
     elif status == "success":
@@ -267,6 +269,8 @@ def validate_report_payload(payload: dict[str, Any]) -> None:
         or not isinstance(step.get("name"), str)
         or not step["name"]
         or step.get("status") not in outcomes
+        or step.get("log_excerpt", []) != []
+        or step.get("diagnostics", []) != []
         for step in steps
     ):
         raise SystemExit("release verification report contains an invalid step")

@@ -19,6 +19,9 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         cls.publish += (
             ROOT / ".github/workflows/publish-public-report.yml"
         ).read_text()
+        cls.dispatch_helper = (
+            ROOT / "scripts/release/dispatch_docs_ingestion.py"
+        ).read_text()
 
     def test_complete_scenarios_execute_after_exact_version_resolution(self):
         self.assertIn("workflow_call:", self.text)
@@ -51,9 +54,9 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
             self.publish,
         )
 
-    def test_docs_pulls_immutable_pair_without_cross_repo_secret(self):
+    def test_report_sender_dispatches_event_and_bounds_confirmation(self):
         self.assertIn(
-            "if: ${{ always() && needs.verify.result != 'cancelled' && inputs.baseline_run_id == '' && inputs.publication_run_id == '' }}",
+            "if: ${{ always() && needs.validate-request.result == 'success' && needs.verify.result != 'cancelled' && inputs.baseline_run_id == '' && inputs.publication_run_id == '' && inputs.publication_recovery_run_id == '' }}",
             self.publish,
         )
         self.assertIn("report.py validate-report", self.publish)
@@ -61,18 +64,96 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn('git add "${report_path}.md" "${report_path}.json"', self.publish)
         self.assertIn("refusing to overwrite immutable report", self.publish)
         self.assertIn("cmp -s", self.publish)
-        self.assertNotIn("DOCS_REPO_TOKEN", self.publish)
-        self.assertNotIn("repos/alopex-db/docs/dispatches", self.publish)
+        self.assertIn("DOCS_REPO_TOKEN", self.publish)
+        self.assertNotIn("docs-431-e2e", self.publish)
+        self.assertIn("dispatch_docs_ingestion.py", self.publish)
+        self.assertIn("timeout-minutes: 40", self.publish)
+        self.assertIn("RECEIVER_WAIT_SECONDS = 1800", self.dispatch_helper)
+        self.assertIn("receiver_id = wait_for_receiver(", self.dispatch_helper)
+        self.assertIn('--run-id "${REPORT_RUN_ID}"', self.publish)
+        self.assertIn('--run-attempt "${REPORT_RUN_ATTEMPT}"', self.publish)
+        self.assertIn("--record-kind verification", self.publish)
+        self.assertIn("raw.githubusercontent.com/${DOCS_REPOSITORY}/main/", self.publish)
+        self.assertIn('for attempt in $(seq 1 20); do', self.publish)
+        self.assertIn('sleep 15', self.publish)
+        self.assertLess(self.publish.index("Dispatch docs ingestion"), self.publish.index("Wait for identical bytes"))
+        self.assertLess(self.publish.index("Wait for identical bytes"), self.publish.index("Cleanup publication branch"))
         self.assertNotIn("git push --force", self.publish)
 
-    def test_publication_failure_cannot_change_package_result(self):
+    def test_failure_bundle_is_retained_dispatched_and_confirmed_before_cleanup(self):
         fallback = self.text.split("  publish-publication-failure-report:\n", 1)[
             1
         ].split("  notify-publication-failure:\n", 1)[0]
         self.assertIn("report-publication-recovery-", fallback)
-        self.assertNotIn("DOCS_REPO_TOKEN", fallback)
-        self.assertNotIn("report.py record", fallback)
+        self.assertIn("publication_failure.py prepare", fallback)
+        self.assertIn('publication_failure.py" retain', fallback)
+        self.assertIn("dispatch_docs_ingestion.py", fallback)
+        self.assertIn('--run-id "$RUN_ID"', fallback)
+        self.assertIn('--run-attempt "$ATTEMPT"', fallback)
+        self.assertIn("--record-kind publication_failure", fallback)
+        self.assertIn("Dispatch docs recovery and wait for receiver", fallback)
+        self.assertIn('publication_failure.py" confirm', fallback)
+        self.assertIn('publication_failure.py" cleanup', fallback)
+        self.assertLess(fallback.index("Preserve original and publication-failure evidence"), fallback.index("Retain immutable failure branch"))
+        self.assertLess(fallback.index("Verify every public failure bundle byte"), fallback.index("Clean source branches only after public hash confirmation"))
+        failure_job = self.text.split("  publish-publication-failure-report:\n", 1)[1].split(
+            "  recover-publication:\n", 1
+        )[0]
+        self.assertIn("needs.validate-request.result == 'success'", failure_job)
+        notification_job = self.text.split("  notify-publication-failure:\n", 1)[1].split(
+            "  notify-scheduled-failure:\n", 1
+        )[0]
+        self.assertIn("needs.validate-request.result == 'success'", notification_job)
         self.assertIn("needs.publish.result == 'failure'", self.text)
+
+    def test_retained_recovery_artifact_can_replay_without_product_verification(self):
+        replay = self.text.split("  recover-publication:\n", 1)[1].split(
+            "  notify-publication-failure:\n", 1
+        )[0]
+        self.assertIn("publication_recovery_run_id", self.text)
+        self.assertIn("publication_recovery_destination", self.text)
+        self.assertIn("default: candidate", self.text)
+        self.assertIn('args+=(--run-id "${RUN_ID}" --run-attempt "${ATTEMPT}"', replay)
+        self.assertIn("--record-kind publication_failure", replay)
+        self.assertIn("release-verification-${{ inputs.publication_recovery_run_id }}-${{ inputs.publication_recovery_attempt }}", replay)
+        self.assertIn("path: retained-source-report", replay)
+        self.assertIn("find retained-source-report -type f -name 'v*.json'", replay)
+        self.assertIn('"${report_count}" == 1', replay)
+        self.assertIn("identity.get(\"run_id\")", replay)
+        self.assertIn("publication_failure.py prepare", replay)
+        self.assertIn("--stage docs_ingestion", replay)
+        self.assertIn("storage.jsonl", replay)
+        self.assertIn('"${bundle_file_count}" == 4', replay)
+        self.assertIn("exact four-file public bundle", replay)
+        self.assertIn("publication_failure.py\" retain", replay)
+        self.assertIn("dispatch_docs_ingestion.py\"", replay)
+        self.assertIn("DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}", replay)
+        self.assertIn("DOCS_BRANCH: ${{ needs.validate-request.outputs.docs_branch }}", replay)
+        self.assertIn('args+=(--branch "${DOCS_BRANCH}" --failure-run-id "${RUN_ID}"', replay)
+        self.assertIn("Dispatch docs recovery and wait for receiver", replay)
+        self.assertIn("publication_failure.py\" confirm", replay)
+        self.assertIn("publication_failure.py\" cleanup", replay)
+        self.assertIn("RUN_ID: ${{ inputs.publication_recovery_run_id }}", replay)
+        self.assertLess(replay.index("Verify every public recovery byte"), replay.index("Clean source branches only after exact public match"))
+        self.assertIn('"fix/431-report-failure-ingest"', self.text)
+        self.assertIn('"refs/heads/fix/v0817-431-current-ingestion"', self.text)
+        self.assertIn("needs: validate-request", replay)
+        self.assertIn("Record public docs main before branch recovery", replay)
+        self.assertIn("Verify public docs main stayed unchanged", replay)
+        self.assertNotIn("docs-431-e2e", self.text)
+        self.assertNotIn("DOCS_E2E_REPO_TOKEN", self.text)
+        self.assertNotIn("DOCS_BRANCH_E2E_TOKEN", self.text)
+        self.assertLess(replay.index("Verify every public recovery byte"), replay.index("Verify public docs main stayed unchanged"))
+        self.assertLess(replay.index("Verify public docs main stayed unchanged"), replay.index("Clean source branches only after exact public match"))
+        verify = self.text.split("  verify:\n", 1)[1].split("  publish:\n", 1)[0]
+        self.assertIn("inputs.publication_recovery_run_id == ''", verify)
+
+    def test_report_json_and_markdown_keep_raw_logs_private(self):
+        reporter = (ROOT / "scripts/release/verify-release/report.py").read_text()
+        self.assertIn('"log_excerpt": []', reporter)
+        self.assertIn('"diagnostics": []', reporter)
+        self.assertIn('step.get("log_excerpt", []) != []', reporter)
+        self.assertIn('step.get("diagnostics", []) != []', reporter)
 
     def test_serialized_registry_builds_share_target_and_clear_parser_overrides(self):
         script = (ROOT / "scripts/release/verify-release/run.sh").read_text()
@@ -133,7 +214,7 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         benchmark = self.text.split("  publish-vector-benchmark:\n", 1)[1].split(
             "  publish-publication-failure-report:\n", 1
         )[0]
-        self.assertIn("needs: [verify, publish]", benchmark)
+        self.assertIn("needs: [validate-request, verify, publish]", benchmark)
         self.assertIn("actions: read", benchmark)
         self.assertIn("PARITY_RUN_ID: ${{ inputs.parity_run_id || '' }}", benchmark)
         self.assertNotIn("actions/workflows/parity-performance.yml/runs", benchmark)

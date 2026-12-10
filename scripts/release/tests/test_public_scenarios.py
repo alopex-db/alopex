@@ -32,7 +32,8 @@ class ScenarioTests(unittest.TestCase):
                 "run_url": "https://example.invalid/run/1",
                 "responsibility": "test",
             },
-            "steps": [{"name": "import", "status": "success"}],
+            "steps": [{"name": "import", "status": "success",
+                       "log_excerpt": [], "diagnostics": []}],
         }
         with self.assertRaisesRegex(SystemExit, "complete suite"):
             REPORT.validate_report_payload(payload)
