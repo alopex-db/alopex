@@ -613,6 +613,7 @@ jobs:
       (needs.publish.result == 'failure' ||
       needs.publish-retained.result == 'failure')
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     permissions:
       actions: read
       contents: write
@@ -667,7 +668,7 @@ jobs:
         id: retain_failure
         if: always() && steps.recovery_artifact.outcome == 'success'
         run: python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" retain --root publication-failure-bundle
-      - name: Dispatch docs recovery
+      - name: Dispatch docs recovery and wait for receiver
         id: dispatch_failure
         if: always() && steps.retain_failure.outcome == 'success'
         env:
@@ -701,7 +702,7 @@ jobs:
     if: inputs.publication_recovery_run_id != ''
     name: Replay retained publication recovery evidence
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     permissions:
       actions: read
       contents: write
@@ -807,7 +808,7 @@ jobs:
           set -euo pipefail
           bundle="$(cat "${RUNNER_TEMP}/issue431-recovery/bundle-path.txt")"
           python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" retain --root "${bundle}"
-      - name: Dispatch docs recovery
+      - name: Dispatch docs recovery and wait for receiver
         env:
           DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
           DOCS_REPOSITORY: alopex-db/docs

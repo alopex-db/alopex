@@ -1,5 +1,17 @@
 # Release report ingestion acceptance
 
+## Use case: UC-431-RECEIVER-ACK-BEFORE-CLEANUP
+
+The Alopex report publisher sends one immutable verification or publication-
+failure bundle to the existing docs receiver. It supplies the exact source
+run/attempt plus a unique dispatch correlation ID, waits for the matching docs
+workflow on the selected ref to finish successfully, confirms every expected
+public byte, and only then deletes the source branch. A rejected dispatch,
+missing receiver run, failed run, timeout, or byte mismatch keeps the source
+branch available for recovery. The candidate route must leave docs `main`
+unchanged; the later main-ref route must prove the same receiver completion and
+anonymous retrieval on docs `main`.
+
 This issue has two distinct gates. The code change can be reviewed and handed
 off without a product release or a merge to either repository's main branch.
 The normal production-route check below is a later integration gate; it must not
@@ -40,7 +52,10 @@ Then confirm the real route in this order:
 1. The Alopex publisher validates the artifact against its producing run,
    writes the immutable report branch, and dispatches the docs workflow on
    `main` with exact `version`, `run_id`, `run_attempt`, and report kind
-   (`verification` or `publication_failure`). It must receive HTTP 204.
+   (`verification` or `publication_failure`). It must receive HTTP 204, then
+   wait for the docs workflow run correlated to that exact source run/attempt
+   and verify its terminal success before checking bytes or deleting the source
+   branch.
 2. The docs receiver validates the event identity, selects only the one report
    or publication-failure branch named by that event, validates its source
    identity, and imports the JSON/Markdown pair together. A successful full
@@ -54,8 +69,10 @@ Then confirm the real route in this order:
    equals the corresponding public artifact hash byte for byte.
 4. Unauthenticated HTTP GETs of both committed raw files return those same
    bytes and hashes.
-5. Only after all checks above succeed does the Alopex publisher delete the
-   source report branch.
+5. A missing receiver run, receiver failure, or receiver timeout fails closed
+   and keeps the source report branch for retry. Only after receiver success
+   and all checks above succeed does the Alopex publisher delete the source
+   report branch.
 
 The saved-artifact recovery workflow defaults to the existing docs candidate
 branch. Its explicit `main` destination exercises the same

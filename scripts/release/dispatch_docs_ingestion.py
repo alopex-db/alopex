@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Request docs to import retained release report branches."""
+"""Dispatch docs ingestion and wait for its exact receiver run to succeed."""
 from __future__ import annotations
 
 import json
 import re
 import time
+import urllib.parse
 import urllib.request
+import uuid
 
 DEFAULT_REPOSITORY = "alopex-db/docs"
 E2E_BRANCH = "fix/431-report-failure-ingest"
 DOCS_WORKFLOW = "publish-release-verification.yml"
+RECEIVER_WAIT_SECONDS = 1800
+RECEIVER_POLL_SECONDS = 10
 
 
 def dispatch_url(repository: str, branch: str = "main") -> str:
@@ -21,10 +25,85 @@ def dispatch_url(repository: str, branch: str = "main") -> str:
             f"{DOCS_WORKFLOW}/dispatches")
 
 
+def workflow_runs_url(repository: str, branch: str) -> str:
+    query = urllib.parse.urlencode({
+        "branch": branch,
+        "event": "workflow_dispatch",
+        "per_page": "100",
+    })
+    return (f"https://api.github.com/repos/{repository}/actions/workflows/"
+            f"{DOCS_WORKFLOW}/runs?{query}")
+
+
+def receiver_run_name(run_id: str, attempt: str, dispatch_id: str) -> str:
+    return f"Alopex report ingest {run_id}-{attempt}-{dispatch_id}"
+
+
+def _request_json(url: str, token: str, payload: dict | None = None) -> tuple[int, dict]:
+    body = json.dumps(payload).encode() if payload is not None else None
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+        },
+        method="POST" if payload is not None else "GET",
+    )
+    with urllib.request.urlopen(request, timeout=15) as response:
+        content = response.read()
+        return response.status, json.loads(content) if content else {}
+
+
+def _latest_run_id(runs: list[dict]) -> int:
+    ids = [int(run["id"]) for run in runs if str(run.get("id", "")).isdigit()]
+    return max(ids, default=0)
+
+
+def wait_for_receiver(token: str, repository: str, branch: str,
+                      expected_run_name: str, after_run_id: int,
+                      timeout_seconds: int = RECEIVER_WAIT_SECONDS,
+                      poll_seconds: int = RECEIVER_POLL_SECONDS) -> int:
+    if timeout_seconds <= 0 or poll_seconds <= 0:
+        raise ValueError("receiver wait and polling intervals must be positive")
+    url = workflow_runs_url(repository, branch)
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        _, response = _request_json(url, token)
+        runs = response.get("workflow_runs", [])
+        matches = [
+            run for run in runs
+            if int(run.get("id", 0)) > after_run_id
+            and run.get("event") == "workflow_dispatch"
+            and run.get("head_branch") == branch
+            and run.get("display_title") == expected_run_name
+        ]
+        if matches:
+            receiver = min(matches, key=lambda run: int(run["id"]))
+            run_id = int(receiver["id"])
+            status = receiver.get("status")
+            conclusion = receiver.get("conclusion")
+            if status == "completed":
+                if conclusion != "success":
+                    raise RuntimeError(
+                        f"docs receiver run {run_id} completed with {conclusion}"
+                    )
+                return run_id
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"docs receiver {expected_run_name!r} did not complete successfully "
+                f"within {timeout_seconds} seconds"
+            )
+        time.sleep(min(poll_seconds, remaining))
+
+
 def dispatch(version: str, token: str, repository: str = DEFAULT_REPOSITORY,
              branch: str = "", failure_run_id: str = "",
              failure_attempt: str = "", run_id: str = "",
-             run_attempt: str = "", record_kind: str = "") -> None:
+             run_attempt: str = "", record_kind: str = "") -> int:
     if not re.fullmatch(r"(?:[0-9]+\.[0-9]+\.[0-9]+|unknown)", version):
         raise ValueError("invalid report version")
     if not token:
@@ -37,10 +116,13 @@ def dispatch(version: str, token: str, repository: str = DEFAULT_REPOSITORY,
         if (not re.fullmatch(r"[1-9][0-9]*", failure_run_id)
                 or not re.fullmatch(r"[1-9][0-9]*", failure_attempt)):
             raise ValueError("branch E2E requires a valid failure run ID and attempt")
+        source_run_id, source_attempt = failure_run_id, failure_attempt
+        dispatch_id = uuid.uuid4().hex
         payload = {"ref": destination, "inputs": {
             "version": version,
             "failure_run_id": failure_run_id,
             "failure_attempt": failure_attempt,
+            "dispatch_id": dispatch_id,
         }}
     else:
         if failure_run_id or failure_attempt:
@@ -50,6 +132,8 @@ def dispatch(version: str, token: str, repository: str = DEFAULT_REPOSITORY,
             raise ValueError("docs workflow dispatch requires a valid source run ID and attempt")
         if record_kind not in {"verification", "publication_failure"}:
             raise ValueError("docs workflow dispatch requires a supported record kind")
+        source_run_id, source_attempt = run_id, run_attempt
+        dispatch_id = uuid.uuid4().hex
         payload = {
             "ref": destination,
             "inputs": {
@@ -57,56 +141,27 @@ def dispatch(version: str, token: str, repository: str = DEFAULT_REPOSITORY,
                 "run_id": run_id,
                 "run_attempt": run_attempt,
                 "record_kind": record_kind,
+                "dispatch_id": dispatch_id,
             },
         }
-    payload["return_run_details"] = True
-    body = json.dumps(payload).encode()
-    request = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "Content-Type": "application/json",
-        },
-        method="POST",
+
+    runs_url = workflow_runs_url(repository, destination)
+    _, before_dispatch = _request_json(runs_url, token)
+    baseline_id = _latest_run_id(before_dispatch.get("workflow_runs", []))
+    status, _ = _request_json(url, token, payload)
+    if status not in {200, 204}:
+        raise RuntimeError(f"docs workflow dispatch returned HTTP {status}")
+    expected_run = receiver_run_name(source_run_id, source_attempt, dispatch_id)
+    receiver_id = wait_for_receiver(
+        token, repository, destination, expected_run, baseline_id
     )
-    with urllib.request.urlopen(request, timeout=15) as response:
-        if response.status != 200:
-            raise RuntimeError(f"docs workflow dispatch returned HTTP {response.status}")
-
-        receiver_id = json.load(response).get("workflow_run_id")
-    if type(receiver_id) is not int or receiver_id <= 0:
-        raise ValueError("missing docs workflow run ID")
-    wait_for_receiver(repository, destination, token, receiver_id)
-
-
-def wait_for_receiver(repository: str, branch: str, token: str, run_id: int) -> None:
-    """Keep the retained source available until this dispatch has been consumed."""
-    request = urllib.request.Request(
-        f"https://api.github.com/repos/{repository}/actions/runs/{run_id}",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
-    )
-    print(f"Awaiting docs receiver run {run_id}", flush=True)
-    deadline = time.monotonic() + 600
-    while time.monotonic() < deadline:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            run = json.load(response)
-        if (run.get("id") != run_id or run.get("head_branch") != branch
-                or run.get("event") != "workflow_dispatch"):
-            raise ValueError("docs receiver identity mismatch")
-        if run["status"] == "completed":
-            if run["conclusion"] != "success":
-                raise RuntimeError(f"docs receiver {run_id} ended with {run['conclusion']}")
-            return
-        time.sleep(10)
-    raise TimeoutError(f"docs receiver {run_id} did not finish within ten minutes")
+    print(f"docs_receiver_run_id={receiver_id}")
+    return receiver_id
 
 
 if __name__ == "__main__":
-    import os
     import argparse
+    import os
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")

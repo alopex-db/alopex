@@ -19,6 +19,9 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         cls.publish += (
             ROOT / ".github/workflows/publish-public-report.yml"
         ).read_text()
+        cls.dispatch_helper = (
+            ROOT / "scripts/release/dispatch_docs_ingestion.py"
+        ).read_text()
 
     def test_complete_scenarios_execute_after_exact_version_resolution(self):
         self.assertIn("workflow_call:", self.text)
@@ -64,6 +67,9 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("DOCS_REPO_TOKEN", self.publish)
         self.assertNotIn("docs-431-e2e", self.publish)
         self.assertIn("dispatch_docs_ingestion.py", self.publish)
+        self.assertIn("timeout-minutes: 40", self.publish)
+        self.assertIn("RECEIVER_WAIT_SECONDS = 1800", self.dispatch_helper)
+        self.assertIn("receiver_id = wait_for_receiver(", self.dispatch_helper)
         self.assertIn('--run-id "${REPORT_RUN_ID}"', self.publish)
         self.assertIn('--run-attempt "${REPORT_RUN_ATTEMPT}"', self.publish)
         self.assertIn("--record-kind verification", self.publish)
@@ -85,6 +91,7 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn('--run-id "$RUN_ID"', fallback)
         self.assertIn('--run-attempt "$ATTEMPT"', fallback)
         self.assertIn("--record-kind publication_failure", fallback)
+        self.assertIn("Dispatch docs recovery and wait for receiver", fallback)
         self.assertIn('publication_failure.py" confirm', fallback)
         self.assertIn('publication_failure.py" cleanup', fallback)
         self.assertLess(fallback.index("Preserve original and publication-failure evidence"), fallback.index("Retain immutable failure branch"))
@@ -123,6 +130,7 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}", replay)
         self.assertIn("DOCS_BRANCH: ${{ needs.validate-request.outputs.docs_branch }}", replay)
         self.assertIn('args+=(--branch "${DOCS_BRANCH}" --failure-run-id "${RUN_ID}"', replay)
+        self.assertIn("Dispatch docs recovery and wait for receiver", replay)
         self.assertIn("publication_failure.py\" confirm", replay)
         self.assertIn("publication_failure.py\" cleanup", replay)
         self.assertIn("RUN_ID: ${{ inputs.publication_recovery_run_id }}", replay)

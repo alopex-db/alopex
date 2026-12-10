@@ -24,7 +24,7 @@ jobs:
     name: Publish immutable verification report
     # Publish both successful and failed terminal verification reports.
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     outputs:
       failure_stage: ${{ steps.failure_stage.outputs.stage }}
     permissions:
@@ -138,7 +138,7 @@ jobs:
           git push origin "${branch}"
           echo "branch=${branch}" >> "${GITHUB_OUTPUT}"
 
-      - name: Dispatch docs ingestion
+      - name: Dispatch docs ingestion and wait for receiver
         id: dispatch
         env:
           DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
