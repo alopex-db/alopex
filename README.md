@@ -198,8 +198,18 @@ what you need can still change them.
 
 A commercial feature package built on this OSS foundation — security suite,
 unified query model with enterprise search, SLO-based observability, and
-platform infrastructure services. It is **in architecture design**.
+platform infrastructure services.
 [Discuss a use case](https://asopi.tech/en/services/alopex-enterprise).
+
+Alopex Enterprise is built in order, starting with what a company asks for before it puts real data in a database:
+
+1. **First release:** company sign-in (OIDC) and audit records.
+2. **Second release:** encryption at rest.
+3. **Third release:** column encryption and key management.
+
+[What ships first, and in what order →](https://asopi.tech/en/services/alopex-enterprise/roadmap?utm_source=github&utm_medium=readme&utm_campaign=enterprise_scope)
+
+With the $99 tier you get Alopex Enterprise: full access to its source code. Check what is inside the product with your own hands, and try whether it fits your company before you choose.
 
 ## Contributing
 
@@ -224,7 +234,7 @@ and related tools — and higher tiers let you follow the work before it is publ
 |:--|:--|
 | **$3 / month** | OSS Support — back ongoing development, updates, and releases |
 | **$12 / month** | Early Access — experiments, design drafts, internal notes, and prototypes long before they are public |
-| **$99 / month** | Enterprise-focused Early Access — pre-release capabilities aimed at security and deployment across the asopitech ecosystem |
+| **$99 / month** | With the $99 tier you get Alopex Enterprise: full access to its source code. Check what is inside the product with your own hands, and try whether it fits your company before you choose. You are invited to the private Alopex Enterprise repository, where you can read the roadmap, the research notes, the proof-of-concept code, and the monthly roadmap and decision record at any time, as the work moves forward ([read the public scope first](https://asopi.tech/en/services/alopex-enterprise/roadmap?utm_source=github&utm_medium=readme_sponsor&utm_campaign=enterprise_scope)) |
 
 <p align="center">
   <a href="https://github.com/sponsors/asopitech?metadata_source=alopex_readme&metadata_campaign=sponsor_early_access&metadata_content=readme_sponsor_section"><img alt="Sponsor @asopitech on GitHub Sponsors" src="https://img.shields.io/badge/GitHub%20Sponsors-%E2%9D%A4%20Sponsor%20%40asopitech-db61a2?logo=githubsponsors&logoColor=white&style=for-the-badge"></a>
