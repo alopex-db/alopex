@@ -33,9 +33,16 @@ jobs:
       - uses: ./.github/actions/setup-nim-parser-toolchain
       - run: bash scripts/build-nim-parser.sh --backend host
       - run: cargo build --release --all-features
-      - run: test -x target/release/alopex && shasum -a 256 target/release/alopex
+      - name: Record CLI digest
+        run: |
+          test -x target/release/alopex
+          cd target/release
+          shasum -a 256 alopex > alopex.sha256
+          shasum -a 256 -c alopex.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: alopex-macos-latest
-          path: target/release/alopex
+          path: |
+            target/release/alopex
+            target/release/alopex.sha256
           if-no-files-found: error
