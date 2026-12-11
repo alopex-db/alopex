@@ -198,7 +198,7 @@ what you need can still change them.
 
 A commercial feature package built on this OSS foundation — security suite,
 unified query model with enterprise search, SLO-based observability, and
-platform infrastructure services. It is **in architecture design**.
+platform infrastructure services.
 [Discuss a use case](https://asopi.tech/en/services/alopex-enterprise).
 
 Alopex Enterprise is built in order, starting with what a company asks for before it puts real data in a database:
@@ -208,6 +208,8 @@ Alopex Enterprise is built in order, starting with what a company asks for befor
 3. **Third release:** column encryption and key management.
 
 [What ships first, and in what order →](https://asopi.tech/en/services/alopex-enterprise/roadmap?utm_source=github&utm_medium=readme&utm_campaign=enterprise_scope)
+
+With the $99 tier you get Alopex Enterprise: full access to its source code. Check what is inside the product with your own hands, and try whether it fits your company before you choose.
 
 ## Contributing
 
