@@ -23,16 +23,19 @@ jobs:
           ref: 77ad005e10d96e0e01ec3a2bf371ccdca9fea965
           persist-credentials: false
       - run: test "$(git rev-parse HEAD)" = 77ad005e10d96e0e01ec3a2bf371ccdca9fea965
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+      - name: Verify runner Python and shared Cargo target
+        run: |
+          python -c 'import sys; assert sys.version_info[:2] == (3, 11)'
+          test -d "${CARGO_TARGET_DIR:?}"
+          test ! -e target
+          ln -s "$CARGO_TARGET_DIR" target
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/setup-nim-parser-toolchain
       - run: bash scripts/build-nim-parser.sh --backend host
       - run: cargo build --release --all-features
-      - run: test -x target/release/alopex-cli && shasum -a 256 target/release/alopex-cli
+      - run: test -x target/release/alopex && shasum -a 256 target/release/alopex
       - uses: actions/upload-artifact@v4
         with:
           name: alopex-macos-latest
-          path: target/release/alopex-cli
+          path: target/release/alopex
           if-no-files-found: error
