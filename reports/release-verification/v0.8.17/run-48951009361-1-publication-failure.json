@@ -1,0 +1,12 @@
+{
+  "schema": "alopex-report-publication/v1",
+  "repository": "alopex-db/alopex",
+  "version": "0.8.17",
+  "run_id": "48951009361",
+  "publication_attempt": 1,
+  "publisher_commit": "97e2e2d1c37d3a84a017f15d934bea6f4a39d22c",
+  "outcome": "failure",
+  "stage": "docs_ingestion",
+  "source_artifact": "release-verification-48951009361-1",
+  "verification": null
+}
