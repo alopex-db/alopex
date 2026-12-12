@@ -774,7 +774,8 @@ fn scenario_local_sql_matrix() -> DemoResult {
         ),
         "PRAGMA memory_limit did not succeed",
     )?;
-    let _ = db.execute_sql("SELECT memory_stats() AS memory_stats, io_stats() AS io_stats")?;
+    let _ = db.execute_sql("SELECT memory_stats() AS memory_stats")?;
+    let _ = db.execute_sql("SELECT io_stats() AS io_stats")?;
 
     let failed = db.execute_sql_multi(
         "INSERT INTO metrics VALUES (9, 1, 9, 9.0, '2025-01-15 10:30:09', [0.0, 0.0, 1.0]);\
