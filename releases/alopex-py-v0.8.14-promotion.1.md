@@ -3,7 +3,7 @@
 Commit: `e18e6b5779cd1871072ba0d0d5dd2bee64b46998`
 Measured at: 2026-09-24T08:09:57.505056+00:00
 Profile: `gha-ubuntu-24.04-x64-single-core-v1`
-CPU: AMD EPYC 7763 64-Core Processor
+CPU: unknown
 Environment fingerprint: `5085be655afe9b76`
 Workload signature: `597abb463084432c55db143a75c98ce3f203c44e8b7b3db2adeb300a894565cf`
 

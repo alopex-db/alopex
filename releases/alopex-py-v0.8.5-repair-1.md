@@ -3,7 +3,7 @@
 Commit: `f53a65d191201bfe5774409d31d1a5c808bcec27`
 Measured at: 2026-08-15T01:55:42.450273+00:00
 Profile: `gha-ubuntu-24.04-x64-single-core-v1`
-CPU: INTEL(R) XEON(R) PLATINUM 8573C
+CPU: unknown
 Environment fingerprint: `579e8febe7deb59c`
 Workload signature: `4f278ef6c10700e4cb878107f99c2eb944f98f31bbe9ea60a9c88a95ffe8fdf1`
 

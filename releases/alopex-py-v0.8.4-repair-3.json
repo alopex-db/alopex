@@ -43,35 +43,16 @@
     "commit": "e64a87475233d63929398ed666b818d94b3987cf",
     "dependencies": {
       "alopex": "0.8.4",
-      "cargo": "cargo 1.96.0 (30a34c682 2026-05-25)",
-      "iniconfig": "2.3.0",
       "maturin": "1.14.1",
-      "nim": "unavailable",
       "numpy": "2.4.6",
-      "packaging": "26.3",
-      "patchelf": "patchelf 0.18.0",
       "pip": "26.2",
-      "pluggy": "1.6.0",
       "polars": "1.43.2",
-      "polars-runtime-32": "1.43.2",
-      "py-cpuinfo": "9.0.0",
-      "pygments": "2.20.0",
       "pytest": "9.1.1",
       "pytest-benchmark": "5.2.3",
-      "python": "3.11.11",
-      "rustc": "rustc 1.96.0 (ac68faa20 2026-05-25)",
-      "setuptools": "65.5.0"
+      "python": "3.11.11"
     },
     "environment": {
-      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
-      "cpu_governor": "performance",
-      "fingerprint": "8f2f02d3b3c0fe88",
-      "kernel": "6.17.0-1020-azure",
-      "machine": "x86_64",
-      "profile": "gha-ubuntu-24.04-x64-single-core-v1",
-      "python": "3.11.11",
-      "system": "Linux",
-      "turbo_policy": "no_turbo=0"
+      "fingerprint": "8f2f02d3b3c0fe88"
     },
     "lock_hash": "c162375899bb8028a4ec101608ab5fdbb11ae081a732859ef36d2287ececfb45",
     "measured_at": "2026-08-10T19:51:23.166065+00:00",
