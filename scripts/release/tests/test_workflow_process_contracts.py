@@ -161,6 +161,45 @@ jobs:
         ]
         self.assertEqual(findings, [])
 
+    def test_pinned_native_pip_wheel_requires_setup_python(self) -> None:
+        bad = """
+name: Public verify
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m pip install --target /tmp/pkg numpy==2.2.1
+"""
+        findings = contracts.audit_workflow_text(".github/workflows/public-release-verification.yml", bad)
+        self.assertEqual([f.rule_id for f in findings], ["PINNED_PIP_REQUIRES_SETUP_PYTHON"])
+
+        good = """
+name: Public verify
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python3 -m pip install --target /tmp/pkg numpy==2.2.1
+"""
+        self.assertEqual(
+            contracts.audit_workflow_text(".github/workflows/public-release-verification.yml", good),
+            [],
+        )
+
+    def test_repository_workflows_have_no_unpinned_python_for_pinned_wheels(self) -> None:
+        repo_root = Path(__file__).resolve().parents[3]
+        findings = [
+            f
+            for f in contracts.audit_repository(repo_root)
+            if f.rule_id == "PINNED_PIP_REQUIRES_SETUP_PYTHON"
+        ]
+        self.assertEqual(findings, [])
+
 
 if __name__ == "__main__":
     unittest.main()

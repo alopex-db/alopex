@@ -19,6 +19,10 @@ Checks:
     passing bare `-- bash` to a Python wrapper (on GitHub-hosted Windows
     runners, Windows Python resolves `C:\\Windows\\System32\\bash.exe` (WSL)
     ahead of Git Bash).
+  - PINNED_PIP_REQUIRES_SETUP_PYTHON: requires any job that installs pinned
+    native Python wheels (`numpy==`, `pyarrow==`, `polars==`) via pip to pin
+    Python explicitly with `actions/setup-python@` so runner OS Python upgrades
+    cannot break release/verification jobs.
 """
 
 from __future__ import annotations
@@ -68,6 +72,8 @@ NON_WINDOWS_IF_RE = re.compile(
 BARE_BASH_AFTER_DOUBLE_DASH_RE = re.compile(r"(?:^|\s)--\s+bash(?:\.exe)?(?:\s|$)", re.IGNORECASE)
 TRAILING_DOUBLE_DASH_CONT_RE = re.compile(r"(?:^|\s)--\s*\\\s*$")
 LEADING_BARE_BASH_RE = re.compile(r"^\s*bash(?:\.exe)?(?:\s|$)", re.IGNORECASE)
+PINNED_NATIVE_PIP_WHEEL_RE = re.compile(r"\b(?:numpy|pyarrow|polars)==[0-9]", re.IGNORECASE)
+SETUP_PYTHON_RE = re.compile(r"uses\s*:\s*actions/setup-python@", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -130,6 +136,22 @@ def audit_workflow_text(rel_path: str, text: str) -> list[Finding]:
             is_win_job = True
         if is_win_job:
             windows_job_lines.update(range(start, end + 1))
+
+        if not SETUP_PYTHON_RE.search(block_text):
+            for offset, bline in enumerate(block):
+                if not bline.lstrip(" ").startswith("#") and PINNED_NATIVE_PIP_WHEEL_RE.search(bline):
+                    findings.append(
+                        Finding(
+                            rule_id="PINNED_PIP_REQUIRES_SETUP_PYTHON",
+                            workflow=rel_path,
+                            line=start + offset,
+                            detail=(
+                                "job installs pinned native Python wheels without actions/setup-python; "
+                                "pin python-version explicitly so runner OS Python upgrades cannot break it"
+                            ),
+                        )
+                    )
+                    break
 
     step_excludes_windows = False
     prev_was_double_dash_cont = False
