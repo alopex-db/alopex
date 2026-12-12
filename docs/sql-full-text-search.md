@@ -32,18 +32,71 @@ index with the same configuration and otherwise performs an equivalent scan.
 - `simple` lowercases Unicode alphanumeric/underscore runs. CJK text is
   supported as deterministic Unicode runs; v0.8.10 does not claim dictionary
   segmentation or morphological analysis.
-- `english` adds deterministic ASCII suffix reduction. The supported
-  configurations are deliberately closed to `simple` and `english`.
+- `english` adds deterministic ASCII suffix reduction.
+- `japanese` uses Lindera and compiled IPADIC. Official Japanese analyzer
+  distribution archives include both the native `alopex-fts-japanese` module
+  and the adjacent `ipadic/` dictionary, so the installed bundle works offline.
+  Official release assets provide Linux x86_64, macOS arm64, and Windows x86_64
+  bundles named `alopex-fts-japanese-{version}-{target}.tar.gz`.
+  Set `ALOPEX_FTS_PLUGIN_PATHS` to the absolute module path and restart the
+  process. An explicit `ALOPEX_FTS_IPADIC_DIR` can select a different compiled
+  dictionary. To prepare an offline archive, run
+  `python3 plugins/alopex-fts-japanese/package_offline.py LIBRARY COMPILED_IPADIC ARCHIVE`
+  and extract it on a supported OS and architecture. Multiple module paths use
+  the platform path-list separator. Removing a path and restarting disables
+  that module. A query cannot select a library by filesystem path.
+  Known words are matched by dictionary form; unknown words use their surface.
+  The analyzer keeps particles and auxiliary verbs in the index. Queries over
+  adjacent Japanese text preserve token adjacency as a phrase; whitespace or
+  punctuation separates terms and combines them with AND. No particle stop list
+  is applied, so users can search particles explicitly and headlines can mark
+  them. Fullwidth Latin letters/digits and halfwidth Katakana are compatibility
+  folded for matching while headlines retain the original UTF-8 byte spans.
+  Select the same configuration for indexing and querying:
+
+  ```sql
+  CREATE INDEX articles_body ON articles(body) USING FTS WITH (config = japanese);
+  SELECT headline FROM FTS_SEARCH('articles', 'body', '交通', 'japanese');
+  ```
+
+  Rust hosts may register an additional versioned tokenizer with
+  `alopex_sql::fts::register_analyzer` before opening its indexes. Register the
+  same implementation on each startup. Native modules can use the
+  versioned descriptor in `plugins/include/alopex_fts_v2.h`. The host reads
+  the analyzer identity after initialization and accepts older v1 modules
+  through a compatibility adapter. The identity covers the analysis rules
+  and effective dictionary. Rebuild an index after changing that identity.
+
+  Document and highlight analysis share the same output. A token carries a
+  one-based position, a positive position length and its original UTF-8 byte
+  range. Overlapping ranges can represent both a compound and its constituent
+  words. Query and prefix analysis use consecutive positions with unit
+  lengths. Alternatives at one query position are joined by OR.
+  Japanese document analysis includes both lemma and surface forms at the
+  same position. Prefix input is analyzed in its surface form. Fullwidth Latin
+  letters are folded before analysis. Digits retain their original width, and
+  highlight byte offsets always reference the original text. Rank counts
+  covered positions once, and headline merges overlapping byte ranges.
+  `TO_TSVECTOR` returns an error if the position lengths cannot be represented
+  in its current format. Existing simple and English indexes remain readable.
 - `TO_TSQUERY` supports `&`, `|`, `!`, `<->`, parentheses, and the `:*`
-  prefix suffix. `PLAINTO_TSQUERY` joins words with `&`.
+  prefix suffix. Phrase operands containing `AND` or `NOT` are rejected.
+  `PLAINTO_TSQUERY` joins distinct positions with `&`.
   `WEBSEARCH_TO_TSQUERY` supports quoted phrases, `-term`, and `OR`.
 - FTS index format version `1` stores one posting per distinct normalized term
   and row. The tokenizer and version are part of the persisted-index contract.
 
-Documents are limited to 1 MiB and 65,536 tokens. Queries are limited to
-4 KiB, 1,024 terms, and nesting depth 64. `FTS_SEARCH` returns at most 100,000
-rows. Malformed queries and limit violations fail before partial results are
-returned.
+Documents are limited to 1 MiB and 65,536 tokens, including alternatives.
+Queries are limited to 4 KiB, 1,024 terms, and nesting depth 64.
+`FTS_SEARCH` streams matches on both the scan and index paths. An unordered
+query can stop once it has produced the requested rows. Ranking or sorting may
+need to inspect all matches before returning the requested rows. `LIMIT`,
+`OFFSET`, filters, joins, and `WITH TIES` use the normal SQL execution rules.
+
+A configured `MemoryPolicy` can reject an operation that cannot fit its budget
+or spill supported operations to disk. HTTP response size and output limits
+apply independently. A streaming response can report an error after emitting
+rows.
 
 ## Compatibility and distribution
 

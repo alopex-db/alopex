@@ -12,6 +12,7 @@ use super::Row;
 use super::iterator::ScanIterator;
 
 /// Execute a table scan and return rows with RowIDs.
+#[cfg(test)]
 pub fn execute_scan<'txn, S: KVStore + 'txn>(
     txn: &mut impl SqlTxn<'txn, S>,
     table_meta: &crate::catalog::TableMetadata,

@@ -34,12 +34,36 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       production: ${{ steps.classify.outputs.production }}
+      security: ${{ steps.classify.outputs.security }}
+      hnsw_contract: ${{ steps.classify.outputs.hnsw_contract }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Verify change scope classifier
-        run: bash scripts/ci/test_classify_change_scope.sh
+        run: |
+          bash scripts/ci/test_classify_change_scope.sh
+          python3 -m unittest scripts.ci.test_check_parser_wire_contract scripts.ci.test_pinned_tool_download scripts.ci.test_candidate_macos_runner_contract
+      - name: Verify parser source contract guard
+        run: python3 scripts/ci/test_parser_source_contract.py
+      - name: Verify evidence certificate rotation contracts
+        run: |
+          python3 -B -m unittest discover -s scripts/ops/tests -p 'test_evidence_certificate.py' -v
+          python3 -B -m unittest discover -s scripts/ops/tests -p 'test_verify_evidence_rotation.py' -v
+      - name: Verify read-only S04 peer pidfd lifecycle on Linux
+        run: |
+          python3 -B -m unittest discover -s scripts/ops/tests \
+            -p test_s04_wire_preflight.py \
+            -k test_real_unix_peer_pidfd_tracks_exit_without_docker -v
+      - name: Verify offline S04 socket inventory on Linux
+        run: python3 -B -m unittest discover -s scripts/ops/tests -p test_s04_socket_inventory.py -v
+      - name: Verify signed-index capture and WAL controller contracts
+        env:
+          PYTHONPATH: scripts/test-env:scripts/ops
+        run: |
+          python3 -B -m unittest discover -s scripts/ops/wal_cost_next -p 'test_*.py' -v
+          python3 -B -m unittest discover -s scripts/ops/tests -p 'test_wal_cost_next*.py' -v
+          python3 -B scripts/ops/tests/test_sql_diagnostic_qualification_copy.py -v
       - name: Classify production and release-process changes
         id: classify
         shell: bash
@@ -59,6 +83,42 @@ jobs:
           bash scripts/ci/classify-change-scope.sh "${base_sha}" "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
           [[ "${base_sha}" =~ ^[0-9a-f]{40}$ ]]
           python3 scripts/ci/check_parser_wire_contract.py "${base_sha}" "${GITHUB_SHA}"
+
+  hnsw-contract:
+    name: HNSW public harness contract
+    needs: [scope]
+    if: needs.scope.outputs.hnsw_contract == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.11'
+      - name: Verify bounded HNSW harness contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          private_log="$(mktemp)"
+          trap 'rm -f "${private_log}"' EXIT
+          if python3 -B -m unittest discover -s scripts/performance/tests \
+              -p 'test_hnsw_ci_failure_code.py' >"${private_log}" 2>&1 && \
+             python3 -B -m unittest discover -s scripts/performance/tests \
+              -p 'test_issue681_*.py' >"${private_log}" 2>&1 && \
+             python3 -B -m unittest discover -s scripts/performance/tests \
+              -p 'test_phase_rss.py' >>"${private_log}" 2>&1; then
+            echo '{"case":"HNSW_CI_CONTRACT","outcome":"passed"}'
+          else
+            diagnostic="$(python3 -B scripts/performance/hnsw_ci_failure_code.py "${private_log}" 2>/dev/null)" || diagnostic=""
+            if [[ "${diagnostic}" =~ ^TEST_[A-Z0-9_]{1,80}$ ]]; then
+              printf '{"case":"HNSW_CI_CONTRACT","outcome":"failed","error_code":"%s"}\n' "${diagnostic}"
+            else
+              echo '{"case":"HNSW_CI_CONTRACT","outcome":"failed","error_code":"TEST_UNCLASSIFIED"}'
+            fi
+            exit 1
+          fi
 
   fmt:
     name: Rustfmt
@@ -86,9 +146,10 @@ jobs:
       - name: Run pinned TLC model checker
         shell: bash
         run: |
-          curl -fsSL \
+          bash .github/actions/cargo-deny/download.sh \
             https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar \
-            -o "${RUNNER_TEMP}/tla2tools.jar"
+            936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88 \
+            2274532 "${RUNNER_TEMP}/tla2tools.jar"
           echo "bee4a54f3ee3d4afc347c3240ec2d9e93b075104  ${RUNNER_TEMP}/tla2tools.jar" | sha1sum -c -
           java -XX:+UseParallelGC -cp "${RUNNER_TEMP}/tla2tools.jar" \
             tlc2.TLC formal/tla/sql/SqlTransactionLifecycle.tla
@@ -112,9 +173,6 @@ jobs:
       - name: Build Nim SQL parser library
         shell: bash
         run: bash scripts/build-nim-parser.sh --backend host
-      - name: Run Nim SQL parser tests
-        shell: bash
-        run: bash scripts/test-nim-parser.sh --backend host
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   clippy-beta:
@@ -136,17 +194,14 @@ jobs:
       - name: Build Nim SQL parser library
         shell: bash
         run: bash scripts/build-nim-parser.sh --backend host
-      - name: Run Nim SQL parser tests
-        shell: bash
-        run: bash scripts/test-nim-parser.sh --backend host
       - run: cargo clippy --all-targets --all-features -- -D warnings
 
   test:
     name: Test Suite (${{ matrix.os }}, ${{ matrix.rust }})
     needs: [scope]
-    if: needs.scope.outputs.production == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.16-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted')
+    if: needs.scope.outputs.production == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted')
     # Opt in only for trusted candidate pushes; PRs retain hosted runners.
-    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.16-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted' && 'alopex-v0816-macos' || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted' && 'alopex-v0816-macos' || matrix.os }}
     env:
       ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
       NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
@@ -373,10 +428,6 @@ jobs:
         shell: bash
         run: bash scripts/build-nim-parser.sh --backend host
 
-      - name: Run Nim SQL parser tests
-        shell: bash
-        run: bash scripts/test-nim-parser.sh --backend host
-
       - name: Generate coverage
         env:
           # cargo-llvm-cov は target/llvm-cov-target/ を使い、build.rs が設定した
@@ -396,16 +447,15 @@ jobs:
   security-audit:
     name: Security Audit
     needs: [scope]
-    if: needs.scope.outputs.production == 'true'
+    if: needs.scope.outputs.security == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
       - name: Enforce dependency duplication policy
-        # v2.1.1 packages cargo-deny 0.20.2. Pin the immutable commit so
-        # dependency policy cannot change underneath an unrelated PR.
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25
+        # Execute reviewed controller bytes, not the PR checkout's local action.
+        uses: alopex-db/alopex/.github/actions/cargo-deny@1ac106371815254e11fd6ac20add3494edd3a52f
         with:
           command: check bans
           arguments: --all-features --locked
@@ -419,6 +469,7 @@ jobs:
         run: |
           set -euo pipefail
           tree_file="${RUNNER_TEMP}/alopex-security-dependency-tree.txt"
+          # Remove tree drawing prefixes so an indented reachable crate cannot evade the check.
           cargo tree --locked --workspace --all-features --target all --prefix none --format '{p}' > "${tree_file}"
           if grep -Eq '^rkyv v0\.7\.46([[:space:]]|$)' "${tree_file}"; then
             echo "::error::RUSTSEC-2026-0235 is reachable; remove the exception and upgrade rkyv"
@@ -436,9 +487,9 @@ jobs:
   build:
     name: Build (${{ matrix.os }})
     needs: [scope]
-    if: needs.scope.outputs.production == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.16-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted')
+    if: needs.scope.outputs.production == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted')
     # Opt in only for trusted candidate pushes; PRs retain hosted runners.
-    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.16-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted' && 'alopex-v0816-macos' || matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted' && 'alopex-v0816-macos' || matrix.os }}
     env:
       PYO3_PYTHON: python
       PYTHON_SYS_EXECUTABLE: python
@@ -462,7 +513,14 @@ jobs:
           python-version: "3.11"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        if: runner.environment != 'self-hosted'
+        if: runner.environment != 'self-hosted' && runner.os != 'Windows'
+
+      - name: Verify Windows storage inventory before compilation
+        if: runner.os == 'Windows'
+        run: |
+          python scripts/compatibility/test_storage.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/compatibility/storage.py --log artifacts/windows-wal/storage.jsonl
 
       - name: Setup exact Nim parser toolchain
         uses: ./.github/actions/setup-nim-parser-toolchain
@@ -471,7 +529,32 @@ jobs:
         run: bash scripts/build-nim-parser.sh --backend host
 
       - name: Build
+        if: runner.os != 'Windows'
         run: cargo build --release --all-features
+
+      - name: Bounded Windows release build
+        timeout-minutes: 45
+        if: runner.os == 'Windows'
+        run: python scripts/ci/windows-wal-contract.py --phase build
+
+      - name: Bounded Windows native WAL and LSM contracts
+        timeout-minutes: 45
+        if: runner.os == 'Windows'
+        # Reuse this job's release target. Tiny WAL/LSM publication fixtures
+        # and fail-before-I/O public API contracts; no load/performance workload.
+        run: |
+          python scripts/ci/test_windows_wal_console.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci/test_windows_wal_phases.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ci/windows-wal-contract.py --phase wal-contracts
+
+      - name: Bounded Windows native HNSW contracts
+        timeout-minutes: 45
+        if: runner.os == 'Windows'
+        # Keep compilation and tiny HNSW tests in their own bounded phase.
+        # Run serially on the same host/target; no extra build or test copies.
+        run: python scripts/ci/windows-wal-contract.py --phase hnsw-contracts
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -480,6 +563,21 @@ jobs:
           path: |
             target/release/alopex-cli
             target/release/alopex-cli.exe
+
+      - name: Clean Windows validation outputs
+        if: always() && runner.os == 'Windows'
+        run: |
+          if (Test-Path target) { Remove-Item -Recurse -Force -ErrorAction Stop target }
+          if (Test-Path target) { throw "Windows validation target remains after cleanup" }
+          python scripts/compatibility/storage.py --log artifacts/windows-wal/storage-cleanup.jsonl
+
+      - name: Upload Windows WAL source and storage evidence
+        if: always() && runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-wal-contract
+          path: artifacts/windows-wal/
+          if-no-files-found: error
 
   v08-release-gate:
     name: v0.8 Implementation Surface Contract (${{ matrix.os }})
@@ -533,6 +631,8 @@ jobs:
           echo "ALOPEX_PYTHON=$VENV_PY" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Check KV functional scenarios
+        run: python3 scripts/ci/run_functional.py
       - name: Install Python deps
         run: python -m pip install --upgrade pip maturin pytest numpy
       - name: Setup exact Nim parser toolchain
@@ -540,6 +640,8 @@ jobs:
       - name: Build Nim SQL parser library
         shell: bash
         run: bash scripts/build-nim-parser.sh --backend host
+      - name: Check SQL functional scenarios
+        run: python3 scripts/ci/run_functional.py --sql
       - name: Run Nim SQL parser tests
         shell: bash
         run: bash scripts/test-nim-parser.sh --backend host
@@ -629,7 +731,7 @@ jobs:
 
   ci-success:
     name: CI Success
-    needs: [scope, fmt, formal, clippy, clippy-beta, test, coverage, security-audit, build, v08-release-gate]
+    needs: [scope, hnsw-contract, fmt, formal, clippy, clippy-beta, test, coverage, security-audit, build, v08-release-gate]
     runs-on: ubuntu-latest
     if: ${{ !cancelled() }}
     steps:
@@ -639,20 +741,32 @@ jobs:
             echo "change scope classification failed"
             exit 1
           fi
+          expected_hnsw=skipped
+          if [[ "${{ needs.scope.outputs.hnsw_contract }}" == "true" ]]; then
+            expected_hnsw=success
+          fi
+          if [[ "${{ needs['hnsw-contract'].result }}" != "${expected_hnsw}" ]]; then
+            echo "HNSW harness contract did not match change scope"
+            exit 1
+          fi
           if [[ "${{ needs.scope.outputs.production }}" == "false" ]]; then
+            expected_security=skipped
+            if [[ "${{ needs.scope.outputs.security }}" == "true" ]]; then
+              expected_security=success
+            fi
             if [[ "${{ needs.fmt.result }}" != "skipped" ]] || \
                [[ "${{ needs.formal.result }}" != "skipped" ]] || \
                [[ "${{ needs.clippy.result }}" != "skipped" ]] || \
                [[ "${{ needs.clippy-beta.result }}" != "skipped" ]] || \
                [[ "${{ needs.test.result }}" != "skipped" ]] || \
                [[ "${{ needs.coverage.result }}" != "skipped" ]] || \
-               [[ "${{ needs['security-audit'].result }}" != "skipped" ]] || \
+               [[ "${{ needs['security-audit'].result }}" != "${expected_security}" ]] || \
                [[ "${{ needs.build.result }}" != "skipped" ]] || \
                [[ "${{ needs['v08-release-gate'].result }}" != "skipped" ]]; then
-              echo "release-process-only change unexpectedly ran production verification"
+              echo "non-product change ran an unexpected CI job or missed Security Audit"
               exit 1
             fi
-            echo "Release-process-only change: production verification delegated to its owners"
+            echo "Scoped non-product verification passed"
             exit 0
           fi
           if [[ "${{ needs.fmt.result }}" != "success" ]] || \

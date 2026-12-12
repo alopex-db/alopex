@@ -201,7 +201,7 @@ fn type_error(expected: &str, value: Option<&SqlValue>) -> ExecutorError {
     })
 }
 
-fn numeric_i64(value: Option<&SqlValue>) -> Result<i64> {
+pub(super) fn numeric_i64(value: Option<&SqlValue>) -> Result<i64> {
     match value {
         Some(SqlValue::Integer(v)) => Ok(*v as i64),
         Some(SqlValue::BigInt(v)) => Ok(*v),

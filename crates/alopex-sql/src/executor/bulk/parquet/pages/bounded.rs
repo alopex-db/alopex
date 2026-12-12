@@ -32,6 +32,52 @@ fn nonnegative(value: i32) -> Result<usize> {
     usize::try_from(value).map_err(|_| invalid())
 }
 
+fn validate_page_header_type(header: &PageHeader) -> Result<()> {
+    let present = (
+        header.data_page_header.is_some(),
+        header.index_page_header.is_some(),
+        header.dictionary_page_header.is_some(),
+        header.data_page_header_v2.is_some(),
+    );
+    let valid = match header.type_ {
+        PageType::DATA_PAGE => present == (true, false, false, false),
+        PageType::INDEX_PAGE => matches!(present, (false, _, false, false)),
+        PageType::DICTIONARY_PAGE => present == (false, false, true, false),
+        PageType::DATA_PAGE_V2 => present == (false, false, false, true),
+        _ => false,
+    };
+    if !valid {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn payload_layout(
+    header: &PageHeader,
+    compressed_size: usize,
+    output_size: usize,
+) -> Result<(usize, bool)> {
+    validate_page_header_type(header)?;
+    let (offset, is_compressed) = match header.type_ {
+        PageType::DATA_PAGE_V2 => {
+            let v2 = header.data_page_header_v2.as_ref().ok_or_else(invalid)?;
+            let offset = nonnegative(v2.definition_levels_byte_length)?
+                .checked_add(nonnegative(v2.repetition_levels_byte_length)?)
+                .ok_or_else(invalid)?;
+            (offset, v2.is_compressed.unwrap_or(true))
+        }
+        PageType::DATA_PAGE | PageType::DICTIONARY_PAGE => (0, true),
+        _ => return Err(invalid()),
+    };
+    if offset > compressed_size || offset > output_size {
+        return Err(invalid());
+    }
+    if !is_compressed && compressed_size != output_size {
+        return Err(invalid());
+    }
+    Ok((offset, is_compressed))
+}
+
 struct ScratchReservation<'a> {
     reserved: &'a AtomicU64,
     bytes: Cell<u64>,
@@ -363,6 +409,7 @@ impl BoundedPages {
             if matches!(self.position, Position::Indexed { .. }) && next != end {
                 return Err(invalid());
             }
+            validate_page_header_type(&header)?;
             if header.type_ == PageType::INDEX_PAGE {
                 self.advance(next);
                 continue;
@@ -395,8 +442,7 @@ impl BoundedPages {
                     {
                         return Err(invalid());
                     }
-                    nonnegative(values.definition_levels_byte_length)?;
-                    nonnegative(values.repetition_levels_byte_length)?;
+                    payload_layout(&header, size, nonnegative(header.uncompressed_page_size)?)?;
                 }
                 _ => return Err(invalid()),
             }
@@ -422,6 +468,8 @@ impl BoundedPages {
         if compressed_size as u64 > self.limit || output_size as u64 > self.limit {
             return Err(invalid());
         }
+        let (offset, is_compressed) =
+            payload_layout(&pending.header, compressed_size, output_size)?;
         let mut input = super::super::input::InputFile::from(Arc::clone(&self.file)).cursor();
         input.seek(SeekFrom::Start(pending.data))?;
         let mut compressed = vec![0; compressed_size];
@@ -431,28 +479,13 @@ impl BoundedPages {
         {
             return Err(ParquetError::General("Page CRC checksum mismatch".into()));
         }
-        let (offset, is_compressed) = match pending.header.data_page_header_v2.as_ref() {
-            Some(header) => (
-                nonnegative(header.definition_levels_byte_length)?
-                    .checked_add(nonnegative(header.repetition_levels_byte_length)?)
-                    .ok_or_else(invalid)?,
-                header.is_compressed.unwrap_or(true),
-            ),
-            None => (0, true),
-        };
-        if offset > compressed_size || offset > output_size {
-            return Err(invalid());
-        }
         if !is_compressed {
-            if compressed_size != output_size {
-                return Err(invalid());
-            }
             return Ok(Bytes::from(compressed));
         }
         let mut output = vec![0; output_size];
         output[..offset].copy_from_slice(&compressed[..offset]);
         match self.compression {
-            Compression::GZIP(_) => {
+            Compression::GZIP(_) if compressed_size != offset || output_size != offset => {
                 let mut decoder = flate2::bufread::MultiGzDecoder::new(&compressed[offset..]);
                 decoder.read_exact(&mut output[offset..])?;
                 let mut extra = [0];
@@ -462,6 +495,7 @@ impl BoundedPages {
                     ));
                 }
             }
+            Compression::GZIP(_) => {}
             Compression::ZSTD(_) if compressed_size != offset || output_size != offset => {
                 decode_zstd(
                     &compressed[offset..],
@@ -585,6 +619,1057 @@ impl PageReader for BoundedPages {
         match self.position {
             Position::Indexed { .. } => Ok(true),
             Position::Sequential { .. } => Ok(self.peek_next_page()?.is_none()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod page_reader_tests {
+    use super::*;
+    use flate2::Compression as GzipLevel;
+    use flate2::write::GzEncoder;
+    use parquet_wire::format::{
+        DataPageHeader, DataPageHeaderV2, DictionaryPageHeader, Encoding, IndexPageHeader,
+    };
+    use std::io::Write;
+    use thrift::protocol::TCompactOutputProtocol;
+
+    fn page_bytes(kind: PageType) -> Vec<u8> {
+        let compressed = GzEncoder::new(Vec::new(), GzipLevel::default())
+            .finish()
+            .unwrap();
+        let header = PageHeader {
+            type_: kind,
+            uncompressed_page_size: 0,
+            compressed_page_size: i32::try_from(compressed.len()).unwrap(),
+            crc: None,
+            data_page_header: (kind == PageType::DATA_PAGE).then(|| {
+                DataPageHeader::new(3, Encoding::PLAIN, Encoding::RLE, Encoding::RLE, None)
+            }),
+            index_page_header: (kind == PageType::INDEX_PAGE).then(IndexPageHeader::new),
+            dictionary_page_header: (kind == PageType::DICTIONARY_PAGE)
+                .then(|| DictionaryPageHeader::new(2, Encoding::PLAIN, Some(true))),
+            data_page_header_v2: (kind == PageType::DATA_PAGE_V2)
+                .then(|| DataPageHeaderV2::new(3, 0, 3, Encoding::PLAIN, 0, 0, Some(true), None)),
+        };
+        let mut bytes = Vec::new();
+        header
+            .write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut bytes))
+            .unwrap();
+        bytes.extend(compressed);
+        bytes
+    }
+
+    fn fixture(kinds: &[PageType]) -> (Arc<File>, Vec<PageLocation>, u64) {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut pages = Vec::new();
+        let mut offset = 0_i64;
+        for (index, kind) in kinds.iter().enumerate() {
+            let bytes = page_bytes(*kind);
+            file.write_all(&bytes).unwrap();
+            pages.push(PageLocation {
+                offset,
+                compressed_page_size: i32::try_from(bytes.len()).unwrap(),
+                first_row_index: if *kind == PageType::DICTIONARY_PAGE
+                    || *kind == PageType::INDEX_PAGE
+                {
+                    -1
+                } else {
+                    i64::try_from(index).unwrap()
+                },
+            });
+            offset += i64::try_from(bytes.len()).unwrap();
+        }
+        (Arc::new(file), pages, u64::try_from(offset).unwrap())
+    }
+
+    fn reader(file: Arc<File>, position: Position, chunk_end: u64) -> BoundedPages {
+        BoundedPages {
+            file,
+            position,
+            pending: None,
+            physical_type: Type::INT64,
+            limit: 1_048_576,
+            chunk_start: 0,
+            chunk_end,
+            compression: Compression::GZIP(Default::default()),
+            reserved_bytes: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn positioned(
+        file: Arc<File>,
+        pages: Vec<PageLocation>,
+        end: u64,
+        indexed: bool,
+    ) -> BoundedPages {
+        let position = if indexed {
+            Position::Indexed {
+                pages: pages.into(),
+                total_rows: 3,
+            }
+        } else {
+            Position::Sequential { offset: 0, end }
+        };
+        reader(file, position, end)
+    }
+
+    #[test]
+    fn page_kind_and_position_matrix_preserves_peek_and_page() {
+        for indexed in [false, true] {
+            for kind in [
+                PageType::DICTIONARY_PAGE,
+                PageType::DATA_PAGE,
+                PageType::DATA_PAGE_V2,
+                PageType::INDEX_PAGE,
+            ] {
+                let (file, pages, end) = fixture(&[kind]);
+                let mut reader = positioned(file, pages, end, indexed);
+                if kind == PageType::INDEX_PAGE {
+                    assert!(reader.peek_next_page().unwrap().is_none());
+                    assert!(reader.get_next_page().unwrap().is_none());
+                    continue;
+                }
+                let first = reader.peek_next_page().unwrap().unwrap();
+                let again = reader.peek_next_page().unwrap().unwrap();
+                assert_eq!(first.num_rows, again.num_rows);
+                assert_eq!(first.num_levels, again.num_levels);
+                assert_eq!(first.is_dict, again.is_dict);
+                assert_eq!(first.is_dict, kind == PageType::DICTIONARY_PAGE);
+                assert_eq!(
+                    first.num_rows,
+                    if (indexed && !first.is_dict) || kind == PageType::DATA_PAGE_V2 {
+                        Some(3)
+                    } else {
+                        None
+                    }
+                );
+                assert_eq!(
+                    first.num_levels,
+                    if indexed || first.is_dict {
+                        None
+                    } else {
+                        Some(3)
+                    }
+                );
+                let page = reader.get_next_page().unwrap().unwrap();
+                match (kind, page) {
+                    (
+                        PageType::DICTIONARY_PAGE,
+                        Page::DictionaryPage {
+                            num_values: 2,
+                            is_sorted: true,
+                            ..
+                        },
+                    )
+                    | (PageType::DATA_PAGE, Page::DataPage { num_values: 3, .. })
+                    | (
+                        PageType::DATA_PAGE_V2,
+                        Page::DataPageV2 {
+                            num_values: 3,
+                            num_rows: 3,
+                            ..
+                        },
+                    ) => {}
+                    (_, page) => panic!("wrong page kind: {page:?}"),
+                }
+                assert!(reader.peek_next_page().unwrap().is_none());
+                assert!(reader.get_next_page().unwrap().is_none());
+                reader.skip_next_page().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn skip_and_peek_advance_exactly_once_in_both_modes() {
+        for indexed in [false, true] {
+            let kinds = [
+                PageType::INDEX_PAGE,
+                PageType::DICTIONARY_PAGE,
+                PageType::DATA_PAGE,
+                PageType::DATA_PAGE_V2,
+            ];
+            let (file, mut pages, end) = fixture(&kinds);
+            pages[2].first_row_index = 0;
+            pages[3].first_row_index = 1;
+            let mut reader = positioned(file, pages, end, indexed);
+            assert!(reader.peek_next_page().unwrap().unwrap().is_dict);
+            reader.skip_next_page().unwrap();
+            let first = reader.peek_next_page().unwrap().unwrap();
+            assert!(!first.is_dict);
+            assert_eq!(first.num_rows, if indexed { Some(1) } else { None });
+            assert!(matches!(
+                reader.get_next_page().unwrap(),
+                Some(Page::DataPage { .. })
+            ));
+            let second = reader.peek_next_page().unwrap().unwrap();
+            assert_eq!(second.num_rows, Some(if indexed { 2 } else { 3 }));
+            reader.skip_next_page().unwrap();
+            assert!(reader.peek_next_page().unwrap().is_none());
+            assert!(reader.get_next_page().unwrap().is_none());
+            assert!(reader.at_record_boundary().unwrap());
+        }
+    }
+
+    #[test]
+    fn malformed_positions_fail_before_page_delivery() {
+        let (file, pages, end) = fixture(&[PageType::DATA_PAGE, PageType::DATA_PAGE_V2]);
+        let cases = [
+            Position::Sequential {
+                offset: end + 1,
+                end,
+            },
+            Position::Indexed {
+                pages: vec![PageLocation {
+                    offset: -1,
+                    ..pages[0].clone()
+                }]
+                .into(),
+                total_rows: 3,
+            },
+            Position::Indexed {
+                pages: vec![PageLocation {
+                    compressed_page_size: pages[0].compressed_page_size + 1,
+                    ..pages[0].clone()
+                }]
+                .into(),
+                total_rows: 3,
+            },
+            Position::Indexed {
+                pages: vec![
+                    PageLocation {
+                        first_row_index: 4,
+                        ..pages[0].clone()
+                    },
+                    PageLocation {
+                        first_row_index: 3,
+                        ..pages[1].clone()
+                    },
+                ]
+                .into(),
+                total_rows: 3,
+            },
+        ];
+        for position in cases {
+            let mut reader = reader(Arc::clone(&file), position, end);
+            assert!(reader.peek_next_page().is_err());
+        }
+        let mut outside = reader(file, Position::Sequential { offset: 0, end }, end);
+        outside.chunk_start = 1;
+        assert!(outside.get_next_page().is_err());
+    }
+
+    fn custom_page_bytes(header: PageHeader, payload: &[u8]) -> (Vec<u8>, u64) {
+        let mut bytes = Vec::new();
+        header
+            .write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut bytes))
+            .unwrap();
+        let data_offset = bytes.len() as u64;
+        bytes.extend_from_slice(payload);
+        (bytes, data_offset)
+    }
+
+    #[test]
+    fn rejects_mismatched_page_type_and_subheaders_in_both_modes() {
+        let compressed = GzEncoder::new(Vec::new(), GzipLevel::default())
+            .finish()
+            .unwrap();
+        let v1 = || DataPageHeader::new(3, Encoding::PLAIN, Encoding::RLE, Encoding::RLE, None);
+        let idx = IndexPageHeader::new;
+        let dict = || DictionaryPageHeader::new(2, Encoding::PLAIN, Some(true));
+        let v2 = || DataPageHeaderV2::new(3, 0, 3, Encoding::PLAIN, 0, 0, Some(false), None);
+        let bad_headers = [
+            PageHeader::new(
+                PageType::DATA_PAGE,
+                0,
+                compressed.len() as i32,
+                None,
+                Some(v1()),
+                None,
+                None,
+                Some(v2()),
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE,
+                0,
+                compressed.len() as i32,
+                None,
+                Some(v1()),
+                None,
+                Some(dict()),
+                None,
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE,
+                0,
+                compressed.len() as i32,
+                None,
+                Some(v1()),
+                Some(idx()),
+                None,
+                None,
+            ),
+            PageHeader::new(
+                PageType::DICTIONARY_PAGE,
+                0,
+                compressed.len() as i32,
+                None,
+                None,
+                None,
+                Some(dict()),
+                Some(v2()),
+            ),
+            PageHeader::new(
+                PageType::DICTIONARY_PAGE,
+                0,
+                compressed.len() as i32,
+                None,
+                Some(v1()),
+                None,
+                Some(dict()),
+                None,
+            ),
+            PageHeader::new(
+                PageType::DICTIONARY_PAGE,
+                0,
+                compressed.len() as i32,
+                None,
+                None,
+                Some(idx()),
+                Some(dict()),
+                None,
+            ),
+            PageHeader::new(
+                PageType::INDEX_PAGE,
+                0,
+                compressed.len() as i32,
+                None,
+                None,
+                Some(idx()),
+                None,
+                Some(v2()),
+            ),
+            PageHeader::new(
+                PageType::INDEX_PAGE,
+                0,
+                compressed.len() as i32,
+                None,
+                Some(v1()),
+                None,
+                None,
+                None,
+            ),
+            PageHeader::new(
+                PageType::INDEX_PAGE,
+                0,
+                compressed.len() as i32,
+                None,
+                None,
+                None,
+                Some(dict()),
+                None,
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                0,
+                compressed.len() as i32,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                0,
+                compressed.len() as i32,
+                None,
+                Some(v1()),
+                None,
+                None,
+                Some(v2()),
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                0,
+                compressed.len() as i32,
+                None,
+                None,
+                None,
+                Some(dict()),
+                Some(v2()),
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                0,
+                compressed.len() as i32,
+                None,
+                None,
+                Some(idx()),
+                None,
+                Some(v2()),
+            ),
+            PageHeader::new(
+                PageType(99),
+                0,
+                compressed.len() as i32,
+                None,
+                None,
+                None,
+                None,
+                Some(v2()),
+            ),
+        ];
+
+        for bad_header in bad_headers {
+            let is_dict = bad_header.type_ == PageType::DICTIONARY_PAGE;
+            let (bytes, _) = custom_page_bytes(bad_header, &compressed);
+            let end = bytes.len() as u64;
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&bytes).unwrap();
+            let file = Arc::new(file);
+            for indexed in [false, true] {
+                let pages = vec![PageLocation {
+                    offset: 0,
+                    compressed_page_size: i32::try_from(end).unwrap(),
+                    first_row_index: if is_dict { -1 } else { 0 },
+                }];
+                for op in [0, 1, 2] {
+                    let mut r = positioned(Arc::clone(&file), pages.clone(), end, indexed);
+                    let res = match op {
+                        0 => r.peek_next_page().map(|_| ()),
+                        1 => r.get_next_page().map(|_| ()),
+                        _ => r.skip_next_page(),
+                    };
+                    assert!(res.is_err(), "indexed={indexed} op={op}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_payload_enforces_page_type_directly() {
+        let v1 = || DataPageHeader::new(1, Encoding::PLAIN, Encoding::RLE, Encoding::RLE, None);
+        let idx = IndexPageHeader::new;
+        let dict = || DictionaryPageHeader::new(1, Encoding::PLAIN, Some(false));
+        let v2_uncompressed =
+            || DataPageHeaderV2::new(1, 0, 1, Encoding::PLAIN, 1, 1, Some(false), None);
+
+        // Verify valid header types first, including INDEX_PAGE with None/Some.
+        for valid in [
+            PageHeader::new(
+                PageType::DATA_PAGE,
+                4,
+                4,
+                None,
+                Some(v1()),
+                None,
+                None,
+                None,
+            ),
+            PageHeader::new(PageType::INDEX_PAGE, 0, 0, None, None, None, None, None),
+            PageHeader::new(
+                PageType::INDEX_PAGE,
+                0,
+                0,
+                None,
+                None,
+                Some(idx()),
+                None,
+                None,
+            ),
+            PageHeader::new(
+                PageType::DICTIONARY_PAGE,
+                4,
+                4,
+                None,
+                None,
+                None,
+                Some(dict()),
+                None,
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                4,
+                4,
+                None,
+                None,
+                None,
+                None,
+                Some(v2_uncompressed()),
+            ),
+        ] {
+            assert!(validate_page_header_type(&valid).is_ok());
+        }
+
+        let payload = [0x11_u8, 0x22, 0x33, 0x44];
+        let mut raw_file = tempfile::tempfile().unwrap();
+        raw_file.write_all(&payload).unwrap();
+        let r_raw = reader(
+            Arc::new(raw_file),
+            Position::Sequential {
+                offset: 0,
+                end: payload.len() as u64,
+            },
+            payload.len() as u64,
+        );
+
+        let mut gz_encoder = GzEncoder::new(Vec::new(), GzipLevel::default());
+        gz_encoder.write_all(&payload).unwrap();
+        let gz_payload = gz_encoder.finish().unwrap();
+        let mut gz_file = tempfile::tempfile().unwrap();
+        gz_file.write_all(&gz_payload).unwrap();
+        let r_gz = reader(
+            Arc::new(gz_file),
+            Position::Sequential {
+                offset: 0,
+                end: gz_payload.len() as u64,
+            },
+            gz_payload.len() as u64,
+        );
+        let gz_len = gz_payload.len() as i32;
+
+        // Every mismatched or unknown type must fail both validate_page_header_type() directly
+        // and read_payload() even when the file holds a valid compressed GZIP stream.
+        let invalid_type_headers = |compressed_len: i32, v2_sub: DataPageHeaderV2| {
+            [
+                PageHeader::new(
+                    PageType::DATA_PAGE,
+                    4,
+                    compressed_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                PageHeader::new(
+                    PageType::DATA_PAGE,
+                    4,
+                    compressed_len,
+                    None,
+                    Some(v1()),
+                    Some(idx()),
+                    None,
+                    None,
+                ),
+                PageHeader::new(
+                    PageType::DATA_PAGE,
+                    4,
+                    compressed_len,
+                    None,
+                    Some(v1()),
+                    None,
+                    Some(dict()),
+                    None,
+                ),
+                PageHeader::new(
+                    PageType::DATA_PAGE,
+                    4,
+                    compressed_len,
+                    None,
+                    Some(v1()),
+                    None,
+                    None,
+                    Some(v2_sub.clone()),
+                ),
+                PageHeader::new(
+                    PageType::DICTIONARY_PAGE,
+                    4,
+                    compressed_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                PageHeader::new(
+                    PageType::DICTIONARY_PAGE,
+                    4,
+                    compressed_len,
+                    None,
+                    Some(v1()),
+                    None,
+                    Some(dict()),
+                    None,
+                ),
+                PageHeader::new(
+                    PageType::DICTIONARY_PAGE,
+                    4,
+                    compressed_len,
+                    None,
+                    None,
+                    Some(idx()),
+                    Some(dict()),
+                    None,
+                ),
+                PageHeader::new(
+                    PageType::DICTIONARY_PAGE,
+                    4,
+                    compressed_len,
+                    None,
+                    None,
+                    None,
+                    Some(dict()),
+                    Some(v2_sub.clone()),
+                ),
+                PageHeader::new(
+                    PageType::INDEX_PAGE,
+                    4,
+                    compressed_len,
+                    None,
+                    Some(v1()),
+                    None,
+                    None,
+                    None,
+                ),
+                PageHeader::new(
+                    PageType::INDEX_PAGE,
+                    4,
+                    compressed_len,
+                    None,
+                    None,
+                    None,
+                    Some(dict()),
+                    None,
+                ),
+                PageHeader::new(
+                    PageType::INDEX_PAGE,
+                    4,
+                    compressed_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(v2_sub.clone()),
+                ),
+                PageHeader::new(
+                    PageType::DATA_PAGE_V2,
+                    4,
+                    compressed_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                PageHeader::new(
+                    PageType::DATA_PAGE_V2,
+                    4,
+                    compressed_len,
+                    None,
+                    Some(v1()),
+                    None,
+                    None,
+                    Some(v2_sub.clone()),
+                ),
+                PageHeader::new(
+                    PageType::DATA_PAGE_V2,
+                    4,
+                    compressed_len,
+                    None,
+                    None,
+                    Some(idx()),
+                    None,
+                    Some(v2_sub.clone()),
+                ),
+                PageHeader::new(
+                    PageType::DATA_PAGE_V2,
+                    4,
+                    compressed_len,
+                    None,
+                    None,
+                    None,
+                    Some(dict()),
+                    Some(v2_sub),
+                ),
+                PageHeader::new(
+                    PageType(99),
+                    4,
+                    compressed_len,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            ]
+        };
+
+        for header in invalid_type_headers(
+            gz_len,
+            DataPageHeaderV2::new(1, 0, 1, Encoding::PLAIN, 0, 0, Some(true), None),
+        ) {
+            assert!(validate_page_header_type(&header).is_err());
+            let pending = Pending {
+                header,
+                data: 0,
+                next: gz_payload.len() as u64,
+                rows: Some(1),
+            };
+            assert!(r_gz.read_payload(&pending).is_err());
+        }
+
+        // Valid INDEX_PAGE headers cannot be read as payload either.
+        for index_header in [
+            PageHeader::new(
+                PageType::INDEX_PAGE,
+                4,
+                gz_len,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            PageHeader::new(
+                PageType::INDEX_PAGE,
+                4,
+                gz_len,
+                None,
+                None,
+                Some(idx()),
+                None,
+                None,
+            ),
+        ] {
+            let pending = Pending {
+                header: index_header,
+                data: 0,
+                next: gz_payload.len() as u64,
+                rows: None,
+            };
+            assert!(r_gz.read_payload(&pending).is_err());
+        }
+
+        // Raw-bytes checks: V2 uncompressed bypass rejection and V2 offset/size bounds.
+        let mut raw_rejected: Vec<PageHeader> = invalid_type_headers(4, v2_uncompressed()).into();
+        raw_rejected.extend([
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                4,
+                4,
+                None,
+                None,
+                None,
+                None,
+                Some(DataPageHeaderV2::new(
+                    1,
+                    0,
+                    1,
+                    Encoding::PLAIN,
+                    3,
+                    2,
+                    Some(false),
+                    None,
+                )),
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                3,
+                4,
+                None,
+                None,
+                None,
+                None,
+                Some(DataPageHeaderV2::new(
+                    1,
+                    0,
+                    1,
+                    Encoding::PLAIN,
+                    2,
+                    2,
+                    Some(true),
+                    None,
+                )),
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                5,
+                3,
+                None,
+                None,
+                None,
+                None,
+                Some(DataPageHeaderV2::new(
+                    1,
+                    0,
+                    1,
+                    Encoding::PLAIN,
+                    2,
+                    2,
+                    Some(true),
+                    None,
+                )),
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                4,
+                4,
+                None,
+                None,
+                None,
+                None,
+                Some(DataPageHeaderV2::new(
+                    1,
+                    0,
+                    1,
+                    Encoding::PLAIN,
+                    i32::MAX,
+                    i32::MAX,
+                    Some(false),
+                    None,
+                )),
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                8,
+                4,
+                None,
+                None,
+                None,
+                None,
+                Some(v2_uncompressed()),
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                4,
+                4,
+                None,
+                None,
+                None,
+                None,
+                Some(DataPageHeaderV2::new(
+                    1,
+                    0,
+                    1,
+                    Encoding::PLAIN,
+                    -1,
+                    0,
+                    Some(false),
+                    None,
+                )),
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                4,
+                4,
+                None,
+                None,
+                None,
+                None,
+                Some(DataPageHeaderV2::new(
+                    1,
+                    0,
+                    1,
+                    Encoding::PLAIN,
+                    0,
+                    -1,
+                    Some(false),
+                    None,
+                )),
+            ),
+        ]);
+
+        for header in raw_rejected {
+            let pending = Pending {
+                header,
+                data: 0,
+                next: payload.len() as u64,
+                rows: Some(1),
+            };
+            assert!(r_raw.read_payload(&pending).is_err());
+        }
+    }
+
+    #[test]
+    fn data_page_v2_preserves_levels_compression_modes_all_null_and_crc() {
+        let compress = |compression: Compression, raw: &[u8]| {
+            let mut codec = parquet::compression::create_codec(
+                compression,
+                &parquet::compression::CodecOptions::default(),
+            )
+            .unwrap()
+            .unwrap();
+            let mut out = Vec::new();
+            codec.compress(raw, &mut out).unwrap();
+            out
+        };
+
+        let levels = [0x04_u8, 0x01, 0x05];
+        let values = [0x11_u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+
+        for compression in [
+            Compression::GZIP(Default::default()),
+            Compression::ZSTD(Default::default()),
+            Compression::BROTLI(Default::default()),
+        ] {
+            let compressed_values = compress(compression, &values);
+            let empty_compressed = compress(compression, &[]);
+
+            let mut uncompressed_payload = levels.to_vec();
+            uncompressed_payload.extend_from_slice(&values);
+
+            let mut compressed_payload = levels.to_vec();
+            compressed_payload.extend_from_slice(&compressed_values);
+
+            let mut empty_stream_payload = levels.to_vec();
+            empty_stream_payload.extend_from_slice(&empty_compressed);
+
+            let cases = [
+                (
+                    "uncompressed_flag_false",
+                    DataPageHeaderV2::new(3, 1, 2, Encoding::PLAIN, 2, 1, Some(false), None),
+                    uncompressed_payload.len() as i32,
+                    uncompressed_payload.clone(),
+                    uncompressed_payload.clone(),
+                ),
+                (
+                    "compressed_flag_none_defaults_true",
+                    DataPageHeaderV2::new(3, 1, 2, Encoding::PLAIN, 2, 1, None, None),
+                    uncompressed_payload.len() as i32,
+                    compressed_payload.clone(),
+                    uncompressed_payload.clone(),
+                ),
+                (
+                    "all_null_empty_values_no_stream",
+                    DataPageHeaderV2::new(3, 3, 3, Encoding::PLAIN, 2, 1, Some(true), None),
+                    levels.len() as i32,
+                    levels.to_vec(),
+                    levels.to_vec(),
+                ),
+                (
+                    "all_null_empty_values_with_empty_stream",
+                    DataPageHeaderV2::new(3, 3, 3, Encoding::PLAIN, 2, 1, Some(true), None),
+                    levels.len() as i32,
+                    empty_stream_payload,
+                    levels.to_vec(),
+                ),
+            ];
+
+            for (label, v2, uncompressed_len, payload, expected) in cases {
+                let crc = crc32fast::hash(&payload) as i32;
+                let header = PageHeader::new(
+                    PageType::DATA_PAGE_V2,
+                    uncompressed_len,
+                    payload.len() as i32,
+                    Some(crc),
+                    None,
+                    None,
+                    None,
+                    Some(v2),
+                );
+                let (bytes, data_offset) = custom_page_bytes(header, &payload);
+                let end = bytes.len() as u64;
+                let mut file = tempfile::tempfile().unwrap();
+                file.write_all(&bytes).unwrap();
+                let mut r = BoundedPages {
+                    file: Arc::new(file),
+                    position: Position::Sequential { offset: 0, end },
+                    pending: None,
+                    physical_type: Type::INT64,
+                    limit: 1_048_576,
+                    chunk_start: 0,
+                    chunk_end: end,
+                    compression,
+                    reserved_bytes: Arc::new(AtomicU64::new(0)),
+                };
+                let Page::DataPageV2 { buf, .. } = r.get_next_page().unwrap().unwrap() else {
+                    panic!("expected DataPageV2 for {label}");
+                };
+                assert_eq!(buf.as_ref(), expected.as_slice(), "{label}");
+
+                // Corrupt one payload byte and verify CRC mismatch fails cleanly.
+                let mut corrupted = bytes;
+                corrupted[data_offset as usize] ^= 0x01;
+                let mut bad_file = tempfile::tempfile().unwrap();
+                bad_file.write_all(&corrupted).unwrap();
+                let mut bad_r = BoundedPages {
+                    file: Arc::new(bad_file),
+                    position: Position::Sequential { offset: 0, end },
+                    pending: None,
+                    physical_type: Type::INT64,
+                    limit: 1_048_576,
+                    chunk_start: 0,
+                    chunk_end: end,
+                    compression,
+                    reserved_bytes: Arc::new(AtomicU64::new(0)),
+                };
+                let err = bad_r.get_next_page().unwrap_err();
+                assert!(
+                    err.to_string().contains("Page CRC checksum mismatch"),
+                    "unexpected error for {label}: {err}"
+                );
+            }
+
+            // Corrupted or truncated streams when only one of compressed_size / output_size
+            // equals offset must still enter the codec decoder and fail.
+            let mut garbage_stream = levels.to_vec();
+            garbage_stream.extend_from_slice(&[0xde, 0xad]);
+            for (uncompressed_len, payload) in [
+                (levels.len() as i32, garbage_stream),
+                ((levels.len() + 4) as i32, levels.to_vec()),
+            ] {
+                let header = PageHeader::new(
+                    PageType::DATA_PAGE_V2,
+                    uncompressed_len,
+                    payload.len() as i32,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(DataPageHeaderV2::new(
+                        3,
+                        3,
+                        3,
+                        Encoding::PLAIN,
+                        2,
+                        1,
+                        Some(true),
+                        None,
+                    )),
+                );
+                let (bytes, _) = custom_page_bytes(header, &payload);
+                let end = bytes.len() as u64;
+                let mut bad_file = tempfile::tempfile().unwrap();
+                bad_file.write_all(&bytes).unwrap();
+                let mut bad_r = BoundedPages {
+                    file: Arc::new(bad_file),
+                    position: Position::Sequential { offset: 0, end },
+                    pending: None,
+                    physical_type: Type::INT64,
+                    limit: 1_048_576,
+                    chunk_start: 0,
+                    chunk_end: end,
+                    compression,
+                    reserved_bytes: Arc::new(AtomicU64::new(0)),
+                };
+                assert!(bad_r.get_next_page().is_err());
+            }
+        }
+
+        // Invalid V2 counts and offset-exceeding-size declarations fail in prepare().
+        for bad_v2 in [
+            DataPageHeaderV2::new(2, 3, 2, Encoding::PLAIN, 0, 0, Some(true), None),
+            DataPageHeaderV2::new(2, 0, 3, Encoding::PLAIN, 0, 0, Some(true), None),
+            DataPageHeaderV2::new(2, 0, 2, Encoding::PLAIN, 4, 0, Some(false), None),
+        ] {
+            let header = PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                2,
+                2,
+                None,
+                None,
+                None,
+                None,
+                Some(bad_v2),
+            );
+            let (bytes, _) = custom_page_bytes(header, &[0, 0]);
+            let end = bytes.len() as u64;
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&bytes).unwrap();
+            let mut r = reader(Arc::new(file), Position::Sequential { offset: 0, end }, end);
+            assert!(r.peek_next_page().is_err());
         }
     }
 }

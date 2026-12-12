@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use alopex_cluster::{AuthenticatedSubject, TableLifecycleEffect};
 use alopex_core::async_runtime::{BoxFuture, BoxStream};
@@ -74,8 +74,27 @@ pub struct TxnHandle {
     inner: Arc<TxnHandleInner>,
 }
 
+/// A table and its attached indexes at one transaction lifecycle boundary.
+#[derive(Clone)]
+pub struct CatalogTableState {
+    pub(crate) name: String,
+    pub(crate) table: Option<TableMetadata>,
+    pub(crate) indexes: Vec<IndexMetadata>,
+}
+
 #[derive(Clone)]
 pub enum CatalogRollbackEffect {
+    /// Restore only the table names affected by a schema evolution request.
+    /// Keep each request in order; repeated ALTERs must unwind in reverse order.
+    RestoreTables {
+        before: Vec<CatalogTableState>,
+        after: Vec<CatalogTableState>,
+    },
+    /// Restore catalog snapshots after effect collection failed while the
+    /// coordinator still owns the exclusive catalog transaction gate.
+    RestoreTablesAfterBookkeepingFailure {
+        before: Vec<CatalogTableState>,
+    },
     DropTable {
         table_name: String,
         table_id: u32,
@@ -233,17 +252,34 @@ impl TxnHandle {
     pub(crate) fn execute_multi_with_operation<'a>(
         &'a self,
         sql: &'a str,
+        operation: &'a tokio::sync::OwnedMutexGuard<()>,
+    ) -> BoxFuture<'a, alopex_sql::executor::Result<Vec<ExecutionResult>>> {
+        self.execute_multi_with_operation_and_trace(sql, operation, None)
+    }
+
+    pub(crate) fn execute_multi_with_operation_and_trace<'a>(
+        &'a self,
+        sql: &'a str,
         _operation: &'a tokio::sync::OwnedMutexGuard<()>,
+        trace_id: Option<Uuid>,
     ) -> BoxFuture<'a, alopex_sql::executor::Result<Vec<ExecutionResult>>> {
         Box::pin(async move {
+            let lock_started = trace_id.map(|_| Instant::now());
             let mut guard = self.inner.txn.lock().await;
+            if let Some(started) = lock_started {
+                crate::http::sql::log_sql_inner_timing(
+                    trace_id,
+                    "session_txn_wait",
+                    started.elapsed(),
+                );
+            }
             let txn = guard
                 .as_mut()
                 .ok_or_else(|| ExecutorError::InvalidOperation {
                     operation: "execute_multi".into(),
                     reason: "transaction is closed".into(),
                 })?;
-            txn.execute_multi(sql).await
+            txn.execute_multi_with_trace(sql, trace_id).await
         })
     }
 

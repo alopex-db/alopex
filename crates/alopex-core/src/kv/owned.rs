@@ -48,6 +48,29 @@ pub trait OwnedKVTransaction: Send {
     /// Return whether this transaction permits writes.
     fn mode(&self) -> TxnMode;
 
+    /// Lend visible entries without allocating producer buffers. A missing point invokes no callback.
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let _ = (selection, include_value, visitor);
+        Err(crate::kv::VisitError::Unsupported)
+    }
+
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let _ = admission;
+        self.visit_entries(selection, include_value, visitor)
+    }
+
     /// Read one key at the transaction's snapshot.
     fn get(&mut self, key: &Key) -> Result<Option<Value>>;
 
@@ -196,6 +219,28 @@ impl<'a> KVTransaction<'a> for OwnedKVTransactionAdapter<'a> {
 
     fn mode(&self) -> TxnMode {
         self.transaction.mode()
+    }
+
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        self.transaction
+            .visit_entries(selection, include_value, visitor)
+    }
+
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        self.transaction
+            .visit_entries_admitted(selection, include_value, admission, visitor)
     }
 
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {
@@ -564,6 +609,15 @@ impl OwnedTransactionSession {
     /// Roll back this owned transaction once.
     pub fn rollback(&self) -> Result<OwnedTransactionSessionStatus> {
         self.finish_transaction(false)
+    }
+
+    /// Observe the final transaction after closing session access, then roll back once.
+    /// Return the observation only when rollback succeeds.
+    pub fn rollback_with_observer<T>(
+        &self,
+        observe: impl FnOnce(&dyn OwnedKVTransaction) -> T,
+    ) -> Result<(OwnedTransactionSessionStatus, T)> {
+        self.finish_transaction_observed(false, observe)
     }
 
     /// Snapshot the transaction's staged writes.
@@ -938,6 +992,43 @@ mod tests {
             .is_err());
         assert_eq!(observed.load(Ordering::SeqCst), 1);
         assert_eq!(calls.commits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn rollback_observer_closes_access_and_discards_writes_once() {
+        let store = Arc::new(MemoryKV::new());
+        let session = store
+            .clone()
+            .begin_owned_transaction(TxnMode::ReadWrite)
+            .unwrap();
+        session
+            .with_transaction(|tx| tx.put(b"discard".to_vec(), b"value".to_vec()))
+            .unwrap();
+        let observed = AtomicUsize::new(0);
+        let (status, keys) = session
+            .rollback_with_observer(|tx| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(session.status(), OwnedTransactionSessionStatus::Closed);
+                assert!(session.with_transaction(|_| Ok(())).is_err());
+                let mut keys = Vec::new();
+                assert!(tx.visit_pending_write_keys(&mut |key| keys.push(key.to_vec())));
+                keys
+            })
+            .unwrap();
+        assert_eq!(status, OwnedTransactionSessionStatus::RolledBack);
+        assert_eq!(keys, vec![b"discard".to_vec()]);
+        assert!(session
+            .rollback_with_observer(|_| observed.fetch_add(1, Ordering::SeqCst))
+            .is_err());
+        assert_eq!(observed.load(Ordering::SeqCst), 1);
+        let reader = store.begin_owned_transaction(TxnMode::ReadOnly).unwrap();
+        assert_eq!(
+            reader
+                .with_transaction(|tx| tx.get(&b"discard".to_vec()))
+                .unwrap(),
+            None
+        );
+        reader.rollback().unwrap();
     }
 
     #[test]

@@ -9,12 +9,24 @@ pub mod buffer_pool;
 pub mod checkpoint;
 pub mod container;
 pub mod free_space;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod journal_tests;
 mod lock;
 pub mod memtable;
 pub mod metrics;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod overflow;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod publication_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod scan_tests;
 pub mod sstable;
 pub mod wal;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod wal_capacity_tests;
 
+#[cfg(feature = "test-utils")]
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -26,7 +38,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::compaction::leveled::{KeyRange, LeveledCompactionConfig, SSTableMeta};
 use crate::error::{Error, Result};
-use crate::kv::{KVStore, KVTransaction, KeySearchCancellation, KeySearchPage, KeySearchRequest};
+use crate::kv::{
+    KVStore, KVTransaction, KeySearchCancellation, KeySearchPage, KeySearchRequest, OwnedKVScan,
+};
 use crate::lsm::buffer_pool::{BufferPool, BufferPoolConfig};
 use crate::lsm::checkpoint::{load_checkpoint_meta, save_checkpoint_meta, CheckpointMeta};
 pub use crate::lsm::container::{ConvergePolicy, ConvergeResult};
@@ -52,6 +66,16 @@ pub enum ThreadMode {
     MultiThread,
     /// シングルスレッド専有アクセス（ロックオーバーヘッド最小）。
     SingleThread,
+}
+
+/// Logical bytes of the live WAL write set. Before-images, savepoint copies and allocator overhead
+/// are separate; the payload count excludes the single 16-byte stream header.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WriteSetUsage {
+    #[cfg(not(target_arch = "wasm32"))]
+    encoded: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    replay: usize,
 }
 
 /// LSM-Tree の設定。
@@ -159,6 +183,16 @@ const CONVERGE_WARN_BYTES: u64 = 1024 * 1024 * 1024;
 /// 同時に開いたままにする SSTable リーダーの上限（ファイルディスクリプタ保護）。
 const SSTABLE_READER_CACHE_LIMIT: usize = 256;
 
+#[cfg(feature = "test-utils")]
+thread_local! {
+    static TEST_SSTABLE_OPEN_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "test-utils")]
+fn record_test_sstable_open() {
+    TEST_SSTABLE_OPEN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+}
+
 /// Cache of opened SSTable readers, keyed by file id.
 ///
 /// [`SSTableReader::open`] re-reads the whole file to verify its CRC32, so
@@ -183,6 +217,8 @@ impl SSTableReaderCache {
             }
         }
 
+        #[cfg(feature = "test-utils")]
+        record_test_sstable_open();
         let opened = Arc::new(Mutex::new(SSTableReader::open(path)?));
         let mut cache = self
             .readers
@@ -484,6 +520,8 @@ pub struct LsmKV {
     pub last_checkpoint_ms: AtomicU64,
     /// 収束先の `.alopex` コンテナ（対象外なら `None`）。
     container_path: Option<PathBuf>,
+    #[cfg(not(target_arch = "wasm32"))]
+    overflow: Option<overflow::OverflowState>,
     /// 直近の収束以降にコミットがあったか。
     dirty: AtomicBool,
     /// コンテナが現在の状態を完全に含んでいるか。
@@ -527,6 +565,53 @@ impl LsmKV {
         path: impl AsRef<Path>,
         config: LsmKVConfig,
     ) -> Result<(Self, RecoveryResult)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::open_inner(path, config, None)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::open_inner(path, config)
+        }
+    }
+
+    /// Preflight the replacement against individual and aggregate write-set
+    /// budgets. Publish the returned counters only with a successful insertion.
+    pub(crate) fn validate_overflow_write(
+        &self,
+        usage: WriteSetUsage,
+        key: &[u8],
+        value: Option<&[u8]>,
+        previous: Option<&Option<Value>>,
+    ) -> Result<WriteSetUsage> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(state) = &self.overflow {
+            return state.validate_write(usage, key, value, previous);
+        }
+        let _ = (key, value, previous);
+        Ok(usage)
+    }
+
+    /// Open with explicitly bounded WAL overflow. Reopening requires the same
+    /// opt-in; the durable container/WAL fence intentionally excludes old readers.
+    /// Windows uses synced, closed files and write-through publication, including
+    /// newly created ancestors. Publication failures are returned to the caller.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_with_overflow(
+        path: impl AsRef<Path>,
+        config: LsmKVConfig,
+        overflow: overflow::LsmOverflowConfig,
+    ) -> Result<(Self, RecoveryResult)> {
+        overflow.validate()?;
+        wal::overflow::validate_wal_config(&config.wal)?;
+        Self::open_inner(path, config, Some(overflow))
+    }
+
+    fn open_inner(
+        path: impl AsRef<Path>,
+        config: LsmKVConfig,
+        #[cfg(not(target_arch = "wasm32"))] overflow: Option<overflow::LsmOverflowConfig>,
+    ) -> Result<(Self, RecoveryResult)> {
         let data_dir = path.as_ref().to_path_buf();
         let metrics = Arc::new(LsmMetrics::default());
 
@@ -537,95 +622,159 @@ impl LsmKV {
         #[cfg(target_arch = "wasm32")]
         let container_path: Option<PathBuf> = None;
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let publication_directories = if overflow.is_some() {
+            overflow::publication_directories(&data_dir, container_path.as_deref())?
+        } else {
+            Vec::new()
+        };
+
         // Single-process enforcement comes first: everything below this line,
         // starting with the rehydrate, is destructive.
         let open_lock =
             lock::acquire(&data_dir, &lock::lock_path_for(&data_dir, &config.converge))?;
 
+        #[cfg(not(target_arch = "wasm32"))]
+        overflow::check_container_access(container_path.as_deref(), overflow.is_some())?;
         Self::restore_from_container(&data_dir, container_path.as_deref(), &config, &metrics)?;
 
-        fs::create_dir_all(&data_dir)?;
+        crate::storage::publication::create_dir_all(&data_dir)?;
         let wal_path = data_dir.join(container::SIDECAR_WAL_FILE);
         let sst_dir = data_dir.join(container::SIDECAR_SST_DIR);
-        fs::create_dir_all(&sst_dir)?;
+        crate::storage::publication::create_dir_all(&sst_dir)?;
         let checkpoint_path = data_dir.join(container::SIDECAR_CHECKPOINT_FILE);
 
-        let (wal_writer, recovered, next_ts, recovery, last_checkpoint_ms) = if wal_path.exists() {
-            let wal_version = detect_wal_format_version(&wal_path, &config.wal)?;
-            if wal_version < WAL_FORMAT_VERSION {
-                Self::migrate_legacy_wal(&wal_path, &checkpoint_path, &config.wal)?;
-            }
-            let start = Instant::now();
-            let checkpoint = load_checkpoint_meta(&checkpoint_path)?;
-            let checkpoint_lsn = checkpoint.as_ref().map(|meta| meta.checkpoint_lsn);
-            let last_checkpoint_ms = checkpoint.as_ref().map(|meta| meta.created_at).unwrap_or(0);
-            let mut reader = WalReader::open(&wal_path, config.wal.clone())?;
-            let replay = reader.replay()?;
-            let mut mem = MemTable::new();
-            let entries: Vec<_> = if let Some(start_lsn) = checkpoint_lsn {
-                replay
-                    .entries
-                    .into_iter()
-                    .filter(|entry| entry.lsn > start_lsn)
-                    .collect()
-            } else {
-                replay.entries
-            };
-            let mut last_lsn = apply_wal_replay(&mut mem, &entries);
-            if let Some(start_lsn) = checkpoint_lsn {
-                last_lsn = last_lsn.max(start_lsn);
-            }
-            let next = last_lsn.saturating_add(1).max(1);
-            for warning in &replay.warnings {
-                warn!(warning = %warning, "WAL recovery warning");
-            }
-            if let Some(reason) = &replay.stop_reason {
-                warn!(stop_reason = %reason, "WAL recovery stopped early");
-            }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut recovered_references = None;
+        let (wal_writer, recovered, next_ts, recovery, last_checkpoint_ms) = {
+            #[cfg(not(target_arch = "wasm32"))]
+            let is_overflow = overflow.is_some()
+                && wal_path.exists()
+                && wal::overflow::detect_version(&wal_path, &config.wal)?
+                    == wal::overflow::FORMAT_VERSION;
+            #[cfg(target_arch = "wasm32")]
+            let is_overflow = false;
+            if is_overflow {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (recovered, references) =
+                        overflow::recover(&data_dir, &config.wal, overflow.as_ref().unwrap())?;
+                    recovered_references = references;
+                    recovered
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    unreachable!()
+                }
+            } else if wal_path.exists() {
+                let wal_version = detect_wal_format_version(&wal_path, &config.wal)?;
+                if wal_version < WAL_FORMAT_VERSION {
+                    Self::migrate_legacy_wal(&wal_path, &checkpoint_path, &config.wal)?;
+                }
+                let start = Instant::now();
+                let checkpoint = load_checkpoint_meta(&checkpoint_path)?;
+                let checkpoint_lsn = checkpoint.as_ref().map(|meta| meta.checkpoint_lsn);
+                let last_checkpoint_ms =
+                    checkpoint.as_ref().map(|meta| meta.created_at).unwrap_or(0);
+                let mut reader = WalReader::open(&wal_path, config.wal.clone())?;
+                let replay = reader.replay()?;
+                let mut mem = MemTable::new();
+                let entries: Vec<_> = if let Some(start_lsn) = checkpoint_lsn {
+                    replay
+                        .entries
+                        .into_iter()
+                        .filter(|entry| entry.lsn > start_lsn)
+                        .collect()
+                } else {
+                    replay.entries
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(options) = &overflow {
+                    if entries
+                        .iter()
+                        .any(|entry| entry.encoded_len() > options.inline_bytes)
+                    {
+                        return Err(Error::InvalidFormat(
+                            "legacy WAL record exceeds overflow inline budget".into(),
+                        ));
+                    }
+                }
+                let mut last_lsn = apply_wal_replay(&mut mem, &entries);
+                if let Some(start_lsn) = checkpoint_lsn {
+                    last_lsn = last_lsn.max(start_lsn);
+                }
+                let next = last_lsn.saturating_add(1).max(1);
+                for warning in &replay.warnings {
+                    warn!(warning = %warning, "WAL recovery warning");
+                }
+                if let Some(reason) = &replay.stop_reason {
+                    warn!(stop_reason = %reason, "WAL recovery stopped early");
+                }
 
-            let stopped_at = replay.stopped_at;
-            let recovery = RecoveryResult {
-                entries_recovered: entries.len(),
-                last_lsn,
-                warnings: replay.warnings,
-                stop_reason: replay.stop_reason,
-                checkpoint_lsn,
-            };
-            let duration_ms = start.elapsed().as_millis() as u64;
-            info!(
-                entries_recovered = recovery.entries_recovered,
-                checkpoint_lsn = ?recovery.checkpoint_lsn,
-                duration_ms,
-                "WAL recovery completed"
-            );
-            let mut wal_writer = WalWriter::open(&wal_path, config.wal.clone())?;
-            if let Some(valid_end) = stopped_at {
-                wal_writer.truncate_tail_to(valid_end)?;
-            }
-            (wal_writer, mem, next, recovery, last_checkpoint_ms)
-        } else {
-            // A missing WAL does not mean a fresh database: a checkpoint may have
-            // persisted everything into SSTables already. Resuming the timestamp
-            // oracle at 1 would hand out commit timestamps below the timestamps
-            // already stored in those SSTables, which surfaces as spurious
-            // `TxnConflict`s and reads that return stale values.
-            let checkpoint = load_checkpoint_meta(&checkpoint_path)?;
-            let checkpoint_lsn = checkpoint.as_ref().map(|meta| meta.checkpoint_lsn);
-            let last_checkpoint_ms = checkpoint.as_ref().map(|meta| meta.created_at).unwrap_or(0);
-            let next = checkpoint_lsn.unwrap_or(0).saturating_add(1).max(1);
-            (
-                WalWriter::create(&wal_path, config.wal.clone(), 1, next)?,
-                MemTable::new(),
-                next,
-                RecoveryResult {
-                    entries_recovered: 0,
-                    last_lsn: checkpoint_lsn.unwrap_or(0),
-                    warnings: Vec::new(),
-                    stop_reason: None,
+                let stopped_at = replay.stopped_at;
+                let recovery = RecoveryResult {
+                    entries_recovered: entries.len(),
+                    last_lsn,
+                    warnings: replay.warnings,
+                    stop_reason: replay.stop_reason,
                     checkpoint_lsn,
-                },
-                last_checkpoint_ms,
-            )
+                };
+                let duration_ms = start.elapsed().as_millis() as u64;
+                info!(
+                    entries_recovered = recovery.entries_recovered,
+                    checkpoint_lsn = ?recovery.checkpoint_lsn,
+                    duration_ms,
+                    "WAL recovery completed"
+                );
+                let mut wal_writer = WalWriter::open(&wal_path, config.wal.clone())?;
+                if let Some(valid_end) = stopped_at {
+                    wal_writer.truncate_tail_to(valid_end)?;
+                }
+                (wal_writer, mem, next, recovery, last_checkpoint_ms)
+            } else {
+                // A missing WAL does not mean a fresh database: a checkpoint may have
+                // persisted everything into SSTables already. Resuming the timestamp
+                // oracle at 1 would hand out commit timestamps below the timestamps
+                // already stored in those SSTables, which surfaces as spurious
+                // `TxnConflict`s and reads that return stale values.
+                let checkpoint = load_checkpoint_meta(&checkpoint_path)?;
+                let checkpoint_lsn = checkpoint.as_ref().map(|meta| meta.checkpoint_lsn);
+                let last_checkpoint_ms =
+                    checkpoint.as_ref().map(|meta| meta.created_at).unwrap_or(0);
+                let next = checkpoint_lsn.unwrap_or(0).saturating_add(1).max(1);
+                (
+                    WalWriter::create(&wal_path, config.wal.clone(), 1, next)?,
+                    MemTable::new(),
+                    next,
+                    RecoveryResult {
+                        entries_recovered: 0,
+                        last_lsn: checkpoint_lsn.unwrap_or(0),
+                        warnings: Vec::new(),
+                        stop_reason: None,
+                        checkpoint_lsn,
+                    },
+                    last_checkpoint_ms,
+                )
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let overflow_state = overflow
+            .map(|options| overflow::OverflowState::new(options, &recovered))
+            .transpose()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let wal_writer = if let Some(options) = &overflow {
+            // All old handles must close before atomic replacement. On failure
+            // no LsmKV is published and the exclusive owner lock is released.
+            drop(wal_writer);
+            options.activate(
+                &data_dir,
+                container_path.as_deref(),
+                &config.wal,
+                recovery.last_lsn,
+                &publication_directories,
+            )?
+        } else {
+            wal_writer
         };
         let wal_used_bytes = wal_writer.used_bytes();
         let next_sstable_id = next_sstable_id_from_dir(&sst_dir)?;
@@ -647,6 +796,8 @@ impl LsmKV {
             wal_used_bytes: AtomicU64::new(wal_used_bytes),
             last_checkpoint_ms: AtomicU64::new(last_checkpoint_ms),
             container_path,
+            #[cfg(not(target_arch = "wasm32"))]
+            overflow: overflow_state,
             dirty: AtomicBool::new(false),
             container_current: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -657,6 +808,10 @@ impl LsmKV {
             _open_lock: open_lock,
         };
         store.refresh_memtable_size_metrics();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(references) = recovered_references {
+            store.collect_recovered_overflow(&references);
+        }
         Ok((store, recovery))
     }
 
@@ -694,9 +849,9 @@ impl LsmKV {
         if data_dir.exists() {
             // A sidecar without a WAL is the debris of an interrupted prune. The
             // container already supersedes it, so discard it before rebuilding.
-            container::discard_dead_sidecar(data_dir);
+            container::discard_dead_sidecar(data_dir)?;
         }
-        fs::create_dir_all(data_dir)?;
+        crate::storage::publication::create_dir_all(data_dir)?;
         let outcome = container::rehydrate(container_path, data_dir, &config.wal)?;
         metrics.add_rehydrate_bytes_read(outcome.bytes_read);
         info!(
@@ -823,6 +978,15 @@ impl LsmKV {
     pub fn checkpoint(&self) -> Result<CheckpointResult> {
         let _snapshot_writer = self.owned_snapshot_gate.acquire_writer();
         let _guard = self.commit_lock.lock().expect("lsm commit_lock poisoned");
+        self.checkpoint_locked()
+    }
+
+    /// Caller owns snapshot writer gate and commit lock, but no WAL lock.
+    fn checkpoint_locked(&self) -> Result<CheckpointResult> {
+        self.wal
+            .read()
+            .expect("lsm wal lock poisoned")
+            .ensure_healthy()?;
         let start = Instant::now();
 
         self.flush_inner()?;
@@ -843,13 +1007,28 @@ impl LsmKV {
         wal.advance_start(end_offset)?;
         self.wal_used_bytes
             .store(wal.used_bytes(), Ordering::Relaxed);
+        drop(wal);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.collect_overflow(checkpoint_lsn);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(state) = &self.overflow {
+            state.charged.store(0, Ordering::Relaxed);
+        }
         self.last_checkpoint_ms.store(created_at, Ordering::Relaxed);
+        self.metrics
+            .record_checkpoint(wal_bytes_reclaimed, start.elapsed().as_micros() as u64);
 
         Ok(CheckpointResult {
             checkpoint_lsn,
             wal_bytes_reclaimed,
             duration_ms: start.elapsed().as_millis() as u64,
         })
+    }
+
+    /// WAL occupancy and successful checkpoint work since this handle opened.
+    pub fn wal_checkpoint_stats(&self) -> metrics::WalCheckpointStats {
+        self.metrics
+            .wal_checkpoint_stats(self.wal_used_bytes.load(Ordering::Relaxed))
     }
 
     /// 単一 `.alopex` ファイルへ収束する。
@@ -869,6 +1048,10 @@ impl LsmKV {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn converge_locked(&self) -> Result<ConvergeResult> {
+        self.wal
+            .read()
+            .expect("lsm wal lock poisoned")
+            .ensure_healthy()?;
         let Some(container_path) = self.container_path.as_ref() else {
             self.flush_inner()?;
             self.persist_immutable_memtables()?;
@@ -907,8 +1090,17 @@ impl LsmKV {
             .flatten()
             .cloned()
             .collect();
-        let result =
-            container::write_container(container_path, &self.sst_dir, &tables, converged_lsn)?;
+        let result = container::write_container_version(
+            container_path,
+            &self.sst_dir,
+            &tables,
+            converged_lsn,
+            if self.overflow.is_some() {
+                wal::overflow::FORMAT_VERSION
+            } else {
+                WAL_FORMAT_VERSION
+            },
+        )?;
 
         // 4. Only now may the WAL be reclaimed. Truncating before the container is
         //    durable would turn converge into a data-loss device.
@@ -918,6 +1110,11 @@ impl LsmKV {
             wal.advance_start(end_offset)?;
             self.wal_used_bytes
                 .store(wal.used_bytes(), Ordering::Relaxed);
+        }
+        self.collect_overflow(converged_lsn);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(state) = &self.overflow {
+            state.charged.store(0, Ordering::Relaxed);
         }
         self.last_checkpoint_ms.store(created_at, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
@@ -937,6 +1134,10 @@ impl LsmKV {
 
     #[cfg(target_arch = "wasm32")]
     fn converge_locked(&self) -> Result<ConvergeResult> {
+        self.wal
+            .read()
+            .expect("lsm wal lock poisoned")
+            .ensure_healthy()?;
         self.flush_inner()?;
         self.persist_immutable_memtables()?;
         self.dirty.store(false, Ordering::Relaxed);
@@ -1051,6 +1252,25 @@ impl LsmKV {
         self.buffer_pool.clear()
     }
 
+    /// Reset the current thread's test-only SSTable file-open counter and reader cache.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn test_reset_sstable_open_count(&self) {
+        TEST_SSTABLE_OPEN_COUNT.with(|count| count.set(0));
+        self.sstable_readers
+            .readers
+            .lock()
+            .expect("lsm sstable reader cache poisoned")
+            .clear();
+    }
+
+    /// Return the current thread's test-only SSTable file-open count.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn test_sstable_open_count(&self) -> usize {
+        TEST_SSTABLE_OPEN_COUNT.with(Cell::get)
+    }
+
     /// 推定ディスク使用量（バイト）を返す。
     pub fn disk_usage(&self) -> u64 {
         fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0)
@@ -1067,7 +1287,12 @@ impl LsmKV {
     }
 
     fn persist_immutable_memtables(&self) -> Result<()> {
-        self.drain_immutables_while(|len| len > 0)
+        self.drain_immutables_while(|len| len > 0)?;
+        // Both checkpoint and converge publish recovery metadata next. Table
+        // directory entries must be durable before either watermark is saved.
+        #[cfg(not(target_arch = "wasm32"))]
+        container::sync_dir(&self.sst_dir)?;
+        Ok(())
     }
 
     /// Persist immutable MemTables from the front of the queue while `keep_going`
@@ -1116,14 +1341,16 @@ impl LsmKV {
 
     /// Write one immutable MemTable to an SSTable and register it at level 0.
     fn persist_immutable_table(&self, mem: &ImmutableMemTable) -> Result<()> {
-        let entries = mem.scan_prefix(b"", u64::MAX);
-        if entries.is_empty() {
+        let mut entries = mem.all_versions().peekable();
+        if entries.peek().is_none() {
             return Ok(());
         }
 
         let file_id = self.next_sstable_id.fetch_add(1, Ordering::Relaxed);
         let path = self.sstable_path_for(file_id);
-        let mut writer = SSTableWriter::create(&path, self.config.sstable)?;
+        // Incomplete SSTables are never discovered during reopen.
+        let temporary = path.with_extension("sst.tmp");
+        let mut writer = SSTableWriter::create(&temporary, self.config.sstable)?;
 
         let mut first_key: Option<Key> = None;
         let mut last_key: Option<Key> = None;
@@ -1140,6 +1367,7 @@ impl LsmKV {
             })?;
         }
         writer.finish()?;
+        crate::storage::publication::replace_file(&temporary, &path)?;
         let size_bytes = fs::metadata(&path)?.len();
 
         let meta = SSTableMeta {
@@ -1175,6 +1403,188 @@ impl LsmKV {
             .sum::<u64>();
         self.metrics
             .set_memtable_size_bytes(active_bytes.saturating_add(imm_bytes));
+    }
+
+    pub(crate) fn visit_admitted(
+        &self,
+        ts: u64,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        use crate::kv::{VisitError, VisitFlow, VisitSelection};
+        struct Lease<'a>(&'a dyn crate::kv::ReadAdmission, usize);
+        impl Drop for Lease<'_> {
+            fn drop(&mut self) {
+                self.0.release(self.1);
+            }
+        }
+        let admit = |n| {
+            admission.reserve(n)?;
+            Ok(Lease(admission, n))
+        };
+        let err = |e| match e {
+            Error::MemoryLimitExceeded { limit, requested } => {
+                VisitError::AdmissionDenied { limit, requested }
+            }
+            e => VisitError::Storage(e),
+        };
+        // A commit may already have a timestamp while it publishes its writes.
+        // Wait for publication and pin the source layout across the whole visit.
+        let _snapshot = self.acquire_owned_snapshot_reader();
+        let active = self.active_memtable.read().expect("active lock poisoned");
+        let imm = self
+            .immutable_memtables
+            .read()
+            .expect("immutable lock poisoned");
+        let levels = self.levels.read().expect("levels lock poisoned");
+        let tables = levels.iter().flatten().filter(|m| match selection {
+            VisitSelection::Point(k) => m.key_range.contains(k),
+            VisitSelection::Range(s, e) => {
+                s < e
+                    && m.key_range.last_key.as_slice() >= s
+                    && m.key_range.first_key.as_slice() < e
+            }
+        });
+        let count = tables.clone().count();
+        if count == 0 {
+            return active.visit_visible(&imm, selection, ts, include_value, visitor);
+        }
+        let overflow = || VisitError::MemoryDenied;
+        let _slots = admit(
+            count
+                .checked_mul(std::mem::size_of::<sstable::AdmittedSSTableReader<Lease<'_>>>())
+                .ok_or_else(overflow)?,
+        )
+        .map_err(err)?;
+        let mut readers = Vec::with_capacity(count);
+        for meta in tables {
+            // A u64 filename occupies at most 20 digits plus ".sst".
+            let mut name = [0u8; 24];
+            let mut output = std::io::Cursor::new(&mut name[..]);
+            std::io::Write::write_fmt(&mut output, format_args!("{}.sst", meta.id))
+                .map_err(|e| VisitError::Storage(e.into()))?;
+            let used = output.position() as usize;
+            let capacity = self
+                .sst_dir
+                .as_os_str()
+                .len()
+                .checked_add(1 + used)
+                .ok_or_else(overflow)?;
+            let _path_lease = admit(capacity).map_err(err)?;
+            let mut path = std::path::PathBuf::with_capacity(capacity);
+            path.push(&self.sst_dir);
+            path.push(std::str::from_utf8(&name[..used]).expect("ASCII table name"));
+            readers.push(sstable::AdmittedSSTableReader::open(&path, admit).map_err(err)?);
+        }
+        let mut lower: Option<(Vec<u8>, Lease<'_>)> = None;
+        loop {
+            let current = match selection {
+                VisitSelection::Range(start, end) => {
+                    VisitSelection::Range(lower.as_ref().map_or(start, |b| b.0.as_slice()), end)
+                }
+                point => point,
+            };
+            struct Candidate<'a> {
+                key: Vec<u8>,
+                value: Option<Vec<u8>>,
+                version: (u64, u64),
+                _lease: Lease<'a>,
+            }
+            let mut best: Option<Candidate<'_>> = None;
+            let mut consider =
+                |key: &[u8], value: Option<&[u8]>, timestamp, sequence| -> Result<bool> {
+                    let version = (timestamp, sequence);
+                    if best.as_ref().is_none_or(|b| {
+                        key < b.key.as_slice() || (key == b.key && version > b.version)
+                    }) {
+                        let bytes = key
+                            .len()
+                            .checked_add(if include_value {
+                                value.map_or(0, |v| v.len())
+                            } else {
+                                0
+                            })
+                            .ok_or(Error::MemoryLimitExceeded {
+                                limit: usize::MAX,
+                                requested: usize::MAX,
+                            })?;
+                        let lease = admit(bytes)?;
+                        best = Some(Candidate {
+                            key: key.to_vec(),
+                            value: value.map(|v| {
+                                if include_value {
+                                    v.to_vec()
+                                } else {
+                                    Vec::new()
+                                }
+                            }),
+                            version,
+                            _lease: lease,
+                        });
+                    }
+                    Ok(false)
+                };
+            active.first_visible(&imm, current, ts, |k, e| {
+                consider(k, e.value.as_deref(), e.timestamp, e.sequence)
+                    .map(|_| ())
+                    .map_err(err)
+            })?;
+            for reader in &mut readers {
+                match current {
+                    VisitSelection::Point(k) => reader.visit_point(k, ts, admit, &mut consider),
+                    VisitSelection::Range(s, e) => {
+                        reader.visit_range(s, Some(e), ts, admit, &mut consider)
+                    }
+                }
+                .map_err(err)?;
+            }
+            let Some(best) = best else { break };
+            if let Some(v) = best.value.as_deref() {
+                if visitor(&best.key, include_value.then_some(v))?.is_break() {
+                    return Ok(VisitFlow::Break(()));
+                }
+            }
+            if matches!(selection, VisitSelection::Point(_)) {
+                break;
+            }
+            let len = best.key.len().checked_add(1).ok_or_else(overflow)?;
+            let lease = admit(len).map_err(err)?;
+            let mut next = Vec::with_capacity(len);
+            next.extend_from_slice(&best.key);
+            next.push(0);
+            lower = Some((next, lease));
+        }
+        Ok(VisitFlow::Continue(()))
+    }
+
+    pub(crate) fn visit_memtables(
+        &self,
+        ts: u64,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let active = self
+            .active_memtable
+            .read()
+            .expect("lsm active_memtable lock poisoned");
+        let imm = self
+            .immutable_memtables
+            .read()
+            .expect("lsm immutable_memtables lock poisoned");
+        let levels = self.levels.read().expect("lsm levels lock poisoned");
+        if levels.iter().flatten().any(|meta| match selection {
+            crate::kv::VisitSelection::Point(k) => meta.key_range.contains(k),
+            crate::kv::VisitSelection::Range(start, end) => {
+                meta.key_range.last_key.as_slice() >= start
+                    && meta.key_range.first_key.as_slice() < end
+            }
+        }) {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        active.visit_visible(&imm, selection, ts, include_value, visitor)
     }
 
     fn get_visible_at(
@@ -1348,6 +1758,8 @@ impl LsmKV {
             {
                 continue;
             }
+            #[cfg(feature = "test-utils")]
+            record_test_sstable_open();
             cursors.push(SSTableCursor::open(
                 &path,
                 file_id,
@@ -1428,38 +1840,14 @@ impl LsmKV {
             }
         }
 
-        let commit_ts = self.ts_oracle.next_timestamp();
-        let mut ops = Vec::with_capacity(write_set.len());
-        for (key, value) in &write_set {
-            ops.push(match value {
-                Some(value) => WalBatchOp {
-                    op_type: WalOpType::Put,
-                    key: key.clone(),
-                    value: Some(value.clone()),
-                },
-                None => WalBatchOp {
-                    op_type: WalOpType::Delete,
-                    key: key.clone(),
-                    value: None,
-                },
-            });
-        }
-        {
-            let entry = WalEntry::batch(commit_ts, ops);
-            let mut wal = self.wal.write().expect("lsm wal lock poisoned");
-            let stats = wal.append_with_stats(&entry)?;
-            self.metrics.add_wal_write_bytes(stats.bytes_written);
-            let sync_duration_ms = if stats.sync_duration_ms == 0
-                && !matches!(self.config.wal.sync_mode, SyncMode::EveryWrite)
-            {
-                wal.force_sync()?
-            } else {
-                stats.sync_duration_ms
-            };
-            self.metrics.add_wal_sync_duration_ms(sync_duration_ms);
-            self.wal_used_bytes
-                .store(wal.used_bytes(), Ordering::Relaxed);
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let commit_ts = if let Some(options) = &self.overflow {
+            self.append_overflow_write_set(&write_set, options)?
+        } else {
+            self.append_inline_write_set(&write_set)?
+        };
+        #[cfg(target_arch = "wasm32")]
+        let commit_ts = self.append_inline_write_set(&write_set)?;
         // The durable WAL record is what makes this commit real, so the container
         // is stale from this point on.
         self.dirty.store(true, Ordering::Relaxed);
@@ -1493,6 +1881,74 @@ impl LsmKV {
         Ok(())
     }
 
+    fn append_inline_write_set(&self, write_set: &BTreeMap<Key, Option<Value>>) -> Result<u64> {
+        let mut ops = Vec::with_capacity(write_set.len());
+        for (key, value) in write_set {
+            ops.push(match value {
+                Some(value) => WalBatchOp {
+                    op_type: WalOpType::Put,
+                    key: key.clone(),
+                    value: Some(value.clone()),
+                },
+                None => WalBatchOp {
+                    op_type: WalOpType::Delete,
+                    key: key.clone(),
+                    value: None,
+                },
+            });
+        }
+        let mut entry = WalEntry::batch(0, ops);
+        self.prepare_wal_capacity(entry.encoded_len() as u64)?;
+        // Allocate only after checkpoint: its watermark must exclude this write.
+        let commit_ts = self.ts_oracle.next_timestamp();
+        entry.lsn = commit_ts;
+        {
+            let mut wal = self.wal.write().expect("lsm wal lock poisoned");
+            let stats = wal.append_with_stats(&entry)?;
+            self.metrics.add_wal_write_bytes(stats.bytes_written);
+            let sync_duration_ms = if stats.sync_duration_ms == 0
+                && !matches!(self.config.wal.sync_mode, SyncMode::EveryWrite)
+            {
+                wal.force_sync()?
+            } else {
+                stats.sync_duration_ms
+            };
+            self.metrics.add_wal_sync_duration_ms(sync_duration_ms);
+            self.wal_used_bytes
+                .store(wal.used_bytes(), Ordering::Relaxed);
+        }
+        Ok(commit_ts)
+    }
+
+    /// Within this capacity check, at most one checkpoint and one recheck occur
+    /// before this write reaches the WAL. The caller may have checkpointed
+    /// earlier for replay or spool limits. Never retry after an append I/O error.
+    fn prepare_wal_capacity(&self, requested: u64) -> Result<()> {
+        let (capacity, used) = {
+            let wal = self.wal.read().expect("lsm wal lock poisoned");
+            (wal.ring_len(), wal.used_bytes())
+        };
+        if requested > capacity {
+            return Err(Error::WalCapacityExceeded {
+                reason: format!(
+                    "WAL entry exceeds ring capacity: requested={requested}, capacity={capacity}"
+                ),
+            });
+        }
+        // Capacity pressure overrides the advisory threshold/interval, including
+        // auto_checkpoint=false: that switch disables proactive work only.
+        if requested > capacity - used || self.should_checkpoint() {
+            self.checkpoint_locked()?;
+            let wal = self.wal.read().expect("lsm wal lock poisoned");
+            if requested > wal.ring_len() - wal.used_bytes() {
+                return Err(Error::WalCapacityExceeded {
+                    reason: format!("WAL remains full after one checkpoint: requested={requested}, used={}, capacity={}", wal.used_bytes(), wal.ring_len()),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn latest_timestamp(&self, key: &[u8]) -> u64 {
         let mut best: Option<(u64, u64)> = None;
         if let Some(e) = self.get_visible_at(key, u64::MAX) {
@@ -1509,15 +1965,16 @@ impl LsmKV {
         prefix: &[u8],
         read_timestamp: u64,
     ) -> BTreeMap<Key, crate::lsm::memtable::MemTableEntry> {
-        let mut out: BTreeMap<Key, crate::lsm::memtable::MemTableEntry> = BTreeMap::new();
-
         let active = self
             .active_memtable
             .read()
             .expect("lsm active_memtable lock poisoned");
-        for (k, e) in active.scan_prefix(prefix, read_timestamp) {
-            out.insert(k, e);
-        }
+        // MemTable returns sorted, unique visible user keys. Bulk construction
+        // avoids searching the growing tree again for every active entry.
+        let mut out: BTreeMap<Key, crate::lsm::memtable::MemTableEntry> = active
+            .scan_prefix(prefix, read_timestamp)
+            .into_iter()
+            .collect();
 
         let imm = self
             .immutable_memtables
@@ -1592,15 +2049,16 @@ impl LsmKV {
         end: &[u8],
         read_timestamp: u64,
     ) -> BTreeMap<Key, crate::lsm::memtable::MemTableEntry> {
-        let mut out: BTreeMap<Key, crate::lsm::memtable::MemTableEntry> = BTreeMap::new();
-
         let active = self
             .active_memtable
             .read()
             .expect("lsm active_memtable lock poisoned");
-        for (k, e) in active.scan_range(start, end, read_timestamp) {
-            out.insert(k, e);
-        }
+        // Preserve the same versions and merge priority while constructing the
+        // already ordered active range without repeated per-key tree searches.
+        let mut out: BTreeMap<Key, crate::lsm::memtable::MemTableEntry> = active
+            .scan_range(start, end, read_timestamp)
+            .into_iter()
+            .collect();
 
         let imm = self
             .immutable_memtables
@@ -1627,6 +2085,8 @@ impl LsmKV {
         for level in levels.iter() {
             for meta in level.iter() {
                 let path = self.sstable_path_for(meta.id);
+                #[cfg(feature = "test-utils")]
+                record_test_sstable_open();
                 let Ok(mut reader) = SSTableReader::open(&path) else {
                     continue;
                 };
@@ -1828,6 +2288,9 @@ pub struct LsmTransaction<'a> {
     read_set: HashSet<Vec<u8>>,
     /// 書き込みセット（`None` は tombstone）。
     write_set: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Snapshot values for keys actually mutated, captured before their first write.
+    journal_before: BTreeMap<Key, Option<Value>>,
+    write_usage: WriteSetUsage,
     /// KV ストア参照。
     store: &'a LsmKV,
 }
@@ -1840,14 +2303,31 @@ impl<'a> LsmTransaction<'a> {
             mode,
             read_set: HashSet::new(),
             write_set: BTreeMap::new(),
+            journal_before: BTreeMap::new(),
+            write_usage: WriteSetUsage::default(),
             store,
         }
+    }
+
+    fn capture_journal_before(&mut self, key: &Key) -> Result<()> {
+        if !self.journal_before.contains_key(key) {
+            // Unlike the legacy infallible get path, a journal must not turn a
+            // damaged persisted value into an absent before-image.
+            let before = self
+                .store
+                .owned_visible_at(key, self.start_ts)?
+                .and_then(|entry| entry.value);
+            self.journal_before.insert(key.clone(), before);
+        }
+        Ok(())
     }
 
     /// トランザクションを消費せずにロールバックする。
     pub(crate) fn rollback_in_place(&mut self) -> Result<()> {
         self.read_set.clear();
         self.write_set.clear();
+        self.journal_before.clear();
+        self.write_usage = WriteSetUsage::default();
         Ok(())
     }
 
@@ -1927,6 +2407,40 @@ struct LsmSearchState {
     last_key: Option<Key>,
 }
 
+/// Incremental read-only range cursor that owns a stable LSM source snapshot.
+struct LsmRangeScan<'a> {
+    store: &'a LsmKV,
+    read_timestamp: u64,
+    state: LsmSearchState,
+}
+
+impl OwnedKVScan for LsmRangeScan<'_> {
+    fn next_entry(&mut self) -> Result<Option<(Key, Value)>> {
+        loop {
+            let memory_key = self
+                .store
+                .owned_next_memtable_key_after(self.state.last_key.as_ref(), &self.state.bounds);
+            let table_key = self.state.table_candidate(self.store)?;
+            let key = match (memory_key, table_key) {
+                (Some(memory), Some(table)) => Some(memory.min(table)),
+                (Some(memory), None) => Some(memory),
+                (None, Some(table)) => Some(table),
+                (None, None) => None,
+            };
+            let Some(key) = key else {
+                return Ok(None);
+            };
+            self.state.last_key = Some(key.clone());
+            let Some(entry) = self.store.owned_visible_at(&key, self.read_timestamp)? else {
+                continue;
+            };
+            if let Some(value) = entry.value {
+                return Ok(Some((key, value)));
+            }
+        }
+    }
+}
+
 impl LsmSearchState {
     fn table_candidate(&mut self, store: &LsmKV) -> Result<Option<Key>> {
         let mut least = None;
@@ -1969,6 +2483,49 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         self.mode
     }
 
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        if let crate::kv::VisitSelection::Point(k) = selection {
+            if let Some(staged) = self.write_set.get(k) {
+                return match staged {
+                    Some(v) => visitor(k, include_value.then_some(v.as_slice())),
+                    None => Ok(crate::kv::VisitFlow::Continue(())),
+                };
+            }
+        }
+        if self.mode != TxnMode::ReadOnly {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        self.store
+            .visit_memtables(self.start_ts, selection, include_value, visitor)
+    }
+
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        if let crate::kv::VisitSelection::Point(k) = selection {
+            if let Some(staged) = self.write_set.get(k) {
+                return match staged {
+                    Some(v) => visitor(k, include_value.then_some(v.as_slice())),
+                    None => Ok(crate::kv::VisitFlow::Continue(())),
+                };
+            }
+        }
+        if self.mode != TxnMode::ReadOnly {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        self.store
+            .visit_admitted(self.start_ts, selection, include_value, admission, visitor)
+    }
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {
         if let Some(v) = self.write_set.get(key) {
             return Ok(v.clone());
@@ -1983,7 +2540,15 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         if self.mode == TxnMode::ReadOnly {
             return Err(Error::TxnReadOnly);
         }
+        let usage = self.store.validate_overflow_write(
+            self.write_usage,
+            &key,
+            Some(&value),
+            self.write_set.get(&key),
+        )?;
+        self.capture_journal_before(&key)?;
         self.write_set.insert(key, Some(value));
+        self.write_usage = usage;
         Ok(())
     }
 
@@ -1991,7 +2556,15 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         if self.mode == TxnMode::ReadOnly {
             return Err(Error::TxnReadOnly);
         }
+        let usage = self.store.validate_overflow_write(
+            self.write_usage,
+            &key,
+            None,
+            self.write_set.get(&key),
+        )?;
+        self.capture_journal_before(&key)?;
         self.write_set.insert(key, None);
+        self.write_usage = usage;
         Ok(())
     }
 
@@ -2065,6 +2638,39 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         Ok(Box::new(iter))
     }
 
+    fn scan_range_cursor(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<Box<dyn OwnedKVScan + 'a>>> {
+        // The owned cursor is intended for a stable read-only snapshot. Staged writes and
+        // read-write conflict tracking stay on the legacy borrowed scan path.
+        if self.mode != TxnMode::ReadOnly || !self.write_set.is_empty() {
+            return Ok(None);
+        }
+        let bounds = OwnedLsmScanBounds::range(start.to_vec(), end.to_vec());
+        let snapshot = self.store.acquire_owned_snapshot_reader();
+        let tables = self
+            .store
+            .open_owned_sstable_cursors(&bounds)?
+            .into_iter()
+            .map(|cursor| LsmSearchTableCursor {
+                cursor,
+                candidate: None,
+            })
+            .collect();
+        Ok(Some(Box::new(LsmRangeScan {
+            store: self.store,
+            read_timestamp: self.start_ts,
+            state: LsmSearchState {
+                _snapshot: snapshot,
+                bounds,
+                tables,
+                last_key: None,
+            },
+        })))
+    }
+
     fn search_keys_with_cancellation(
         &mut self,
         request: &KeySearchRequest,
@@ -2100,6 +2706,24 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         prepared.collect(|| self.next_search_entry(&mut state), request, cancellation)
     }
 
+    fn journal_pending_writes(&self) -> Option<Vec<crate::kv::JournalPendingWrite>> {
+        Some(
+            self.write_set
+                .iter()
+                .map(|(key, after)| {
+                    (
+                        key.clone(),
+                        self.journal_before
+                            .get(key)
+                            .expect("buffered LSM write has a before-image")
+                            .clone(),
+                        after.clone(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
     fn visit_pending_write_keys(&self, visitor: &mut dyn FnMut(&[u8])) -> bool {
         for key in self.write_set.keys() {
             visitor(key);
@@ -2120,6 +2744,8 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
 
     fn rollback_self(mut self) -> Result<()> {
         self.write_set.clear();
+        self.journal_before.clear();
+        self.write_usage = WriteSetUsage::default();
         Ok(())
     }
 }
@@ -2227,6 +2853,8 @@ mod kv_store {
             wal_used_bytes: AtomicU64::new(0),
             last_checkpoint_ms: AtomicU64::new(0),
             container_path: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            overflow: None,
             dirty: AtomicBool::new(false),
             container_current: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -2266,6 +2894,8 @@ mod kv_store {
             wal_used_bytes: AtomicU64::new(0),
             last_checkpoint_ms: AtomicU64::new(0),
             container_path: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            overflow: None,
             dirty: AtomicBool::new(false),
             container_current: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -2411,6 +3041,8 @@ mod txn {
             wal_used_bytes: AtomicU64::new(0),
             last_checkpoint_ms: AtomicU64::new(0),
             container_path: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            overflow: None,
             dirty: AtomicBool::new(false),
             container_current: AtomicBool::new(false),
             closed: AtomicBool::new(false),
@@ -2464,6 +3096,69 @@ mod methods {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn admitted_native_combines_immutable_active_and_cached_disk() {
+        use crate::kv::{ReadAdmission, VisitError, VisitFlow, VisitSelection};
+        struct Account;
+        impl ReadAdmission for Account {
+            fn reserve(&self, _: usize) -> Result<()> {
+                Ok(())
+            }
+            fn release(&self, _: usize) {}
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = LsmKV::open_with_config(dir.path(), test_config()).unwrap();
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        for key in [b"a", b"b", b"d"] {
+            tx.put(key.to_vec(), vec![1]).unwrap();
+        }
+        tx.commit_self().unwrap();
+        store.flush().unwrap();
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        tx.delete(b"b".to_vec()).unwrap();
+        tx.put(b"c".to_vec(), vec![2]).unwrap();
+        assert!(tx
+            .visit_entries_admitted(VisitSelection::Point(b"c"), true, &Account, &mut |_, v| {
+                assert_eq!(v, Some([2].as_slice()));
+                Ok(VisitFlow::Break(()))
+            })
+            .unwrap()
+            .is_break());
+        assert!(matches!(
+            tx.visit_entries_admitted(
+                VisitSelection::Point(b"d"),
+                true,
+                &Account,
+                &mut |_, _| panic!()
+            ),
+            Err(VisitError::Unsupported)
+        ));
+        tx.commit_self().unwrap();
+        store.flush_inner().unwrap();
+        assert!(!store.immutable_memtables.read().unwrap().is_empty());
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        tx.put(b"a".to_vec(), vec![3]).unwrap();
+        tx.commit_self().unwrap();
+        let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+        assert_eq!(tx.get(&b"d".to_vec()).unwrap(), Some(vec![1]));
+        let mut rows = Vec::new();
+        assert!(tx
+            .visit_entries_admitted(
+                VisitSelection::Range(b"a", b"e"),
+                true,
+                &Account,
+                &mut |k, v| {
+                    assert_eq!(store.owned_snapshot_gate.state.lock().unwrap().readers, 1);
+                    rows.push((k[0], v.unwrap()[0]));
+                    Ok(VisitFlow::Continue(()))
+                }
+            )
+            .unwrap()
+            .is_continue());
+        assert_eq!(rows, [(b'a', 3), (b'c', 2), (b'd', 1)]);
+        assert_eq!(store.owned_snapshot_gate.state.lock().unwrap().readers, 0);
     }
 
     #[test]

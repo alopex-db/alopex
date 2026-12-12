@@ -1,11 +1,15 @@
 """Regression tests for the matrix's failure propagation (stdlib only)."""
 
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from scripts.compatibility.run import assert_complete, cleanup_api_workdirs
+from scripts.compatibility import storage
 from scripts.compatibility.storage import allocated_bytes
 
 
@@ -156,6 +160,95 @@ class MatrixAcceptanceTests(unittest.TestCase):
             (output / "old-api-temp").read_text(), "preserve unexpected file"
         )
 
+    def test_linked_worktree_inventory_includes_main_workspace(self):
+        workspace = self.root / "workspace"
+        main = workspace / "alopex"
+        linked = self.root / "linked" / "alopex"
+        main.mkdir(parents=True)
+        (workspace / "sibling-output").mkdir()
+        for command in [
+            ["git", "init", "-q", str(main)],
+            [
+                "git", "-C", str(main), "-c", "user.name=Test",
+                "-c", "user.email=test@example.invalid", "commit", "-q",
+                "--allow-empty", "-m", "fixture",
+            ],
+            ["git", "-C", str(main), "worktree", "add", "-q", "--detach", str(linked)],
+        ]:
+            subprocess.run(command, check=True, capture_output=True)
+
+        for checkout in [main, linked]:
+            with patch.object(storage, "REPO", checkout), patch.object(
+                storage, "allocated_bytes", return_value=123
+            ) as count:
+                self.assertEqual(storage.inventory()["allocated_bytes"], 123)
+            self.assertTrue(
+                workspace.resolve() in count.call_args.args[0],
+                "main workspace missing from inventory roots",
+            )
+
+    def test_inventory_stops_when_worktree_discovery_fails(self):
+        with patch.object(storage, "worktree_paths", side_effect=RuntimeError("git failed")):
+            with self.assertRaisesRegex(RuntimeError, "git failed"):
+                storage.inventory()
+
+    def test_fetched_bootstrap_helper_inventories_before_and_after_git_init(self):
+        runner_temp = self.root / "runner-temp"
+        runner_temp.mkdir()
+        bootstrap = runner_temp / "stress-bootstrap"
+        bootstrap.mkdir(mode=0o700)
+        workspace = self.root / "work" / "alopex"
+        workspace.mkdir(parents=True)
+        environment = {"RUNNER_TEMP": str(runner_temp),
+                       "GITHUB_WORKSPACE": str(workspace),
+                       "RUNNER_ENVIRONMENT": "github-hosted"}
+        with patch.dict(os.environ, environment), \
+             patch.object(storage, "REPO", bootstrap.resolve()), \
+             patch.object(storage, "allocated_bytes", return_value=123) as count:
+            self.assertEqual(storage.inventory()["allocated_bytes"], 123)
+            self.assertIn(workspace.parent, count.call_args.args[0])
+            subprocess.run(["git", "init", "-q", str(workspace)], check=True,
+                           capture_output=True)
+            self.assertEqual(storage.inventory()["allocated_bytes"], 123)
+            self.assertIn(workspace.parent, count.call_args.args[0])
+
+    def test_nonrepository_helper_outside_trusted_bootstrap_is_rejected(self):
+        runner_temp = self.root / "runner-temp"
+        runner_temp.mkdir()
+        (runner_temp / "stress-bootstrap").mkdir(mode=0o700)
+        workspace = self.root / "work" / "alopex"
+        workspace.mkdir(parents=True)
+        with patch.dict(os.environ,
+                        {"RUNNER_TEMP": str(runner_temp),
+                         "GITHUB_WORKSPACE": str(workspace),
+                         "RUNNER_ENVIRONMENT": "github-hosted"}), \
+             patch.object(storage, "REPO", self.root / "untrusted"):
+            with self.assertRaisesRegex(RuntimeError, "untrusted"):
+                storage.inventory()
+
+    def test_fetched_helper_inventories_corrupt_partial_git_without_git_dependency(self):
+        runner_temp = self.root / "runner-temp"
+        runner_temp.mkdir()
+        bootstrap = runner_temp / "stress-bootstrap"
+        bootstrap.mkdir(mode=0o700)
+        workspace = self.root / "work" / "alopex"
+        workspace.mkdir(parents=True)
+        (workspace / ".git").mkdir()
+        (workspace / ".git/HEAD").write_text("corrupt")
+        sibling = workspace.parent / "partial-sibling"
+        sibling.mkdir()
+        (sibling / ".git").mkdir()
+        with patch.dict(os.environ,
+                        {"RUNNER_TEMP": str(runner_temp),
+                         "GITHUB_WORKSPACE": str(workspace),
+                         "RUNNER_ENVIRONMENT": "github-hosted"}), \
+             patch.object(storage, "REPO", bootstrap.resolve()), \
+             patch.object(storage, "worktree_paths",
+                          side_effect=AssertionError("Git must not run")), \
+             patch.object(storage, "allocated_bytes", return_value=123) as count:
+            self.assertEqual(storage.inventory()["allocated_bytes"], 123)
+            self.assertIn(workspace.parent, count.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -226,3 +319,119 @@ class SplitCaseAcceptanceTests(unittest.TestCase):
             self.assertEqual(
                 sum(node.endswith(spec["replacement"]) for node in selected), 1
             )
+
+
+class LogicalFixtureLifetimeTests(unittest.TestCase):
+    """Exercise the real scheduler with byte-sized stand-ins for old WAL DBs."""
+
+    def exercise(self, root, python_only=False, fail_at=None):
+        import shutil
+        from scripts.compatibility.run import run_logical_cases
+
+        calls, removed = [], []
+
+        def callback(language, label, owner, mode, *arguments):
+            calls.append(label)
+            if mode == "export":
+                self.assertEqual(owner, "old")
+                source = arguments[0] if language == "python" else label
+                self.assertFalse(list(root.glob("*-db")), "previous source still live")
+                path = root / (source + "-source-db")
+                path.mkdir()
+                (path / "wal").write_bytes(b"old-wal")
+                (root / (source + "-bundle.json")).write_text("{}")
+            else:
+                self.assertEqual(owner, "candidate")
+                source = arguments[-1]
+                source_db = root / (source + "-source-db")
+                self.assertEqual((source_db / "wal").read_bytes(), b"old-wal")
+                if mode == "direct":
+                    path = root / (source + "-" + language + "-direct-db")
+                    if language == "python":
+                        shutil.copytree(source_db, path)
+                    self.assertEqual((path / "wal").read_bytes(), b"old-wal")
+                else:
+                    self.assertEqual(mode, "import")
+                    if language == "python":
+                        self.assertEqual(arguments[0], label)
+                    # Both real importers create <label>-destination-db.
+                    path = root / (label + "-destination-db")
+                    path.mkdir()
+                (path / "wal").write_bytes(b"new-wal")
+                self.assertEqual(
+                    {p.name for p in root.glob("*-db")},
+                    {source_db.name, path.name},
+                    "completed reader DB overlaps the next reader",
+                )
+                self.assertEqual((source_db / "wal").read_bytes(), b"old-wal")
+            (root / (label + "-result.json")).write_text('{"pass": true}')
+            (root / (label + ".log")).write_text("case evidence")
+            if label == fail_at:
+                raise RuntimeError("injected reader failure")
+
+        run_logical_cases(
+            root,
+            lambda *args: callback("python", *args),
+            None if python_only else lambda *args: callback("rust", *args),
+            removed,
+        )
+        return calls, removed
+
+    def test_full_matrix_bounds_live_databases_and_keeps_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls, removed = self.exercise(root)
+            self.assertEqual(calls, [
+                "logical-old", "python15-python-direct", "python-from-python",
+                "rust-from-python-direct", "rust-from-python", "rust15",
+                "rust15-python-direct", "python-from-rust",
+                "rust-from-rust-direct", "rust-from-rust",
+            ])
+            self.assertEqual(len(removed), 10)
+            self.assertEqual(len(set(removed)), 10)
+            self.assertFalse(list(root.glob("*-db")))
+            self.assertEqual(len(list(root.glob("*-result.json"))), 10)
+            self.assertEqual(len(list(root.glob("*.log"))), 10)
+            self.assertEqual(len(list(root.glob("*-bundle.json"))), 2)
+
+    def test_python_only_keeps_both_python_consumers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calls, removed = self.exercise(root, python_only=True)
+            self.assertEqual(calls, [
+                "logical-old", "python15-python-direct", "python-from-python",
+            ])
+            self.assertEqual(len(removed), 3)
+            self.assertFalse(list(root.glob("*-db")))
+
+    def test_failure_stops_schedule_and_final_cleanup_keeps_failure_evidence(self):
+        from scripts.compatibility.run import remove_databases
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(RuntimeError, "injected reader failure"):
+                self.exercise(root, fail_at="rust-from-python-direct")
+            self.assertEqual({p.name for p in root.glob("*-db")}, {
+                "python15-source-db", "python15-rust-direct-db",
+            })
+            self.assertFalse((root / "rust15-bundle.json").exists())
+            removed = []
+            remove_databases(root, removed, *root.glob("*-db"))
+            self.assertEqual(len(removed), 2)
+            self.assertTrue((root / "rust-from-python-direct.log").exists())
+            self.assertTrue((root / "rust-from-python-direct-result.json").exists())
+
+    def test_cleanup_failure_is_not_silently_discounted(self):
+        from unittest.mock import patch
+        from scripts.compatibility.run import remove_databases
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "owned-db"
+            path.mkdir()
+            removed = []
+            with patch("scripts.compatibility.run.shutil.rmtree", side_effect=OSError("busy")):
+                with self.assertRaisesRegex(OSError, "busy"):
+                    remove_databases(root, removed, path)
+            self.assertEqual(removed, [])
+            self.assertTrue(path.exists())

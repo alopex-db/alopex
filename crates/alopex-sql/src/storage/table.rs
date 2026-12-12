@@ -1,6 +1,6 @@
 use std::marker::PhantomData;
 
-use alopex_core::kv::KVTransaction;
+use alopex_core::kv::{KVTransaction, OwnedKVScan};
 use alopex_core::types::{Key, Value};
 
 use crate::catalog::TableMetadata;
@@ -117,6 +117,30 @@ impl<'a, 'txn, T: KVTransaction<'txn>> TableStorage<'a, 'txn, T> {
         Ok(TableScanIterator::new(inner, table_id))
     }
 
+    /// Open an owned snapshot cursor for a half-open RowID range. Unsupported backends return
+    /// `None` so streaming callers can retain the borrowed compatibility path.
+    pub fn range_scan_cursor(
+        &mut self,
+        start_row_id: u64,
+        end_row_id: u64,
+    ) -> Result<Option<TableScanCursor<'txn>>> {
+        let start = KeyEncoder::row_key(self.table_id, start_row_id);
+        let end = if end_row_id == u64::MAX {
+            if self.table_id == u32::MAX {
+                vec![0x02]
+            } else {
+                KeyEncoder::table_prefix(self.table_id.saturating_add(1))
+            }
+        } else {
+            KeyEncoder::row_key(self.table_id, end_row_id.saturating_add(1))
+        };
+        let inner = self.txn.scan_range_cursor(&start, &end)?;
+        Ok(inner.map(|inner| TableScanCursor {
+            inner,
+            table_id: self.table_id,
+        }))
+    }
+
     /// Get the next auto-increment RowID, incrementing the stored sequence.
     pub fn next_row_id(&mut self) -> Result<u64> {
         let seq_key = KeyEncoder::sequence_key(self.table_id);
@@ -166,6 +190,26 @@ pub(crate) fn validate_row(table: &TableMetadata, row: &[SqlValue]) -> Result<()
 pub struct TableScanIterator<'a> {
     inner: Box<dyn Iterator<Item = (Key, Value)> + 'a>,
     table_id: u32,
+}
+
+/// Owned counterpart to [`TableScanIterator`] for cursors that outlive a transaction borrow.
+pub struct TableScanCursor<'txn> {
+    inner: Box<dyn OwnedKVScan + 'txn>,
+    table_id: u32,
+}
+
+impl TableScanCursor<'_> {
+    /// Advance to the next row, decoding its storage representation lazily.
+    pub fn next_row(&mut self) -> Result<Option<(u64, Vec<SqlValue>)>> {
+        let Some((key, value)) = self.inner.next_entry()? else {
+            return Ok(None);
+        };
+        let (table_id, row_id) = KeyEncoder::decode_row_key(&key)?;
+        if table_id != self.table_id {
+            return Err(StorageError::InvalidKeyFormat);
+        }
+        Ok(Some((row_id, RowCodec::decode(&value)?)))
+    }
 }
 
 impl<'a> TableScanIterator<'a> {
