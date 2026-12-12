@@ -319,8 +319,8 @@ write_report() {
 rust_version="$(grep -oP '^ARG RUST_VERSION=\K.*' "${SCRIPT_DIR}/Dockerfile")"
 nim_image="$(grep -oP '^ARG NIM_IMAGE=\K[^@]*' "${SCRIPT_DIR}/Dockerfile")"
 if [[ "${NATIVE}" -eq 1 ]]; then
-    rust_version="$(rustc --version)"
-    nim_image='not used (parser bundled in public crates)'
+    rust_version="unknown"
+    nim_image='unknown'
 fi
 python3 "${SCRIPT_DIR}/report.py" init --results "${RESULTS_FILE}" \
     --version "${ALOPEX_VERSION}" --rust "${rust_version}" --nim "${nim_image}" \
@@ -328,7 +328,7 @@ python3 "${SCRIPT_DIR}/report.py" init --results "${RESULTS_FILE}" \
     --tag "${REPORT_TAG:-alopex-py-v${ALOPEX_VERSION}}" \
     --run-id "${GITHUB_RUN_ID:-local}" --run-attempt "${GITHUB_RUN_ATTEMPT:-1}" \
     --run-url "https://github.com/${GITHUB_REPOSITORY:-alopex-db/alopex}/actions/runs/${GITHUB_RUN_ID:-local}" \
-    --responsibility 'Public package scenarios' --suite scenarios \
+    --responsibility 'Stable Delivery / downstream availability' --suite scenarios \
     --verifier-commit "$(git -C "${REPO_ROOT}" rev-parse HEAD)"
 
 log_info "alopex v${ALOPEX_VERSION} リリース確認を開始します"
