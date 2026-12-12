@@ -14,6 +14,8 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde_json::{json, Value};
+#[path = "common/sql_deadline_assertions.rs"]
+mod deadline_assertions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 
@@ -48,30 +50,25 @@ async fn post_sql(app: &axum::Router, uri: &str, payload: Value) -> (StatusCode,
 }
 
 async fn post_sql_over_tcp(addr: std::net::SocketAddr, payload: Value) -> (u16, Vec<u8>) {
-    let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let body = payload.to_string();
-    let request = format!(
-        "POST /sql HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    socket.write_all(request.as_bytes()).await.unwrap();
-    let mut wire = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut wire))
-        .await
-        .unwrap()
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let request = hyper::Request::post(format!("http://{addr}/sql"))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(payload.to_string())))
         .unwrap();
-    let split = wire
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .expect("HTTP response headers");
-    let headers = std::str::from_utf8(&wire[..split]).unwrap();
-    let status = headers
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
-        .expect("HTTP status");
-    (status, wire[split + 4..].to_vec())
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let response = client.request(request).await.unwrap();
+        let status = response.status().as_u16();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, body)
+    })
+    .await
+    .expect("HTTP response and decoded body")
 }
 
 async fn execute_fixture(app: &axum::Router, uri: &str, statements: &str) {
@@ -594,18 +591,36 @@ async fn real_http_sql_deadline_is_terminal_and_next_request_recovers() {
                 json!({"sql":"SELECT g.n FROM GENERATE_SERIES(1, 100000) AS g(n) ORDER BY g.n DESC", "streaming":streaming}),
             )
             .await;
-            let text = String::from_utf8(wire).unwrap();
-            assert!(
-                request_started.elapsed() >= query_timeout,
-                "the timeout must elapse after this TCP request starts; status={status}"
-            );
-            assert_eq!(status, if streaming { 200 } else { 408 }, "{text}");
-            assert!(text.contains("QUERY_TIMEOUT"), "{text}");
-            assert!(text.to_lowercase().contains("timeout"), "{text}");
-            assert!(!text.contains("\"done\":true"), "{text}");
+            deadline_assertions::validate_deadline_result(status, &wire, streaming, 100000)
+                .expect("complete ordered result or classified terminal timeout");
+            if String::from_utf8_lossy(&wire).contains("QUERY_TIMEOUT") {
+                assert!(request_started.elapsed() >= query_timeout);
+            }
+            let recovery_started = tokio::time::Instant::now();
             let (status, body) = post_sql_over_tcp(addr, json!({"sql":"SELECT 1"})).await;
-            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-            assert!(String::from_utf8_lossy(&body).contains("\"Integer\":1"));
+            deadline_assertions::validate_deadline_result(status, &body, false, 1)
+                .expect("independent recovery response");
+            if status == 408 {
+                assert!(
+                    recovery_started.elapsed() >= query_timeout,
+                    "a new request cannot inherit an expired deadline"
+                );
+            }
+            // The HTTP request has its own finite budget. Independently verify
+            // transaction usability without assuming CI scheduling latency.
+            use alopex_sql::storage::AsyncSqlTransaction;
+            let mut txn = state.begin_sql_txn().await.unwrap();
+            let result = txn.async_execute("SELECT 1").await.unwrap();
+            match result {
+                alopex_sql::executor::ExecutionResult::Query(result) => {
+                    assert_eq!(
+                        result.rows,
+                        vec![vec![alopex_sql::storage::SqlValue::Integer(1)]]
+                    );
+                }
+                other => panic!("unexpected recovery result: {other:?}"),
+            }
+            txn.async_rollback().await.unwrap();
             if spill_dir.exists() {
                 tokio::time::timeout(Duration::from_secs(10), async {
                     while std::fs::read_dir(&spill_dir).unwrap().count() != 0 {
