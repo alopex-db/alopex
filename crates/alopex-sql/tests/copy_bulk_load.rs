@@ -728,13 +728,8 @@ fn assert_copy_resource_case(case: &str) {
             },
         )
     };
-    // Eight INT keys are only ~160 tracked bytes. A 64-byte spill limit makes
-    // both success and duplicate tests spill; late-parse uses fewer larger runs.
-    let limit = if case == "success" || case == "duplicate" {
-        64
-    } else {
-        limit
-    };
+    // A 256-byte budget admits three 76-byte entries and the two-head merge;
+    // the fourth entry forces external sorting while preserving PK validation.
     let policy = MemoryPolicy::new(Some(limit), spill).with_metrics(observation.clone());
     let mut txn = CopyPolicyTxn {
         inner: bridge.begin_write().unwrap(),

@@ -3145,6 +3145,45 @@ mod tests {
     }
 
     #[test]
+    fn fts_analyzer_version_survives_catalog_reopen() {
+        let store = Arc::new(alopex_core::kv::memory::MemoryKV::new());
+        let mut catalog = PersistentCatalog::new(store.clone());
+        catalog.inner.set_counters(1, 1);
+        let table = TableMetadata::new(
+            "docs",
+            vec![
+                ColumnMetadata::new("id", ResolvedType::Integer).with_primary_key(true),
+                ColumnMetadata::new("body", ResolvedType::Text),
+            ],
+        )
+        .with_table_id(1)
+        .with_primary_key(vec!["id".to_string()]);
+        let mut index = IndexMetadata::new(1, "docs_body_fts", "docs", vec!["body".into()])
+            .with_column_indices(vec![1])
+            .with_method(IndexMethod::Fts);
+        index.options = vec![
+            ("config".into(), "dictionary_change_test".into()),
+            ("fts_analyzer_version".into(), "dictionary-v1".into()),
+            ("fts_format_version".into(), "1".into()),
+        ];
+
+        let mut txn = store.begin(TxnMode::ReadWrite).unwrap();
+        catalog.persist_create_table(&mut txn, &table).unwrap();
+        catalog.persist_create_index(&mut txn, &index).unwrap();
+        txn.commit_self().unwrap();
+
+        drop(catalog);
+        let reloaded = PersistentCatalog::load(store).unwrap();
+        let index = reloaded.get_index("docs_body_fts").unwrap();
+        assert_eq!(index.get_option("config"), Some("dictionary_change_test"));
+        assert_eq!(
+            index.get_option("fts_analyzer_version"),
+            Some("dictionary-v1")
+        );
+        assert_eq!(index.get_option("fts_format_version"), Some("1"));
+    }
+
+    #[test]
     fn overlay_applied_on_commit() {
         let store = Arc::new(alopex_core::kv::memory::MemoryKV::new());
         let mut catalog = PersistentCatalog::new(store);

@@ -103,6 +103,7 @@ def build_record(
     workload_signature: str = "unknown",
     runtime_environment: Mapping[str, str] | None = None,
     junit_metrics: Mapping[str, Any] | None = None,
+    public_record: bool = False,
 ) -> dict[str, Any]:
     """Build one canonical record from matching benchmark JSON and xUnit data."""
     if not commit:
@@ -149,6 +150,10 @@ def build_record(
         dependency_versions=dependencies,
         runtime_environment=runtime_environment,
     )
+    if public_record:
+        environment = {"fingerprint": environment["fingerprint"]}
+        dependencies = {name: version for name, version in dependencies.items()
+                        if name in {"python", "alopex", "maturin", "numpy", "polars", "pytest", "pytest-benchmark", "pip"}}
     metrics = {
         name: {"value": extracted[name], **definition}
         for name, definition in METRIC_DEFINITIONS.items()
@@ -606,6 +611,7 @@ def _collect(args: argparse.Namespace) -> None:
         workload_signature=_hash_files(workload_files),
         runtime_environment=_runtime_environment(),
         junit_metrics=load_junit_metrics(Path(args.junit_xml)),
+        public_record=args.public_record,
     )
     _write_json(Path(args.output), record)
 
@@ -684,6 +690,7 @@ def _parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     collect = subparsers.add_parser("collect", help="normalize pytest-benchmark JSON")
+    collect.add_argument("--public-record", action="store_true")
     collect.add_argument("--benchmark-json", required=True)
     collect.add_argument("--junit-xml", required=True)
     collect.add_argument("--output", required=True)

@@ -1,0 +1,12 @@
+{
+  "run": "https://github.com/alopex-db/alopex/actions/runs/46106358352",
+  "attempt": 1,
+  "controller_commit": "828e45da14edf727fb83c9de5cd80c03434f6124",
+  "artifact_id": 15247623654,
+  "archive_sha256": "e07e5d5013e3f930f06a89abdc902af61ae60d71d9f6393d70982eea3bb9730c",
+  "filename": "issue682-wal-cost-public.json",
+  "file_sha256": "25265c81ce1d6bc1386ec8bdb97f8638eec09066771de248bec7b3f9e23a948e",
+  "before_commit": "d995c550152e734ce821eb3de93180b533aad2f7",
+  "candidate_commit": "09e95da3a2629693931eb3df70beccbb18d58368",
+  "scope": "Historical fixed-fixture WAL comparison for issue 682."
+}

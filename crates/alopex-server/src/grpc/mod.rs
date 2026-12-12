@@ -26,7 +26,6 @@ use crate::http::sql::{
     execute_non_session_statement_with_routing, execute_session_statement_with_routing,
 };
 use crate::metrics::Metrics;
-use crate::ops::memory::MemoryControlPolicy;
 use crate::server::{ServerState, SessionFinalizationAction};
 use crate::session::SessionId;
 use crate::tls;
@@ -278,7 +277,7 @@ impl AlopexService for AlopexServiceImpl {
         // Each statement is represented by one result-set message. This keeps
         // empty result sets and DDL/DML status results observable, while also
         // carrying the column metadata that the old Row-only stream dropped.
-        let memory_policy = MemoryControlPolicy::from_env();
+        let memory_policy = self.state.effective_memory_policy();
         let mut bytes_total = 0usize;
         let mut result_sets = Vec::with_capacity(result.results.len());
         for result_set in result.results {
@@ -341,7 +340,8 @@ impl AlopexService for AlopexServiceImpl {
             execute_shared_request(self.state.clone(), shared, &ctx.correlation_id, deadline).await;
         let report = shared_report_to_proto(report);
         let encoded_len = report.encoded_len();
-        MemoryControlPolicy::from_env()
+        self.state
+            .effective_memory_policy()
             .enforce_output_bytes(encoded_len as u64)
             .map_err(|error| map_status(error, &ctx.correlation_id))?;
         if encoded_len > self.state.config.max_response_size {

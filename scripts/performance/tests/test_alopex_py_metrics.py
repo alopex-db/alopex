@@ -498,7 +498,7 @@ def test_successful_record_initializes_history_after_first_missing_release(tmp_p
 def test_dedicated_workflow_is_serial_advisory_and_uses_pinned_inputs():
     repository_root = Path(__file__).resolve().parents[3]
     workflow = (
-        repository_root / ".github/workflows/alopex-performance.yml"
+        repository_root / ".github/workflows/alopex-py-advisory.yml"
     ).read_text(encoding="utf-8")
 
     assert "group: alopex-performance-history" in workflow
@@ -507,8 +507,8 @@ def test_dedicated_workflow_is_serial_advisory_and_uses_pinned_inputs():
     assert "continue-on-error: true" in workflow
     assert "test_performance.py" in workflow
     assert "tests/benchmarks/ -v" not in workflow
-    assert "--junitxml=performance-artifacts/performance-junit.xml" in workflow
-    assert "--junit-xml performance-artifacts/performance-junit.xml" in workflow
+    assert '--junitxml="$RUNNER_TEMP/python-advisory-raw/performance-junit.xml"' in workflow
+    assert '--junit-xml "$RUNNER_TEMP/python-advisory-raw/performance-junit.xml"' in workflow
     assert "junit_family=xunit1" in workflow
     assert "maturin==1.14.1" in workflow
     assert "pytest==9.1.1" in workflow
@@ -527,6 +527,8 @@ def test_dedicated_workflow_is_serial_advisory_and_uses_pinned_inputs():
     assert "steps.record.outcome != 'success'" in workflow
     assert "--output-markdown performance-artifacts/release-report.md" in workflow
     assert "pull_request:" not in workflow
+    assert "--public-record" in workflow
+    assert "advisory_public_evidence.py measurement" in workflow
     assert "permissions:\n      contents: read" in workflow
     assert "permissions:\n      contents: write\n      issues: write" in workflow
     assert "startsWith(github.ref, 'refs/tags/alopex-py-v')" in workflow
@@ -589,7 +591,7 @@ def test_versioned_measurement_profile_matches_workflow_and_nim_build():
         )
     )
     workflow = (
-        repository_root / ".github/workflows/alopex-performance.yml"
+        repository_root / ".github/workflows/alopex-py-advisory.yml"
     ).read_text(encoding="utf-8")
     build_script = (repository_root / "scripts/build-nim-parser.sh").read_text(
         encoding="utf-8"

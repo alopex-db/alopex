@@ -51,15 +51,22 @@ original run/attempt and verifier identity.
 | `alopex-cli.yml:signal-handling-test` | Development CI | exact-SHA process-lifecycle result |
 | `alopex-cli.yml:s3-compatibility-test` | Development CI | exact-SHA S3 behavior result |
 | `alopex-cli.yml:cli-success` | Development CI | status-only owner join |
-| `alopex-performance.yml:measure` | Extended Verification | exact-SHA metrics JSON |
-| `alopex-performance.yml:persist` | Extended Verification | immutable metrics history view |
+| `alopex-performance.yml:inventory` | Extended Verification | encrypted read-only host inventory, without qualification |
+| `alopex-performance.yml:hnsw_release_admission` | Extended Verification | #681 exact-source and storage admission before checkout, with a fixed result and no build or measurement |
+| `alopex-performance.yml:hnsw_release_measure` | Extended Verification | #681 precondition-vs-SUT separated hosted paired measurement (1k/10k/100k commit/rollback) with OIDC authentication and independently audited public JSON export |
+| `alopex-performance.yml:qualification` | Extended Verification | exact-SHA same-runner native acceptance; for #712, the pinned four-case server/client SQL matrix or paired stage diagnostic; for #684, selected Docker CLI offline wire capture after acceptance, each with separate encrypted evidence |
+| `alopex-performance.yml:wal_cost_682` | Extended Verification | #682 hosted release-profile four-cell Python KV/SQL WAL overflow cost comparison with stage budgets, early-stop, and independently audited public JSON export (no CMS or Docker) |
+| `alopex-performance.yml:s04_inspect` | Extended Verification | read-only selected-host Docker endpoint and CLI inspection for #684; encrypted private receipt, no container creation or performance qualification |
+| `alopex-performance.yml:s04_socket_inventory` | Extended Verification | read-only selected Unix socket path, ACL, context and daemon metadata for #684; encrypted private receipt before any S04 connection, without performance qualification |
+| `alopex-performance.yml:public_native_build` | Extended Verification | #712 exact-source native server and wheel build with verified public asset export |
 | `alopex-py-release.yml:linux` | RC Qualification | qualified Linux wheels |
 | `alopex-py-release.yml:macos` | RC Qualification | qualified macOS wheels |
 | `alopex-py-release.yml:windows` | RC Qualification | qualified Windows wheels |
+| `alopex-py-release.yml:japanese-bundle` | RC Qualification | verified offline Japanese analyzer bundles for Linux, macOS, and Windows |
 | `alopex-py-release.yml:sdist` | RC Qualification | qualified source distribution |
-| `alopex-py-release.yml:candidate-release` | RC Qualification | immutable qualified wheel/sdist attachment |
+| `alopex-py-release.yml:candidate-release` | RC Qualification | immutable qualified wheel, sdist, and three-target Japanese bundle attachment |
 | `alopex-py-release.yml:publish-pypi` | Stable Delivery | exact wheel/sdist publication |
-| `alopex-py-release.yml:github-release` | Stable Delivery | exact wheel/sdist promotion |
+| `alopex-py-release.yml:github-release` | Stable Delivery | exact wheel/sdist and Japanese bundle promotion |
 | `alopex-py-release.yml:final-release-join` | Stable Delivery | publication identity join |
 | `alopex-py.yml:rust-check` | Development CI | exact-SHA binding lint result |
 | `alopex-py.yml:test` | Development CI | exact-SHA binding behavior result |
@@ -69,6 +76,7 @@ original run/attempt and verifier identity.
 | `alopex-py.yml:benchmarks` | Development CI | fast exact-SHA benchmark policy result |
 | `alopex-py.yml:ci-success` | Development CI | status-only owner join |
 | `ci.yml:scope` | Development CI | exact-SHA change classification |
+| `ci.yml:hnsw-contract` | Development CI | exact-SHA bounded HNSW public harness contract tests |
 | `ci.yml:fmt` | Development CI | exact-SHA formatting result |
 | `ci.yml:formal` | Development CI | exact-SHA bounded model result |
 | `ci.yml:clippy` | Development CI | exact-SHA lint result |
@@ -84,11 +92,17 @@ original run/attempt and verifier identity.
 | `compatibility.yml:historical-parser` | Extended Verification | historical parser matrix result |
 | `compatibility.yml:historical-contract` | Extended Verification | historical API matrix result |
 | `compatibility.yml:current-windows-full` | Extended Verification | Windows full-workspace result |
+| `compatibility.yml:windows-overflow-public` | Extended Verification | manually selected Windows public overflow, fault/exit recovery and published old-reader receipts; source identity and cleanup |
+| `compatibility.yml:windows-overflow-pilot` | Extended Verification | bounded 30-minute Windows overflow pilot attestation preceding full `windows-overflow-public` acceptance, verifying storage capacity, timing extrapolation, and clean teardown |
 | `compatibility.yml:native` | Development CI | exact-SHA native compatibility result |
 | `compatibility.yml:wasm` | Development CI | exact-SHA WASM compatibility result |
+| `issue681-hosted-qualify.yml:qualify` | Extended Verification | #681 Draft PR head and selected Linux host admission with a fixed qualification result, without performance measurement |
 | `parity-harness.yml:contract` | Development CI | benchmark harness contract result |
-| `parity-performance.yml:performance` | Extended Verification | exact-SHA canonical benchmark JSON/Markdown and raw evidence |
+| `parity-performance.yml:hosted-capability` | Extended Verification | read-only hosted kernel, counter and local runtime capability outcome with fixed failure codes |
+| `parity-performance.yml:selected-inventory` | Extended Verification | private-repository-only read-only selected runner inventory, encrypted private evidence and fixed public outcome; no performance acceptance |
+| `parity-performance.yml:performance` | Extended Verification | exact-SHA public v4 numeric JSON/Markdown and fixed run-status pair; private debug remains on the runner |
 | `parity-performance.yml:retain-run-outcome` | Extended Verification | runner-independent exact-SHA terminal run outcome |
+| `native-evidence-expiry.yml:recipients` | Extended Verification | scheduled read-only recipient certificate renewal-deadline check for candidate and frozen comparator |
 | `public-release-verification.yml:verify` | Post-release Verification | full seventeen-step published-package scenarios tied to public tag and verifier SHA |
 | `public-release-verification.yml:validate-request` | Stable Delivery | select and constrain the branch-scoped Issue 431 recovery route before any publisher runs |
 | `public-release-verification.yml:recheck` | Post-release Verification | dispatch a source-bound focused Embedded recheck independently of a full run's publisher |
@@ -97,13 +111,14 @@ original run/attempt and verifier identity.
 | `publish-public-report.yml:publish` | Stable Delivery | source-run-bound JSON/Markdown published on a data-only branch based on current main; no workflow commits transported |
 | `public-release-verification.yml:publish-retained` | Stable Delivery | publish an existing qualified report artifact without rerunning scenarios |
 | `public-release-verification.yml:publish` | Stable Delivery | immutable public run report |
-| `public-release-verification.yml:publish-vector-benchmark` | Stable Delivery | validated projection of retained exact-SHA evidence into public docs |
+| `public-release-verification.yml:publish-vector-benchmark` | Stable Delivery | selected successful run authentication and byte-identical public pair in docs |
 | `public-release-verification.yml:notify-vector-benchmark-failure` | Stable Delivery | version-scoped benchmark publication failure notification |
 | `public-release-verification.yml:publish-publication-failure-report` | Stable Delivery | retain original verification artifact after report publication failure without rewriting its outcome |
 | `public-release-verification.yml:recover-publication` | Stable Delivery | replay a preserved publication-recovery artifact through the docs receiver and clean source branches only after every public byte matches |
 | `public-release-verification.yml:notify-publication-failure` | Stable Delivery | report-publication failure notification |
 | `public-release-verification.yml:notify-scheduled-failure` | Post-release Verification | scheduled public-package scenario failure notification |
 | `release-process.yml:contract` | Development CI | workflow contract tests |
+| `test-env.yml:contracts` | Development CI | tiny container-controller and observer regressions; no image builds or load tests |
 | `release-process.yml:parser-host` | Development CI | four native hosts: parser regression tests, real shared/static archives, strict target verification and native load smoke |
 | `release-process.yml:parser-manifest` | Development CI | complete four-target manifest and downloadable development assets tied to the workflow source SHA and run; not release qualification |
 | `release-process.yml:state-model` | Development CI | legal transition model result |
@@ -137,7 +152,7 @@ contract test then requires their new workflow-qualified names.
 | `scripts/release/safe-tag.sh` | main/worktree gate | commit-object and immutable-tag gate | replace | branch checks are absent | `test_safe_tag.sh` |
 | `candidate-manifest.json` | absent | canonical qualified artifact inventory | replace | never; retention is release evidence | schema and digest replay tests |
 | post-publication functionality demos | published-package scenario observation | source-bound full scenarios with separately identified focused rechecks | retain | immutable reports and per-step provenance are stored in public docs | scenario, baseline-digest and input-invariance tests |
-| `performance-artifacts/hnsw/` | partial exact-SHA measurements | reviewable run-scoped raw/JSON/CSV/Markdown/environment benchmark evidence | replace | 30-day Actions retention expires after public JSON/Markdown byte verification | schema, identity, and render-hash validation |
+| `parity-performance-public-*` | absent; legacy `parity-performance-*` mixes raw and public measurements | exact-SHA public v4 numeric JSON/Markdown plus fixed status pair; private debug files and process logs remain owner-only on the runner | replace | 30-day Actions retention expires after docs byte verification | exact 4/2-file inventory, schema, run identity and render-hash validation |
 | `parity-performance-outcome-*` | absent | runner-independent exact-SHA run ID/attempt and terminal outcome | replace | 90-day Actions retention expires | dependent-job contract and outcome schema test |
 | `reports/vector-benchmarks/vX.Y.Z.{json,md}` | absent | public version view of retained exact-SHA evidence | replace | source evidence is withdrawn with a recorded correction | docs public-surface and byte comparison |
 
@@ -156,3 +171,24 @@ contract test then requires their new workflow-qualified names.
   already-published bytes.
 - Candidate views can be regenerated from `candidate-manifest.json`; Markdown is
   never an input.
+
+## Optional Intel delivery (v0.8.17 onward)
+
+| Job | Responsibility | Evidence |
+|---|---|---|
+| `alopex-py-release.yml:intel-qualify` | Build and execute the optional Intel CLI/parser/wheel and a published-crate consumer from the same immutable Core source, in an independent `mode=intel` run | Sealed `optional-intel-qualified` artifact with exact digests and four native smoke logs |
+| `alopex-py-release.yml:intel-publish` | Reverify the qualification run and frozen Core identity, compare existing PyPI/GitHub bytes, then publish only missing Intel artifacts | Versioned Intel manifest; byte-identical retries reuse the qualification run without rebuilding |
+
+Neither job is in the primary Core/RC/Python dependency graph. Primary Linux,
+Windows, and Apple Silicon jobs remain mandatory. The optional workflow uses
+stable Core assets and can run after primary delivery; queued, running, or failed
+Intel jobs do not change primary qualification or publication status.
+
+For review of WAL measurements and historical encrypted artifacts, see the [public evidence criteria](release/wal-measurement-evidence.md).
+
+## Python performance advisory
+
+| Job | Responsibility | Evidence |
+|---|---|---|
+| `alopex-py-advisory.yml:measure` | Run the pinned Python measurement with read-only permissions and validate public records | Audited current record, comparison, rendered report and pipeline status |
+| `alopex-py-advisory.yml:persist` | Update canonical history and release reports for trusted refs and notify advisory regressions | Idempotent history commits, release measurement or missing-measurement reports |

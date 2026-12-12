@@ -50,6 +50,8 @@ pub mod memory;
 pub mod query;
 mod result;
 mod system;
+#[cfg(feature = "tokio")]
+pub(crate) use system::execute_sequence;
 
 #[cfg(feature = "tokio")]
 pub use async_executor::AsyncExecutor;
@@ -62,6 +64,115 @@ pub use result::{
     ExecutionStepErrorKind, ExecutionStepKind, ExecutionStepOutcome, ExecutionStepResult,
     QueryResult, QueryRowIterator, Row, SharedExecutionReport, SharedExecutionRequest,
 };
+
+// Standalone plans only. Both stores commit an empty write set without
+// conflict validation. Keep unknown expressions on the writable path.
+fn read_only_fts_plan(plan: &LogicalPlan) -> bool {
+    use crate::planner::{Projection, TableFunctionKind, TypedExpr, TypedExprKind};
+
+    fn pure(expr: &TypedExpr) -> bool {
+        match &expr.kind {
+            TypedExprKind::ColumnRef { .. } | TypedExprKind::Literal(_) => true,
+            TypedExprKind::BinaryOp { left, right, .. } => pure(left) && pure(right),
+            TypedExprKind::FunctionCall {
+                name,
+                args,
+                filter: None,
+                over: None,
+                order_by,
+                ..
+            } => {
+                ["to_tsvector", "to_tsquery", "plainto_tsquery"]
+                    .iter()
+                    .any(|f| name.eq_ignore_ascii_case(f))
+                    && order_by.is_empty()
+                    && args.iter().all(pure)
+            }
+            _ => false,
+        }
+    }
+
+    fn pure_projection(projection: &Projection) -> bool {
+        match projection {
+            Projection::All(_) => true,
+            Projection::Columns(columns) => columns.iter().all(|column| pure(&column.expr)),
+        }
+    }
+
+    match plan {
+        LogicalPlan::TableFunction {
+            function: TableFunctionKind::FtsSearch,
+            args,
+            ..
+        } => args.iter().all(pure),
+        LogicalPlan::LateralJoin {
+            left,
+            right,
+            condition,
+            join_type,
+            ..
+        } => {
+            matches!(
+                join_type,
+                crate::planner::JoinType::Inner | crate::planner::JoinType::Left
+            ) && matches!(left.as_ref(),LogicalPlan::Scan {projection,..} if pure_projection(projection))
+                && matches!(right.as_ref(),LogicalPlan::TableFunction { function:TableFunctionKind::FtsSearch,args,.. } if args.iter().all(|a|matches!(a.kind,TypedExprKind::Literal(_))))
+                && condition.as_ref().is_none_or(pure)
+        }
+        LogicalPlan::Join {
+            left,
+            right,
+            condition,
+            join_type: crate::planner::JoinType::Left | crate::planner::JoinType::Inner,
+            ..
+        } => {
+            condition.as_ref().is_none_or(pure)
+                && match (left.as_ref(), right.as_ref()) {
+                    (
+                        fts @ LogicalPlan::TableFunction { .. },
+                        LogicalPlan::Scan { projection, .. },
+                    )
+                    | (
+                        LogicalPlan::Scan { projection, .. },
+                        fts @ LogicalPlan::TableFunction { .. },
+                    ) => pure_projection(projection) && read_only_fts_plan(fts),
+                    _ => false,
+                }
+        }
+        LogicalPlan::Filter { input, predicate } => {
+            pure(predicate)
+                && (read_only_fts_plan(input)
+                    || matches!((&**input, &predicate.kind), (LogicalPlan::Scan { projection, .. },
+                TypedExprKind::BinaryOp { op: crate::ast::expr::BinaryOp::TsMatch, .. }) if pure_projection(projection)))
+        }
+        LogicalPlan::Project { input, projection } => {
+            pure_projection(projection) && read_only_fts_plan(input)
+        }
+        LogicalPlan::Sort { input, order_by } => {
+            order_by.iter().all(|key| pure(&key.expr)) && read_only_fts_plan(input)
+        }
+        LogicalPlan::Limit {
+            input,
+            ties,
+            knn_options,
+            ..
+        } => ties.is_none() && knn_options.is_empty() && read_only_fts_plan(input),
+        _ => false,
+    }
+}
+
+fn contains_limit(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Limit { .. } => true,
+        LogicalPlan::Filter { input, .. }
+        | LogicalPlan::Project { input, .. }
+        | LogicalPlan::Sort { input, .. } => contains_limit(input),
+        LogicalPlan::Join { left, right, .. } | LogicalPlan::LateralJoin { left, right, .. } => {
+            contains_limit(left) || contains_limit(right)
+        }
+        _ => false,
+    }
+}
 
 /// Returns whether a plan requires direct access to the backing KV store.
 pub fn is_store_direct_plan(plan: &LogicalPlan) -> bool {
@@ -270,6 +381,9 @@ pub struct Executor<S: KVStore, C: Catalog> {
 
     /// Catalog for metadata operations.
     catalog: Arc<RwLock<C>>,
+
+    /// Default query operator memory policy.
+    memory_policy: Option<MemoryPolicy>,
 }
 
 /// Executes plans inside an HNSW batch owned by [`Executor`].
@@ -296,7 +410,14 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
     where
         F: FnOnce(&mut SqlTransaction<'_, S>) -> Result<R>,
     {
-        let mut txn = self.bridge.begin_write().map_err(ExecutorError::from)?;
+        self.run_in_txn(self.bridge.begin_write()?, f)
+    }
+
+    fn run_in_txn<'txn, R>(
+        &self,
+        mut txn: SqlTransaction<'txn, S>,
+        f: impl FnOnce(&mut SqlTransaction<'txn, S>) -> Result<R>,
+    ) -> Result<R> {
         match f(&mut txn) {
             Ok(result) => {
                 txn.commit().map_err(ExecutorError::from)?;
@@ -319,7 +440,19 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
         Self {
             bridge: TxnBridge::new(store),
             catalog,
+            memory_policy: None,
         }
+    }
+
+    /// Configure the default query operator memory policy for this executor.
+    pub fn with_memory_policy(mut self, policy: MemoryPolicy) -> Self {
+        self.memory_policy = Some(policy);
+        self
+    }
+
+    /// Set or clear the query operator memory policy for this executor.
+    pub fn set_memory_policy(&mut self, policy: Option<MemoryPolicy>) {
+        self.memory_policy = policy;
     }
 
     /// Stream CSV from an application-owned reader into `table` atomically.
@@ -668,6 +801,7 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
             .into_iter()
             .map(str::to_owned)
             .collect();
+        let memory_policy = self.memory_policy.clone();
         let mut catalog = self.catalog.write().expect("catalog lock poisoned");
         self.run_in_write_txn(|txn| {
             if catalog.table_exists(&table_name) {
@@ -678,7 +812,8 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
                 };
             }
             ddl::create_table::validate_ctas_storage(&with_options)?;
-            let ExecutionResult::Query(result) = query::execute_query(txn, &*catalog, source)?
+            let ExecutionResult::Query(result) =
+                query::execute_query_with_policy(txn, &*catalog, source, memory_policy.as_ref())?
             else {
                 return Err(ExecutorError::InvalidOperation {
                     operation: "CREATE TABLE AS".into(),
@@ -796,9 +931,11 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
         conflict: Option<crate::planner::OnConflictPlan>,
         returning: Option<crate::planner::typed_expr::Projection>,
     ) -> Result<ExecutionResult> {
+        let memory_policy = self.memory_policy.clone();
         let catalog = self.catalog.read().expect("catalog lock poisoned");
         self.run_in_write_txn(|txn| {
-            let ExecutionResult::Query(result) = query::execute_query(txn, &*catalog, source)?
+            let ExecutionResult::Query(result) =
+                query::execute_query_with_policy(txn, &*catalog, source, memory_policy.as_ref())?
             else {
                 return Err(ExecutorError::InvalidOperation {
                     operation: "INSERT ... SELECT".into(),
@@ -878,8 +1015,22 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
         if let Some(result) = system::try_execute(&self.bridge, &plan)? {
             return Ok(result);
         }
+        let memory_policy = self.memory_policy.clone();
         let catalog = self.catalog.read().expect("catalog lock poisoned");
-        self.run_in_write_txn(|txn| query::execute_query(txn, &*catalog, plan))
+        let txn = if read_only_fts_plan(&plan)
+            && (memory_policy
+                .as_ref()
+                .and_then(MemoryPolicy::limit_bytes)
+                .is_some()
+                || contains_limit(&plan))
+        {
+            self.bridge.begin_read()?
+        } else {
+            self.bridge.begin_write()?
+        };
+        self.run_in_txn(txn, |txn| {
+            query::execute_query_with_policy(txn, &*catalog, plan, memory_policy.as_ref())
+        })
     }
 }
 
@@ -1064,8 +1215,12 @@ impl<S: KVStore> Executor<S, PersistentCatalog<S>> {
                 ddl::create_table::validate_ctas_storage(&with_options)?;
                 let result = {
                     let view = TxnCatalogView::new(&*catalog, &*overlay);
-                    let ExecutionResult::Query(result) =
-                        query::execute_query(&mut sql_txn, &view, *source)?
+                    let ExecutionResult::Query(result) = query::execute_query_with_policy(
+                        &mut sql_txn,
+                        &view,
+                        *source,
+                        self.memory_policy.as_ref(),
+                    )?
                     else {
                         return Err(ExecutorError::InvalidOperation {
                             operation: "CREATE TABLE AS".into(),
@@ -1192,8 +1347,12 @@ impl<S: KVStore> Executor<S, PersistentCatalog<S>> {
                         && option.value.eq_ignore_ascii_case("true")
                 });
                 let view = TxnCatalogView::new(&*catalog, &*overlay);
-                let ExecutionResult::Query(result) =
-                    query::execute_query(&mut sql_txn, &view, *query)?
+                let ExecutionResult::Query(result) = query::execute_query_with_policy(
+                    &mut sql_txn,
+                    &view,
+                    *query,
+                    self.memory_policy.as_ref(),
+                )?
                 else {
                     return Err(ExecutorError::InvalidOperation {
                         operation: "COPY TO".into(),
@@ -1269,8 +1428,12 @@ impl<S: KVStore> Executor<S, PersistentCatalog<S>> {
                 returning,
             } => {
                 let view = TxnCatalogView::new(&*catalog, &*overlay);
-                let ExecutionResult::Query(result) =
-                    query::execute_query(&mut sql_txn, &view, *source)?
+                let ExecutionResult::Query(result) = query::execute_query_with_policy(
+                    &mut sql_txn,
+                    &view,
+                    *source,
+                    self.memory_policy.as_ref(),
+                )?
                 else {
                     return Err(ExecutorError::InvalidOperation {
                         operation: "INSERT ... SELECT".into(),
@@ -1346,21 +1509,15 @@ impl<S: KVStore> Executor<S, PersistentCatalog<S>> {
             | LogicalPlan::DistinctOn { .. }
             | LogicalPlan::Limit { .. } => {
                 let view = TxnCatalogView::new(&*catalog, &*overlay);
-                if let Some((function, name, alias)) = system::direct_sequence_call(&plan) {
-                    let value = if function.eq_ignore_ascii_case("nextval") {
-                        ddl::sequence::next_value(&mut sql_txn, name)?
-                    } else {
-                        ddl::sequence::current_value(&mut sql_txn, name)?
-                    };
-                    Ok(ExecutionResult::Query(QueryResult::new(
-                        vec![ColumnInfo::new(
-                            alias.unwrap_or(function),
-                            ResolvedType::BigInt,
-                        )],
-                        vec![vec![SqlValue::BigInt(value)]],
-                    )))
+                if let Some(result) = system::execute_sequence(&mut sql_txn, &plan)? {
+                    Ok(ExecutionResult::Query(result))
                 } else {
-                    query::execute_query(&mut sql_txn, &view, plan)
+                    query::execute_query_with_policy(
+                        &mut sql_txn,
+                        &view,
+                        plan,
+                        self.memory_policy.as_ref(),
+                    )
                 }
             }
         };

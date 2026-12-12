@@ -17,6 +17,9 @@ mod sql_api;
 mod sql_session;
 mod txn_manager;
 
+#[cfg(test)]
+mod hnsw_begin_tests;
+
 pub use crate::catalog::{CachedTableInfo, Catalog};
 pub use crate::catalog_api::{
     CatalogInfo, CatalogManifestCatalog, CatalogManifestColumn, CatalogManifestCompression,
@@ -32,6 +35,14 @@ pub use crate::columnar_api::{
 };
 pub use crate::kv_scan::KeyScanOptions;
 pub use crate::options::DatabaseOptions;
+/// Explicit local-disk WAL overflow configuration and usage types.
+pub mod wal_overflow {
+    pub use alopex_core::lsm::overflow::{LsmOverflowConfig, LsmOverflowStats};
+    pub use alopex_core::lsm::wal::{
+        operations::OperationLimits, spool::SpoolLimits, SyncMode, WalConfig,
+    };
+}
+
 pub use crate::owned_session::{EmbeddedOwnedSessionFactory, OwnedEmbeddedTransaction};
 pub use crate::owned_sql::{OwnedSqlRowOutcome, OwnedSqlStreamPlan};
 pub use crate::prepared::{
@@ -70,6 +81,9 @@ use std::path::{Path, PathBuf};
 use std::result;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+
+// Internal cache snapshot paired with a backend transaction's read point.
+type HnswCacheSnapshot = (u64, Vec<(String, HnswIndex)>);
 
 const DEFAULT_HNSW_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 const HNSW_CACHE_MAX_ENTRIES: usize = 128;
@@ -245,6 +259,7 @@ pub struct Database {
     pub(crate) columnar_bridge: ColumnarKvsBridge,
     pub(crate) columnar_memory: Option<InMemorySegmentStore>,
     pub(crate) segment_config: SegmentConfigV2,
+    pub(crate) memory_limit: Option<usize>,
     pub(crate) cluster_state: RwLock<cluster_state::EmbeddedClusterState>,
 }
 
@@ -318,13 +333,16 @@ fn resolve_format_file_path(path: &Path) -> Option<PathBuf> {
 impl Database {
     /// Opens a database at the specified path.
     pub fn open(path: &Path) -> Result<Self> {
-        let data_dir = disk_data_dir_path(path);
-        let store = StorageFactory::create(alopex_core::StorageMode::Disk {
-            path: data_dir,
-            config: None,
-        })
-        .map_err(Error::Core)?;
-        let mut db = Self::init(store, StorageMode::Disk, None, SegmentConfigV2::default());
+        Self::open_with_options(path, DatabaseOptions::new())
+    }
+
+    /// Opens a database with extensible, builder-based options.
+    ///
+    /// Disk mode uses `path`; in-memory mode ignores it. For in-memory databases
+    /// without a path, use [`Self::open_in_memory_with_options`].
+    /// Invalid cache limits are rejected before storage is created.
+    pub fn open_with_options(path: &Path, opts: DatabaseOptions) -> Result<Self> {
+        let mut db = Self::open_options_config(opts, Some(path))?;
         db.load_sql_catalog()?;
         Ok(db)
     }
@@ -352,13 +370,7 @@ impl Database {
                 "memory_mode must be enabled for in-memory open".into(),
             )));
         }
-        let store = StorageFactory::create(opts.to_storage_mode(None)).map_err(Error::Core)?;
-        let mut db = Self::init(
-            store,
-            StorageMode::InMemory,
-            opts.memory_limit(),
-            SegmentConfigV2::default(),
-        );
+        let mut db = Self::open_options_config(opts, None)?;
         db.load_sql_catalog()?;
         Ok(db)
     }
@@ -474,6 +486,7 @@ impl Database {
             columnar_bridge,
             columnar_memory,
             segment_config,
+            memory_limit,
             cluster_state: RwLock::new(cluster_state::EmbeddedClusterState::default()),
         }
     }
@@ -557,8 +570,7 @@ impl Database {
     ) {
         let bytes = index.stats().memory_bytes;
         if bytes > limit_bytes || limit_bytes == 0 {
-            cache.counters.oversize(&name, bytes, limit_bytes);
-            cache.remove(&name);
+            cache.reject_oversize(&name, bytes, limit_bytes);
             return;
         }
         cache.insert(name.clone(), index);
@@ -597,8 +609,11 @@ impl Database {
             .hnsw_cache_gate
             .write()
             .expect("hnsw cache gate lock poisoned");
-        self.hnsw_cache_limit_bytes.store(bytes, Ordering::Release);
+        let previous_bytes = self.hnsw_cache_limit_bytes.swap(bytes, Ordering::AcqRel);
         let mut cache = self.hnsw_cache.write().expect("hnsw cache lock poisoned");
+        if previous_bytes != bytes || entries.is_some_and(|count| count != cache.max_entries) {
+            cache.counters.reset_warnings();
+        }
         if let Some(entries) = entries {
             cache.max_entries = entries;
         }
@@ -670,7 +685,28 @@ impl Database {
         result
     }
 
-    pub(crate) fn hnsw_cache_snapshot(&self) -> (u64, Vec<(String, HnswIndex)>) {
+    // Pair a backend snapshot with a cache snapshot only while commits are excluded.
+    // Under contention, the backend snapshot alone is sufficient for correctness.
+    // Capture the epoch BEFORE begin: a commit during begin must prevent later
+    // publication of graphs loaded from that older transaction.
+    fn begin_with_hnsw_cache<T>(
+        &self,
+        begin: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, HnswCacheSnapshot)> {
+        match self.hnsw_cache_gate.try_read() {
+            Ok(_gate) => {
+                let transaction = begin()?;
+                Ok((transaction, self.hnsw_cache_snapshot()))
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let epoch = self.hnsw_cache_epoch.load(Ordering::Acquire);
+                Ok((begin()?, (epoch, Vec::new())))
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("hnsw cache gate lock poisoned"),
+        }
+    }
+
+    pub(crate) fn hnsw_cache_snapshot(&self) -> HnswCacheSnapshot {
         let epoch = self.hnsw_cache_epoch.load(Ordering::Acquire);
         let cache = self.hnsw_cache.read().expect("hnsw cache lock poisoned");
         let entries = cache
@@ -808,12 +844,44 @@ impl Database {
         {
             let mut cache = self.hnsw_cache.write().expect("hnsw cache lock poisoned");
             match changed {
-                Some(names) => cache.retain(|name, _| !names.contains(name)),
+                Some(names) => {
+                    for name in names {
+                        cache.remove(&name);
+                    }
+                }
                 None => cache.clear(),
             }
         }
         update();
         Ok(value)
+    }
+
+    // A backend unable to enumerate its entire write set cannot prove read-only use.
+    fn reusable_hnsw_loads(
+        entries: &HashMap<String, alopex_sql::storage::HnswTxnEntry>,
+        visit: impl FnOnce(&mut dyn FnMut(&[u8])) -> bool,
+    ) -> Vec<(String, HnswIndex)> {
+        if !entries.values().any(|entry| entry.is_unmodified_load()) {
+            return Vec::new();
+        }
+        let mut has_writes = false;
+        if !visit(&mut |_| has_writes = true) || has_writes {
+            return Vec::new();
+        }
+        entries
+            .iter()
+            .filter_map(|(name, entry)| {
+                entry
+                    .clone_unmodified_load()
+                    .map(|index| (name.clone(), index))
+            })
+            .collect()
+    }
+
+    // Called under the commit write gate; successful commit advances this epoch once.
+    fn hnsw_publication_epoch_after_commit(&self, begin_epoch: u64) -> Option<u64> {
+        (self.hnsw_cache_epoch.load(Ordering::Acquire) == begin_epoch)
+            .then_some(begin_epoch.wrapping_add(1))
     }
 
     // Called under the commit write gate, using the final backend write set.
@@ -822,7 +890,8 @@ impl Database {
         visit: impl FnOnce(&mut dyn FnMut(&[u8])) -> bool,
     ) -> Option<HashSet<String>> {
         let cache = self.hnsw_cache.read().expect("hnsw cache lock poisoned");
-        if cache.is_empty() {
+        let warned = cache.counters.warned_names();
+        if cache.is_empty() && warned.is_empty() {
             return Some(HashSet::new());
         }
         let mut changed = HashSet::new();
@@ -841,7 +910,7 @@ impl Database {
                         key.strip_prefix(*prefix)
                             .is_some_and(|suffix| suffix.contains(&b':'))
                     });
-            for name in cache.keys() {
+            for name in cache.keys().chain(warned.iter()) {
                 let matches = key
                     .strip_prefix(b"hnsw:meta:")
                     .is_some_and(|suffix| suffix == name.as_bytes())
@@ -1036,19 +1105,79 @@ impl Database {
     }
 
     /// Creates a fully in-memory clone of the current database.
+    ///
+    /// Copies all KV pairs, reloads the SQL catalog, and preserves V2 columnar
+    /// segments, `segment_config`, HNSW cache limits, and effective `memory_limit`.
+    /// Arbitrary raw KV keys written via `Transaction::put` (including keys
+    /// starting with `0x11`, `0x12`, `0x13`, `0x14`, or `0x15`) are preserved
+    /// verbatim unless an entry matches an exact producer-owned columnar
+    /// key/value layout (see `ColumnarKvsBridge::decode_segments_from_snapshot`
+    /// for documented exact-layout collision boundaries).
+    ///
+    /// Disk databases containing provisioned V08 chunked columnar segments
+    /// (`PREFIX_COLUMN_SEGMENT_V08`) are rejected because `StorageMode::InMemory`
+    /// does not support V08 streaming (`requires_v08_chunked_layout`).
     pub fn clone_to_memory(&self) -> Result<Self> {
-        let snapshot = self.snapshot_pairs()?;
-        let cloned = Database::open_in_memory()?;
-        if snapshot.is_empty() {
-            return Ok(cloned);
+        let (snapshot, segments) = match self.columnar_mode {
+            StorageMode::Disk => {
+                let snapshot = self.snapshot_pairs()?;
+                let segments = ColumnarKvsBridge::decode_segments_from_snapshot(&snapshot)
+                    .map_err(|error| Error::Core(error.into()))?;
+                (snapshot, segments)
+            }
+            StorageMode::InMemory => {
+                let store = self.columnar_memory.as_ref().ok_or_else(|| {
+                    Error::Core(alopex_core::Error::InvalidFormat(
+                        "in-memory columnar store is not initialized".into(),
+                    ))
+                })?;
+                // Pin the KV read timestamp under the segment read lock. The
+                // potentially long KV scan then runs without blocking segment writers.
+                let (txn, segments) =
+                    store.snapshot_segments_with(|| self.store.begin(TxnMode::ReadOnly));
+                (
+                    Self::collect_snapshot_pairs(txn.map_err(Error::Core)?)?,
+                    segments,
+                )
+            }
+        };
+        let cache_stats = self.hnsw_cache_stats();
+        let memory_limit = self.effective_memory_limit();
+        let mut cloned = Database::open_with_config(EmbeddedConfig {
+            hnsw_cache_bytes: Some(cache_stats.limit_bytes),
+            hnsw_cache_entries: Some(cache_stats.limit_entries),
+            path: None,
+            storage_mode: StorageMode::InMemory,
+            memory_limit,
+            segment_config: self.segment_config.clone(),
+        })?;
+        if !snapshot.is_empty() {
+            let mut txn = cloned.begin(TxnMode::ReadWrite)?;
+            for (key, value) in snapshot {
+                txn.put(&key, &value)?;
+            }
+            txn.commit()?;
         }
+        cloned.load_sql_catalog()?;
 
-        let mut txn = cloned.begin(TxnMode::ReadWrite)?;
-        for (key, value) in snapshot {
-            txn.put(&key, &value)?;
+        let target = cloned.columnar_memory.as_ref().ok_or_else(|| {
+            Error::Core(alopex_core::Error::InvalidFormat(
+                "in-memory clone has no columnar store".into(),
+            ))
+        })?;
+        for (table_id, segment_id, segment) in segments {
+            target
+                .write_segment_with_id(table_id, segment_id, segment)
+                .map_err(|error| Error::Core(error.into()))?;
         }
-        txn.commit()?;
         Ok(cloned)
+    }
+
+    pub(crate) fn effective_memory_limit(&self) -> Option<usize> {
+        match self.store.as_ref() {
+            AnyKV::Memory(kv) => kv.txn_manager().memory_limit(),
+            _ => self.memory_limit,
+        }
     }
 
     /// Clears all data while keeping the database usable.
@@ -1069,6 +1198,9 @@ impl Database {
         if let AnyKV::Memory(kv) = self.store.as_ref() {
             kv.txn_manager().set_memory_limit(bytes);
         }
+        if let Some(columnar) = &self.columnar_memory {
+            columnar.set_memory_limit(bytes.map(|v| v as u64));
+        }
     }
 
     /// Returns a read-only snapshot of all key-value pairs.
@@ -1077,7 +1209,10 @@ impl Database {
     }
 
     fn snapshot_pairs(&self) -> Result<Vec<(Key, Vec<u8>)>> {
-        let mut txn = self.store.begin(TxnMode::ReadOnly).map_err(Error::Core)?;
+        Self::collect_snapshot_pairs(self.store.begin(TxnMode::ReadOnly).map_err(Error::Core)?)
+    }
+
+    fn collect_snapshot_pairs(mut txn: AnyKVTransaction<'_>) -> Result<Vec<(Key, Vec<u8>)>> {
         let pairs: Vec<(Key, Vec<u8>)> = txn.scan_prefix(b"").map_err(Error::Core)?.collect();
         txn.commit_self().map_err(Error::Core)?;
         Ok(pairs)
@@ -1285,15 +1420,9 @@ impl Database {
 
     /// Begins a new transaction.
     pub fn begin(&self, mode: TxnMode) -> Result<Transaction<'_>> {
-        let (mut txn, cached, observer) = {
-            let _gate = self
-                .hnsw_cache_gate
-                .read()
-                .expect("hnsw cache gate lock poisoned");
-            let txn = self.store.begin(mode).map_err(Error::Core)?;
-            let (_, cached) = self.hnsw_cache_snapshot();
-            (txn, cached, self.hnsw_cache_observer())
-        };
+        let (mut txn, (epoch, cached)) =
+            self.begin_with_hnsw_cache(|| self.store.begin(mode).map_err(Error::Core))?;
+        let observer = self.hnsw_cache_observer();
         let journal = if mode == TxnMode::ReadWrite
             && self.store.range_change_journal_capability()
                 == RangeChangeJournalCapability::Supported
@@ -1315,6 +1444,7 @@ impl Database {
                 .map(|(name, index)| (name, alopex_sql::storage::HnswTxnEntry::cached_read(index)))
                 .collect(),
             sql_hnsw_observer: observer,
+            sql_hnsw_epoch: epoch,
             overlay: alopex_sql::catalog::CatalogOverlay::new(),
             vector_cache_updates: HashMap::new(),
             vector_cache_deletes: Vec::new(),
@@ -1340,6 +1470,7 @@ pub struct Transaction<'a> {
     hnsw_indices: HashMap<String, (HnswIndex, alopex_core::vector::hnsw::HnswTransactionState)>,
     pub(crate) sql_hnsw: HashMap<String, alopex_sql::storage::HnswTxnEntry>,
     pub(crate) sql_hnsw_observer: Arc<dyn alopex_sql::storage::HnswCacheObserver>,
+    sql_hnsw_epoch: u64,
     overlay: alopex_sql::catalog::CatalogOverlay,
     vector_cache_updates: HashMap<Key, CachedVector>,
     vector_cache_deletes: Vec<Key>,
@@ -1924,7 +2055,10 @@ impl<'a> Transaction<'a> {
         let overlay = std::mem::take(&mut self.overlay);
         let catalog_deleted = overlay.has_deletions();
         let catalog_modified = self.catalog_modified;
-        self.db.commit_with_hnsw_cache_changes(
+        let reusable = Database::reusable_hnsw_loads(&self.sql_hnsw, |visitor| {
+            txn.visit_pending_write_keys(visitor)
+        });
+        let publication_epoch = self.db.commit_with_hnsw_cache_changes(
             || {
                 // ponytail: deletions clear all graphs; track affected names if DDL cost matters.
                 let changed = if catalog_deleted {
@@ -1933,8 +2067,11 @@ impl<'a> Transaction<'a> {
                     self.db
                         .hnsw_cache_changes(|visitor| txn.visit_pending_write_keys(visitor))
                 };
+                let epoch = self
+                    .db
+                    .hnsw_publication_epoch_after_commit(self.sql_hnsw_epoch);
                 txn.commit_self()
-                    .map(|()| ((), changed))
+                    .map(|()| (epoch, changed))
                     .map_err(Error::Core)
             },
             || {
@@ -1949,6 +2086,9 @@ impl<'a> Transaction<'a> {
                 }
             },
         )?;
+        if let Some(epoch) = publication_epoch {
+            self.db.hnsw_cache_insert_if_current(epoch, reusable);
+        }
         // Invalidate table info cache only if DDL operations were performed.
         if catalog_modified {
             self.db.invalidate_table_info_cache();
@@ -1959,7 +2099,12 @@ impl<'a> Transaction<'a> {
     /// トランザクションを消費せずにロールバックする（失敗時の再試行を可能にする）。
     pub fn rollback_in_place(&mut self) -> Result<()> {
         let txn = self.inner.as_mut().ok_or(Error::TxnCompleted)?;
+        let reusable = Database::reusable_hnsw_loads(&self.sql_hnsw, |visitor| {
+            txn.visit_pending_write_keys(visitor)
+        });
         txn.rollback_in_place().map_err(Error::Core)?;
+        self.db
+            .hnsw_cache_insert_if_current(self.sql_hnsw_epoch, reusable);
         for (index, state) in self.hnsw_indices.values_mut() {
             let _ = index.rollback(state);
         }
@@ -1973,12 +2118,18 @@ impl<'a> Transaction<'a> {
     /// Rolls back the transaction, discarding all changes.
     pub fn rollback(mut self) -> Result<()> {
         if let Some(txn) = self.inner.take() {
+            let reusable = Database::reusable_hnsw_loads(&self.sql_hnsw, |visitor| {
+                txn.visit_pending_write_keys(visitor)
+            });
             for (index, state) in self.hnsw_indices.values_mut() {
                 let _ = index.rollback(state);
             }
             self.hnsw_indices.clear();
             self.sql_hnsw.clear();
-            txn.rollback_self().map_err(Error::Core)
+            txn.rollback_self().map_err(Error::Core)?;
+            self.db
+                .hnsw_cache_insert_if_current(self.sql_hnsw_epoch, reusable);
+            Ok(())
         } else {
             Err(Error::TxnCompleted)
         }
@@ -2631,6 +2782,105 @@ mod tests {
         .unwrap();
         index.upsert(b"row", &vec![1.0; dimension], b"").unwrap();
         index
+    }
+
+    #[test]
+    fn empty_hnsw_loads_skip_write_set_visit() {
+        let entries = HashMap::new();
+        let reusable = Database::reusable_hnsw_loads(&entries, |_| {
+            panic!("no HNSW loads require no write-set visit")
+        });
+        assert!(reusable.is_empty());
+    }
+
+    #[test]
+    fn cached_hnsw_reads_skip_write_set_visit() {
+        let entries = HashMap::from([(
+            "cached".to_owned(),
+            alopex_sql::storage::HnswTxnEntry::cached_read(cached_test_index("cached", 2)),
+        )]);
+        let reusable = Database::reusable_hnsw_loads(&entries, |_| {
+            panic!("cached HNSW reads require no write-set visit")
+        });
+        assert!(reusable.is_empty());
+    }
+
+    #[test]
+    fn open_with_config_restores_persistent_sql_catalog() {
+        use alopex_sql::catalog::{Catalog, PersistentCatalog, TableMetadata};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("configured-db");
+        let db = Database::open_with_config(crate::EmbeddedConfig::disk(path.clone())).unwrap();
+        let mut persistent = PersistentCatalog::new(db.store.clone());
+        let table = TableMetadata::new("persisted", Vec::new());
+        let mut txn = db.store.begin(TxnMode::ReadWrite).unwrap();
+        persistent.persist_create_table(&mut txn, &table).unwrap();
+        txn.commit_self().unwrap();
+        drop(persistent);
+        db.close().unwrap();
+        drop(db);
+
+        let reopened = Database::open_with_config(crate::EmbeddedConfig::disk(path)).unwrap();
+        let catalog = reopened.sql_catalog.read().unwrap();
+        assert!(catalog.get_table("persisted").is_some());
+    }
+
+    #[test]
+    fn configured_disk_open_reads_rows_and_rejects_corrupt_catalog_metadata() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("configured-db");
+        let open = || Database::open_with_config(crate::EmbeddedConfig::disk(path.clone()));
+        let db = open().unwrap();
+        db.execute_sql("CREATE TABLE saved (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        db.execute_sql("INSERT INTO saved VALUES (7)").unwrap();
+        db.close().unwrap();
+        drop(db);
+
+        let reopened = open().unwrap();
+        let alopex_sql::ExecutionResult::Query(result) =
+            reopened.execute_sql("SELECT id FROM saved").unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(result.rows, vec![vec![alopex_sql::SqlValue::Integer(7)]]);
+
+        let mut txn = reopened.begin(TxnMode::ReadWrite).unwrap();
+        txn.put(alopex_sql::catalog::persistent::META_KEY, &[0xff])
+            .unwrap();
+        txn.commit().unwrap();
+        reopened.close().unwrap();
+        drop(reopened);
+        assert!(matches!(open(), Err(Error::Sql(_))));
+    }
+
+    #[test]
+    fn owned_rollback_reuses_unmodified_cold_hnsw_load() {
+        let db = Arc::new(Database::new());
+        db.execute_sql(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, e VECTOR(2, L2));
+             CREATE INDEX ih ON items (e) USING HNSW;
+             INSERT INTO items VALUES (1, [0,0]);",
+        )
+        .unwrap();
+        db.set_hnsw_cache_limit(0);
+        db.set_hnsw_cache_limit(256 * 1024 * 1024);
+        assert_eq!(db.hnsw_cache_stats().entries, 0);
+
+        let mut tx = db
+            .clone()
+            .begin_owned_embedded_transaction(TxnMode::ReadOnly)
+            .unwrap();
+        tx.execute_sql(
+            "SELECT id FROM items ORDER BY vector_distance(e,[0,0],'l2') LIMIT 1 \
+             WITH (enable_hnsw=true,ef_search=16)",
+        )
+        .unwrap();
+        assert!(tx.sql_hnsw.contains_key("ih"), "query must load HNSW graph");
+        assert_eq!(db.hnsw_cache_stats().entries, 0);
+        tx.rollback().unwrap();
+        assert_eq!(db.hnsw_cache_stats().entries, 1);
     }
 
     #[test]

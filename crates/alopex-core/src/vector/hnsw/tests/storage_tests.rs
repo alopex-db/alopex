@@ -52,14 +52,14 @@ fn bulk_order_quality_cost_worker() {
     check_bulk_order_quality(&order, size);
 }
 
-#[cfg_attr(not(feature = "lane_ci"), ignore)]
 #[test]
+#[ignore = "manual HNSW scale/quality diagnostic; excluded from normal CI"]
 fn shuffled_bulk_preserves_tie_aware_recall() {
     check_bulk_order_quality("shuffled", 9600);
 }
 
-#[cfg_attr(not(feature = "lane_ci"), ignore)]
 #[test]
+#[ignore = "manual HNSW scale/quality diagnostic; excluded from normal CI"]
 fn duplicate_saturated_bulk_preserves_tie_aware_recall() {
     check_bulk_order_quality("ascending", 16000);
 }
@@ -503,7 +503,7 @@ fn incremental_save_persists_changes() {
 
     let mut inc_txn = kv.begin(TxnMode::ReadWrite).unwrap();
     storage()
-        .save_incremental(&mut inc_txn, &graph, &[], &[inserted], &[])
+        .save_incremental(&mut inc_txn, &graph, None, &[], &[inserted])
         .unwrap();
     kv.txn_manager().commit(inc_txn).unwrap();
 

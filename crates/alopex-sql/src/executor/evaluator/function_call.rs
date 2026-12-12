@@ -27,8 +27,43 @@ pub fn evaluate_function_call(
             EvaluationError::UnsupportedFunction(name.to_string()),
         ));
     };
+    if name.eq_ignore_ascii_case("ts_headline")
+        && matches!(args.len(), 2 | 3)
+        && let Some(owner) = &ctx.source
+    {
+        return super::fts::scalar_headline(args, ctx, owner, false);
+    }
+    if name.eq_ignore_ascii_case("ts_rank")
+        && let [vector, query] = args
+        && let Some(owner) = &ctx.source
+    {
+        if let Some(vector_args) = super::fts::vector_arguments(vector) {
+            return super::fts::eval_builtin_vector_query(true, vector_args, query, ctx, owner);
+        }
+        return super::fts::eval_vector_text(true, vector, query, ctx, owner);
+    }
     if let Some(eval_lazy) = function.eval_lazy {
         return eval_lazy(args, ctx);
+    }
+    if let Some(owner) = &ctx.source {
+        let slots = (args.len() * size_of::<SqlValue>()) as u64;
+        owner.borrow_mut().try_reserve(slots)?;
+        let mut values = Vec::with_capacity(args.len());
+        let result: Result<_> = (|| {
+            for arg in args {
+                values.push(super::fts::owned_argument(arg, ctx)?);
+            }
+            let output = (function.eval)(&values)?;
+            let bytes = output.owned_heap_bytes() as u64;
+            owner.borrow_mut().try_reserve(bytes)?;
+            Ok((output, bytes))
+        })();
+        let payload = values.iter().map(SqlValue::owned_heap_bytes).sum::<usize>();
+        drop(values);
+        owner.borrow_mut().release(slots + payload as u64)?;
+        let (output, bytes) = result?;
+        owner.borrow_mut().release(bytes)?;
+        return Ok(output);
     }
     let values = args
         .iter()

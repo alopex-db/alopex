@@ -18,6 +18,7 @@ use crate::kv::{
 use crate::lsm::sstable::{SSTableCursor, SSTableEntry};
 use crate::lsm::{
     LsmKV, LsmTransaction, LsmTxnManagerRef, OwnedLsmScanBounds, OwnedLsmSnapshotReader,
+    WriteSetUsage,
 };
 use crate::txn::TxnManager;
 use crate::types::{Key, TxnId, TxnMode, TxnState, Value};
@@ -152,8 +153,10 @@ struct OwnedLsmTransactionState {
     start_timestamp: u64,
     read_set: HashSet<Key>,
     write_set: BTreeMap<Key, Option<Value>>,
+    journal_before: BTreeMap<Key, Option<Value>>,
+    write_usage: WriteSetUsage,
     next_savepoint_id: u64,
-    savepoints: Vec<(u64, BTreeMap<Key, Option<Value>>)>,
+    savepoints: Vec<(u64, BTreeMap<Key, Option<Value>>, WriteSetUsage)>,
     cursor_open: bool,
 }
 
@@ -171,6 +174,8 @@ impl OwnedLsmTransaction {
                 start_timestamp,
                 read_set: HashSet::new(),
                 write_set: BTreeMap::new(),
+                journal_before: BTreeMap::new(),
+                write_usage: WriteSetUsage::default(),
                 next_savepoint_id: 1,
                 savepoints: Vec::new(),
                 cursor_open: false,
@@ -195,6 +200,21 @@ impl OwnedLsmTransaction {
     fn ensure_active(state: &OwnedLsmTransactionState) -> Result<()> {
         if state.state != TxnState::Active {
             return Err(Error::TxnClosed);
+        }
+        Ok(())
+    }
+
+    fn capture_journal_before(
+        &self,
+        state: &mut OwnedLsmTransactionState,
+        key: &Key,
+    ) -> Result<()> {
+        if !state.journal_before.contains_key(key) {
+            let before = self
+                .lsm()?
+                .owned_visible_at(key, state.start_timestamp)?
+                .and_then(|entry| entry.value);
+            state.journal_before.insert(key.clone(), before);
         }
         Ok(())
     }
@@ -249,6 +269,69 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
             .mode
     }
 
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let state = self
+            .state
+            .lock()
+            .expect("owned LSM transaction mutex poisoned");
+        Self::ensure_active(&state).map_err(crate::kv::VisitError::Storage)?;
+
+        if let crate::kv::VisitSelection::Point(k) = selection {
+            if let Some(staged) = state.write_set.get(k) {
+                return match staged {
+                    Some(v) => visitor(k, include_value.then_some(v.as_slice())),
+                    None => Ok(crate::kv::VisitFlow::Continue(())),
+                };
+            }
+        }
+        if state.mode != TxnMode::ReadOnly {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        self.lsm()
+            .map_err(crate::kv::VisitError::Storage)?
+            .visit_memtables(state.start_timestamp, selection, include_value, visitor)
+    }
+
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        let state = self
+            .state
+            .lock()
+            .expect("owned LSM transaction mutex poisoned");
+        Self::ensure_active(&state).map_err(crate::kv::VisitError::Storage)?;
+
+        if let crate::kv::VisitSelection::Point(k) = selection {
+            if let Some(staged) = state.write_set.get(k) {
+                return match staged {
+                    Some(v) => visitor(k, include_value.then_some(v.as_slice())),
+                    None => Ok(crate::kv::VisitFlow::Continue(())),
+                };
+            }
+        }
+        if state.mode != TxnMode::ReadOnly {
+            return Err(crate::kv::VisitError::Unsupported);
+        }
+        self.lsm()
+            .map_err(crate::kv::VisitError::Storage)?
+            .visit_admitted(
+                state.start_timestamp,
+                selection,
+                include_value,
+                admission,
+                visitor,
+            )
+    }
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {
         let mut state = self
             .state
@@ -275,7 +358,15 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
         if state.cursor_open {
             return Err(Error::TxnClosed);
         }
+        let usage = Self::lsm_from(&self.store)?.validate_overflow_write(
+            state.write_usage,
+            &key,
+            Some(&value),
+            state.write_set.get(&key),
+        )?;
+        self.capture_journal_before(&mut state, &key)?;
         state.write_set.insert(key, Some(value));
+        state.write_usage = usage;
         Ok(())
     }
 
@@ -291,7 +382,15 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
         if state.cursor_open {
             return Err(Error::TxnClosed);
         }
+        let usage = Self::lsm_from(&self.store)?.validate_overflow_write(
+            state.write_usage,
+            &key,
+            None,
+            state.write_set.get(&key),
+        )?;
+        self.capture_journal_before(&mut state, &key)?;
         state.write_set.insert(key, None);
+        state.write_usage = usage;
         Ok(())
     }
 
@@ -310,7 +409,8 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
             reason: "savepoint identifier overflow".into(),
         })?;
         let write_set = state.write_set.clone();
-        state.savepoints.push((id, write_set));
+        let usage = state.write_usage;
+        state.savepoints.push((id, write_set, usage));
         Ok(id)
     }
 
@@ -326,12 +426,21 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
         let position = state
             .savepoints
             .iter()
-            .rposition(|(candidate, _)| *candidate == id)
+            .rposition(|(candidate, _, _)| *candidate == id)
             .ok_or_else(|| Error::InvalidParameter {
                 param: "savepoint".into(),
                 reason: "unknown savepoint identifier".into(),
             })?;
         state.write_set = state.savepoints[position].1.clone();
+        state.write_usage = state.savepoints[position].2;
+        // Savepoints contain write sets, not duplicate before-image buffers.
+        // Keep originals only for keys whose writes survive the rollback.
+        let OwnedLsmTransactionState {
+            write_set,
+            journal_before,
+            ..
+        } = &mut *state;
+        journal_before.retain(|key, _| write_set.contains_key(key));
         state.savepoints.truncate(position + 1);
         Ok(())
     }
@@ -348,7 +457,7 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
         let position = state
             .savepoints
             .iter()
-            .rposition(|(candidate, _)| *candidate == id)
+            .rposition(|(candidate, _, _)| *candidate == id)
             .ok_or_else(|| Error::InvalidParameter {
                 param: "savepoint".into(),
                 reason: "unknown savepoint identifier".into(),
@@ -367,6 +476,30 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
 
     fn scan_from(&mut self, start: &[u8]) -> Result<Box<dyn OwnedKVScan>> {
         self.open_cursor(OwnedLsmScanBounds::from(start.to_vec()))
+    }
+
+    fn journal_pending_writes(&self) -> Option<Vec<JournalPendingWrite>> {
+        let state = self
+            .state
+            .lock()
+            .expect("owned LSM transaction mutex poisoned");
+        Some(
+            state
+                .write_set
+                .iter()
+                .map(|(key, after)| {
+                    (
+                        key.clone(),
+                        state
+                            .journal_before
+                            .get(key)
+                            .expect("buffered LSM write has a before-image")
+                            .clone(),
+                        after.clone(),
+                    )
+                })
+                .collect(),
+        )
     }
 
     fn visit_pending_write_keys(&self, visitor: &mut dyn FnMut(&[u8])) -> bool {
@@ -416,6 +549,8 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
         }
         state.read_set.clear();
         state.write_set.clear();
+        state.journal_before.clear();
+        state.write_usage = WriteSetUsage::default();
         state.state = TxnState::RolledBack;
         Ok(())
     }
@@ -646,6 +781,40 @@ impl<'a> KVTransaction<'a> for AnyKVTransaction<'a> {
         }
     }
 
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        match self {
+            Self::Memory(tx) => tx.visit_entries(selection, include_value, visitor),
+            Self::Owned(tx) => tx.visit_entries(selection, include_value, visitor),
+            Self::Lsm(tx) => tx.visit_entries(selection, include_value, visitor),
+        }
+    }
+
+    /// Visit entries with caller accounting for producer storage.
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        match self {
+            Self::Memory(tx) => {
+                tx.visit_entries_admitted(selection, include_value, admission, visitor)
+            }
+            Self::Owned(tx) => {
+                tx.visit_entries_admitted(selection, include_value, admission, visitor)
+            }
+            Self::Lsm(tx) => {
+                tx.visit_entries_admitted(selection, include_value, admission, visitor)
+            }
+        }
+    }
+
     fn get(&mut self, key: &crate::types::Key) -> Result<Option<crate::types::Value>> {
         match self {
             Self::Memory(tx) => tx.get(key),
@@ -690,6 +859,18 @@ impl<'a> KVTransaction<'a> for AnyKVTransaction<'a> {
             Self::Memory(tx) => tx.scan_range(start, end),
             Self::Lsm(tx) => tx.scan_range(start, end),
             Self::Owned(tx) => tx.scan_range(start, end),
+        }
+    }
+
+    fn scan_range_cursor(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<Box<dyn crate::kv::OwnedKVScan + 'a>>> {
+        match self {
+            Self::Memory(tx) => tx.scan_range_cursor(start, end),
+            Self::Lsm(tx) => tx.scan_range_cursor(start, end),
+            Self::Owned(tx) => tx.scan_range_cursor(start, end),
         }
     }
 
@@ -885,6 +1066,194 @@ mod tests {
             })
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn admitted_disk_transaction_merge_denial_and_early_stop() {
+        use crate::kv::{
+            KVStore, KVTransaction, OwnedKVStore, ReadAdmission, VisitError, VisitFlow,
+            VisitSelection,
+        };
+        use crate::lsm::sstable::{ADMITTED_ALLOCATIONS, ADMITTED_BLOCK_READS};
+        use std::cell::Cell;
+        #[derive(Default)]
+        struct Account {
+            live: Cell<usize>,
+            calls: Cell<usize>,
+            deny: Cell<usize>,
+            peak: Cell<usize>,
+            limit: Cell<Option<usize>>,
+        }
+        impl ReadAdmission for Account {
+            fn reserve(&self, n: usize) -> crate::error::Result<()> {
+                let call = self.calls.get() + 1;
+                self.calls.set(call);
+                if self.deny.get() == call
+                    || self.limit.get().is_some_and(|l| self.live.get() + n > l)
+                {
+                    return Err(crate::error::Error::MemoryLimitExceeded {
+                        limit: self.limit.get().unwrap_or(self.live.get()),
+                        requested: self.live.get() + n,
+                    });
+                }
+                self.live.set(self.live.get() + n);
+                self.peak.set(self.live.get().max(self.peak.get()));
+                Ok(())
+            }
+            fn release(&self, n: usize) {
+                self.live.set(self.live.get() - n);
+            }
+        }
+        use crate::lsm::sstable::CompressionType;
+        for codec in [
+            CompressionType::None,
+            #[cfg(feature = "compression-lz4")]
+            CompressionType::Lz4,
+            #[cfg(feature = "compression-zstd")]
+            CompressionType::Zstd { level: 1 },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = crate::lsm::LsmKVConfig::default();
+            config.sstable.compression = codec;
+            let store = Arc::new(
+                StorageFactory::create(StorageMode::Disk {
+                    path: dir.path().to_owned(),
+                    config: Some(config),
+                })
+                .unwrap(),
+            );
+            let key = |n: u32| n.to_be_bytes().to_vec();
+            let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+            for n in 0..4096 {
+                writer
+                    .put(key(n), vec![7; if n == 1 { 65536 } else { 16 }])
+                    .unwrap();
+            }
+            writer.commit_self().unwrap();
+            store.flush().unwrap();
+            let mut historic = store.begin(TxnMode::ReadOnly).unwrap();
+            let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+            writer.delete(key(0)).unwrap();
+            writer.put(key(2), vec![8]).unwrap();
+            writer.commit_self().unwrap();
+            store.flush().unwrap();
+            let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+            writer.put(key(2), vec![9]).unwrap();
+            writer.commit_self().unwrap();
+            let budget = Account::default();
+            let historic_flow = historic
+                .visit_entries_admitted(
+                    VisitSelection::Point(&key(0)),
+                    true,
+                    &budget,
+                    &mut |_, v| {
+                        assert_eq!(v, Some([7; 16].as_slice()));
+                        Ok(VisitFlow::Break(()))
+                    },
+                )
+                .unwrap();
+            assert!(historic_flow.is_break());
+            let mut tx = store
+                .clone()
+                .begin_owned_kv_transaction(TxnMode::ReadOnly)
+                .unwrap();
+            let start = key(0);
+            let end = key(4096);
+            let range = VisitSelection::Range(&start, &end);
+            let mut first = |k: &[u8], v: Option<&[u8]>| {
+                assert_eq!(k, key(1));
+                assert!(v.is_none());
+                Ok(VisitFlow::Break(()))
+            };
+            budget.calls.set(0);
+            let reads = ADMITTED_BLOCK_READS.with(Cell::get);
+            let alloc = ADMITTED_ALLOCATIONS.with(Cell::get);
+            assert!(tx
+                .visit_entries_admitted(range, false, &budget, &mut first)
+                .unwrap()
+                .is_break());
+            assert!(ADMITTED_BLOCK_READS.with(Cell::get) - reads <= 4);
+            assert!(ADMITTED_ALLOCATIONS.with(Cell::get) - alloc <= 10);
+            assert_eq!(budget.live.get(), 0);
+            for deny in 1..=budget.calls.get() {
+                budget.calls.set(0);
+                budget.deny.set(deny);
+                assert!(matches!(
+                    tx.visit_entries_admitted(range, false, &budget, &mut first),
+                    Err(VisitError::AdmissionDenied{limit,requested}) if requested>=limit
+                ));
+                assert_eq!(budget.live.get(), 0);
+            }
+            budget.deny.set(0);
+            let giant_key = key(1);
+            let point = VisitSelection::Point(&giant_key);
+            budget.peak.set(0);
+            assert!(tx
+                .visit_entries_admitted(point, false, &budget, &mut first)
+                .unwrap()
+                .is_break());
+            let keys_only_peak = budget.peak.get();
+            budget.limit.set(Some(keys_only_peak));
+            assert!(tx
+                .visit_entries_admitted(point, false, &budget, &mut first)
+                .unwrap()
+                .is_break());
+            assert!(
+                matches!(tx.visit_entries_admitted(point,true,&budget,&mut |_,_|panic!("unexpected delivery")),Err(VisitError::AdmissionDenied{limit,requested}) if limit==keys_only_peak && requested>limit)
+            );
+            budget.limit.set(Some(keys_only_peak - 1));
+            assert!(matches!(
+                tx.visit_entries_admitted(point, false, &budget, &mut first),
+                Err(VisitError::AdmissionDenied { .. })
+            ));
+            budget.limit.set(None);
+            assert!(matches!(
+                tx.visit_entries_admitted(point, true, &budget, &mut |_, v| {
+                    assert_eq!(v.unwrap().len(), 65536);
+                    Err(VisitError::Visitor)
+                }),
+                Err(VisitError::Visitor)
+            ));
+            assert_eq!(budget.live.get(), 0);
+            let mut rows = Vec::new();
+            let flow = tx
+                .visit_entries_admitted(
+                    VisitSelection::Range(&key(2), &key(4)),
+                    true,
+                    &budget,
+                    &mut |k, v| {
+                        rows.push((k.to_vec(), v.unwrap().to_vec()));
+                        Ok(VisitFlow::Continue(()))
+                    },
+                )
+                .unwrap();
+            assert_eq!(rows, vec![(key(2), vec![9]), (key(3), vec![7; 16])]);
+            assert_eq!(budget.live.get(), 0);
+            assert!(flow.is_continue());
+            let AnyKV::Lsm(lsm) = store.as_ref() else {
+                unreachable!()
+            };
+            let file = std::fs::read_dir(&lsm.sst_dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|e| e == "sst"))
+                .unwrap();
+            let original = std::fs::read(&file).unwrap();
+            let mut damaged = original.clone();
+            let middle = damaged.len() / 2;
+            damaged[middle] ^= 1;
+            std::fs::write(&file, &damaged).unwrap();
+            assert!(matches!(
+                tx.visit_entries_admitted(range, false, &budget, &mut first),
+                Err(VisitError::Storage(crate::error::Error::ChecksumMismatch))
+            ));
+            assert_eq!(budget.live.get(), 0);
+            std::fs::write(&file, original).unwrap();
+            assert!(tx
+                .visit_entries_admitted(range, false, &budget, &mut first)
+                .unwrap()
+                .is_break());
+        }
     }
 
     #[test]
@@ -1100,3 +1469,7 @@ mod tests {
         assert!(error.to_string().contains("search scan budget exceeded"));
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lsm_journal_tests.rs"]
+mod journal_tests;

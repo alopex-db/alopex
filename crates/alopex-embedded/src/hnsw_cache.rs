@@ -45,6 +45,26 @@ impl Default for Counters {
     }
 }
 impl Counters {
+    pub(crate) fn warned_names(&self) -> Vec<String> {
+        self.warned
+            .lock()
+            .expect("HNSW warning lock poisoned")
+            .iter()
+            .cloned()
+            .collect()
+    }
+    fn reset_warning(&self, name: &str) {
+        self.warned
+            .lock()
+            .expect("HNSW warning lock poisoned")
+            .remove(name);
+    }
+    pub(crate) fn reset_warnings(&self) {
+        self.warned
+            .lock()
+            .expect("HNSW warning lock poisoned")
+            .clear();
+    }
     fn touch(&self, entry: &EntryMetrics) {
         entry.hits.fetch_add(1, Ordering::Relaxed);
         entry.last_access.store(
@@ -92,18 +112,24 @@ struct EntryMetadata {
 pub(crate) struct HnswCacheState {
     indices: HashMap<String, Arc<HnswIndex>>,
     metadata: HashMap<String, EntryMetadata>,
+    observation: Arc<Observation>,
     pub(crate) used_bytes: u64,
     pub(crate) max_entries: usize,
     pub(crate) counters: Arc<Counters>,
 }
 impl Default for HnswCacheState {
     fn default() -> Self {
+        let counters = Arc::new(Counters::default());
         Self {
             indices: HashMap::new(),
             metadata: HashMap::new(),
+            observation: Arc::new(Observation {
+                counters: counters.clone(),
+                entries: HashMap::new(),
+            }),
             used_bytes: 0,
             max_entries: crate::HNSW_CACHE_MAX_ENTRIES,
-            counters: Arc::new(Counters::default()),
+            counters,
         }
     }
 }
@@ -128,6 +154,7 @@ impl HnswCacheState {
         Some(index)
     }
     pub(crate) fn insert(&mut self, name: String, index: Arc<HnswIndex>) {
+        self.counters.reset_warning(&name);
         self.remove_untracked(&name);
         let bytes = index.stats().memory_bytes;
         let metrics = Arc::new(EntryMetrics::default());
@@ -145,15 +172,20 @@ impl HnswCacheState {
         );
         self.used_bytes = self.used_bytes.saturating_add(bytes);
         self.indices.insert(name.clone(), index);
+        Arc::make_mut(&mut self.observation)
+            .entries
+            .insert(name.clone(), metrics.clone());
         self.metadata.insert(name, EntryMetadata { bytes, metrics });
     }
     fn remove_untracked(&mut self, name: &str) -> Option<Arc<HnswIndex>> {
         if let Some(meta) = self.metadata.remove(name) {
             self.used_bytes = self.used_bytes.saturating_sub(meta.bytes);
+            Arc::make_mut(&mut self.observation).entries.remove(name);
         }
         self.indices.remove(name)
     }
     pub(crate) fn remove(&mut self, name: &str) -> Option<Arc<HnswIndex>> {
+        self.counters.reset_warning(name);
         let removed = self.remove_untracked(name);
         if removed.is_some() {
             self.counters.invalidations.fetch_add(1, Ordering::Relaxed);
@@ -161,22 +193,27 @@ impl HnswCacheState {
         removed
     }
     pub(crate) fn clear(&mut self) {
+        self.counters.reset_warnings();
         self.counters
             .invalidations
             .fetch_add(self.indices.len() as u64, Ordering::Relaxed);
         self.indices.clear();
         self.metadata.clear();
+        if !self.observation.entries.is_empty() {
+            // Clearing must not copy a retained observer's map just to discard it.
+            self.observation = Arc::new(Observation {
+                counters: self.counters.clone(),
+                entries: HashMap::new(),
+            });
+        }
         self.used_bytes = 0;
     }
-    pub(crate) fn retain(&mut self, mut retain: impl FnMut(&String, &Arc<HnswIndex>) -> bool) {
-        let removed: Vec<_> = self
-            .indices
-            .iter()
-            .filter(|(name, index)| !retain(name, index))
-            .map(|(name, _)| name.clone())
-            .collect();
-        for name in removed {
-            self.remove(&name);
+    pub(crate) fn reject_oversize(&mut self, name: &str, bytes: u64, limit: u64) {
+        self.counters.oversize(name, bytes, limit);
+        // Admission failure may retire an older retained version of this graph.
+        // It is a capacity eviction, not an invalidation by committed data.
+        if self.remove_untracked(name).is_some() {
+            self.counters.evictions.fetch_add(1, Ordering::Relaxed);
         }
     }
     pub(crate) fn trim(&mut self, bytes: u64, preserve: Option<&str>) {
@@ -203,14 +240,10 @@ impl HnswCacheState {
         }
     }
     pub(crate) fn observer(&self) -> Arc<dyn HnswCacheObserver> {
-        Arc::new(Observation {
-            counters: self.counters.clone(),
-            entries: self
-                .metadata
-                .iter()
-                .map(|(name, meta)| (name.clone(), meta.metrics.clone()))
-                .collect(),
-        })
+        // Beginning a transaction only retains the current observation view.
+        // Copy-on-write on membership changes keeps old transactions attached
+        // to their original metrics, including replacement under the same name.
+        self.observation.clone()
     }
     pub(crate) fn stats(&self, limit_bytes: u64) -> HnswCacheStats {
         let mut indexes: Vec<_> = self
@@ -240,6 +273,7 @@ impl HnswCacheState {
         }
     }
 }
+#[derive(Clone)]
 struct Observation {
     counters: Arc<Counters>,
     entries: HashMap<String, Arc<EntryMetrics>>,
@@ -279,7 +313,7 @@ pub struct HnswCacheStats {
     pub hits: u64,
     /// Actual graph load attempts.
     pub misses: u64,
-    /// Globally retained entries removed by LRU limits.
+    /// Globally retained entries removed by capacity limits or admission failure.
     pub evictions: u64,
     /// Graphs skipped because their byte budget cannot retain them.
     pub oversize_skips: u64,
@@ -301,4 +335,318 @@ pub struct HnswCacheIndexStats {
     pub hits: u64,
     /// Nanoseconds since cache initialization at last shared access.
     pub last_access_ns: u64,
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    use crate::Database;
+    use alopex_core::vector::hnsw::HnswConfig;
+
+    struct Warnings(Arc<AtomicU64>);
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+    fn capture_warnings(test: impl FnOnce(&AtomicU64)) {
+        let count = Arc::new(AtomicU64::new(0));
+        tracing::subscriber::with_default(Warnings(count.clone()), || test(&count));
+    }
+    fn graph(name: &str) -> Arc<HnswIndex> {
+        let mut index = HnswIndex::create(name, HnswConfig::default().with_dimension(2)).unwrap();
+        index.upsert(b"row", &[1.0, 0.0], b"").unwrap();
+        Arc::new(index)
+    }
+    fn reject(db: &Database, name: &str) {
+        let mut cache = db.hnsw_cache.write().unwrap();
+        Database::hnsw_cache_insert_bounded(&mut cache, name.into(), graph(name), 0);
+    }
+
+    #[test]
+    fn unchanged_membership_reuses_the_observer_without_losing_counts() {
+        let mut cache = HnswCacheState::default();
+        let empty = cache.observer();
+        assert!(Arc::ptr_eq(&empty, &cache.observer()));
+        assert!(cache.remove("missing").is_none());
+        cache.clear();
+        assert!(Arc::ptr_eq(&empty, &cache.observer()));
+
+        cache.insert("a".into(), graph("a"));
+        let current = cache.observer();
+        assert!(!Arc::ptr_eq(&empty, &current));
+        assert!(Arc::ptr_eq(&current, &cache.observer()));
+        current.hit("a", true);
+        current.miss();
+        current.loaded(7);
+        let stats = cache.stats(u64::MAX);
+        assert_eq!((stats.hits, stats.misses, stats.load_ns_total), (1, 1, 7));
+        assert_eq!(stats.indexes[0].hits, 1);
+        assert!(Arc::ptr_eq(&current, &cache.observer()));
+    }
+
+    #[test]
+    fn membership_snapshots_keep_old_metrics_and_exclude_new_entries() {
+        let mut cache = HnswCacheState::default();
+        cache.insert("a".into(), graph("a"));
+        let old = cache.observer();
+        cache.insert("b".into(), graph("b"));
+        old.hit("b", true);
+        old.hit("a", true);
+        let current = cache.observer();
+        current.hit("b", true);
+        let stats = cache.stats(u64::MAX);
+        assert_eq!(stats.hits, 3);
+        assert_eq!(
+            stats
+                .indexes
+                .iter()
+                .map(|entry| entry.hits)
+                .collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+
+        cache.insert("a".into(), graph("a"));
+        old.hit("a", true);
+        current.hit("a", true);
+        assert_eq!(cache.stats(u64::MAX).indexes[0].hits, 0);
+        cache.observer().hit("a", true);
+        assert_eq!(cache.stats(u64::MAX).indexes[0].hits, 1);
+    }
+
+    #[test]
+    fn every_removal_path_retires_the_observation_membership() {
+        for removal in 0..4 {
+            let mut cache = HnswCacheState::default();
+            cache.insert("a".into(), graph("a"));
+            let old = cache.observer();
+            let retired_metrics = cache.metadata["a"].metrics.clone();
+            match removal {
+                0 => {
+                    cache.remove("a");
+                }
+                1 => cache.clear(),
+                2 => cache.reject_oversize("a", 1, 0),
+                _ => cache.trim(0, None),
+            }
+            assert!(cache.is_empty());
+            let empty = cache.observer();
+            empty.hit("a", true);
+            assert_eq!(retired_metrics.hits.load(Ordering::Relaxed), 0);
+            old.hit("a", true);
+            assert_eq!(retired_metrics.hits.load(Ordering::Relaxed), 1);
+            cache.insert("a".into(), graph("a"));
+            old.hit("a", true);
+            empty.hit("a", true);
+            assert_eq!(cache.stats(u64::MAX).indexes[0].hits, 0);
+            cache.observer().hit("a", true);
+            assert_eq!(cache.stats(u64::MAX).indexes[0].hits, 1);
+        }
+    }
+
+    #[test]
+    fn insertion_after_an_observer_hit_is_newer_for_eviction() {
+        let mut cache = HnswCacheState::default();
+        cache.insert("z".into(), graph("z"));
+        cache.observer().hit("z", true);
+        cache.insert("a".into(), graph("a"));
+        cache.max_entries = 1;
+        cache.trim(u64::MAX, None);
+        assert!(cache.contains_key("a"));
+        assert!(!cache.contains_key("z"));
+        assert_eq!(cache.stats(u64::MAX).evictions, 1);
+    }
+
+    #[test]
+    fn cloned_cache_mutation_does_not_change_the_original_observer() {
+        let mut original = HnswCacheState::default();
+        original.insert("a".into(), graph("a"));
+        let mut copy = original.clone();
+        copy.insert("a".into(), graph("a"));
+        original.observer().hit("a", true);
+        assert_eq!(original.stats(u64::MAX).indexes[0].hits, 1);
+        assert_eq!(copy.stats(u64::MAX).indexes[0].hits, 0);
+        copy.observer().hit("a", true);
+        assert_eq!(original.stats(u64::MAX).indexes[0].hits, 1);
+        assert_eq!(copy.stats(u64::MAX).indexes[0].hits, 1);
+    }
+
+    #[test]
+    fn fresh_rejection_counts_each_skip_but_warns_once() {
+        capture_warnings(|warnings| {
+            let db = Database::new();
+            reject(&db, "a");
+            reject(&db, "a");
+            let stats = db.hnsw_cache_stats();
+            assert_eq!(stats.oversize_skips, 2);
+            assert_eq!(
+                (
+                    stats.invalidations,
+                    stats.evictions,
+                    stats.used_bytes,
+                    stats.entries
+                ),
+                (0, 0, 0, 0)
+            );
+            assert_eq!(warnings.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn rejected_replacement_counts_one_capacity_eviction() {
+        let db = Database::new();
+        db.hnsw_cache
+            .write()
+            .unwrap()
+            .insert("a".into(), graph("a"));
+        assert!(db.hnsw_cache_stats().used_bytes > 0);
+        reject(&db, "a");
+        reject(&db, "a");
+        let stats = db.hnsw_cache_stats();
+        assert_eq!(stats.oversize_skips, 2);
+        assert_eq!(stats.evictions, 1);
+        assert_eq!(
+            (stats.invalidations, stats.used_bytes, stats.entries),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn retained_graph_rearms_only_its_own_warning() {
+        capture_warnings(|warnings| {
+            let db = Database::new();
+            reject(&db, "a");
+            reject(&db, "b");
+            let mut cache = db.hnsw_cache.write().unwrap();
+            Database::hnsw_cache_insert_bounded(&mut cache, "a".into(), graph("a"), u64::MAX);
+            drop(cache);
+            reject(&db, "a");
+            reject(&db, "b");
+            assert_eq!(warnings.load(Ordering::Relaxed), 3);
+        });
+    }
+
+    #[test]
+    fn changed_limits_rearm_but_identical_or_invalid_limits_do_not() {
+        capture_warnings(|warnings| {
+            let db = Database::new();
+            db.set_hnsw_cache_limits(1, Some(2)).unwrap();
+            reject(&db, "a");
+            db.set_hnsw_cache_limits(1, Some(2)).unwrap();
+            reject(&db, "a");
+            assert!(db.set_hnsw_cache_limits(2, Some(0)).is_err());
+            reject(&db, "a");
+            assert_eq!(warnings.load(Ordering::Relaxed), 1);
+            db.set_hnsw_cache_limits(2, None).unwrap();
+            reject(&db, "a");
+            assert_eq!(warnings.load(Ordering::Relaxed), 2);
+            db.set_hnsw_cache_limits(2, Some(3)).unwrap();
+            reject(&db, "a");
+            assert_eq!(warnings.load(Ordering::Relaxed), 3);
+        });
+    }
+
+    #[test]
+    fn committed_invalidation_rearms_even_a_nonretained_name() {
+        capture_warnings(|warnings| {
+            let db = Database::new();
+            reject(&db, "a");
+            reject(&db, "b");
+            db.commit_with_hnsw_cache_changes(
+                || {
+                    let changed = db.hnsw_cache_changes(|visit| {
+                        visit(b"hnsw:meta:a");
+                        true
+                    });
+                    Ok::<_, ()>(((), changed))
+                },
+                || {},
+            )
+            .unwrap();
+            reject(&db, "a");
+            reject(&db, "b");
+            assert_eq!(warnings.load(Ordering::Relaxed), 3);
+            assert_eq!(db.hnsw_cache_stats().invalidations, 0);
+        });
+    }
+
+    #[test]
+    fn failed_commit_keeps_warning_and_retained_graph() {
+        capture_warnings(|warnings| {
+            let db = Database::new();
+            reject(&db, "a");
+            db.hnsw_cache
+                .write()
+                .unwrap()
+                .insert("b".into(), graph("b"));
+            let result = db.commit_with_hnsw_cache_changes(
+                || Err::<((), Option<HashSet<String>>), _>(()),
+                || {},
+            );
+            assert!(result.is_err());
+            reject(&db, "a");
+            assert_eq!(warnings.load(Ordering::Relaxed), 1);
+            assert_eq!(db.hnsw_cache_stats().entries, 1);
+            assert_eq!(db.hnsw_cache_stats().invalidations, 0);
+        });
+    }
+
+    #[test]
+    fn broad_invalidation_rearms_warnings_and_counts_only_retained_entries() {
+        capture_warnings(|warnings| {
+            let db = Database::new();
+            reject(&db, "a");
+            db.hnsw_cache
+                .write()
+                .unwrap()
+                .insert("b".into(), graph("b"));
+            db.commit_with_hnsw_cache_invalidation(|| Ok::<_, ()>(()))
+                .unwrap();
+            reject(&db, "a");
+            assert_eq!(warnings.load(Ordering::Relaxed), 2);
+            let stats = db.hnsw_cache_stats();
+            assert_eq!(
+                (
+                    stats.invalidations,
+                    stats.evictions,
+                    stats.used_bytes,
+                    stats.entries
+                ),
+                (1, 0, 0, 0)
+            );
+        });
+    }
+
+    #[test]
+    fn selective_invalidation_preserves_other_retained_entries() {
+        let db = Database::new();
+        for name in ["a", "b"] {
+            db.hnsw_cache
+                .write()
+                .unwrap()
+                .insert(name.into(), graph(name));
+        }
+        db.commit_with_hnsw_cache_changes(
+            || Ok::<_, ()>(((), Some(HashSet::from(["a".into()])))),
+            || {},
+        )
+        .unwrap();
+        let stats = db.hnsw_cache_stats();
+        assert_eq!(
+            (stats.invalidations, stats.evictions, stats.entries),
+            (1, 0, 1)
+        );
+        assert_eq!(stats.indexes[0].name, "b");
+        assert_eq!(stats.used_bytes, stats.indexes[0].bytes);
+    }
 }

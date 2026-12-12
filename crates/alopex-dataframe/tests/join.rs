@@ -55,6 +55,19 @@ fn join_inner_suffixes_right_columns() {
         ]
     );
     assert_eq!(out.height(), 2);
+    let sorted = out.sort(vec!["id".into()], vec![false]).unwrap();
+    for (name, expected) in [
+        ("id", [2, 3]),
+        ("value", [20, 30]),
+        ("value_right", [200, 300]),
+    ] {
+        let chunks = sorted.column(name).unwrap().to_arrow();
+        let values: Vec<_> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.as_any().downcast_ref::<Int64Array>().unwrap().iter())
+            .collect();
+        assert_eq!(values, expected.map(Some), "{name}");
+    }
 }
 
 #[cfg_attr(not(feature = "lane_ci"), ignore)]

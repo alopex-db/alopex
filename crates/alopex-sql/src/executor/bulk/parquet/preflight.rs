@@ -1251,6 +1251,7 @@ impl<R: Read> CompactHeader<R> {
         let mut sizes = [None, None];
         let mut page_type = None;
         let mut dictionary_values = None;
+        let mut page_headers = 0_u8;
         loop {
             let field = self.byte()?;
             if field == 0 {
@@ -1276,20 +1277,37 @@ impl<R: Read> CompactHeader<R> {
                 if slot.replace(value).is_some() {
                     return Err(invalid_page());
                 }
-            } else if page && id == 7 {
-                if field & 15 != 12 || dictionary_values.is_some() {
+            } else if page && (5..=8).contains(&id) {
+                let bit = 1_u8 << (id - 5);
+                if field & 15 != 12 || page_headers & bit != 0 {
                     return Err(invalid_page());
                 }
-                dictionary_values = self.fields(depth + 1, false, true)?.2;
+                page_headers |= bit;
+                if id == 7 {
+                    dictionary_values = self.fields(depth + 1, false, true)?.2;
+                } else {
+                    self.fields(depth + 1, false, false)?;
+                }
             } else if field & 15 != 1 && field & 15 != 2 {
                 self.skip(field & 15, depth)?;
             }
         }
         if page {
+            let page_type = page_type.ok_or_else(invalid_page)?;
+            let valid_headers = match page_type {
+                0 => page_headers == 0b0001,
+                1 => page_headers & !0b0010 == 0,
+                2 => page_headers == 0b0100,
+                3 => page_headers == 0b1000,
+                _ => false,
+            };
+            if !valid_headers {
+                return Err(invalid_page());
+            }
             Ok((
                 sizes[0].ok_or_else(invalid_page)?,
                 sizes[1].ok_or_else(invalid_page)?,
-                if page_type == Some(2) {
+                if page_type == 2 {
                     Some(dictionary_values.ok_or_else(invalid_page)?)
                 } else {
                     None
@@ -2068,5 +2086,300 @@ mod tests {
             check_pages(&mut input, &reversed, footer.start, u64::MAX, 0).unwrap(),
             reserved
         );
+    }
+
+    #[test]
+    fn issue740_page_preflight_enforces_page_type_and_subheader_contract() {
+        use super::super::wire_schema::TSerializable;
+        use super::super::wire_schema::format::{
+            DataPageHeader, DataPageHeaderV2, DictionaryPageHeader, Encoding, IndexPageHeader,
+            PageHeader, PageType,
+        };
+        use thrift::protocol::TCompactOutputProtocol;
+
+        fn encode_thrift<T: TSerializable>(value: &T) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            value
+                .write_to_out_protocol(&mut TCompactOutputProtocol::new(&mut bytes))
+                .unwrap();
+            bytes
+        }
+
+        let parse = |bytes: &[u8]| {
+            let len = bytes.len() as u64;
+            let mut header = CompactHeader {
+                input: BufReader::with_capacity(
+                    bytes.len().min(4096),
+                    std::io::Cursor::new(bytes).take(len),
+                ),
+                maximum: len,
+                decoded_bytes: 0,
+                retained_key_values: 0,
+                retained_other_metadata: 0,
+                schema_path: Vec::new(),
+                schema_root_seen: false,
+                schema_leaves: 0,
+                has_arrow_schema: false,
+                arrow_schema: None,
+                file_key_values: 0,
+            };
+            let result = header.page()?;
+            if header.remaining() != 0 {
+                return Err(invalid_page());
+            }
+            Ok(result)
+        };
+        let check_read_header_bytes = |bytes: &[u8]| {
+            let mut full = bytes.to_vec();
+            full.extend_from_slice(&[0_u8; 4]);
+            let end = full.len() as u64;
+            read_page_header_bytes(&mut std::io::Cursor::new(full), 0, end, u64::MAX)
+        };
+
+        let v1 = || DataPageHeader::new(3, Encoding::PLAIN, Encoding::RLE, Encoding::RLE, None);
+        let idx = IndexPageHeader::new;
+        let dict = || DictionaryPageHeader::new(5, Encoding::PLAIN, Some(false));
+        let v2 = || DataPageHeaderV2::new(3, 1, 2, Encoding::PLAIN, 1, 1, Some(false), None);
+
+        let valid_cases = [
+            (
+                PageHeader::new(
+                    PageType::DATA_PAGE,
+                    4,
+                    4,
+                    None,
+                    Some(v1()),
+                    None,
+                    None,
+                    None,
+                ),
+                (4, 4, None),
+            ),
+            (
+                PageHeader::new(PageType::INDEX_PAGE, 4, 4, None, None, None, None, None),
+                (4, 4, None),
+            ),
+            (
+                PageHeader::new(
+                    PageType::INDEX_PAGE,
+                    4,
+                    4,
+                    None,
+                    None,
+                    Some(idx()),
+                    None,
+                    None,
+                ),
+                (4, 4, None),
+            ),
+            (
+                PageHeader::new(
+                    PageType::DICTIONARY_PAGE,
+                    4,
+                    4,
+                    None,
+                    None,
+                    None,
+                    Some(dict()),
+                    None,
+                ),
+                (4, 4, Some(5)),
+            ),
+            (
+                PageHeader::new(
+                    PageType::DATA_PAGE_V2,
+                    4,
+                    4,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(v2()),
+                ),
+                (4, 4, None),
+            ),
+        ];
+        for (header, expected) in valid_cases {
+            let encoded = encode_thrift(&header);
+            assert_eq!(parse(&encoded).unwrap(), expected);
+            assert_eq!(check_read_header_bytes(&encoded).unwrap(), encoded);
+        }
+
+        let invalid_headers = [
+            PageHeader::new(PageType(4), 4, 4, None, None, None, None, Some(v2())),
+            PageHeader::new(PageType::DATA_PAGE, 4, 4, None, None, None, None, None),
+            PageHeader::new(
+                PageType::DATA_PAGE,
+                4,
+                4,
+                None,
+                Some(v1()),
+                None,
+                None,
+                Some(v2()),
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE,
+                4,
+                4,
+                None,
+                Some(v1()),
+                Some(idx()),
+                None,
+                None,
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE,
+                4,
+                4,
+                None,
+                Some(v1()),
+                None,
+                Some(dict()),
+                None,
+            ),
+            PageHeader::new(
+                PageType::DICTIONARY_PAGE,
+                4,
+                4,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            PageHeader::new(
+                PageType::DICTIONARY_PAGE,
+                4,
+                4,
+                None,
+                None,
+                None,
+                Some(dict()),
+                Some(v2()),
+            ),
+            PageHeader::new(
+                PageType::INDEX_PAGE,
+                4,
+                4,
+                None,
+                None,
+                Some(idx()),
+                None,
+                Some(v2()),
+            ),
+            PageHeader::new(
+                PageType::INDEX_PAGE,
+                4,
+                4,
+                None,
+                Some(v1()),
+                None,
+                None,
+                None,
+            ),
+            PageHeader::new(PageType::DATA_PAGE_V2, 4, 4, None, None, None, None, None),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                4,
+                4,
+                None,
+                Some(v1()),
+                None,
+                None,
+                Some(v2()),
+            ),
+            PageHeader::new(
+                PageType::INDEX_PAGE,
+                4,
+                4,
+                None,
+                None,
+                None,
+                Some(dict()),
+                None,
+            ),
+            PageHeader::new(
+                PageType::DICTIONARY_PAGE,
+                4,
+                4,
+                None,
+                Some(v1()),
+                None,
+                Some(dict()),
+                None,
+            ),
+            PageHeader::new(
+                PageType::DICTIONARY_PAGE,
+                4,
+                4,
+                None,
+                None,
+                Some(idx()),
+                Some(dict()),
+                None,
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                4,
+                4,
+                None,
+                None,
+                None,
+                Some(dict()),
+                Some(v2()),
+            ),
+            PageHeader::new(
+                PageType::DATA_PAGE_V2,
+                4,
+                4,
+                None,
+                None,
+                Some(idx()),
+                None,
+                Some(v2()),
+            ),
+        ];
+        for header in invalid_headers {
+            let encoded = encode_thrift(&header);
+            assert!(parse(&encoded).is_err());
+            assert!(check_read_header_bytes(&encoded).is_err());
+        }
+
+        let v1_raw = encode_thrift(&v1());
+        let mut missing_type = vec![0x25, 0x08, 0x15, 0x08, 0x2c];
+        missing_type.extend_from_slice(&v1_raw);
+        missing_type.push(0x00);
+
+        let v2_raw = encode_thrift(&v2());
+        let mut duplicate_v2 = vec![0x15, 0x06, 0x15, 0x08, 0x15, 0x08, 0x5c];
+        duplicate_v2.extend_from_slice(&v2_raw);
+        duplicate_v2.extend_from_slice(&[0x0c, 0x10]);
+        duplicate_v2.extend_from_slice(&v2_raw);
+        duplicate_v2.push(0x00);
+
+        let mut deep_v1 = vec![0x15, 0x00, 0x15, 0x08, 0x15, 0x08, 0x2c];
+        deep_v1.extend(std::iter::repeat_n(0x1c, 32));
+        deep_v1.extend(std::iter::repeat_n(0x00, 34));
+
+        let mut deep_dict = vec![0x15, 0x04, 0x15, 0x08, 0x15, 0x08, 0x4c, 0x15, 0x02];
+        deep_dict.extend(std::iter::repeat_n(0x1c, 32));
+        deep_dict.extend(std::iter::repeat_n(0x00, 34));
+
+        let raw_invalid: Vec<Vec<u8>> = vec![
+            missing_type,
+            duplicate_v2,
+            deep_v1,
+            deep_dict,
+            vec![0x15, 0x06, 0x15, 0x08, 0x15, 0x08, 0x55, 0x00, 0x00],
+            vec![0x15, 0x00, 0x15, 0x08, 0x15, 0x08, 0x25, 0x00, 0x00],
+            vec![
+                0x15, 0x04, 0x15, 0x08, 0x15, 0x08, 0x4c, 0x25, 0x00, 0x00, 0x00,
+            ],
+        ];
+        for bytes in raw_invalid {
+            assert!(parse(&bytes).is_err());
+            assert!(check_read_header_bytes(&bytes).is_err());
+        }
     }
 }

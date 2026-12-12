@@ -1,0 +1,13 @@
+[package]
+name = "alopex-fts-japanese"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+lindera = { version = "=0.43.3", default-features = false }
+sha2 = "0.10"
+unicode-normalization = "0.1"

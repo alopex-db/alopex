@@ -20,6 +20,24 @@ impl<'view, 'txn> KVTransaction<'view> for WorkerTransaction<'view, 'txn> {
     fn mode(&self) -> TxnMode {
         self.raw.mode()
     }
+    fn visit_entries(
+        &mut self,
+        selection: alopex_core::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut alopex_core::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<alopex_core::kv::VisitFlow, alopex_core::kv::VisitError> {
+        self.raw.visit_entries(selection, include_value, visitor)
+    }
+    fn visit_entries_admitted(
+        &mut self,
+        selection: alopex_core::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn alopex_core::kv::ReadAdmission,
+        visitor: &mut alopex_core::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<alopex_core::kv::VisitFlow, alopex_core::kv::VisitError> {
+        self.raw
+            .visit_entries_admitted(selection, include_value, admission, visitor)
+    }
     fn get(&mut self, key: &Key) -> Result<Option<Value>> {
         self.raw.get(key)
     }
@@ -41,6 +59,13 @@ impl<'view, 'txn> KVTransaction<'view> for WorkerTransaction<'view, 'txn> {
         end: &[u8],
     ) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
         self.raw.scan_range(start, end)
+    }
+    fn scan_range_cursor(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<Box<dyn alopex_core::kv::OwnedKVScan + 'view>>> {
+        self.raw.scan_range_cursor(start, end)
     }
     fn scan_from(&mut self, start: &[u8]) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
         self.raw.scan_from(start)
@@ -93,5 +118,50 @@ impl<'txn> KVStore for WorkerStore<'txn> {
         Err(Error::InvalidFormat(
             "worker transaction is already open".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alopex_core::kv::async_adapter::AsyncKVStoreAdapter;
+    use alopex_core::kv::async_kv::AsyncKVTransaction;
+    use alopex_core::{StorageFactory, StorageMode};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn read_only_worker_forwards_owned_range_cursor() {
+        let directory = tempfile::tempdir().expect("temporary LSM directory");
+        let store = Arc::new(
+            StorageFactory::create(StorageMode::Disk {
+                path: directory.path().to_owned(),
+                config: None,
+            })
+            .expect("disk store"),
+        );
+        let adapter = AsyncKVStoreAdapter::from_arc(store, TxnMode::ReadWrite);
+        let mut transaction = adapter
+            .begin_async_with_mode(TxnMode::ReadOnly)
+            .await
+            .expect("read-only async transaction");
+        let forwarded = transaction
+            .async_worker_task(Box::new(|raw| {
+                let mut worker = WorkerTransaction { raw };
+                Box::new(
+                    worker
+                        .scan_range_cursor(&[], &[u8::MAX])
+                        .expect("open range cursor")
+                        .is_some(),
+                )
+            }))
+            .await
+            .expect("worker task")
+            .downcast::<bool>()
+            .unwrap_or_else(|_| panic!("cursor response type"));
+        assert!(
+            *forwarded,
+            "LSM owned cursor must pass through worker wrapper"
+        );
+        transaction.async_rollback().await.expect("rollback");
     }
 }

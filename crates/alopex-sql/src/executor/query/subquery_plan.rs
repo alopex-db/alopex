@@ -6,7 +6,7 @@ use crate::planner::aggregate_expr::AggregateExpr;
 use crate::planner::logical_plan::{LogicalPlan, ValueWindowFunction, WindowExpr, WindowFunction};
 use crate::planner::typed_expr::{Projection, TypedExpr, TypedExprKind};
 
-fn expr_children(expr: &TypedExpr) -> Vec<&TypedExpr> {
+pub(super) fn expr_children(expr: &TypedExpr) -> Vec<&TypedExpr> {
     match &expr.kind {
         TypedExprKind::BinaryOp { left, right, .. } => vec![left, right],
         TypedExprKind::UnaryOp { operand, .. } => vec![operand],
@@ -158,6 +158,21 @@ fn plan_exprs(plan: &LogicalPlan) -> Vec<&TypedExpr> {
         LogicalPlan::Limit { ties, .. } => ties.iter().flatten().map(|key| &key.expr).collect(),
         _ => Vec::new(),
     }
+}
+
+/// Check planned query expressions, including nested scalar expressions and subqueries.
+pub(crate) fn contains_store_function(plan: &LogicalPlan) -> bool {
+    fn contains(expr: &TypedExpr) -> bool {
+        matches!(&expr.kind, TypedExprKind::FunctionCall { name, .. }
+            if crate::executor::system::canonical_store_function(name).is_some())
+            || nested_plan(expr).is_some_and(contains_store_function)
+            || expr_children(expr).into_iter().any(contains)
+    }
+    plan_exprs(plan).into_iter().any(contains)
+        || plan
+            .explain_children()
+            .into_iter()
+            .any(contains_store_function)
 }
 
 /// Visits each boxed subquery in a stable structural order, including children.

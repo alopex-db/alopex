@@ -13,7 +13,7 @@
 //! ## フォーマット特性
 //! - バイトオーダー: Little Endian 固定
 //! - セクションデータのチェックサムは「圧縮後バイト列」に対して計算
-//! - バージョン互換性: `file.version` が [`FileVersion::CURRENT`] を超える場合、 [`FormatError::IncompatibleVersion`] を返す
+//! - バージョン互換性: 公開リーダーは [`FileVersion::CURRENT`] を超える形式を拒否する。crate 内の LSM 復元経路だけが [`FileVersion::WAL_OVERFLOW`] を読む
 //! - 圧縮: None / Snappy（デフォルト）/ Zstd / LZ4 （feature で有効化）
 //! - ターゲット: x86_64 / ARM64 / WASM（WASMは Snappy/None のみをデフォルトサポート）
 //!
@@ -145,6 +145,10 @@ impl FileVersion {
 
     /// 現行バージョン定数。
     pub const CURRENT: Self = Self::new(VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH);
+    /// LSM overflow fence; default writers retain the v0.1 format.
+    pub const WAL_OVERFLOW: Self = Self::new(0, 2, 0);
+    /// Highest readable container version, independent of default writer format.
+    pub const MAX_SUPPORTED: Self = Self::WAL_OVERFLOW;
 }
 
 /// 統一データファイル形式のエラー型。

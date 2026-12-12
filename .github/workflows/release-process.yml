@@ -86,8 +86,6 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
           - os: macos-latest
             target: aarch64-apple-darwin
           - os: windows-latest
@@ -100,6 +98,8 @@ jobs:
       - name: Verify native parser archive and cleanup behavior
         shell: bash
         run: python -m unittest scripts.release.tests.test_parser_asset_manifest
+      - name: Verify bounded Python release orchestration
+        run: python -m unittest scripts.release.tests.test_python_rc_storage scripts.release.tests.test_python_parquet_qualification scripts.release.tests.test_python_rc_staging_contract
       - name: Setup exact Nim parser toolchain
         uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build real native parser assets
@@ -146,7 +146,7 @@ jobs:
             artifacts/parser/*.tar.gz
 
   parser-manifest:
-    name: Four-target parser development assets
+    name: Primary parser development assets
     needs: [contract, parser-host]
     if: needs.contract.outputs.parser == 'true'
     runs-on: ubuntu-latest
@@ -164,7 +164,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t records < <(find artifacts/parser -maxdepth 1 -name 'alopex-parser-*.json' -type f | sort)
-          test "${#records[@]}" -eq 4
+          test "${#records[@]}" -eq 3
           args=()
           for record in "${records[@]}"; do args+=(--record "$record"); done
           python scripts/release/parser_asset_manifest.py assemble-manifest \

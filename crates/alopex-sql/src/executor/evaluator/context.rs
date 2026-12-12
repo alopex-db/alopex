@@ -60,6 +60,7 @@ fn utc_now_micros() -> i64 {
 /// Evaluation context holds a borrowed row for zero-copy access.
 pub struct EvalContext<'a> {
     row: &'a [SqlValue],
+    pub(crate) source: Option<RefCell<&'a mut crate::executor::memory::CheckedMemoryBudget>>,
     statement_timestamp: i64,
 }
 
@@ -68,6 +69,7 @@ impl<'a> EvalContext<'a> {
     pub fn new(row: &'a [SqlValue]) -> Self {
         Self {
             row,
+            source: None,
             statement_timestamp: current_statement_timestamp(),
         }
     }

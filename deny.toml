@@ -21,6 +21,12 @@ highlight = "simplest-path"
 # those diagnostics to errors. New exceptions must name the owning issue and
 # the dependency boundary that prevents convergence; they never suppress advisories.
 skip = [
+    { crate = "bincode@2.0.1", reason = "Lindera dictionary encoding requires bincode 2 while the database format uses 1; remove after upstream convergence (#892/#196)." },
+    { crate = "darling@0.20.11", reason = "Lindera derive_builder requires darling 0.20 while CLI instability uses 0.23; remove after upstream convergence (#892/#196)." },
+    { crate = "darling_core@0.20.11", reason = "Lindera derive_builder requires darling 0.20 while CLI instability uses 0.23; remove after upstream convergence (#892/#196)." },
+    { crate = "darling_macro@0.20.11", reason = "Lindera derive_builder requires darling 0.20 while CLI instability uses 0.23; remove after upstream convergence (#892/#196)." },
+    { crate = "strum@0.27.2", reason = "Lindera requires strum 0.27 while CLI ratatui requires 0.26; remove after upstream convergence (#892/#196)." },
+    { crate = "strum_macros@0.27.2", reason = "Lindera requires strum 0.27 while CLI ratatui requires 0.26; remove after upstream convergence (#892/#196)." },
     { crate = "alloc-no-stdlib@2.0.4", reason = "Required by the qualified bounded Brotli 4 decoder; Parquet 60 uses Brotli 6/allocator 3. Remove after bounded-decoder memory acceptance (#740/#196)." },
     { crate = "alloc-stdlib@0.2.2", reason = "Required by the qualified bounded Brotli 4 decoder; Parquet 60 uses allocator 0.3. Remove after bounded-decoder memory acceptance (#740/#196)." },
     { crate = "brotli-decompressor@4.0.3", reason = "Pinned bounded decoder: upgrading to 6.2.0 failed the aggregate-memory acceptance test. Parquet 60 requires 6.2.0; converge only after preserving that contract (#740/#196)." },
