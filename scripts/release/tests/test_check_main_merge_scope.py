@@ -86,6 +86,22 @@ class MainMergeScopeTests(unittest.TestCase):
         self.assertNotEqual(head, released)
         self.assertEqual(self.check(main, head, ["v0.1.0", "v0.2.0"]), [])
 
+    def test_released_add_add_resolution_and_unreleased_mutation(self) -> None:
+        conflict = "crates/alopex-core/src/new.rs"
+        self.branch("candidate-conflict", self.base, {conflict: "released addition\n"})
+        self.git("tag", "-a", "v0.2.0", "-m", "v0.2.0")
+        self.git("checkout", "-q", "main")
+        main = self.commit({conflict: "main addition\n"})
+        self.git("checkout", "-q", "candidate-conflict")
+        subprocess.run(
+            ["git", "-C", str(self.repo), "merge", "--no-edit", "main"],
+            capture_output=True, check=False,
+        )
+        head = self.commit({conflict: "released addition\n"})
+        self.assertEqual(self.check(main, head, ["v0.1.0", "v0.2.0"]), [])
+        mutated = self.commit({conflict: "unreleased mutation\n"})
+        self.assertEqual(self.check(main, mutated, ["v0.1.0", "v0.2.0"]), [conflict])
+
     def test_change_added_after_the_published_commit_is_rejected(self) -> None:
         self.branch("candidate", self.base, {LIB: "two\n"})
         self.git("tag", "-a", "v0.2.0", "-m", "v0.2.0")
