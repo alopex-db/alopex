@@ -66,6 +66,34 @@ impl<'a, 'txn, T: KVTransaction<'txn>> IndexStorage<'a, 'txn, T> {
         self.lookup_internal(std::slice::from_ref(value))
     }
 
+    /// Equality lookup for single-column index starting from `start_row_id` (bounded by `limit`).
+    pub fn lookup_from(
+        &mut self,
+        value: &SqlValue,
+        start_row_id: u64,
+        limit: usize,
+    ) -> Result<Vec<u64>> {
+        if self.column_indices.len() != 1 {
+            return Err(StorageError::TypeMismatch {
+                expected: "single-column index".into(),
+                actual: format!("{} columns", self.column_indices.len()),
+            });
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let prefix = KeyEncoder::index_value_prefix(self.index_id, value)?;
+        let start_key = KeyEncoder::index_key(self.index_id, value, start_row_id)?;
+        let mut end_key = prefix.clone();
+        // Ensure the exclusive upper bound sits after any RowID for the value.
+        end_key.extend_from_slice(&[0xFF; 9]);
+        let iter = self.txn.scan_range(&start_key, &end_key)?;
+        iter.filter(|(key, _)| key.starts_with(&prefix) && key.len() == prefix.len() + 8)
+            .take(limit)
+            .map(|(key, _)| extract_row_id(&key, self.index_id))
+            .collect()
+    }
+
     /// Equality lookup for composite index.
     pub fn lookup_composite(&mut self, values: &[SqlValue]) -> Result<Vec<u64>> {
         if values.len() != self.column_indices.len() {

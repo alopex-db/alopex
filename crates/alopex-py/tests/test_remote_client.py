@@ -11,6 +11,7 @@ import json
 import socket
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import alopex
@@ -276,6 +277,71 @@ def test_request_payload_and_api_key_header(stub):
         "streaming": False,
     }
     assert request["headers"]["x-api-key"] == "s3cret"
+
+
+def test_opt_in_sql_timing_preserves_rows_and_correlates_each_request(stub):
+    stub.body = _query_body(["n"], [[{"BigInt": 17125}]])
+    timings = []
+    with RemoteDatabase(stub.url, sql_timing_sink=timings.append) as db:
+        assert db.execute_sql("SELECT COUNT(*) FROM private_table") == [{"n": 17125}]
+        assert db.execute_sql("SELECT COUNT(*) FROM private_table") == [{"n": 17125}]
+    assert len(timings) == 2
+    trace_ids = [row["trace_id"] for row in timings]
+    assert len(set(trace_ids)) == 2
+    for request, timing in zip(stub.requests, timings):
+        headers = {key.lower(): value for key, value in request["headers"].items()}
+        assert headers["x-correlation-id"] == "diag-" + timing["trace_id"]
+        assert str(uuid.UUID(timing["trace_id"])) == timing["trace_id"]
+        assert timing["result_rows"] == 1
+        assert timing["total_ns"] == sum(
+            timing[key]
+            for key in ("bind_ns", "transport_ns", "parse_ns", "rows_ns", "residual_ns")
+        )
+        assert all(timing[key] >= 0 for key in (
+            "bind_ns", "transport_ns", "parse_ns", "rows_ns", "residual_ns"
+        ))
+        assert set(timing) == {
+            "bind_ns", "transport_ns", "parse_ns", "rows_ns", "residual_ns",
+            "response_chars", "result_rows", "trace_id", "schema", "total_ns",
+        }
+        assert timing["schema"] == "alopex.sql-client-timing/v1"
+        encoded = json.dumps(timing)
+        assert "private_table" not in encoded
+        assert "17125" not in encoded
+        assert stub.url not in encoded
+
+
+@pytest.mark.parametrize("sink", [lambda _timing: (_ for _ in ()).throw(RuntimeError("sink failed")), 42])
+def test_sql_timing_sink_failure_does_not_replace_successful_result(stub, sink):
+    stub.body = _query_body(["secret"], [[{"Text": "private-row-value"}]])
+    with RemoteDatabase(stub.url, sql_timing_sink=sink) as db:
+        assert db.execute_sql("SELECT 'private-sql-text'") == [
+            {"secret": "private-row-value"}
+        ]
+    assert len(stub.requests) == 1
+
+
+def test_sql_timing_sink_runs_only_after_successful_nonblank_sql(stub):
+    timings = []
+    with RemoteDatabase(stub.url, sql_timing_sink=timings.append) as db:
+        assert db.execute_sql("   ") is None
+        assert timings == []
+        stub.status = 500
+        stub.body = {"error": {"code": "INTERNAL", "message": "failed"}}
+        with pytest.raises(AlopexError):
+            db.execute_sql("SELECT 1")
+        assert timings == []
+        stub.status = 200
+        stub.raw_body = "not json"
+        with pytest.raises(AlopexError):
+            db.execute_sql("SELECT 1")
+        assert timings == []
+
+
+def test_default_sql_calls_do_not_add_diagnostic_correlation(stub):
+    with RemoteDatabase(stub.url) as db:
+        db.execute_sql("SELECT 1")
+    assert all(key.lower() != "x-correlation-id" for key in stub.requests[0]["headers"])
 
 
 def test_api_prefix_from_url_path_applies_to_every_endpoint(stub):
@@ -759,6 +825,7 @@ UNSUPPORTED_DATABASE_CALLS = [
     ("copy_to_csv", ("items", None)),
     ("list_sequences", ()),
     ("flush", ()),
+    ("wal_overflow_stats", ()),
     ("memory_usage", ()),
     ("routing_diagnostics", ()),
     ("create_hnsw_index", ("idx", None)),

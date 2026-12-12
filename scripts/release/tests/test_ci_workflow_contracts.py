@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shlex
+import json
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,200 @@ FLOATING_SETUP = "uses: jiro4989/setup-nim-action@"
 
 
 class CiWorkflowContractTests(unittest.TestCase):
+    def test_issue681_selected_admission_is_mutually_exclusive_and_read_only(self) -> None:
+        workflow = self.workflow("alopex-performance.yml")
+        parsed = subprocess.run(
+            ["ruby", "-rjson", "-ryaml", "-e",
+             "puts JSON.generate(YAML.load_file(ARGV.fetch(0)))",
+             str(WORKFLOW_DIR / "alopex-performance.yml")],
+            capture_output=True, text=True, check=True, timeout=5,
+        )
+        document = json.loads(parsed.stdout)
+        jobs = document["jobs"]
+        admission = jobs["hnsw_release_admission"]
+        self.assertIn("hnsw_release_admission_mode", workflow)
+        self.assertIn("on:\n  workflow_dispatch:", workflow)
+        self.assertNotIn("pull_request:", workflow)
+        self.assertEqual(admission["runs-on"], "ubuntu-24.04")
+        self.assertEqual(admission["timeout-minutes"], 10)
+        self.assertEqual(admission["permissions"],
+                         {"contents": "read", "actions": "read", "id-token": "write"})
+        self.assertIn("inputs.issue_number == '681'", admission["if"])
+        self.assertIn("inputs.hnsw_release_admission_mode", admission["if"])
+        for old_mode in ("qualification_mode", "sql_four_case_mode", "sql_final_mode",
+                         "public_native_build_mode", "wal_cost_mode",
+                         "sql_diagnostic_mode", "s04_inspect_mode",
+                         "s04_socket_inventory_mode", "s04_capture_mode"):
+            self.assertIn("!inputs." + old_mode, admission["if"])
+        for name, job in jobs.items():
+            if name != "hnsw_release_admission":
+                self.assertIn("!inputs.hnsw_release_admission_mode", job["if"], name)
+            if name not in ("hnsw_release_admission", "hnsw_release_measure"):
+                self.assertNotIn("id-token", job.get("permissions", {}), name)
+        steps = admission["steps"]
+        self.assertEqual(len(steps), 3)
+        self.assertIn("Fetch exact selected source", steps[1]["name"])
+        self.assertIn("GIT_CONFIG_NOSYSTEM", steps[1]["run"])
+        self.assertIn("GIT_TEMPLATE_DIR", steps[1]["run"])
+        self.assertIn("GIT_CONFIG_VALUE_0", steps[1]["run"])
+        self.assertIn("HEAD^{tree}", steps[1]["run"])
+        self.assertEqual(steps[1]["timeout-minutes"], 2)
+        self.assertEqual(steps[2]["timeout-minutes"], 5)
+        self.assertEqual(steps[2]["run"],
+                         "python3 -B scripts/performance/issue681_hosted_identity.py")
+        self.assertLess(workflow.index("Gate selected source and storage before checkout"),
+                        workflow.index("Authenticate selected job and admit host"))
+        for step in steps:
+            text = json.dumps(step)
+            for forbidden in ("cargo ", "docker ", "upload-artifact",
+                              "issue681_hosted_acquire", "issue681_hosted_full_job",
+                              "issue681_public_pair", "issue681_private_release"):
+                self.assertNotIn(forbidden, text)
+
+    def test_issue681_selected_measure_is_mutually_exclusive_and_audited(self) -> None:
+        workflow = self.workflow("alopex-performance.yml")
+        parsed = subprocess.run(
+            ["ruby", "-rjson", "-ryaml", "-e",
+             "puts JSON.generate(YAML.load_file(ARGV.fetch(0)))",
+             str(WORKFLOW_DIR / "alopex-performance.yml")],
+            capture_output=True, text=True, check=True, timeout=5,
+        )
+        document = json.loads(parsed.stdout)
+        jobs = document["jobs"]
+        measure = jobs["hnsw_release_measure"]
+        self.assertIn("hnsw_release_measure_mode", workflow)
+        self.assertEqual(measure["runs-on"], "ubuntu-24.04")
+        self.assertEqual(measure["timeout-minutes"], 150)
+        self.assertEqual(measure["permissions"],
+                         {"contents": "read", "actions": "read", "id-token": "write"})
+        self.assertIn("inputs.issue_number == '681'", measure["if"])
+        self.assertIn("inputs.hnsw_release_measure_mode", measure["if"])
+        self.assertIn("!inputs.hnsw_release_admission_mode", measure["if"])
+        for old_mode in ("qualification_mode", "sql_four_case_mode", "sql_final_mode",
+                         "public_native_build_mode", "wal_cost_mode",
+                         "sql_diagnostic_mode", "s04_inspect_mode",
+                         "s04_socket_inventory_mode", "s04_capture_mode"):
+            self.assertIn("!inputs." + old_mode, measure["if"])
+        for name, job in jobs.items():
+            if name != "hnsw_release_measure":
+                self.assertIn("!inputs.hnsw_release_measure_mode", job["if"], name)
+        steps = measure["steps"]
+        self.assertEqual(len(steps), 4)
+        self.assertEqual(steps[0]["name"], "Gate selected source and storage before checkout")
+        self.assertIn("Fetch exact selected source", steps[1]["name"])
+        self.assertIn("GIT_CONFIG_NOSYSTEM", steps[1]["run"])
+        self.assertIn("GIT_TEMPLATE_DIR", steps[1]["run"])
+        self.assertIn("HEAD^{tree}", steps[1]["run"])
+        self.assertEqual(steps[2]["timeout-minutes"], 135)
+        self.assertEqual(steps[2]["run"],
+                         "python3 -B scripts/performance/issue681_hosted_fixture_measure.py")
+        self.assertEqual(steps[3]["if"], "success()")
+        self.assertEqual(steps[3]["uses"], "actions/upload-artifact@v4")
+        self.assertEqual(steps[3]["with"]["path"], "${{ runner.temp }}/issue681-public-export/")
+
+    def test_issue682_wal_cost_is_public_allowlist_and_bounded(self) -> None:
+        workflow = self.workflow("alopex-performance.yml")
+        parsed = subprocess.run(
+            ["ruby", "-rjson", "-ryaml", "-e",
+             "puts JSON.generate(YAML.load_file(ARGV.fetch(0)))",
+             str(WORKFLOW_DIR / "alopex-performance.yml")],
+            capture_output=True, text=True, check=True, timeout=5,
+        )
+        document = json.loads(parsed.stdout)
+        trigger = document.get("on") or document.get("true") or {}
+        inputs_map = trigger["workflow_dispatch"]["inputs"]
+        self.assertLessEqual(len(inputs_map), 25)
+        jobs = document["jobs"]
+        wal_job = jobs["wal_cost_682"]
+        self.assertIn("expected_wal_cost_source_tree", workflow)
+        self.assertEqual(wal_job["runs-on"], "ubuntu-24.04")
+        self.assertEqual(wal_job["timeout-minutes"], 90)
+        self.assertNotIn("id-token", wal_job.get("permissions", {}))
+        self.assertIn("inputs.wal_cost_mode", wal_job["if"])
+        self.assertIn("inputs.issue_number == '682'", wal_job["if"])
+        for name, job in jobs.items():
+            if name != "wal_cost_682":
+                self.assertIn("!inputs.wal_cost_mode", job["if"], name)
+        steps = wal_job["steps"]
+        self.assertEqual(len(steps), 5)
+        self.assertEqual(steps[0]["name"], "Gate selected source and storage before checkout")
+        self.assertIn("Fetch exact selected source", steps[1]["name"])
+        self.assertIn("GIT_CONFIG_NOSYSTEM", steps[1]["run"])
+        self.assertIn("HEAD^{tree}", steps[1]["run"])
+        self.assertEqual(steps[2]["timeout-minutes"], 75)
+        self.assertIn("args=(--candidate-head)", steps[2]["run"])
+        self.assertIn(
+            'python3 -B scripts/performance/issue682_hosted_wal_cost.py "${args[@]}"',
+            steps[2]["run"],
+        )
+        self.assertIn(
+            'args+=(--quick "${BASH_REMATCH[1]}" --regression-ratio "${BASH_REMATCH[4]}")',
+            steps[2]["run"],
+        )
+        self.assertEqual(steps[3]["if"], "${{ success() && inputs.wal_quick == '' }}")
+        self.assertIn("audit_wal_public_export.py --candidate-head", steps[3]["run"])
+        self.assertEqual(
+            steps[3]["env"],
+            {
+                "EXPECTED_CONTROLLER_SHA": "${{ inputs.expected_controller_sha }}",
+                "EXPECTED_WAL_COST_SOURCE_TREE": "${{ inputs.expected_wal_cost_source_tree }}",
+            },
+        )
+        self.assertEqual(steps[4]["if"], steps[3]["if"])
+        self.assertEqual(steps[4]["uses"], "actions/upload-artifact@v4")
+        self.assertEqual(steps[4]["with"]["path"], "${{ runner.temp }}/issue682-public-export/issue682-wal-cost-public.json")
+        serialized = json.dumps(wal_job)
+        for forbidden in ("private-evidence.cms", "native-evidence-cert.pem", "docker"):
+            self.assertNotIn(forbidden, serialized)
+
+    def test_toolchain_identity_checks_drain_output_and_preserve_failures(self) -> None:
+        composite = (WORKFLOW_DIR.parent / "actions/setup-nim-parser-toolchain/action.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('ALOPEX_ACTION_DIR: ${{ github.action_path }}', composite)
+        self.assertIn('action_dir="$(cygpath -u "${action_dir}")"', composite)
+        self.assertIn('bash "${action_dir}/setup.sh"', composite)
+        action = (WORKFLOW_DIR.parent / "actions/setup-nim-parser-toolchain/setup.sh").read_text(
+            encoding="utf-8"
+        )
+        # Exercise the real final verification block without building Nim or
+        # downloading packages. Two small writes reproduce an early reader exit.
+        block = textwrap.dedent(action.rsplit('} >>"${GITHUB_OUTPUT}"', 1)[1].split(
+            'cleanup_ephemeral', 1
+        )[0])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            producer = root / "producer.py"
+            producer.write_text(
+                "import os, sys, time\n"
+                "kind = sys.argv[1]\n"
+                "line = 'git hash: pinned' if kind == 'nimble' else "
+                "'Nim Compiler Version ' + os.environ.get('TEST_VERSION', '2.2.10')\n"
+                "os.write(1, (line + '\\n').encode())\n"
+                "time.sleep(0.1)\n"
+                "os.write(1, b'trailing version metadata\\n')\n"
+                "sys.exit(int(os.environ.get('TEST_EXIT', '0')))\n",
+                encoding="utf-8",
+            )
+            command = f"{shlex.quote(sys.executable)} {shlex.quote(str(producer))}"
+            shim = root / "nimble"
+            shim.write_text(f"#!/bin/bash\nexec {command} nimble\n", encoding="utf-8")
+            shim.chmod(0o755)
+            setup = (
+                "set -euo pipefail\n"
+                f"shim_dir={shlex.quote(directory)}\n"
+                "nim_path_native=unused\nnimble_dir_native=unused\n"
+                "required_nimble_sha=pinned\nrequired_nim_version=2.2.10\n"
+                f"run_setup_nim() {{ {command} nim; }}\n"
+            )
+            for version, exit_code, expected in [("2.2.10", 0, 0), ("9.9.9", 0, 1), ("2.2.10", 9, 9)]:
+                with self.subTest(version=version, producer_exit=exit_code):
+                    result = subprocess.run(
+                        ["bash", "-c", setup + f"export TEST_VERSION={version} TEST_EXIT={exit_code}\n" + block],
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+
     def workflow(self, name: str) -> str:
         return (WORKFLOW_DIR / name).read_text(encoding="utf-8")
 
@@ -199,7 +395,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn('"GITHUB_PATH"', bootstrap)
 
     def test_exact_toolchain_pins_the_immutable_nimble_registry_snapshot(self) -> None:
-        action = (WORKFLOW_DIR.parent / "actions/setup-nim-parser-toolchain/action.yml").read_text(
+        action = (WORKFLOW_DIR.parent / "actions/setup-nim-parser-toolchain/setup.sh").read_text(
             encoding="utf-8"
         )
         revision = "b79eaaa3fc65fc473bc9e803445f8f7aef7112a2"
@@ -265,11 +461,16 @@ class CiWorkflowContractTests(unittest.TestCase):
         )[0]
 
         self.assertNotIn("continue-on-error", audit_job)
+        self.assertIn("security: ${{ steps.classify.outputs.security }}", workflow)
+        self.assertIn("if: needs.scope.outputs.security == 'true'", audit_job)
         self.assertNotIn("RUSTSEC-2026-0194", audit_job)
         self.assertNotIn("RUSTSEC-2026-0195", audit_job)
         tree_guard = audit_job.index(
             "cargo tree --locked --workspace --all-features --target all --prefix none --format '{p}'"
         )
+        # The following anchored grep can inspect every dependency only when
+        # Cargo omits the usual tree drawing prefixes.
+        self.assertIn("--prefix none --format '{p}'", audit_job)
         audit_step = audit_job.index("name: Run RustSec audit")
         self.assertLess(tree_guard, audit_step)
         self.assertIn("RUSTSEC-2026-0235 is reachable", audit_job)
@@ -280,6 +481,34 @@ class CiWorkflowContractTests(unittest.TestCase):
             "cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0235", audit_job
         )
         self.assertNotIn("rustsec/audit-check@", audit_job)
+        join = workflow.split("  ci-success:", maxsplit=1)[1]
+        self.assertIn("expected_security=success", join)
+        self.assertIn("needs['security-audit'].result }}\" != \"${expected_security}", join)
+
+    def test_ci_tools_preserve_versions_and_verify_public_asset_bytes(self) -> None:
+        workflow = self.workflow("ci.yml")
+        self.assertIn(
+            "uses: alopex-db/alopex/.github/actions/cargo-deny@"
+            "1ac106371815254e11fd6ac20add3494edd3a52f", workflow
+        )
+        self.assertNotIn("uses: ./.github/actions/cargo-deny", workflow)
+        action = REPOSITORY_ROOT / ".github/actions/cargo-deny"
+        dockerfile = (action / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("rust:1.85.0-alpine3.20@sha256:f0cef6c65992995b1c7816cb667de95799852e3fbed9d06f95855cbc512a0fd0", dockerfile)
+        self.assertIn('ENV deny_version="0.20.2"', dockerfile)
+        self.assertIn("releases/download/0.20.2/cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz", dockerfile)
+        self.assertIn("9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f", dockerfile)
+        downloader = (action / "download.sh").read_text(encoding="utf-8")
+        self.assertIn("https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/", downloader)
+        self.assertIn("https://api.github.com/repos/*/releases/assets/*", downloader)
+        self.assertLess(dockerfile.index("sh /download.sh"), dockerfile.index("tar -xzvf"))
+        self.assertIn("https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar", workflow)
+        self.assertIn("936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88", workflow)
+        self.assertIn("bee4a54f3ee3d4afc347c3240ec2d9e93b075104", workflow)
+        for argument in ("command: check bans", "arguments: --all-features --locked",
+                         "--hide-inclusion-graph", "--deny unmatched-skip", "--deny unnecessary-skip"):
+            self.assertIn(argument, workflow)
+        self.assertIn("tlc2.TLC formal/tla/sql/SqlTransactionLifecycle.tla", workflow)
 
     def test_trusted_security_audit_uses_base_controller_and_pr_data_only(self) -> None:
         workflow = self.workflow("trusted-security-audit.yml")
@@ -341,6 +570,16 @@ class CiWorkflowContractTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, approval)
 
+    def test_primary_parser_contract_does_not_wait_for_optional_intel(self) -> None:
+        process = self.workflow("release-process.yml")
+        parser_host = process.split("  parser-host:", 1)[1].split("  parser-manifest:", 1)[0]
+        parser_manifest = process.split("  parser-manifest:", 1)[1].split("  state-model:", 1)[0]
+        self.assertNotIn("macos-15-intel", parser_host)
+        for target in ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin",
+                       "x86_64-pc-windows-msvc"):
+            self.assertIn(target, parser_host)
+        self.assertIn('test "${#records[@]}" -eq 3', parser_manifest)
+
     def test_release_process_changes_have_a_short_dedicated_lane(self) -> None:
         process = self.workflow("release-process.yml")
         parity = self.workflow("parity-harness.yml")
@@ -366,7 +605,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn("name: Change scope", ci)
         self.assertIn("needs: [scope]", ci)
         self.assertIn("needs.scope.outputs.production == 'true'", ci)
-        self.assertIn("Release-process-only change", ci)
+        self.assertIn("Scoped non-product verification passed", ci)
         self.assertIn("paths-ignore:", compatibility)
         self.assertIn("python -m unittest discover -s scripts/release/tests", process)
         self.assertNotIn("cargo test", process)
@@ -377,6 +616,27 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertGreaterEqual(parity.count("scripts/parity/**"), 2)
         self.assertIn("scripts.parity.test_compat_fixture_contract", parity)
         self.assertNotIn("cargo test", parity)
+
+    def test_hnsw_harness_contract_is_scoped_and_joined_without_raw_logs(self) -> None:
+        workflow = self.workflow("ci.yml")
+        scope = (REPOSITORY_ROOT / "scripts/ci/classify-change-scope.sh").read_text()
+        job = workflow.split("  hnsw-contract:", maxsplit=1)[1].split(
+            "\n  fmt:", maxsplit=1
+        )[0]
+        join = workflow.split("  ci-success:", maxsplit=1)[1]
+
+        self.assertIn("hnsw_contract: ${{ steps.classify.outputs.hnsw_contract }}", workflow)
+        self.assertIn("scripts/performance/issue681_*", scope)
+        self.assertIn("scripts/performance/tests/test_issue681_*", scope)
+        self.assertIn("scripts/performance/phase_rss.py", scope)
+        self.assertIn("if: needs.scope.outputs.hnsw_contract == 'true'", job)
+        self.assertIn("timeout-minutes: 5", job)
+        self.assertIn("-p 'test_issue681_*.py'", job)
+        self.assertIn("-p 'test_phase_rss.py'", job)
+        self.assertIn('>"${private_log}" 2>&1', job)
+        self.assertNotIn("upload-artifact", job)
+        self.assertIn("needs['hnsw-contract'].result", join)
+        self.assertIn("expected_hnsw=success", join)
 
     def test_workflows_do_not_clone_an_unpinned_chirps_checkout(self) -> None:
         for workflow_path in WORKFLOW_DIR.glob("*.yml"):

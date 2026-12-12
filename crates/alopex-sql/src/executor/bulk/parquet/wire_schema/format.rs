@@ -119,7 +119,7 @@ impl From<&Type> for i32 {
 
 /// DEPRECATED: Common types used by frameworks(e.g. hive, pig) using parquet.
 /// ConvertedType is superseded by LogicalType.  This enum should not be extended.
-///
+/// 
 /// See LogicalTypes.md for conversion between ConvertedType and LogicalType.
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ConvertedType(pub i32);
@@ -137,12 +137,12 @@ impl ConvertedType {
   /// an enum is converted into a BYTE_ARRAY field
   pub const ENUM: ConvertedType = ConvertedType(4);
   /// A decimal value.
-  ///
+  /// 
   /// This may be used to annotate BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY primitive
   /// types. The underlying byte array stores the unscaled value encoded as two's
   /// complement using big-endian byte order (the most significant byte is the
   /// zeroth element). The value of the decimal is the value * 10^{-scale}.
-  ///
+  /// 
   /// This must be accompanied by a (maximum) precision and a scale in the
   /// SchemaElement. The precision specifies the number of digits in the decimal
   /// and the scale stores the location of the decimal point. For example 1.23
@@ -150,62 +150,62 @@ impl ConvertedType {
   /// 2 digits over).
   pub const DECIMAL: ConvertedType = ConvertedType(5);
   /// A Date
-  ///
+  /// 
   /// Stored as days since Unix epoch, encoded as the INT32 physical type.
-  ///
+  /// 
   pub const DATE: ConvertedType = ConvertedType(6);
   /// A time
-  ///
+  /// 
   /// The total number of milliseconds since midnight.  The value is stored
   /// as an INT32 physical type.
   pub const TIME_MILLIS: ConvertedType = ConvertedType(7);
   /// A time.
-  ///
+  /// 
   /// The total number of microseconds since midnight.  The value is stored as
   /// an INT64 physical type.
   pub const TIME_MICROS: ConvertedType = ConvertedType(8);
   /// A date/time combination
-  ///
+  /// 
   /// Date and time recorded as milliseconds since the Unix epoch.  Recorded as
   /// a physical type of INT64.
   pub const TIMESTAMP_MILLIS: ConvertedType = ConvertedType(9);
   /// A date/time combination
-  ///
+  /// 
   /// Date and time recorded as microseconds since the Unix epoch.  The value is
   /// stored as an INT64 physical type.
   pub const TIMESTAMP_MICROS: ConvertedType = ConvertedType(10);
   /// An unsigned integer value.
-  ///
+  /// 
   /// The number describes the maximum number of meaningful data bits in
   /// the stored value. 8, 16 and 32 bit values are stored using the
   /// INT32 physical type.  64 bit values are stored using the INT64
   /// physical type.
-  ///
+  /// 
   pub const UINT_8: ConvertedType = ConvertedType(11);
   pub const UINT_16: ConvertedType = ConvertedType(12);
   pub const UINT_32: ConvertedType = ConvertedType(13);
   pub const UINT_64: ConvertedType = ConvertedType(14);
   /// A signed integer value.
-  ///
+  /// 
   /// The number describes the maximum number of meaningful data bits in
   /// the stored value. 8, 16 and 32 bit values are stored using the
   /// INT32 physical type.  64 bit values are stored using the INT64
   /// physical type.
-  ///
+  /// 
   pub const INT_8: ConvertedType = ConvertedType(15);
   pub const INT_16: ConvertedType = ConvertedType(16);
   pub const INT_32: ConvertedType = ConvertedType(17);
   pub const INT_64: ConvertedType = ConvertedType(18);
   /// An embedded JSON document
-  ///
+  /// 
   /// A JSON document embedded within a single UTF8 column.
   pub const JSON: ConvertedType = ConvertedType(19);
   /// An embedded BSON document
-  ///
+  /// 
   /// A BSON document embedded within a single BYTE_ARRAY column.
   pub const BSON: ConvertedType = ConvertedType(20);
   /// An interval of time
-  ///
+  /// 
   /// This type annotates data stored as a FIXED_LEN_BYTE_ARRAY of length 12
   /// This data is composed of three separate little endian unsigned
   /// integers.  Each stores a component of a duration of time.  The first
@@ -463,7 +463,7 @@ impl Encoding {
   /// the streams are concatenated.
   /// This itself does not reduce the size of the data but can lead to better compression
   /// afterwards.
-  ///
+  /// 
   /// Added in 2.8 for FLOAT and DOUBLE.
   /// Support for INT32, INT64 and FIXED_LEN_BYTE_ARRAY added in 2.11.
   pub const BYTE_STREAM_SPLIT: Encoding = Encoding(9);
@@ -527,11 +527,11 @@ impl From<&Encoding> for i32 {
 }
 
 /// Supported compression algorithms.
-///
+/// 
 /// Codecs added in format version X.Y can be read by readers based on X.Y and later.
 /// Codec support may vary between readers based on the format version and
 /// libraries available at runtime.
-///
+/// 
 /// See Compression.md for a detailed specification of these algorithms.
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CompressionCodec(pub i32);
@@ -735,11 +735,11 @@ pub struct SizeStatistics {
   /// schema information multiplied by the number of non-null and null values.
   /// The number of null/non-null values can be inferred from the histograms
   /// below.
-  ///
+  /// 
   /// For example, if a column chunk is dictionary-encoded with dictionary
   /// ["a", "bc", "cde"], and a data page contains the indices [0, 0, 1, 2],
   /// then this value for that data page should be 7 (1 + 1 + 2 + 3).
-  ///
+  /// 
   /// This field should only be set for types that use BYTE_ARRAY as their
   /// physical type.
   pub unencoded_byte_array_data_bytes: Option<i64>,
@@ -747,16 +747,16 @@ pub struct SizeStatistics {
   /// repetition (i.e. size=max repetition_level+1) where each element
   /// represents the number of times the repetition level was observed in the
   /// data.
-  ///
+  /// 
   /// This field may be omitted if max_repetition_level is 0 without loss
   /// of information.
-  ///
+  /// 
   pub repetition_level_histogram: Option<Vec<i64>>,
   /// Same as repetition_level_histogram except for definition levels.
-  ///
+  /// 
   /// This field may be omitted if max_definition_level is 0 or 1 without
   /// loss of information.
-  ///
+  /// 
   pub definition_level_histogram: Option<Vec<i64>>,
 }
 
@@ -1090,20 +1090,20 @@ impl super::TSerializable for GeospatialStatistics {
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Statistics {
   /// DEPRECATED: min and max value of the column. Use min_value and max_value.
-  ///
+  /// 
   /// Values are encoded using PLAIN encoding, except that variable-length byte
   /// arrays do not include a length prefix.
-  ///
+  /// 
   /// These fields encode min and max values determined by signed comparison
   /// only. New files should use the correct order for a column's logical type
   /// and store the values in the min_value and max_value fields.
-  ///
+  /// 
   /// To support older readers, these may be set when the column order is
   /// signed.
   pub max: Option<Vec<u8>>,
   pub min: Option<Vec<u8>>,
   /// Count of null values in the column.
-  ///
+  /// 
   /// Writers SHOULD always write this field even if it is zero (i.e. no null value)
   /// or the column is not nullable.
   /// Readers MUST distinguish between null_count not being present and null_count == 0.
@@ -1112,13 +1112,13 @@ pub struct Statistics {
   /// count of distinct values occurring
   pub distinct_count: Option<i64>,
   /// Lower and upper bound values for the column, determined by its ColumnOrder.
-  ///
+  /// 
   /// These may be the actual minimum and maximum values found on a page or column
   /// chunk, but can also be (more compact) values that do not exist on a page or
   /// column chunk. For example, instead of storing "Blart Versenwald III", a writer
   /// may set min_value="B", max_value="C". Such more compact values must still be
   /// valid values within the column's logical type.
-  ///
+  /// 
   /// Values are encoded using PLAIN encoding, except that variable-length byte
   /// arrays do not include a length prefix.
   pub max_value: Option<Vec<u8>>,
@@ -1526,7 +1526,7 @@ impl super::TSerializable for Float16Type {
 //
 
 /// Logical type to annotate a column that is always null.
-///
+/// 
 /// Sometimes when discovering the schema of existing data, values are always
 /// null and the physical type can't be determined. This annotation signals
 /// the case where the physical type was guessed from all null values.
@@ -1568,13 +1568,13 @@ impl super::TSerializable for NullType {
 //
 
 /// Decimal logical type annotation
-///
+/// 
 /// Scale must be zero or a positive integer less than or equal to the precision.
 /// Precision must be a non-zero positive integer.
-///
+/// 
 /// To maintain forward-compatibility in v1, implementations using this logical
 /// type must also set scale and precision on the annotated SchemaElement.
-///
+/// 
 /// Allowed for physical types: INT32, INT64, FIXED_LEN_BYTE_ARRAY, and BYTE_ARRAY.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DecimalType {
@@ -1856,7 +1856,7 @@ impl super::TSerializable for TimeUnit {
 //
 
 /// Timestamp logical type annotation
-///
+/// 
 /// Allowed for physical types: INT64
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct TimestampType {
@@ -1927,7 +1927,7 @@ impl super::TSerializable for TimestampType {
 //
 
 /// Time logical type annotation
-///
+/// 
 /// Allowed for physical types: INT32 (millis), INT64 (micros, nanos)
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct TimeType {
@@ -1998,9 +1998,9 @@ impl super::TSerializable for TimeType {
 //
 
 /// Integer logical type annotation
-///
+/// 
 /// bitWidth must be 8, 16, 32, or 64.
-///
+/// 
 /// Allowed for physical types: INT32, INT64
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct IntType {
@@ -2071,7 +2071,7 @@ impl super::TSerializable for IntType {
 //
 
 /// Embedded JSON logical type annotation
-///
+/// 
 /// Allowed for physical types: BYTE_ARRAY
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct JsonType {
@@ -2111,7 +2111,7 @@ impl super::TSerializable for JsonType {
 //
 
 /// Embedded BSON logical type annotation
-///
+/// 
 /// Allowed for physical types: BYTE_ARRAY
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BsonType {
@@ -2209,16 +2209,16 @@ impl super::TSerializable for VariantType {
 //
 
 /// Embedded Geometry logical type annotation
-///
+/// 
 /// Geospatial features in the Well-Known Binary (WKB) format and edges interpolation
 /// is always linear/planar.
-///
+/// 
 /// A custom CRS can be set by the crs field. If unset, it defaults to "OGC:CRS84",
 /// which means that the geometries must be stored in longitude, latitude based on
 /// the WGS84 datum.
-///
+/// 
 /// Allowed for physical type: BYTE_ARRAY.
-///
+/// 
 /// See Geospatial.md for details.
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct GeometryType {
@@ -2278,19 +2278,19 @@ impl super::TSerializable for GeometryType {
 //
 
 /// Embedded Geography logical type annotation
-///
+/// 
 /// Geospatial features in the WKB format with an explicit (non-linear/non-planar)
 /// edges interpolation algorithm.
-///
+/// 
 /// A custom geographic CRS can be set by the crs field, where longitudes are
 /// bound by [-180, 180] and latitudes are bound by [-90, 90]. If unset, the CRS
 /// defaults to "OGC:CRS84".
-///
+/// 
 /// An optional algorithm can be set to correctly interpret edges interpolation
 /// of the geometries. If unset, the algorithm defaults to SPHERICAL.
-///
+/// 
 /// Allowed for physical type: BYTE_ARRAY.
-///
+/// 
 /// See Geospatial.md for details.
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct GeographyType {
@@ -2668,12 +2668,12 @@ pub struct SchemaElement {
   pub num_children: Option<i32>,
   /// DEPRECATED: When the schema is the result of a conversion from another model.
   /// Used to record the original type to help with cross conversion.
-  ///
+  /// 
   /// This is superseded by logicalType.
   pub converted_type: Option<ConvertedType>,
   /// DEPRECATED: Used when this column contains decimal data.
   /// See the DECIMAL converted type for more details.
-  ///
+  /// 
   /// This is superseded by using the DecimalType annotation in logicalType.
   pub scale: Option<i32>,
   pub precision: Option<i32>,
@@ -2681,7 +2681,7 @@ pub struct SchemaElement {
   /// original field id in the parquet schema
   pub field_id: Option<i32>,
   /// The logical type of this SchemaElement
-  ///
+  /// 
   /// LogicalType replaces ConvertedType, but ConvertedType is still required
   /// for some logical types to ensure forward-compatibility in format v1.
   pub logical_type: Option<LogicalType>,
@@ -2850,11 +2850,11 @@ impl super::TSerializable for SchemaElement {
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DataPageHeader {
   /// Number of values, including NULLs, in this data page.
-  ///
+  /// 
   /// If a OffsetIndex is present, a page must begin at a row
   /// boundary (repetition_level = 0). Otherwise, pages may begin
   /// within a row (repetition_level > 0).
-  ///
+  /// 
   pub num_values: i32,
   /// Encoding used for this data page *
   pub encoding: Encoding,
@@ -3002,7 +3002,7 @@ impl super::TSerializable for IndexPageHeader {
 /// The dictionary page must be placed at the first position of the column chunk
 /// if it is partly or completely dictionary encoded. At most one dictionary page
 /// can be placed in a column chunk.
-///
+/// 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DictionaryPageHeader {
   /// Number of values in the dictionary *
@@ -3090,7 +3090,7 @@ impl super::TSerializable for DictionaryPageHeader {
 /// New page format allowing reading levels without decompressing the data
 /// Repetition and definition levels are uncompressed
 /// The remaining section containing the data is compressed if is_compressed is true
-///
+/// 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DataPageHeaderV2 {
   /// Number of values, including NULLs, in this data page. *
@@ -3101,7 +3101,7 @@ pub struct DataPageHeaderV2 {
   /// Number of rows in this data page. Every page must begin at a
   /// row boundary (repetition_level = 0): rows must **not** be
   /// split across page boundaries when using V2 data pages.
-  ///
+  /// 
   pub num_rows: i32,
   /// Encoding used for data in this page *
   pub encoding: Encoding,
@@ -3362,7 +3362,7 @@ impl super::TSerializable for BloomFilterAlgorithm {
 
 /// Hash strategy type annotation. xxHash is an extremely fast non-cryptographic hash
 /// algorithm. It uses 64 bits version of xxHash.
-///
+/// 
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct XxHash {
 }
@@ -3474,7 +3474,7 @@ impl super::TSerializable for BloomFilterHash {
 //
 
 /// The compression used in the Bloom filter.
-///
+/// 
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Uncompressed {
 }
@@ -3587,7 +3587,7 @@ impl super::TSerializable for BloomFilterCompression {
 
 /// Bloom filter header is stored at beginning of Bloom filter data of each column
 /// and followed by its bitset.
-///
+/// 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BloomFilterHeader {
   /// The size of bitset in bytes *
@@ -3693,7 +3693,7 @@ pub struct PageHeader {
   /// Compressed (and potentially encrypted) page size in bytes, not including this header *
   pub compressed_page_size: i32,
   /// The 32-bit CRC checksum for the page, to be be calculated as follows:
-  ///
+  /// 
   /// - The standard CRC32 algorithm is used (with polynomial 0x04C11DB7,
   ///   the same as in e.g. GZip).
   /// - All page types can have a CRC (v1 and v2 data pages, dictionary pages,
@@ -3705,7 +3705,7 @@ pub struct PageHeader {
   ///   encrypted).
   /// - The CRC computation therefore takes place after any compression
   ///   and encryption steps, if any.
-  ///
+  /// 
   /// If enabled, this allows for disabling checksumming in HDFS if only a few
   /// pages need to be read.
   pub crc: Option<i32>,
@@ -4621,10 +4621,10 @@ impl super::TSerializable for ColumnCryptoMetaData {
 pub struct ColumnChunk {
   /// File where column data is stored.  If not set, assumed to be same file as
   /// metadata.  This path is relative to the current file.
-  ///
+  /// 
   pub file_path: Option<String>,
   /// Deprecated: Byte offset in file_path to the ColumnMetaData
-  ///
+  /// 
   /// Past use of this field has been inconsistent, with some implementations
   /// using it to point to the ColumnMetaData and some using it to point to
   /// the first page in the column chunk. In many cases, the ColumnMetaData at this
@@ -4636,7 +4636,7 @@ pub struct ColumnChunk {
   /// location pointed to by file_path/file_offset.
   /// Note: while marked as optional, this field is in fact required by most major
   /// Parquet implementations. As such, writers MUST populate this field.
-  ///
+  /// 
   pub meta_data: Option<ColumnMetaData>,
   /// File offset of ColumnChunk's OffsetIndex *
   pub offset_index_offset: Option<i64>,
@@ -4803,7 +4803,7 @@ impl super::TSerializable for ColumnChunk {
 pub struct RowGroup {
   /// Metadata for each column chunk in this row group.
   /// This list must have the same order as the SchemaElement list in FileMetaData.
-  ///
+  /// 
   pub columns: Vec<ColumnChunk>,
   /// Total byte size of all the uncompressed column data in this row group *
   pub total_byte_size: i64,
@@ -5161,9 +5161,9 @@ impl super::TSerializable for PageLocation {
 //
 
 /// Optional offsets for each data page in a ColumnChunk.
-///
+/// 
 /// Forms part of the page index, along with ColumnIndex.
-///
+/// 
 /// OffsetIndex may be present even if ColumnIndex is not.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct OffsetIndex {
@@ -5171,7 +5171,7 @@ pub struct OffsetIndex {
   /// that page_locations\[i\].first_row_index < page_locations\[i+1\].first_row_index.
   pub page_locations: Vec<PageLocation>,
   /// Unencoded/uncompressed size for BYTE_ARRAY types.
-  ///
+  /// 
   /// See documention for unencoded_byte_array_data_bytes in SizeStatistics for
   /// more details on this field.
   pub unencoded_byte_array_data_bytes: Option<Vec<i64>>,
@@ -5261,11 +5261,11 @@ impl super::TSerializable for OffsetIndex {
 //
 
 /// Optional statistics for each data page in a ColumnChunk.
-///
+/// 
 /// Forms part the page index, along with OffsetIndex.
-///
+/// 
 /// If this structure is present, OffsetIndex must also be present.
-///
+/// 
 /// For each field in this structure, `<field>`\[i\] refers to the page at
 /// OffsetIndex.page_locations\[i\]
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -5292,7 +5292,7 @@ pub struct ColumnIndex {
   /// if the lists are ordered.
   pub boundary_order: BoundaryOrder,
   /// A list containing the number of null values for each page
-  ///
+  /// 
   /// Writers SHOULD always write this field even if no null values
   /// are present or the column is not nullable.
   /// Readers MUST distinguish between null_counts not being present
@@ -5303,17 +5303,17 @@ pub struct ColumnIndex {
   /// Contains repetition level histograms for each page
   /// concatenated together.  The repetition_level_histogram field on
   /// SizeStatistics contains more details.
-  ///
+  /// 
   /// When present the length should always be (number of pages *
   /// (max_repetition_level + 1)) elements.
-  ///
+  /// 
   /// Element 0 is the first element of the histogram for the first page.
   /// Element (max_repetition_level + 1) is the first element of the histogram
   /// for the second page.
-  ///
+  /// 
   pub repetition_level_histograms: Option<Vec<i64>>,
   /// Same as repetition_level_histograms except for definitions levels.
-  ///
+  /// 
   pub definition_level_histograms: Option<Vec<i64>>,
 }
 
@@ -5778,7 +5778,7 @@ pub struct FileMetaData {
   /// String for application that wrote this file.  This should be in the format
   /// `<Application>` version `<App Version>` (build `<App Build Hash>`).
   /// e.g. impala version 1.0 (build 6cf94d29b2b7115df4de2c06e2ab4326d721eb55)
-  ///
+  /// 
   pub created_by: Option<String>,
   /// Sort order used for the min_value and max_value fields in the Statistics
   /// objects and the min_values and max_values fields in the ColumnIndex
@@ -5786,12 +5786,12 @@ pub struct FileMetaData {
   /// matching the columns in the schema. The indexes are not necessary the same
   /// though, because only leaf nodes of the schema are represented in the list
   /// of sort orders.
-  ///
+  /// 
   /// Without column_orders, the meaning of the min_value and max_value fields
   /// in the Statistics object and the ColumnIndex object is undefined. To ensure
   /// well-defined behaviour, if these fields are written to a Parquet file,
   /// column_orders must be written as well.
-  ///
+  /// 
   /// The obsolete min and max fields in the Statistics object are always sorted
   /// by signed comparison regardless of column_orders.
   pub column_orders: Option<Vec<ColumnOrder>>,
@@ -6058,3 +6058,4 @@ impl super::TSerializable for FileCryptoMetaData {
     o_prot.write_struct_end()
   }
 }
+

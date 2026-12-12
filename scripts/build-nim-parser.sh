@@ -5,6 +5,13 @@ set -euo pipefail
 # only from an exact, native host build with an isolated offline dependency
 # store. Docker remains a non-release local fallback.
 
+parser_stage() {
+  if [[ -n "${ALOPEX_PARSER_STAGE:-}" ]]; then
+    printf '%s\n' "$1" >> "${ALOPEX_PARSER_STAGE}"
+  fi
+}
+parser_stage setup
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 PARSER_DIR="${ROOT_DIR}/crates/alopex-sql/nim-sql-parser"
 MANIFEST_TOOL="${ROOT_DIR}/scripts/release/parser_asset_manifest.py"
@@ -301,6 +308,17 @@ build_host() (
   local build_lock
   local build_root_created=0
   local build_lock_created=0
+  # Cleanup subprocesses must not inherit a HOME/TEMP inside the tree they
+  # remove: Windows tool startup can recreate that directory after rm returns.
+  local cleanup_variable
+  local -a cleanup_environment=()
+  for cleanup_variable in HOME USERPROFILE XDG_CACHE_HOME TEMP TMP TMPDIR; do
+    if declare -p "${cleanup_variable}" >/dev/null 2>&1; then
+      cleanup_environment+=("${cleanup_variable}=${!cleanup_variable}")
+    else
+      cleanup_environment+=("${cleanup_variable}")
+    fi
+  done
   local nimble_dir_owned
   local home_owned
   local xdg_cache_owned
@@ -365,6 +383,15 @@ build_host() (
     trap - EXIT
     set +e
     cleanup_status=0
+    # Restore values (including empty values) or the original unset state
+    # without eval. This is inside build_host's subshell, before any rm/rmdir.
+    for cleanup_variable in "${cleanup_environment[@]}"; do
+      if [[ "${cleanup_variable}" == *=* ]]; then
+        export "${cleanup_variable}"
+      else
+        unset "${cleanup_variable}"
+      fi
+    done
     if [[ "${build_root_created}" == "1" ]]; then
       # Windows runners can retain a just-closed Nim output handle briefly.
       # Retry only this invocation's canonical build root, then fail visibly.
@@ -399,7 +426,12 @@ build_host() (
     exit "${cleanup_status}"
   }
 
-  if ! mkdir "${build_lock}" 2>/dev/null; then
+  if [[ "${RUNNER_IS_WINDOWS}" == "1" ]]; then
+    if ! mkdir "${build_lock}" 2>/dev/null; then
+      echo "canonical parser build root is already locked: ${build_lock}" >&2
+      exit 2
+    fi
+  elif ! mkdir -m 700 "${build_lock}" 2>/dev/null; then
     echo "canonical parser build root is already locked: ${build_lock}" >&2
     exit 2
   fi
@@ -409,7 +441,11 @@ build_host() (
     echo "canonical parser build root already exists: ${build_root}" >&2
     exit 2
   fi
-  mkdir "${build_root}"
+  if [[ "${RUNNER_IS_WINDOWS}" == "1" ]]; then
+    mkdir "${build_root}"
+  else
+    mkdir -m 700 "${build_root}"
+  fi
   build_root_created=1
 
   nimble_dir_owned="${build_root}/nimble-dir"
@@ -641,6 +677,7 @@ build_docker() {
     container_output="/output/${output_name}"
     output_mount=(-v "${output_dir}:/output")
   fi
+  parser_stage docker_launch
   docker run --rm \
     --entrypoint /bin/bash \
     -v "${PARSER_DIR}:/workspace" \
@@ -651,7 +688,19 @@ build_docker() {
     -e "ALOPEX_NIM_PARSER_STATIC_OUTPUT=$(dirname "${container_output}")/${static_output_name}" \
     "${user_args[@]}" \
     "${NIM_IMAGE}" \
-    -c 'export PATH=/opt/nim/bin:/usr/local/bin:/usr/bin:/bin; nimble install -y "npeg@1.3.0" "msgpack4nim@0.4.4" && nimble lib && nimble staticlib'
+    -c 'export PATH=/opt/nim/bin:/usr/local/bin:/usr/bin:/bin; set -e
+      stage() { printf "%s\n" "$1"; }
+      stage dependencies
+      nimble install -y "npeg@1.3.0" "msgpack4nim@0.4.4" >&2
+      stage shared_library
+      nimble lib >&2
+      stage static_library
+      nimble staticlib >&2' | while IFS= read -r stage; do
+      case "$stage" in
+        dependencies|shared_library|static_library) parser_stage "$stage" ;;
+        *) printf '%s\n' "$stage" ;;
+      esac
+    done
 }
 
 validate_docker_target() {
@@ -746,10 +795,13 @@ write_identity_sidecars() (
 )
 
 echo "Building Nim SQL parser (${BACKEND} backend)"
+parser_stage validate_output
 validate_output_path
 if [[ "${BACKEND}" == "docker" ]]; then
+  parser_stage validate_target
   validate_docker_target
 fi
+parser_stage prepare_outputs
 rm -f -- "${OUTPUT}" "${STATIC_OUTPUT}" "$(dirname "${OUTPUT}")/CONTRACT_VERSION" \
   "$(dirname "${OUTPUT}")/SHA256SUMS"
 if [[ "${BACKEND}" == "host" ]]; then
@@ -758,9 +810,11 @@ else
   build_docker
 fi
 
+parser_stage verify_outputs
 [[ -f "${OUTPUT}" ]] || { echo "Nim parser output not found: ${OUTPUT}" >&2; exit 1; }
 [[ -f "${STATIC_OUTPUT}" ]] || { echo "Nim parser static output not found: ${STATIC_OUTPUT}" >&2; exit 1; }
 assert_static_archive_is_pic
+parser_stage identity
 write_identity_sidecars
 echo "Built ${OUTPUT}"
 echo "Built ${STATIC_OUTPUT}"

@@ -1,12 +1,13 @@
 use alopex_core::kv::{KVStore, RuntimeStats};
 
+use crate::ast::dml::LITERAL_TABLE;
 use crate::ast::expr::Literal;
 use crate::executor::ddl::sequence;
 use crate::executor::{ColumnInfo, ExecutionResult, ExecutorError, QueryResult, Result};
 use crate::planner::ResolvedType;
 use crate::planner::logical_plan::LogicalPlan;
 use crate::planner::typed_expr::{Projection, TypedExpr, TypedExprKind};
-use crate::storage::{SqlValue, TxnBridge};
+use crate::storage::{SqlTxn, SqlValue, TxnBridge};
 
 /// PRAGMA cache sizes are expressed in 4096-byte pages.
 const CACHE_PAGE_SIZE: usize = 4096;
@@ -15,107 +16,180 @@ pub(crate) fn try_execute<S: KVStore>(
     bridge: &TxnBridge<S>,
     plan: &LogicalPlan,
 ) -> Result<Option<ExecutionResult>> {
-    if let Some((function, name, alias)) = direct_sequence_call(plan) {
-        let mut txn = bridge.begin_write().map_err(ExecutorError::from)?;
-        let value = if function == "nextval" {
-            sequence::next_value(&mut txn, name)?
-        } else {
-            sequence::current_value(&mut txn, name)?
-        };
-        txn.commit().map_err(ExecutorError::from)?;
-        return Ok(Some(ExecutionResult::Query(QueryResult::new(
-            vec![ColumnInfo::new(
-                alias.unwrap_or(function),
-                ResolvedType::BigInt,
-            )],
-            vec![vec![SqlValue::BigInt(value)]],
-        ))));
-    }
-    let Some((name, return_type)) = direct_system_call(plan) else {
+    let Some(call) = direct_call(plan, false) else {
         return Ok(None);
     };
-    let value = match name {
-        "memory_stats" => memory_stats(bridge),
-        "io_stats" => io_stats(bridge),
-        "clear_cache" => Ok(SqlValue::BigInt(bridge.clear_cache()? as i64)),
-        _ => return Ok(None),
-    }?;
-    Ok(Some(ExecutionResult::Query(QueryResult::new(
-        vec![ColumnInfo::new(name, return_type)],
-        vec![vec![value]],
-    ))))
+    let result = if call.empty {
+        call.result(None)
+    } else if call.sequence.is_some() {
+        let mut txn = bridge.begin_write().map_err(ExecutorError::from)?;
+        let result = call.execute_sequence(&mut txn)?;
+        txn.commit().map_err(ExecutorError::from)?;
+        result
+    } else {
+        let value = match call.name {
+            "memory_stats" => memory_stats(bridge)?,
+            "io_stats" => io_stats(bridge)?,
+            "clear_cache" => SqlValue::BigInt(bridge.clear_cache()? as i64),
+            _ => unreachable!("direct_call validated the system function"),
+        };
+        call.result(Some(value))
+    };
+    Ok(Some(ExecutionResult::Query(result)))
 }
 
-pub(crate) fn direct_sequence_call(plan: &LogicalPlan) -> Option<(&str, &str, Option<&str>)> {
+/// Evaluate a standalone sequence call using the caller's transaction.
+pub(crate) fn execute_sequence<'txn, S: KVStore + 'txn>(
+    txn: &mut impl SqlTxn<'txn, S>,
+    plan: &LogicalPlan,
+) -> Result<Option<QueryResult>> {
+    let Some(call) = direct_call(plan, false) else {
+        return Ok(None);
+    };
+    if call.empty {
+        return Ok(Some(call.result(None)));
+    }
+    if call.sequence.is_some() {
+        return call.execute_sequence(txn).map(Some);
+    }
+    Ok(None)
+}
+
+struct DirectCall<'a> {
+    name: &'a str,
+    sequence: Option<&'a str>,
+    alias: Option<&'a str>,
+    return_type: &'a ResolvedType,
+    empty: bool,
+}
+
+impl DirectCall<'_> {
+    fn result(&self, value: Option<SqlValue>) -> QueryResult {
+        QueryResult::new(
+            vec![ColumnInfo::new(
+                self.alias.unwrap_or(self.name),
+                self.return_type.clone(),
+            )],
+            value.into_iter().map(|value| vec![value]).collect(),
+        )
+    }
+
+    fn execute_sequence<'txn, S: KVStore + 'txn>(
+        &self,
+        txn: &mut impl SqlTxn<'txn, S>,
+    ) -> Result<QueryResult> {
+        let sequence_name = self.sequence.expect("validated sequence call");
+        let value = if self.name.eq_ignore_ascii_case("nextval") {
+            if txn.mode() != alopex_core::types::TxnMode::ReadWrite {
+                return Err(ExecutorError::ReadOnlyTransaction {
+                    operation: "nextval".into(),
+                });
+            }
+            sequence::next_value(txn, sequence_name)?
+        } else {
+            sequence::current_value(txn, sequence_name)?
+        };
+        Ok(self.result(Some(SqlValue::BigInt(value))))
+    }
+}
+
+// A projection over a real table may contain zero, one or many rows. Only
+// route it directly when a constant predicate or LIMIT 0 proves it empty.
+fn direct_call(plan: &LogicalPlan, empty: bool) -> Option<DirectCall<'_>> {
     let (expression, alias) = match plan {
-        LogicalPlan::Explain { input, .. } => return direct_sequence_call(input),
-        LogicalPlan::Scan { projection, .. } | LogicalPlan::Project { projection, .. } => {
+        LogicalPlan::Filter { input, predicate } => {
+            let TypedExprKind::Literal(Literal::Boolean(pass)) = predicate.kind else {
+                return None;
+            };
+            return direct_call(input, empty || !pass);
+        }
+        LogicalPlan::Limit {
+            input,
+            limit,
+            offset,
+            ties: None,
+            ..
+        } => {
+            let mut call = direct_call(input, empty || *limit == Some(0))?;
+            // A positive offset can only empty an already validated scalar input.
+            call.empty |= offset.unwrap_or(0) > 0;
+            return Some(call);
+        }
+        LogicalPlan::Scan { table, projection } if empty || table == LITERAL_TABLE => {
             let Projection::Columns(columns) = projection else {
                 return None;
             };
-            if columns.len() != 1 {
+            let [column] = columns.as_slice() else {
                 return None;
-            }
-            (&columns[0].expr, columns[0].alias.as_deref())
+            };
+            (&column.expr, column.alias.as_deref())
         }
-        LogicalPlan::Values { rows, .. } => (rows.first()?.first()?, None),
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => return direct_sequence_call(input),
+        LogicalPlan::Values { rows, .. } => {
+            let [row] = rows.as_slice() else { return None };
+            let [expr] = row.as_slice() else { return None };
+            (expr, None)
+        }
         _ => return None,
     };
-    let Some(TypedExpr {
-        kind: TypedExprKind::FunctionCall { name, args, .. },
-        ..
-    }) = Some(expression)
+    let TypedExprKind::FunctionCall {
+        name,
+        args,
+        distinct: false,
+        star: false,
+        filter: None,
+        order_by,
+        over: None,
+    } = &expression.kind
     else {
         return None;
     };
-    if !matches!(name.to_ascii_lowercase().as_str(), "nextval" | "currval") || args.len() != 1 {
+    if !order_by.is_empty() {
         return None;
     }
-    match &args[0].kind {
-        TypedExprKind::Literal(Literal::String(sequence)) => {
-            Some((name.as_str(), sequence.as_str(), alias))
-        }
-        _ => None,
-    }
+    let name = canonical_store_function(name)?;
+    let sequence = match (name, args.as_slice()) {
+        (
+            "nextval" | "currval",
+            [
+                TypedExpr {
+                    kind: TypedExprKind::Literal(Literal::String(seq)),
+                    ..
+                },
+            ],
+        ) => Some(seq.as_str()),
+        ("memory_stats" | "io_stats" | "clear_cache", []) => None,
+        _ => return None,
+    };
+    Some(DirectCall {
+        name,
+        alias,
+        sequence,
+        empty,
+        return_type: &expression.resolved_type,
+    })
 }
 
-/// Returns whether a plan is a standalone system function that needs the
-/// executor's store-backed path rather than an external transaction bridge.
+pub(crate) fn canonical_store_function(name: &str) -> Option<&'static str> {
+    [
+        "nextval",
+        "currval",
+        "memory_stats",
+        "io_stats",
+        "clear_cache",
+    ]
+    .into_iter()
+    .find(|supported| name.eq_ignore_ascii_case(supported))
+}
+
 pub fn is_store_direct_plan(plan: &LogicalPlan) -> bool {
-    direct_system_call(plan).is_some() || direct_sequence_call(plan).is_some()
-}
-
-fn direct_system_call(plan: &LogicalPlan) -> Option<(&str, ResolvedType)> {
-    let projection = match plan {
-        LogicalPlan::Explain { input, .. } => return direct_system_call(input),
-        LogicalPlan::Scan { projection, .. } => projection,
-        LogicalPlan::Project { projection, .. } => projection,
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. } => return direct_system_call(input),
-        _ => return None,
-    };
-    let Projection::Columns(columns) = projection else {
-        return None;
-    };
-    if columns.len() != 1 {
-        return None;
+    match plan {
+        LogicalPlan::Explain {
+            analyze: true,
+            input,
+            ..
+        } => is_store_direct_plan(input),
+        _ => direct_call(plan, false).is_some(),
     }
-    let TypedExpr {
-        kind: TypedExprKind::FunctionCall { name, args, .. },
-        resolved_type,
-        ..
-    } = &columns[0].expr
-    else {
-        return None;
-    };
-    if !args.is_empty() || !matches!(name.as_str(), "memory_stats" | "io_stats" | "clear_cache") {
-        return None;
-    }
-    Some((name.as_str(), resolved_type.clone()))
 }
 
 fn memory_stats<S: KVStore>(bridge: &TxnBridge<S>) -> Result<SqlValue> {

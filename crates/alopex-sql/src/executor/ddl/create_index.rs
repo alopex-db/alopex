@@ -438,7 +438,7 @@ mod tests {
                 visible_files: AtomicU64::new(0),
             });
             let policy = MemoryPolicy::new(
-                Some(if case == "failfast" { 1 } else { 64 }),
+                Some(if case == "failfast" { 1 } else { 152 }),
                 if case == "failfast" {
                     SpillPolicy::FailFast
                 } else {

@@ -1,7 +1,7 @@
 //! Checkpoint metadata persistence for WAL recovery.
 
 use std::convert::TryInto;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -90,8 +90,30 @@ pub fn save_checkpoint_meta(path: &Path, meta: &CheckpointMeta) -> Result<()> {
         .truncate(true)
         .open(&tmp_path)?;
     file.write_all(&meta.to_bytes())?;
-    file.sync_data()?;
-    fs::rename(&tmp_path, path)?;
+    #[cfg(test)]
+    injected_failure(1)?;
+    file.sync_all()?;
+    #[cfg(test)]
+    injected_failure(2)?;
+    drop(file);
+    crate::storage::publication::replace_file(&tmp_path, path)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(parent) = path.parent() {
+        super::container::sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_CHECKPOINT_STAGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn injected_failure(stage: u8) -> Result<()> {
+    if FAIL_CHECKPOINT_STAGE.get() == stage {
+        return Err(std::io::Error::other("injected checkpoint persistence failure").into());
+    }
     Ok(())
 }
 

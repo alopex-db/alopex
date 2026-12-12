@@ -78,14 +78,22 @@ where
     Ok(Some(rows))
 }
 
-/// Resolve a row-storage `TO_TSVECTOR(column) @@ tsquery` predicate through
-/// a matching FTS index. Callers retain the predicate for exact evaluation.
-pub(crate) fn lookup_fts_match<'txn, S, C, T>(
-    txn: &mut T,
+/// Candidate FTS index lookup metadata resolved for a `TO_TSVECTOR(...) @@ query` predicate.
+pub(crate) struct PreparedFtsMatchLookup {
+    pub(crate) index: crate::catalog::IndexMetadata,
+    pub(crate) terms: Vec<String>,
+    pub(crate) budget: crate::executor::memory::CheckedMemoryBudget,
+}
+
+/// Resolve a row-storage `TO_TSVECTOR(column) @@ tsquery` predicate into streaming
+/// FTS index cursor terms. Callers retain the predicate for exact evaluation.
+pub(crate) fn prepare_fts_match_lookup<'txn, S, C, T>(
+    _txn: &mut T,
     catalog: &C,
     table: &TableMetadata,
     predicate: &TypedExpr,
-) -> Result<Option<Vec<Row>>>
+    memory: Option<&crate::executor::memory::MemoryPolicy>,
+) -> Result<Option<PreparedFtsMatchLookup>>
 where
     S: KVStore + 'txn,
     C: Catalog + ?Sized,
@@ -109,27 +117,38 @@ where
     else {
         return Ok(None);
     };
-    let Some(query_value) = fts_query_value(query_expr)? else {
+    if !is_constant_query(query_expr) {
         return Ok(None);
-    };
-    let SqlValue::Text(query_value) = query_value else {
-        return Ok(Some(Vec::new()));
-    };
-    let query = match crate::fts::parse_tsquery("simple", &query_value) {
-        Ok(query) => query,
-        Err(_) => return Ok(None),
-    };
-    let Some(row_ids) = crate::executor::fts_bridge::lookup_query(txn, index, &query)? else {
-        return Ok(None);
-    };
-    let mut storage = txn.table_storage(table);
-    let mut rows = Vec::with_capacity(row_ids.len());
-    for row_id in row_ids {
-        if let Some(values) = storage.get(row_id)? {
-            rows.push(Row::new(row_id, values));
-        }
     }
-    Ok(Some(rows))
+    let mut budget =
+        crate::executor::memory::CheckedMemoryBudget::new(memory.cloned()).with_stage("source");
+    let mut ctx = EvalContext::new(&[]);
+    ctx.source = Some(std::cell::RefCell::new(&mut budget));
+    let terms = crate::executor::evaluator::fts::with_text_arg("@@", query_expr, &ctx, |text| {
+        let Some(text) = text else {
+            crate::executor::fts_bridge::validate_analyzer(index)?;
+            return Ok(Some(Vec::new()));
+        };
+        let mut owner = ctx.source.as_ref().unwrap().borrow_mut();
+        let result = crate::executor::evaluator::fts::with_builtin_query(
+            "@@",
+            "simple",
+            text,
+            &mut owner,
+            |owner, query| crate::executor::fts_bridge::index_candidate_terms(index, query, owner),
+        );
+        match result {
+            Err(ExecutorError::Evaluation(crate::executor::EvaluationError::InvalidArgument {
+                ..
+            })) => Ok(None),
+            other => other,
+        }
+    })?;
+    Ok(terms.map(|terms| PreparedFtsMatchLookup {
+        index: index.clone(),
+        terms,
+        budget,
+    }))
 }
 
 /// Read the first `max_rows` entries at or above a single-column PRIMARY KEY.
@@ -255,7 +274,7 @@ fn fts_match_parts<'a>(
 
 /// Evaluate only an FTS query expression whose value is independent of a row.
 /// Other expressions retain the normal filter so their per-row semantics hold.
-fn fts_query_value(expr: &TypedExpr) -> Result<Option<SqlValue>> {
+fn is_constant_query(expr: &TypedExpr) -> bool {
     let is_query_function = matches!(
         &expr.kind,
         TypedExprKind::FunctionCall { name, args, .. }
@@ -264,11 +283,7 @@ fn fts_query_value(expr: &TypedExpr) -> Result<Option<SqlValue>> {
                 "to_tsquery" | "plainto_tsquery" | "websearch_to_tsquery"
             ) && args.iter().all(is_literal_expression)
     );
-    if is_literal_expression(expr) || is_query_function {
-        Ok(Some(evaluate(expr, &EvalContext::new(&[]))?))
-    } else {
-        Ok(None)
-    }
+    is_literal_expression(expr) || is_query_function
 }
 
 /// Return the lower bound of a direct single-column primary-key predicate.

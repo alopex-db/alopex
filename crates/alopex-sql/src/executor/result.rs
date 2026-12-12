@@ -325,7 +325,7 @@ impl<'a> QueryRowIterator<'a> {
     pub fn next_row(&mut self) -> Result<Option<Vec<SqlValue>>, ExecutorError> {
         match self.inner.next_row() {
             Some(Ok(row)) => {
-                let projected = self.project_row(&row)?;
+                let projected = self.project_row(row)?;
                 Ok(Some(projected))
             }
             Some(Err(e)) => Err(e),
@@ -334,9 +334,9 @@ impl<'a> QueryRowIterator<'a> {
     }
 
     /// Apply projection to a single row.
-    fn project_row(&self, row: &Row) -> Result<Vec<SqlValue>, ExecutorError> {
+    fn project_row(&self, row: Row) -> Result<Vec<SqlValue>, ExecutorError> {
         match &self.projection {
-            Projection::All(_) => Ok(row.values.clone()),
+            Projection::All(_) => Ok(row.values),
             Projection::Columns(proj_cols) => {
                 let mut output = Vec::with_capacity(proj_cols.len());
                 let ctx = EvalContext::new(&row.values);

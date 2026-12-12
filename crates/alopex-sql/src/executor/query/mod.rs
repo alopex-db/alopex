@@ -1,6 +1,8 @@
 use alopex_core::kv::KVStore;
 use alopex_core::sql::stream::ByteSized;
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::ast::LITERAL_TABLE;
 use crate::ast::expr::BinaryOp;
@@ -9,22 +11,53 @@ use crate::executor::bulk::CopySecurityConfig;
 use crate::executor::evaluator::{EvalContext, evaluate};
 use crate::executor::memory::{MemoryPolicy, MemoryTracker, map_core_memory_error};
 use crate::executor::{ExecutionResult, ExecutorError, QueryResult, QueryRowIterator, Result};
-use crate::planner::logical_plan::{LogicalPlan, RecursiveCteLimits, SetOperator};
-use crate::planner::typed_expr::{Projection, SortExpr, TypedExprKind};
+use crate::planner::logical_plan::{
+    LogicalPlan, RecursiveCteLimits, SetOperator, WindowExpr, WindowFunction,
+};
+use crate::planner::typed_expr::{Projection, SortExpr, TypedExpr, TypedExprKind};
 use crate::storage::{SqlTxn, SqlValue};
 
 use super::{ColumnInfo, Row};
 
-type Pipeline = (
-    Box<dyn RowIterator>,
+type Pipeline<'a> = (
+    Box<dyn RowIterator + 'a>,
     Projection,
     Vec<crate::catalog::ColumnMetadata>,
 );
+
+#[inline]
+fn diagnostic_start() -> Option<std::time::Instant> {
+    #[cfg(feature = "tokio")]
+    return crate::storage::async_storage::diagnostic_start();
+    #[cfg(not(feature = "tokio"))]
+    None
+}
+
+#[inline]
+fn diagnostic_stage(stage: &'static str, started: Option<std::time::Instant>) {
+    if started.is_none() {
+        return;
+    }
+    #[cfg(feature = "tokio")]
+    crate::storage::async_storage::log_diagnostic_stage(stage, started);
+    #[cfg(not(feature = "tokio"))]
+    let _ = (stage, started);
+}
+
+#[inline]
+fn diagnostic_choice(branch: &'static str) {
+    #[cfg(feature = "tokio")]
+    crate::storage::async_storage::log_diagnostic_choice(branch);
+    #[cfg(not(feature = "tokio"))]
+    let _ = branch;
+}
 
 pub mod aggregate;
 mod btree;
 pub(crate) use btree::{BtreeAccessStats, BtreeChoice, BtreeTrace};
 pub mod columnar_scan;
+mod fts_scan;
+pub(crate) use fts_scan::admitted_headline;
 pub mod iterator;
 pub mod join;
 mod knn;
@@ -33,11 +66,17 @@ mod scan;
 pub(crate) mod statement_subqueries;
 pub mod subquery;
 mod subquery_plan;
+pub(crate) use subquery_plan::contains_store_function;
 pub mod window;
 
 pub use columnar_scan::{ColumnarScanIterator, create_columnar_scan_iterator};
+use fts_scan::{
+    BatchedTableScanIterator, FtsIndexMatchIterator, FtsNeededColumns, FtsSearchIterator,
+    LateMaterializeIterator, LateMaterializeSource, SharedTxn,
+};
 pub use iterator::{
-    DistinctOnIterator, FilterIterator, LimitIterator, RowIterator, ScanIterator, SortIterator,
+    DistinctOnIterator, FilterIterator, LimitIterator, ProjectIterator, RowIterator, ScanIterator,
+    SortIterator, TopNIterator,
 };
 pub(crate) use knn::KnnExecutionStats;
 pub use knn::explain_knn_path;
@@ -241,7 +280,8 @@ pub(crate) fn selected_btree_indexes<C: Catalog + ?Sized>(
         memory: Option<&MemoryPolicy>,
     ) {
         if matches!(plan, LogicalPlan::Scan { .. }) {
-            indexes.push(selected);
+            let probe_id = indexes.len();
+            indexes.push(selected.map(|choice| choice.for_node(probe_id)));
             return;
         }
         // The executor disables indexed filtering when an outer row is present.
@@ -301,6 +341,7 @@ struct QueryExecutionContext {
     statement_subqueries:
         Option<std::rc::Rc<std::cell::RefCell<statement_subqueries::StatementSubqueries>>>,
     subquery_ids: HashMap<usize, usize>,
+    btree_probe_ids: HashMap<usize, usize>,
 }
 
 struct RecursiveCteExecution {
@@ -313,6 +354,17 @@ struct RecursiveCteExecution {
 }
 
 impl QueryExecutionContext {
+    fn with_btree_plan(mut self, plan: &LogicalPlan) -> Self {
+        if btree::tracing() {
+            self.btree_probe_ids = btree::scan_addresses(plan)
+                .into_iter()
+                .enumerate()
+                .map(|(id, address)| (address, id))
+                .collect();
+        }
+        self
+    }
+
     fn with_copy_security(mut self, copy_security: Option<CopySecurityConfig>) -> Self {
         self.copy_security = copy_security;
         self
@@ -356,7 +408,10 @@ fn plan_contains_recursive_cte(plan: &LogicalPlan) -> bool {
 /// containing either are routed the same way subquery plans are.
 fn plan_contains_lateral(plan: &LogicalPlan) -> bool {
     match plan {
-        LogicalPlan::LateralJoin { .. } | LogicalPlan::TableFunction { .. } => true,
+        LogicalPlan::LateralJoin { .. } => true,
+        LogicalPlan::TableFunction { function, .. } => {
+            *function != crate::planner::TableFunctionKind::FtsSearch
+        }
         LogicalPlan::Filter { input, .. }
         | LogicalPlan::Project { input, .. }
         | LogicalPlan::Aggregate { input, .. }
@@ -423,8 +478,16 @@ pub fn execute_query_with_policy<
     plan: LogicalPlan,
     memory: Option<&MemoryPolicy>,
 ) -> Result<ExecutionResult> {
+    let txn_memory = txn.memory_policy().cloned();
+    let effective_memory = memory.or(txn_memory.as_ref());
     let security = txn.read_security().cloned();
-    execute_query_with_policy_and_copy_security(txn, catalog, plan, memory, security.as_ref())
+    execute_query_with_policy_and_copy_security(
+        txn,
+        catalog,
+        plan,
+        effective_memory,
+        security.as_ref(),
+    )
 }
 
 pub(crate) fn execute_query_with_policy_and_copy_security<
@@ -443,7 +506,9 @@ pub(crate) fn execute_query_with_policy_and_copy_security<
         return knn::execute_knn_query(txn, catalog, &pattern, &projection, filter.as_ref());
     }
 
-    let context = QueryExecutionContext::default().with_copy_security(copy_security.cloned());
+    let context = QueryExecutionContext::default()
+        .with_copy_security(copy_security.cloned())
+        .with_btree_plan(&plan);
     let result = execute_query_result_with_context(txn, catalog, plan, None, memory, &context)?;
     Ok(ExecutionResult::Query(result))
 }
@@ -460,14 +525,8 @@ fn execute_query_result_with_outer_and_policy<
     outer: Option<&Row>,
     memory: Option<&MemoryPolicy>,
 ) -> Result<QueryResult> {
-    execute_query_result_with_context(
-        txn,
-        catalog,
-        plan,
-        outer,
-        memory,
-        &QueryExecutionContext::default(),
-    )
+    let context = QueryExecutionContext::default().with_btree_plan(&plan);
+    execute_query_result_with_context(txn, catalog, plan, outer, memory, &context)
 }
 
 fn execute_query_result_with_context<
@@ -507,14 +566,37 @@ fn execute_query_result_with_context<
         }
         plan => plan,
     };
-    let (mut iter, projection, schema) =
-        build_iterator_pipeline_with_outer(txn, catalog, plan, memory, outer, context)?;
+    let pipeline_started = diagnostic_start();
+    let shared_txn = Rc::new(RefCell::new(txn));
+    let (mut iter, projection, schema) = build_iterator_pipeline_with_outer(
+        Rc::clone(&shared_txn),
+        catalog,
+        plan,
+        memory,
+        outer,
+        context,
+    )?;
+    diagnostic_stage("query_pipeline_build", pipeline_started);
     let mut rows = Vec::new();
+    let iteration_started = diagnostic_start();
     while let Some(result) = iter.next_row() {
         rows.push(result?);
     }
+    diagnostic_stage("query_row_iteration", iteration_started);
     drop(iter);
-    execute_project_with_subqueries(txn, catalog, rows, &projection, &schema, outer, context)
+    let mut txn_ref = shared_txn.borrow_mut();
+    let projection_started = diagnostic_start();
+    let result = execute_project_with_subqueries(
+        &mut **txn_ref,
+        catalog,
+        rows,
+        &projection,
+        &schema,
+        outer,
+        context,
+    );
+    diagnostic_stage("query_projection", projection_started);
+    result
 }
 
 /// Execute a SELECT logical plan and return a streaming query result.
@@ -554,6 +636,71 @@ pub fn execute_query_streaming_with_policy<
     execute_query_streaming_with_policy_and_copy_security(txn, catalog, plan, memory, None)
 }
 
+pub(crate) fn execute_query_streaming_borrowed_with_policy_and_copy_security<
+    'a,
+    'txn: 'a,
+    S: KVStore + 'txn,
+    C: Catalog + ?Sized,
+    T: SqlTxn<'txn, S>,
+>(
+    txn: &'a mut T,
+    catalog: &C,
+    plan: LogicalPlan,
+    memory: Option<&MemoryPolicy>,
+    copy_security: Option<&CopySecurityConfig>,
+) -> Result<QueryRowIterator<'a>> {
+    let txn_memory = txn.memory_policy().cloned();
+    let effective_memory = memory.or(txn_memory.as_ref());
+    let context = QueryExecutionContext::default()
+        .with_copy_security(copy_security.cloned())
+        .with_btree_plan(&plan);
+    if knn::extract_knn_context(&plan).is_some() {
+        let result = execute_query_with_policy_and_copy_security(
+            txn,
+            catalog,
+            plan,
+            effective_memory,
+            copy_security,
+        )?;
+        if let ExecutionResult::Query(qr) = result {
+            let (iter, projection, schema) = materialize_query_result(qr);
+            return Ok(QueryRowIterator::new(iter, projection, schema));
+        }
+        return Err(ExecutorError::InvalidOperation {
+            operation: "execute_query_streaming".into(),
+            reason: "KNN query did not return Query result".into(),
+        });
+    }
+
+    if subquery::plan_contains_subquery(&plan)
+        || plan_contains_recursive_cte(&plan)
+        || plan_contains_lateral(&plan)
+    {
+        let result = execute_query_result_with_context(
+            txn,
+            catalog,
+            plan,
+            None,
+            effective_memory,
+            &context,
+        )?;
+        let (iter, projection, schema) = materialize_query_result(result);
+        return Ok(QueryRowIterator::new(iter, projection, schema));
+    }
+
+    let shared_txn = Rc::new(RefCell::new(txn));
+    let (iter, projection, schema) = build_iterator_pipeline_with_outer(
+        shared_txn,
+        catalog,
+        plan,
+        effective_memory,
+        None,
+        &context,
+    )?;
+
+    Ok(QueryRowIterator::new(iter, projection, schema))
+}
+
 pub(crate) fn execute_query_streaming_with_policy_and_copy_security<
     'txn,
     S: KVStore + 'txn,
@@ -566,39 +713,30 @@ pub(crate) fn execute_query_streaming_with_policy_and_copy_security<
     memory: Option<&MemoryPolicy>,
     copy_security: Option<&CopySecurityConfig>,
 ) -> Result<QueryRowIterator<'static>> {
-    let context = QueryExecutionContext::default().with_copy_security(copy_security.cloned());
-    // KNN queries not yet supported for streaming - fall back would need different handling
-    if knn::extract_knn_context(&plan).is_some() {
-        // For KNN, we materialize and wrap in VecIterator
-        let result =
-            execute_query_with_policy_and_copy_security(txn, catalog, plan, memory, copy_security)?;
-        if let ExecutionResult::Query(qr) = result {
-            let (iter, projection, schema) = materialize_query_result(qr);
-            return Ok(QueryRowIterator::new(iter, projection, schema));
-        }
-        return Err(ExecutorError::InvalidOperation {
-            operation: "execute_query_streaming".into(),
-            reason: "KNN query did not return Query result".into(),
-        });
+    let mut borrowed = execute_query_streaming_borrowed_with_policy_and_copy_security(
+        txn,
+        catalog,
+        plan,
+        memory,
+        copy_security,
+    )?;
+    let schema: Vec<crate::catalog::ColumnMetadata> = borrowed
+        .columns()
+        .iter()
+        .map(|col| crate::catalog::ColumnMetadata::new(&col.name, col.data_type.clone()))
+        .collect();
+    let projection = Projection::All(schema.iter().map(|col| col.name.clone()).collect());
+    let mut rows = Vec::new();
+    let mut row_id = 0u64;
+    while let Some(values) = borrowed.next_row()? {
+        rows.push(Row::new(row_id, values));
+        row_id = row_id.saturating_add(1);
     }
-
-    // Subqueries need transaction access during evaluation, which streaming
-    // iterators borrow exclusively. Execute through the materializing path
-    // (the same one used by `execute_query`) so results are identical to the
-    // non-streaming API instead of failing or silently dropping rows.
-    if subquery::plan_contains_subquery(&plan)
-        || plan_contains_recursive_cte(&plan)
-        || plan_contains_lateral(&plan)
-    {
-        let result = execute_query_result_with_context(txn, catalog, plan, None, memory, &context)?;
-        let (iter, projection, schema) = materialize_query_result(result);
-        return Ok(QueryRowIterator::new(iter, projection, schema));
-    }
-
-    let (iter, projection, schema) =
-        build_iterator_pipeline_with_outer(txn, catalog, plan, memory, None, &context)?;
-
-    Ok(QueryRowIterator::new(iter, projection, schema))
+    Ok(QueryRowIterator::new(
+        Box::new(iterator::VecIterator::new(rows, schema.clone())),
+        projection,
+        schema,
+    ))
 }
 
 /// Convert a materialized `QueryResult` into pipeline outputs.
@@ -821,11 +959,11 @@ fn ensure_recursive_row_limit(name: &str, rows: usize, max_rows: usize) -> Resul
 /// predicate, one ascending primary-key sort expression, and a plain finite
 /// LIMIT. The normal filter is retained after the index scan, so the index
 /// supplies candidates and never supplies SQL truth semantics.
-fn build_primary_key_ordered_limit<'txn, S, C, T>(
+fn build_primary_key_ordered_limit<'a, 'txn: 'a, S, C, T>(
     txn: &mut T,
     catalog: &C,
     plan: &LogicalPlan,
-) -> Result<Option<Pipeline>>
+) -> Result<Option<Pipeline<'a>>>
 where
     S: KVStore + 'txn,
     C: Catalog + ?Sized,
@@ -911,29 +1049,683 @@ where
     Ok(Some((Box::new(iter), projection.clone(), schema)))
 }
 
-fn build_iterator_pipeline_with_outer<
-    'txn,
+#[derive(Clone, Debug)]
+enum PhysicalOrdering {
+    None,
+    FtsRowIdAsc,
+    ByExprs(Vec<SortExpr>),
+}
+
+fn to_window_ordering(ordering: &PhysicalOrdering) -> window::WindowInputOrdering {
+    match ordering {
+        PhysicalOrdering::None => window::WindowInputOrdering::None,
+        PhysicalOrdering::FtsRowIdAsc => window::WindowInputOrdering::RowIdAsc,
+        PhysicalOrdering::ByExprs(exprs) => window::WindowInputOrdering::ByExprs(exprs.clone()),
+    }
+}
+
+fn from_window_ordering(ordering: window::WindowInputOrdering) -> PhysicalOrdering {
+    match ordering {
+        window::WindowInputOrdering::None => PhysicalOrdering::None,
+        window::WindowInputOrdering::RowIdAsc => PhysicalOrdering::FtsRowIdAsc,
+        window::WindowInputOrdering::ByExprs(exprs) => PhysicalOrdering::ByExprs(exprs),
+    }
+}
+
+fn typed_expr_same_col(a: &TypedExpr, b: &TypedExpr) -> bool {
+    match (&a.kind, &b.kind) {
+        (
+            TypedExprKind::ColumnRef {
+                table: at,
+                column: ac,
+                column_index: ai,
+            },
+            TypedExprKind::ColumnRef {
+                table: bt,
+                column: bc,
+                column_index: bi,
+            },
+        ) => ai == bi && at == bt && ac == bc,
+        _ => false,
+    }
+}
+
+fn satisfies_ordering(ordering: &PhysicalOrdering, required: &[SortExpr]) -> bool {
+    if required.is_empty() {
+        return true;
+    }
+    match ordering {
+        PhysicalOrdering::None => false,
+        PhysicalOrdering::FtsRowIdAsc => {
+            required.len() == 1
+                && required[0].asc
+                && matches!(
+                    &required[0].expr.kind,
+                    TypedExprKind::ColumnRef {
+                        column_index: 0,
+                        column,
+                        ..
+                    } if column == "row_id"
+                )
+        }
+        PhysicalOrdering::ByExprs(phys) => {
+            phys.len() >= required.len()
+                && required.iter().zip(phys.iter()).all(|(req, p)| {
+                    req.asc == p.asc
+                        && req.nulls_first == p.nulls_first
+                        && typed_expr_same_col(&req.expr, &p.expr)
+                })
+        }
+    }
+}
+
+fn projection_contains_subquery(projection: &Projection) -> bool {
+    match projection {
+        Projection::All(_) => false,
+        Projection::Columns(cols) => cols
+            .iter()
+            .any(|col| subquery::contains_subquery(&col.expr)),
+    }
+}
+
+fn collect_typed_expr_cols(expr: &TypedExpr, cols: &mut BTreeSet<usize>) {
+    match &expr.kind {
+        TypedExprKind::Literal(_) | TypedExprKind::VectorLiteral(_) => {}
+        TypedExprKind::ColumnRef { column_index, .. } => {
+            cols.insert(*column_index);
+        }
+        TypedExprKind::BinaryOp { left, right, .. } => {
+            collect_typed_expr_cols(left, cols);
+            collect_typed_expr_cols(right, cols);
+        }
+        TypedExprKind::UnaryOp { operand, .. } => {
+            collect_typed_expr_cols(operand, cols);
+        }
+        TypedExprKind::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            if let Some(op) = operand {
+                collect_typed_expr_cols(op, cols);
+            }
+            for branch in branches {
+                collect_typed_expr_cols(&branch.when, cols);
+                collect_typed_expr_cols(&branch.then, cols);
+            }
+            if let Some(els) = else_expr {
+                collect_typed_expr_cols(els, cols);
+            }
+        }
+        TypedExprKind::FunctionCall {
+            args,
+            filter,
+            order_by,
+            over,
+            ..
+        } => {
+            for arg in args {
+                collect_typed_expr_cols(arg, cols);
+            }
+            if let Some(f) = filter {
+                collect_typed_expr_cols(f, cols);
+            }
+            for sort in order_by {
+                collect_typed_expr_cols(&sort.expr, cols);
+            }
+            if let Some(spec) = over {
+                for expr in &spec.partition_by {
+                    collect_typed_expr_cols(expr, cols);
+                }
+                for sort in &spec.order_by {
+                    collect_typed_expr_cols(&sort.expr, cols);
+                }
+            }
+        }
+        TypedExprKind::Cast { expr, .. }
+        | TypedExprKind::TryCast { expr, .. }
+        | TypedExprKind::IsNull { expr, .. } => {
+            collect_typed_expr_cols(expr, cols);
+        }
+        TypedExprKind::Between {
+            expr, low, high, ..
+        } => {
+            collect_typed_expr_cols(expr, cols);
+            collect_typed_expr_cols(low, cols);
+            collect_typed_expr_cols(high, cols);
+        }
+        TypedExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            collect_typed_expr_cols(expr, cols);
+            collect_typed_expr_cols(pattern, cols);
+            if let Some(esc) = escape {
+                collect_typed_expr_cols(esc, cols);
+            }
+        }
+        TypedExprKind::InList { expr, list, .. } => {
+            collect_typed_expr_cols(expr, cols);
+            for item in list {
+                collect_typed_expr_cols(item, cols);
+            }
+        }
+        TypedExprKind::InSubquery { expr, .. } | TypedExprKind::Quantified { expr, .. } => {
+            collect_typed_expr_cols(expr, cols);
+        }
+        TypedExprKind::ScalarSubquery(_) | TypedExprKind::Exists { .. } => {}
+    }
+}
+
+fn collect_window_cols(window: &WindowExpr, cols: &mut BTreeSet<usize>) {
+    for expr in &window.partition_by {
+        collect_typed_expr_cols(expr, cols);
+    }
+    for sort in &window.order_by {
+        collect_typed_expr_cols(&sort.expr, cols);
+    }
+    match &window.function {
+        WindowFunction::RowNumber
+        | WindowFunction::Rank
+        | WindowFunction::DenseRank
+        | WindowFunction::PercentRank
+        | WindowFunction::CumeDist => {}
+        WindowFunction::Ntile(expr) => collect_typed_expr_cols(expr, cols),
+        WindowFunction::Aggregate(agg) => {
+            if let Some(arg) = &agg.arg {
+                collect_typed_expr_cols(arg, cols);
+            }
+            for extra in &agg.extra_args {
+                collect_typed_expr_cols(extra, cols);
+            }
+            if let Some(filter) = &agg.filter {
+                collect_typed_expr_cols(filter, cols);
+            }
+            for sort in &agg.order_by {
+                collect_typed_expr_cols(&sort.expr, cols);
+            }
+        }
+        WindowFunction::Value(val) => match val {
+            crate::planner::logical_plan::ValueWindowFunction::FirstValue(e)
+            | crate::planner::logical_plan::ValueWindowFunction::LastValue(e) => {
+                collect_typed_expr_cols(e, cols)
+            }
+            crate::planner::logical_plan::ValueWindowFunction::NthValue { value, nth } => {
+                collect_typed_expr_cols(value, cols);
+                collect_typed_expr_cols(nth, cols);
+            }
+        },
+        WindowFunction::Lag(off) | WindowFunction::Lead(off) => {
+            collect_typed_expr_cols(&off.value, cols);
+            if let Some(o) = &off.offset {
+                collect_typed_expr_cols(o, cols);
+            }
+            if let Some(d) = &off.default {
+                collect_typed_expr_cols(d, cols);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LeafPruneHint {
+    join_child: bool,
+    early_limit: Option<u64>,
+    early_mask: Vec<bool>,
+    deferred_mask: Vec<bool>,
+}
+
+fn collect_projection_cols(
+    projection: &Projection,
+    leaf_schema: &[crate::catalog::ColumnMetadata],
+    cols: &mut BTreeSet<usize>,
+) {
+    match projection {
+        Projection::All(names) => {
+            // A full wildcard is positional, including relation column aliases.
+            // Public alias names need not occur in the physical leaf schema.
+            if names.len() == leaf_schema.len() {
+                cols.extend(0..leaf_schema.len());
+            } else {
+                for name in names {
+                    if let Some(pos) = leaf_schema.iter().position(|col| &col.name == name) {
+                        cols.insert(pos);
+                    }
+                }
+            }
+        }
+        Projection::Columns(projected) => {
+            for col in projected {
+                collect_typed_expr_cols(&col.expr, cols);
+            }
+        }
+    }
+}
+
+fn analyze_linear_prune<C: Catalog + ?Sized>(
+    plan: &LogicalPlan,
+    outer_projection: Option<&Projection>,
+    catalog: &C,
+) -> Option<LeafPruneHint> {
+    if outer_projection.is_some_and(projection_contains_subquery) {
+        return None;
+    }
+    let mut early_cols = BTreeSet::new();
+    let mut has_boundary = false;
+    let mut early_limit: Option<u64> = None;
+    let mut curr = plan;
+    loop {
+        match curr {
+            LogicalPlan::Filter { input, predicate } => {
+                if subquery::contains_subquery(predicate) {
+                    return None;
+                }
+                collect_typed_expr_cols(predicate, &mut early_cols);
+                curr = input;
+            }
+            LogicalPlan::Sort { input, order_by } => {
+                has_boundary = true;
+                for sort in order_by {
+                    collect_typed_expr_cols(&sort.expr, &mut early_cols);
+                }
+                curr = input;
+            }
+            LogicalPlan::DistinctOn {
+                input, order_by, ..
+            } => {
+                has_boundary = true;
+                for sort in order_by {
+                    collect_typed_expr_cols(&sort.expr, &mut early_cols);
+                }
+                curr = input;
+            }
+            LogicalPlan::Limit {
+                input, ties, limit, ..
+            } => {
+                early_limit = Some(
+                    early_limit
+                        .unwrap_or(u64::MAX)
+                        .min(limit.unwrap_or(u64::MAX)),
+                );
+                has_boundary = true;
+                if let Some(tie_keys) = ties {
+                    for sort in tie_keys {
+                        collect_typed_expr_cols(&sort.expr, &mut early_cols);
+                    }
+                }
+                curr = input;
+            }
+            LogicalPlan::Window { input, windows } => {
+                has_boundary = true;
+                for win in windows {
+                    collect_window_cols(win, &mut early_cols);
+                }
+                curr = input;
+            }
+            LogicalPlan::Join {
+                left,
+                right,
+                condition,
+                join_type,
+                ..
+            }
+            | LogicalPlan::LateralJoin {
+                left,
+                right,
+                condition,
+                join_type,
+                ..
+            } if has_boundary
+                && super::read_only_fts_plan(plan)
+                && matches!(
+                    join_type,
+                    crate::planner::JoinType::Inner | crate::planner::JoinType::Left
+                ) =>
+            {
+                let inputs = [left.as_ref(), right.as_ref()];
+                let mut schema = Vec::new();
+                let mut native = Vec::new();
+                for input in inputs {
+                    match input {
+                        LogicalPlan::Scan { table, projection } => {
+                            let meta = catalog.get_table(table)?;
+                            if meta.storage_options.storage_type != StorageType::Row
+                                || !is_identity_projection(projection, &meta.columns)
+                            {
+                                return None;
+                            }
+                            schema.extend(meta.columns.iter().cloned());
+                        }
+                        LogicalPlan::TableFunction {
+                            function: crate::planner::TableFunctionKind::FtsSearch,
+                            schema: cols,
+                            args,
+                            ..
+                        } if args.iter().all(|a| !subquery::contains_subquery(a)) => {
+                            native.extend([schema.len(), schema.len() + 2]);
+                            schema.extend(cols.iter().cloned());
+                        }
+                        _ => return None,
+                    }
+                }
+                if native.len() != 2 {
+                    return None;
+                }
+                if let Some(expr) = condition {
+                    if subquery::contains_subquery(expr) {
+                        return None;
+                    }
+                    collect_typed_expr_cols(expr, &mut early_cols);
+                }
+                let mut selected = BTreeSet::new();
+                collect_projection_cols(outer_projection?, &schema, &mut selected);
+                early_cols.extend(native.into_iter().filter(|i| selected.contains(i)));
+                return finalize_prune_hint(
+                    schema.len(),
+                    false,
+                    true,
+                    None,
+                    &early_cols,
+                    &selected,
+                );
+            }
+            LogicalPlan::Scan { table, projection } => {
+                if table == LITERAL_TABLE {
+                    return None;
+                }
+                let table_meta = catalog.get_table(table)?;
+                if table_meta.storage_options.storage_type != StorageType::Row {
+                    return None;
+                }
+                let leaf_schema = &table_meta.columns;
+                let target_proj = match outer_projection {
+                    Some(outer_proj) => {
+                        let scan_is_identity = matches!(
+                            projection,
+                            Projection::All(names)
+                                if names.len() == leaf_schema.len()
+                                    && names
+                                        .iter()
+                                        .zip(leaf_schema.iter())
+                                        .all(|(n, c)| n == &c.name)
+                        );
+                        if !scan_is_identity {
+                            return None;
+                        }
+                        outer_proj
+                    }
+                    None => {
+                        if projection_contains_subquery(projection) {
+                            return None;
+                        }
+                        projection
+                    }
+                };
+                let mut final_cols = BTreeSet::new();
+                collect_projection_cols(target_proj, leaf_schema, &mut final_cols);
+                return finalize_prune_hint(
+                    leaf_schema.len(),
+                    false,
+                    has_boundary,
+                    early_limit,
+                    &early_cols,
+                    &final_cols,
+                );
+            }
+            LogicalPlan::TableFunction {
+                function: crate::planner::TableFunctionKind::FtsSearch,
+                args,
+                schema,
+                ..
+            } => {
+                if args.iter().any(subquery::contains_subquery) {
+                    return None;
+                }
+                let mut final_cols = BTreeSet::new();
+                match outer_projection {
+                    Some(outer_proj) => {
+                        collect_projection_cols(outer_proj, schema, &mut final_cols)
+                    }
+                    None => final_cols.extend(0..schema.len()),
+                }
+                return finalize_prune_hint(
+                    schema.len(),
+                    true,
+                    has_boundary,
+                    early_limit,
+                    &early_cols,
+                    &final_cols,
+                );
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn finalize_prune_hint(
+    leaf_width: usize,
+    is_fts: bool,
+    has_boundary: bool,
+    early_limit: Option<u64>,
+    early_cols: &BTreeSet<usize>,
+    final_cols: &BTreeSet<usize>,
+) -> Option<LeafPruneHint> {
+    if leaf_width == 0 {
+        return None;
+    }
+    let mut early_mask = vec![false; leaf_width];
+    let mut deferred_mask = vec![false; leaf_width];
+    if has_boundary {
+        for (i, slot) in early_mask.iter_mut().enumerate() {
+            *slot = early_cols.contains(&i);
+        }
+        for (i, slot) in deferred_mask.iter_mut().enumerate() {
+            *slot = final_cols.contains(&i) && !early_mask[i];
+        }
+        if is_fts {
+            // FTS_SEARCH produces `row_id` (0) and `rank` (2) natively with no table fetch.
+            if leaf_width > 0 {
+                early_mask[0] = final_cols.contains(&0) || early_cols.contains(&0);
+                deferred_mask[0] = false;
+            }
+            if leaf_width > 2 {
+                early_mask[2] = final_cols.contains(&2) || early_cols.contains(&2);
+                deferred_mask[2] = false;
+            }
+        }
+    } else {
+        for (i, slot) in early_mask.iter_mut().enumerate() {
+            *slot = early_cols.contains(&i) || final_cols.contains(&i);
+        }
+    }
+    if early_mask.iter().all(|&b| b) && early_limit != Some(0) {
+        return None;
+    }
+    Some(LeafPruneHint {
+        join_child: false,
+        early_limit,
+        early_mask,
+        deferred_mask,
+    })
+}
+
+fn make_table_deferred_source(
+    table: &crate::catalog::TableMetadata,
+    prune_hint: Option<&LeafPruneHint>,
+    memory: Option<&MemoryPolicy>,
+) -> Option<LateMaterializeSource> {
+    let hint = prune_hint?;
+    let deferred_indices: Vec<usize> = hint
+        .deferred_mask
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &needed)| needed.then_some(i))
+        .collect();
+    if deferred_indices.is_empty() {
+        return None;
+    }
+    Some(LateMaterializeSource::Table {
+        table: table.clone(),
+        deferred_indices,
+        budget: crate::executor::memory::CheckedMemoryBudget::new(memory.cloned())
+            .with_stage("hydrate"),
+    })
+}
+
+fn make_fts_deferred_source<'a, 'txn, S, T>(
+    fts_iter: &FtsSearchIterator<'a, 'txn, S, T>,
+    prune_hint: Option<&LeafPruneHint>,
+    memory: Option<&MemoryPolicy>,
+) -> Result<Option<LateMaterializeSource>>
+where
     S: KVStore + 'txn,
-    C: Catalog + ?Sized,
     T: SqlTxn<'txn, S>,
->(
-    txn: &mut T,
+{
+    let Some(hint) = prune_hint else {
+        return Ok(None);
+    };
+    let hydrate_document = hint.deferred_mask.get(1).copied().unwrap_or(false);
+    let hydrate_headline = hint.deferred_mask.get(3).copied().unwrap_or(false);
+    let hydrate_pks: Vec<usize> = hint
+        .deferred_mask
+        .iter()
+        .skip(4)
+        .enumerate()
+        .filter_map(|(i, &needed)| needed.then_some(i))
+        .collect();
+    if !hydrate_document && !hydrate_headline && hydrate_pks.is_empty() {
+        return Ok(None);
+    }
+    let mut budget =
+        crate::executor::memory::CheckedMemoryBudget::new(memory.cloned()).with_stage("hydrate");
+    let headline = if hydrate_headline {
+        budget.try_reserve(
+            (fts_iter.config().len() + crate::fts::query_heap_bytes(fts_iter.query(), String::len))
+                as u64,
+        )?;
+        Some((fts_iter.config().to_owned(), fts_iter.query().clone()))
+    } else {
+        None
+    };
+    Ok(Some(LateMaterializeSource::Fts {
+        budget,
+        table: fts_iter.table_meta().clone(),
+        text_column: fts_iter.text_column(),
+        primary_key_indices: fts_iter.primary_key_indices().to_vec(),
+        headline,
+        hydrate_document,
+        hydrate_pks,
+    }))
+}
+
+fn build_iterator_pipeline_with_outer<'a, 'txn: 'a, S, C, T>(
+    txn: SharedTxn<'a, T>,
     catalog: &C,
     plan: LogicalPlan,
     memory: Option<&MemoryPolicy>,
     outer: Option<&Row>,
     context: &QueryExecutionContext,
-) -> Result<(
-    Box<dyn RowIterator>,
-    Projection,
-    Vec<crate::catalog::ColumnMetadata>,
-)> {
+) -> Result<Pipeline<'a>>
+where
+    S: KVStore + 'txn,
+    C: Catalog + ?Sized,
+    T: SqlTxn<'txn, S>,
+{
     if outer.is_none()
         && (context.statement_subqueries.is_none() || !subquery::plan_contains_subquery(&plan))
-        && let Some(result) = build_primary_key_ordered_limit(txn, catalog, &plan)?
     {
-        return Ok(result);
+        let pk_result = {
+            let mut txn_ref = txn.borrow_mut();
+            build_primary_key_ordered_limit(&mut **txn_ref, catalog, &plan)?
+        };
+        if let Some(result) = pk_result {
+            diagnostic_choice("ordered_limit_primary_key");
+            return finalize_fts_projection(result, true, memory);
+        }
     }
+
+    let root_prune = if outer.is_none() && !matches!(&plan, LogicalPlan::Project { .. }) {
+        analyze_linear_prune(&plan, None, catalog)
+    } else {
+        None
+    };
+
+    let (mut iter, projection, schema, _ordering, deferred_leaf) = build_pipeline_node(
+        Rc::clone(&txn),
+        catalog,
+        plan,
+        memory,
+        outer,
+        context,
+        root_prune.as_ref(),
+    )?;
+    if let Some(source) = deferred_leaf {
+        let project_winner = source.admits_winner(txn.borrow().mode());
+        iter = Box::new(LateMaterializeIterator::new(iter, txn, source));
+        if project_winner
+            && matches!(&projection, Projection::Columns(cols) if cols.iter().all(|col| matches!(col.expr.kind, TypedExprKind::ColumnRef { .. })))
+        {
+            let mut projected = ProjectIterator::with_policy(iter, projection, memory)?;
+            projected.project_winner = true;
+            let schema = projected.schema().to_vec();
+            let projection =
+                Projection::All(schema.iter().map(|column| column.name.clone()).collect());
+            return Ok((Box::new(projected), projection, schema));
+        }
+    }
+    finalize_fts_projection((iter, projection, schema), outer.is_none(), memory)
+}
+
+fn finalize_fts_projection<'a>(
+    (iter, projection, schema): Pipeline<'a>,
+    uncorrelated: bool,
+    memory: Option<&MemoryPolicy>,
+) -> Result<Pipeline<'a>> {
+    if uncorrelated
+        && !projection_contains_subquery(&projection)
+        && matches!(&projection,Projection::Columns(cols) if cols.iter().any(|c|iterator::contains_scalar_fts(&c.expr)))
+    {
+        let projected = ProjectIterator::with_policy(iter, projection, memory)?;
+        let schema = projected.schema().to_vec();
+        let projection = Projection::All(schema.iter().map(|c| c.name.clone()).collect());
+        return Ok((Box::new(projected), projection, schema));
+    }
+    Ok((iter, projection, schema))
+}
+
+fn is_identity_projection(
+    projection: &Projection,
+    schema: &[crate::catalog::ColumnMetadata],
+) -> bool {
+    matches!(projection, Projection::All(names) if names.iter().map(String::as_str)
+        .eq(schema.iter().map(|column| column.name.as_str())))
+}
+
+type PipelineNode<'a> = (
+    Box<dyn RowIterator + 'a>,
+    Projection,
+    Vec<crate::catalog::ColumnMetadata>,
+    PhysicalOrdering,
+    Option<LateMaterializeSource>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn build_pipeline_node<'a, 'txn: 'a, S, C, T>(
+    txn: SharedTxn<'a, T>,
+    catalog: &C,
+    plan: LogicalPlan,
+    memory: Option<&MemoryPolicy>,
+    outer: Option<&Row>,
+    context: &QueryExecutionContext,
+    prune_hint: Option<&LeafPruneHint>,
+) -> Result<PipelineNode<'a>>
+where
+    S: KVStore + 'txn,
+    C: Catalog + ?Sized,
+    T: SqlTxn<'txn, S>,
+{
     match plan {
         LogicalPlan::RecursiveReference { name, schema } => {
             let table = context.recursive_tables.get(&name).ok_or_else(|| {
@@ -965,6 +1757,8 @@ fn build_iterator_pipeline_with_outer<
                 Box::new(iterator::VecIterator::new(rows, schema.clone())),
                 projection,
                 schema,
+                PhysicalOrdering::None,
+                None,
             ))
         }
         LogicalPlan::RecursiveCte {
@@ -975,29 +1769,39 @@ fn build_iterator_pipeline_with_outer<
             schema,
             limits,
         } => {
-            let result = execute_recursive_cte_result(
-                txn,
-                catalog,
-                context,
-                outer,
-                memory,
-                RecursiveCteExecution {
-                    name,
-                    anchor: *anchor,
-                    recursive_term: *recursive_term,
-                    union_all,
-                    schema,
-                    limits,
-                },
-            )?;
-            Ok(materialize_query_result(result))
+            let result = {
+                let mut txn_ref = txn.borrow_mut();
+                execute_recursive_cte_result(
+                    &mut **txn_ref,
+                    catalog,
+                    context,
+                    outer,
+                    memory,
+                    RecursiveCteExecution {
+                        name,
+                        anchor: *anchor,
+                        recursive_term: *recursive_term,
+                        union_all,
+                        schema,
+                        limits,
+                    },
+                )?
+            };
+            let (iter, proj, schema) = materialize_query_result(result);
+            Ok((iter, proj, schema, PhysicalOrdering::None, None))
         }
         LogicalPlan::Scan { table, projection } => {
             if table == LITERAL_TABLE {
                 let schema = Vec::new();
                 let rows = vec![Row::new(0, Vec::new())];
                 let iter = iterator::VecIterator::new(rows, schema.clone());
-                return Ok((Box::new(iter), projection, schema));
+                return Ok((
+                    Box::new(iter),
+                    projection,
+                    schema,
+                    PhysicalOrdering::None,
+                    None,
+                ));
             }
             let table_meta = catalog
                 .get_table(&table)
@@ -1006,78 +1810,125 @@ fn build_iterator_pipeline_with_outer<
 
             if table_meta.storage_options.storage_type == StorageType::Columnar {
                 let columnar_scan = columnar_scan::build_columnar_scan(&table_meta, &projection);
-                let rows = columnar_scan::execute_columnar_scan(txn, &table_meta, &columnar_scan)?;
                 let schema = table_meta.columns.clone();
-                let iter = iterator::VecIterator::new(rows, schema.clone());
-                return Ok((Box::new(iter), projection, schema));
+                let iter = {
+                    let mut txn_ref = txn.borrow_mut();
+                    columnar_scan::create_columnar_scan_iterator(
+                        &mut **txn_ref,
+                        &table_meta,
+                        &columnar_scan,
+                    )?
+                };
+                return Ok((
+                    Box::new(iter),
+                    projection,
+                    schema,
+                    PhysicalOrdering::None,
+                    None,
+                ));
             }
 
-            // TODO: 現状は Scan で一度全件をメモリに載せてから iterator に渡しています。
-            // 将来ストリーミングを徹底する場合は、ScanIterator を活用できるよう
-            // トランザクションのライフタイム設計を見直すとよいです。
-            let rows = scan::execute_scan(txn, &table_meta)?;
+            let scan_started = diagnostic_start();
             let schema = table_meta.columns.clone();
-
-            // Wrap in VecIterator for consistent iterator-based processing
-            let iter = iterator::VecIterator::new(rows, schema.clone());
-            Ok((Box::new(iter), projection, schema))
+            let early_mask = prune_hint.map(|h| h.early_mask.clone());
+            let deferred_source = make_table_deferred_source(
+                &table_meta,
+                prune_hint,
+                memory.filter(|_| prune_hint.is_some_and(|hint| hint.join_child)),
+            );
+            let iter = BatchedTableScanIterator::new(txn, table_meta, early_mask, memory)
+                .for_join(prune_hint.is_some_and(|hint| hint.join_child));
+            diagnostic_stage("query_row_scan", scan_started);
+            Ok((
+                Box::new(iter),
+                projection,
+                schema,
+                PhysicalOrdering::None,
+                deferred_source,
+            ))
         }
         LogicalPlan::Values { rows, schema } => {
             let projection =
                 Projection::All(schema.iter().map(|column| column.name.clone()).collect());
             let iterator = iterator::ValuesIterator::new(rows, schema.clone(), outer);
-            Ok((Box::new(iterator), projection, schema))
+            Ok((
+                Box::new(iterator),
+                projection,
+                schema,
+                PhysicalOrdering::None,
+                None,
+            ))
         }
         LogicalPlan::Filter { input, predicate } => {
             if let LogicalPlan::Scan { table, .. } = input.as_ref()
                 && let Some(table_meta) = catalog.get_table(table)
                 && table_meta.storage_options.storage_type == StorageType::Columnar
             {
-                // Columnar filter fusion evaluates the predicate inside the
-                // scan, which resolves every column index against the scanned
-                // table. A correlated predicate also carries outer-row indexes
-                // past that width, and a subquery predicate needs transaction
-                // access the scan does not have, so both are evaluated here
-                // over a scan widened to the local columns they read
-                // (issue #151, D15).
                 let evaluated_here = outer.is_some() || subquery::contains_subquery(&predicate);
-                // Move boxed subqueries into the returned pipeline so their
-                // identities stay valid throughout projection evaluation.
                 let LogicalPlan::Scan { projection, .. } = *input else {
                     unreachable!()
                 };
                 let schema = table_meta.columns.clone();
-                let columnar_scan = if evaluated_here {
-                    columnar_scan::build_columnar_scan_for_external_filter(
-                        table_meta,
-                        projection.clone(),
-                        &predicate,
-                    )
-                } else {
-                    columnar_scan::build_columnar_scan_for_filter(
-                        table_meta,
-                        projection.clone(),
-                        &predicate,
-                    )
-                };
-                let rows = columnar_scan::execute_columnar_scan(txn, table_meta, &columnar_scan)?;
                 if !evaluated_here {
-                    let iter = iterator::VecIterator::new(rows, schema.clone());
-                    return Ok((Box::new(iter), projection, schema));
+                    let columnar_scan = columnar_scan::build_columnar_scan_for_filter(
+                        table_meta,
+                        projection.clone(),
+                        &predicate,
+                    );
+                    let iter = {
+                        let mut txn_ref = txn.borrow_mut();
+                        columnar_scan::create_columnar_scan_iterator(
+                            &mut **txn_ref,
+                            table_meta,
+                            &columnar_scan,
+                        )?
+                    };
+                    return Ok((
+                        Box::new(iter),
+                        projection,
+                        schema,
+                        PhysicalOrdering::None,
+                        None,
+                    ));
                 }
+                let columnar_scan = columnar_scan::build_columnar_scan_for_external_filter(
+                    table_meta,
+                    projection.clone(),
+                    &predicate,
+                );
+                let rows = {
+                    let mut txn_ref = txn.borrow_mut();
+                    columnar_scan::execute_columnar_scan(
+                        &mut **txn_ref,
+                        table_meta,
+                        &columnar_scan,
+                    )?
+                };
                 let mut kept = Vec::new();
                 for row in rows {
                     let eval_row = combine_outer_for_eval(&row, outer);
-                    if let SqlValue::Boolean(true) =
+                    let keep = {
+                        let mut txn_ref = txn.borrow_mut();
                         subquery::evaluate_expr_with_subqueries_with_context(
-                            txn, catalog, &predicate, &eval_row, context,
+                            &mut **txn_ref,
+                            catalog,
+                            &predicate,
+                            &eval_row,
+                            context,
                         )?
-                    {
+                    };
+                    if let SqlValue::Boolean(true) = keep {
                         kept.push(row);
                     }
                 }
                 let iter = iterator::VecIterator::new(kept, schema.clone());
-                return Ok((Box::new(iter), projection, schema));
+                return Ok((
+                    Box::new(iter),
+                    projection,
+                    schema,
+                    PhysicalOrdering::None,
+                    None,
+                ));
             }
             if outer.is_none()
                 && !subquery::contains_subquery(&predicate)
@@ -1090,84 +1941,247 @@ fn build_iterator_pipeline_with_outer<
                 && let Some(index) = matching_btree_index(catalog, table, column)
             {
                 let schema = table_meta.columns.clone();
-                let outcome = execute_index_scan(txn, table_meta, &index, index_predicate, memory)?;
-                btree::record(table, &index.name, &predicate, &outcome);
+                let outcome = {
+                    let mut txn_ref = txn.borrow_mut();
+                    execute_index_scan(&mut **txn_ref, table_meta, &index, index_predicate, memory)?
+                };
+                let probe_id = context
+                    .btree_probe_ids
+                    .get(&(input.as_ref() as *const LogicalPlan as usize))
+                    .copied();
+                btree::record(table, &index.name, &predicate, &outcome, probe_id);
                 if let btree::IndexScanOutcome::Rows { rows, .. } = outcome {
+                    diagnostic_choice("filter_btree_index");
                     let input_iter = iterator::VecIterator::new(rows, schema.clone());
-                    let filter_iter = FilterIterator::new(input_iter, predicate);
-                    return Ok((Box::new(filter_iter), projection.clone(), schema));
+                    let filter_iter = FilterIterator::with_policy(input_iter, predicate, memory);
+                    return Ok((
+                        Box::new(filter_iter),
+                        projection.clone(),
+                        schema,
+                        PhysicalOrdering::None,
+                        None,
+                    ));
                 }
+                diagnostic_choice("filter_btree_fallback");
             }
             if outer.is_none()
                 && !subquery::contains_subquery(&predicate)
                 && let LogicalPlan::Scan { table, .. } = input.as_ref()
                 && let Some(table_meta) = catalog.get_table(table)
-                && let Some(rows) = (crate::executor::dml::lookup_primary_key_equality(
-                    txn, catalog, table_meta, &predicate,
-                )?)
-                .or(crate::executor::dml::lookup_fts_match(
-                    txn, catalog, table_meta, &predicate,
-                )?)
             {
-                let schema = table_meta.columns.clone();
-                let iter = iterator::VecIterator::new(rows, schema.clone());
-                let LogicalPlan::Scan { projection, .. } = *input else {
-                    unreachable!()
+                enum IndexLookupKind {
+                    Pk(Vec<Row>),
+                    Fts(Box<crate::executor::dml::PreparedFtsMatchLookup>),
+                    None,
+                }
+                let lookup_kind = {
+                    let mut txn_ref = txn.borrow_mut();
+                    if let Some(rows) = crate::executor::dml::lookup_primary_key_equality(
+                        &mut **txn_ref,
+                        catalog,
+                        table_meta,
+                        &predicate,
+                    )? {
+                        IndexLookupKind::Pk(rows)
+                    } else if let Some(fts_plan) = crate::executor::dml::prepare_fts_match_lookup(
+                        &mut **txn_ref,
+                        catalog,
+                        table_meta,
+                        &predicate,
+                        memory,
+                    )? {
+                        IndexLookupKind::Fts(Box::new(fts_plan))
+                    } else {
+                        IndexLookupKind::None
+                    }
                 };
-                return Ok((
-                    Box::new(FilterIterator::new(iter, predicate)),
-                    projection,
-                    schema,
-                ));
-            }
-            let (mut input_iter, projection, schema) =
-                build_iterator_pipeline_with_outer(txn, catalog, *input, memory, outer, context)?;
-            if outer.is_some() || subquery::contains_subquery(&predicate) {
-                let mut rows = Vec::new();
-                while let Some(result) = input_iter.next_row() {
-                    let row = result?;
-                    let eval_row = combine_outer_for_eval(&row, outer);
-                    if let SqlValue::Boolean(true) =
-                        subquery::evaluate_expr_with_subqueries_with_context(
-                            txn, catalog, &predicate, &eval_row, context,
-                        )?
+                match lookup_kind {
+                    IndexLookupKind::Pk(rows) => {
+                        let schema = table_meta.columns.clone();
+                        let iter = iterator::VecIterator::new(rows, schema.clone());
+                        let LogicalPlan::Scan { projection, .. } = *input else {
+                            unreachable!()
+                        };
+                        return Ok((
+                            Box::new(FilterIterator::with_policy(iter, predicate, memory)),
+                            projection,
+                            schema,
+                            PhysicalOrdering::None,
+                            None,
+                        ));
+                    }
+                    IndexLookupKind::Fts(fts_plan) => {
+                        let schema = table_meta.columns.clone();
+                        let early_mask = prune_hint.map(|h| h.early_mask.clone());
+                        let deferred_source =
+                            make_table_deferred_source(table_meta, prune_hint, memory);
+                        let iter = FtsIndexMatchIterator::new(
+                            txn,
+                            table_meta.clone(),
+                            fts_plan.index,
+                            fts_plan.terms,
+                            early_mask,
+                            fts_plan.budget,
+                            predicate,
+                        )?;
+                        let LogicalPlan::Scan { projection, .. } = *input else {
+                            unreachable!()
+                        };
+                        return Ok((
+                            Box::new(iter),
+                            projection,
+                            schema,
+                            PhysicalOrdering::None,
+                            deferred_source,
+                        ));
+                    }
+                    IndexLookupKind::None
+                        if iterator::contains_scalar_fts(&predicate)
+                            && table_meta.storage_options.storage_type == StorageType::Row =>
                     {
+                        let schema = table_meta.columns.clone();
+                        let mask = prune_hint.map(|h| h.early_mask.clone());
+                        let deferred = make_table_deferred_source(table_meta, prune_hint, memory);
+                        let iter =
+                            BatchedTableScanIterator::new(txn, table_meta.clone(), mask, memory)
+                                .with_predicate(predicate);
+                        let LogicalPlan::Scan { projection, .. } = *input else {
+                            unreachable!()
+                        };
+                        return Ok((
+                            Box::new(iter),
+                            projection,
+                            schema,
+                            PhysicalOrdering::None,
+                            deferred,
+                        ));
+                    }
+                    IndexLookupKind::None => {}
+                }
+            }
+            let (input_iter, projection, schema, ordering, deferred_leaf) = build_pipeline_node(
+                Rc::clone(&txn),
+                catalog,
+                *input,
+                memory,
+                outer,
+                context,
+                prune_hint,
+            )?;
+            if outer.is_some() || subquery::contains_subquery(&predicate) {
+                let raw_rows = drain_rows(input_iter)?;
+                let mut rows = Vec::new();
+                for row in raw_rows {
+                    let eval_row = combine_outer_for_eval(&row, outer);
+                    let keep = {
+                        let mut txn_ref = txn.borrow_mut();
+                        subquery::evaluate_expr_with_subqueries_with_context(
+                            &mut **txn_ref,
+                            catalog,
+                            &predicate,
+                            &eval_row,
+                            context,
+                        )?
+                    };
+                    if let SqlValue::Boolean(true) = keep {
                         rows.push(row);
                     }
                 }
                 let iter = iterator::VecIterator::new(rows, schema.clone());
-                return Ok((Box::new(iter), projection, schema));
+                return Ok((Box::new(iter), projection, schema, ordering, deferred_leaf));
             }
-            let filter_iter = FilterIterator::new(input_iter, predicate);
-            Ok((Box::new(filter_iter), projection, schema))
+            let filter_iter = FilterIterator::with_policy(input_iter, predicate, memory);
+            Ok((
+                Box::new(filter_iter),
+                projection,
+                schema,
+                ordering,
+                deferred_leaf,
+            ))
         }
         LogicalPlan::Project { input, projection } => {
-            let input_result =
-                execute_query_result_with_context(txn, catalog, *input, outer, memory, context)?;
-            if let Projection::All(names) = &projection
-                && names.iter().map(String::as_str).eq(input_result
-                    .columns
-                    .iter()
-                    .map(|column| column.name.as_str()))
-            {
-                return Ok(materialize_query_result(input_result));
+            if outer.is_none() && !projection_contains_subquery(&projection) {
+                let child_prune = analyze_linear_prune(&input, Some(&projection), catalog);
+                let (mut input_iter, in_proj, in_schema, _in_ord, deferred_leaf) =
+                    build_pipeline_node(
+                        Rc::clone(&txn),
+                        catalog,
+                        *input,
+                        memory,
+                        outer,
+                        context,
+                        child_prune.as_ref(),
+                    )?;
+                let project_winner = deferred_leaf
+                    .as_ref()
+                    .is_some_and(|source| source.admits_winner(txn.borrow().mode()));
+                if let Some(source) = deferred_leaf {
+                    input_iter = Box::new(LateMaterializeIterator::new(
+                        input_iter,
+                        Rc::clone(&txn),
+                        source,
+                    ));
+                }
+                // A leaf can carry a projection that has not run yet. CTEs and
+                // derived tables expose its output, including computed columns.
+                if !is_identity_projection(&in_proj, &in_schema) {
+                    if projection_contains_subquery(&in_proj) {
+                        let rows = drain_rows(input_iter)?;
+                        let result = execute_project_with_subqueries(
+                            &mut **txn.borrow_mut(),
+                            catalog,
+                            rows,
+                            &in_proj,
+                            &in_schema,
+                            None,
+                            context,
+                        )?;
+                        (input_iter, _, _) = materialize_query_result(result);
+                    } else {
+                        input_iter =
+                            Box::new(ProjectIterator::with_policy(input_iter, in_proj, memory)?);
+                    }
+                }
+                let in_schema = input_iter.schema();
+                if is_identity_projection(&projection, in_schema) {
+                    let schema = in_schema.to_vec();
+                    return Ok((input_iter, projection, schema, PhysicalOrdering::None, None));
+                }
+                let mut proj_iter = ProjectIterator::with_policy(input_iter, projection, memory)?;
+                proj_iter.project_winner = project_winner;
+                let out_schema = proj_iter.schema().to_vec();
+                let out_proj =
+                    Projection::All(out_schema.iter().map(|col| col.name.clone()).collect());
+                return Ok((
+                    Box::new(proj_iter),
+                    out_proj,
+                    out_schema,
+                    PhysicalOrdering::None,
+                    None,
+                ));
             }
-            let (mut input_iter, _input_projection, schema) =
-                materialize_query_result(input_result);
-            let mut rows = Vec::new();
-            while let Some(result) = input_iter.next_row() {
-                rows.push(result?);
-            }
-            drop(input_iter);
-            let projected = execute_project_with_subqueries(
-                txn,
+            let result = execute_query_result_with_context(
+                &mut **txn.borrow_mut(),
                 catalog,
-                rows,
-                &projection,
-                &schema,
+                *input,
                 outer,
+                memory,
                 context,
             )?;
+            let (input_iter, _, schema) = materialize_query_result(result);
+            let rows = drain_rows(input_iter)?;
+            let projected = {
+                let mut txn_ref = txn.borrow_mut();
+                execute_project_with_subqueries(
+                    &mut **txn_ref,
+                    catalog,
+                    rows,
+                    &projection,
+                    &schema,
+                    outer,
+                    context,
+                )?
+            };
             let output_schema = projected
                 .columns
                 .iter()
@@ -1182,7 +2196,13 @@ fn build_iterator_pipeline_with_outer<
             let output_projection =
                 Projection::All(output_schema.iter().map(|col| col.name.clone()).collect());
             let iter = iterator::VecIterator::new(rows, output_schema.clone());
-            Ok((Box::new(iter), output_projection, output_schema))
+            Ok((
+                Box::new(iter),
+                output_projection,
+                output_schema,
+                PhysicalOrdering::None,
+                None,
+            ))
         }
         LogicalPlan::Join {
             left,
@@ -1191,33 +2211,146 @@ fn build_iterator_pipeline_with_outer<
             condition,
             using: _,
         } => {
-            let (mut left_iter, _left_projection, left_schema) =
-                build_iterator_pipeline_with_outer(txn, catalog, *left, memory, outer, context)?;
-            let (mut right_iter, _right_projection, right_schema) =
-                build_iterator_pipeline_with_outer(txn, catalog, *right, memory, outer, context)?;
-            let mut left_rows = Vec::new();
-            while let Some(result) = left_iter.next_row() {
-                left_rows.push(result?);
-            }
-            let mut right_rows = Vec::new();
-            while let Some(result) = right_iter.next_row() {
-                right_rows.push(result?);
-            }
+            let mut budget = crate::executor::memory::CheckedMemoryBudget::new(memory.cloned())
+                .with_stage("join");
+            let input_width = |plan: &LogicalPlan| {
+                let (name, width) = match plan {
+                    LogicalPlan::Scan { table, .. } => {
+                        (table, catalog.get_table(table)?.columns.len())
+                    }
+                    LogicalPlan::TableFunction { args, schema, .. } => {
+                        let TypedExprKind::Literal(crate::ast::expr::Literal::String(name)) =
+                            &args.first()?.kind
+                        else {
+                            return None;
+                        };
+                        (name, schema.len())
+                    }
+                    _ => return None,
+                };
+                crate::executor::fts_bridge::admits_rows(
+                    txn.borrow().mode(),
+                    &budget,
+                    catalog.get_table(name)?,
+                )
+                .then_some(width)
+            };
+            let left_hint_width = prune_hint
+                .and_then(|_| input_width(&right))
+                .and_then(|_| input_width(&left));
+            let join_keys = left_hint_width.and_then(|width| {
+                condition
+                    .as_ref()
+                    .and_then(|expr| join::integer_join_keys(expr, width))
+            });
+            let hints = prune_hint
+                .filter(|_| join_keys.is_some())
+                .filter(|_| memory.and_then(MemoryPolicy::limit_bytes).is_some())
+                .zip(left_hint_width)
+                .map(|(hint, w)| {
+                    let slice = |r: std::ops::Range<usize>| LeafPruneHint {
+                        join_child: true,
+                        early_limit: None,
+                        early_mask: hint.early_mask[r.clone()].to_vec(),
+                        deferred_mask: hint.deferred_mask[r].to_vec(),
+                    };
+                    (slice(0..w), slice(w..hint.early_mask.len()))
+                });
+            let (left_iter, _left_projection, left_schema, _, left_source) = build_pipeline_node(
+                Rc::clone(&txn),
+                catalog,
+                *left,
+                memory,
+                outer,
+                context,
+                hints.as_ref().map(|h| &h.0),
+            )?;
+            let mut collect = |mut iter: Box<dyn RowIterator + 'a>| -> Result<Vec<Row>> {
+                if hints.is_none() {
+                    return drain_rows(iter);
+                }
+                let mut rows = Vec::new();
+                while let Some(row) = iter.next_row() {
+                    let row = row?;
+                    budget.try_reserve(join::owned_values_bytes(&row))?;
+                    join::reserve_slot(&mut rows, &mut budget)?;
+                    rows.push(row);
+                }
+                Ok(rows)
+            };
+            let left_rows = collect(left_iter)?;
+            let (right_iter, _right_projection, right_schema, _, right_source) =
+                build_pipeline_node(
+                    txn,
+                    catalog,
+                    *right,
+                    memory,
+                    outer,
+                    context,
+                    hints.as_ref().map(|h| &h.1),
+                )?;
+            let right_rows = collect(right_iter)?;
             let left_width = left_schema.len();
             let right_width = right_schema.len();
-            let rows = join::execute_join_with_widths(
-                left_rows,
-                right_rows,
-                join_type,
-                condition.as_ref(),
-                left_width,
-                right_width,
-            )?;
+            let input_bytes = budget.used_bytes();
+            let (rows, source) = if hints.is_some() {
+                let (rows, ids) = join::admitted_join(
+                    &left_rows,
+                    &right_rows,
+                    join::AdmittedJoinPlan {
+                        keys: join_keys.expect("pruned join requires integer equality"),
+                        condition: condition.as_ref(),
+                        join_type,
+                        left_width,
+                        right_width,
+                    },
+                    &mut budget,
+                )?;
+                drop(left_rows);
+                drop(right_rows);
+                budget.release(input_bytes)?;
+                let id_bytes = (ids.capacity() * size_of::<(u64, Option<u64>)>()) as u64;
+                let mut provenance_budget =
+                    crate::executor::memory::CheckedMemoryBudget::new(memory.cloned())
+                        .with_stage("join_provenance");
+                provenance_budget.try_reserve(id_bytes)?;
+                budget.release(id_bytes)?;
+                (
+                    rows,
+                    Some(LateMaterializeSource::Joined {
+                        ids,
+                        width: left_width,
+                        left: left_source.map(Box::new),
+                        right: right_source.map(Box::new),
+                        budget: provenance_budget,
+                    }),
+                )
+            } else {
+                (
+                    join::execute_join_with_widths(
+                        left_rows,
+                        right_rows,
+                        join_type,
+                        condition.as_ref(),
+                        left_width,
+                        right_width,
+                    )?,
+                    None,
+                )
+            };
             let mut schema = left_schema;
             schema.extend(right_schema);
             let projection = Projection::All(schema.iter().map(|col| col.name.clone()).collect());
             let iter = iterator::VecIterator::new(rows, schema.clone());
-            Ok((Box::new(iter), projection, schema))
+            let iter: Box<dyn RowIterator> = if source.is_some() {
+                Box::new(join::AdmittedJoinRows {
+                    input: iter,
+                    budget,
+                })
+            } else {
+                Box::new(iter)
+            };
+            Ok((iter, projection, schema, PhysicalOrdering::None, source))
         }
         LogicalPlan::LateralJoin {
             left,
@@ -1226,39 +2359,136 @@ fn build_iterator_pipeline_with_outer<
             condition,
             right_schema,
         } => {
-            let (mut left_iter, _left_projection, left_schema) =
-                build_iterator_pipeline_with_outer(txn, catalog, *left, memory, outer, context)?;
-            let mut left_rows = Vec::new();
-            while let Some(result) = left_iter.next_row() {
-                left_rows.push(result?);
+            if prune_hint.is_some() && memory.and_then(MemoryPolicy::limit_bytes).is_some() {
+                return build_pipeline_node(
+                    txn,
+                    catalog,
+                    LogicalPlan::Join {
+                        left,
+                        right,
+                        join_type,
+                        condition,
+                        using: None,
+                    },
+                    memory,
+                    outer,
+                    context,
+                    prune_hint,
+                );
             }
-            drop(left_iter);
-            let rows = execute_lateral_join(
-                txn,
+            let (left_iter, _left_projection, left_schema, _, _) = build_pipeline_node(
+                Rc::clone(&txn),
                 catalog,
-                left_rows,
-                &right,
-                join_type,
-                condition.as_ref(),
-                right_schema.len(),
-                outer,
+                *left,
                 memory,
+                outer,
                 context,
+                None,
             )?;
+            let left_rows = drain_rows(left_iter)?;
+            let rows = {
+                let mut txn_ref = txn.borrow_mut();
+                execute_lateral_join(
+                    &mut **txn_ref,
+                    catalog,
+                    left_rows,
+                    &right,
+                    join_type,
+                    condition.as_ref(),
+                    right_schema.len(),
+                    outer,
+                    memory,
+                    context,
+                )?
+            };
             let mut schema = left_schema;
             schema.extend(right_schema);
             let projection = Projection::All(schema.iter().map(|col| col.name.clone()).collect());
             let iter = iterator::VecIterator::new(rows, schema.clone());
-            Ok((Box::new(iter), projection, schema))
+            Ok((
+                Box::new(iter),
+                projection,
+                schema,
+                PhysicalOrdering::None,
+                None,
+            ))
         }
-        ref table_function @ LogicalPlan::TableFunction { ref schema, .. } => {
-            let rows =
-                execute_table_function(txn, catalog, table_function, outer, memory, context)?;
+        ref table_function @ LogicalPlan::TableFunction {
+            function,
+            ref args,
+            ref schema,
+            ..
+        } => {
+            if function == crate::planner::TableFunctionKind::FtsSearch {
+                if prune_hint.is_some_and(|hint| hint.early_limit == Some(0)) {
+                    let projection =
+                        Projection::All(schema.iter().map(|c| c.name.clone()).collect());
+                    return Ok((
+                        Box::new(iterator::VecIterator::new(Vec::new(), schema.clone())),
+                        projection,
+                        schema.clone(),
+                        PhysicalOrdering::FtsRowIdAsc,
+                        None,
+                    ));
+                }
+                let (eval_values, budget) = prepare_fts_args(
+                    &mut **txn.borrow_mut(),
+                    catalog,
+                    args,
+                    outer,
+                    memory,
+                    context,
+                )?;
+                let needed = prune_hint.map(|hint| FtsNeededColumns {
+                    document: hint.early_mask.get(1).copied().unwrap_or(true),
+                    headline: hint.early_mask.get(3).copied().unwrap_or(true),
+                    primary_keys: hint.early_mask.iter().skip(4).copied().collect(),
+                });
+                let schema = schema.clone();
+                let projection =
+                    Projection::All(schema.iter().map(|column| column.name.clone()).collect());
+                let mut fts_iter = FtsSearchIterator::new(
+                    txn,
+                    catalog,
+                    eval_values,
+                    schema.clone(),
+                    needed,
+                    budget,
+                )?;
+                if prune_hint.is_none_or(|hint| hint.early_limit.is_some()) {
+                    fts_iter.disable_lookahead();
+                }
+                let deferred_source = make_fts_deferred_source(&fts_iter, prune_hint, memory)?;
+                return Ok((
+                    Box::new(fts_iter),
+                    projection,
+                    schema,
+                    PhysicalOrdering::FtsRowIdAsc,
+                    deferred_source,
+                ));
+            }
+            let rows = {
+                let mut txn_ref = txn.borrow_mut();
+                execute_table_function(
+                    &mut **txn_ref,
+                    catalog,
+                    table_function,
+                    outer,
+                    memory,
+                    context,
+                )?
+            };
             let schema = schema.clone();
             let projection =
                 Projection::All(schema.iter().map(|column| column.name.clone()).collect());
             let iter = iterator::VecIterator::new(rows, schema.clone());
-            Ok((Box::new(iter), projection, schema))
+            Ok((
+                Box::new(iter),
+                projection,
+                schema,
+                PhysicalOrdering::None,
+                None,
+            ))
         }
         LogicalPlan::Aggregate {
             input,
@@ -1268,14 +2498,9 @@ fn build_iterator_pipeline_with_outer<
             projection,
             grouping_sets,
         } => {
-            let (input_iter, _projection, input_schema) =
-                build_iterator_pipeline_with_outer(txn, catalog, *input, memory, outer, context)?;
-            // A correlated group key, aggregate argument, aggregate FILTER
-            // predicate or aggregate-local ORDER BY key addresses the outer
-            // row past the input width, so widen the input once (D16). The
-            // aggregate output is the group-key/aggregate schema, so no
-            // narrowing is needed afterwards.
-            let input_iter: Box<dyn RowIterator> = match outer {
+            let (input_iter, _projection, input_schema, _, _) =
+                build_pipeline_node(txn, catalog, *input, memory, outer, context, None)?;
+            let input_iter: Box<dyn RowIterator + 'a> = match outer {
                 Some(outer_row) => {
                     let rows = widen_rows_with_outer(input_iter, outer_row)?;
                     Box::new(iterator::VecIterator::new(rows, input_schema))
@@ -1289,23 +2514,29 @@ fn build_iterator_pipeline_with_outer<
                     crate::planner::ResolvedType::BigInt,
                 ));
             }
-            // GROUPING SETS runs single-pass on AggregateIterator only
-            // (issue #149, D9): spill/streaming and parallel execution are
-            // mask-unaware and stay on the grouping_sets == None path.
+            if grouping_sets.is_none() && group_keys.is_empty() {
+                diagnostic_choice("aggregate_streaming_global");
+                let iter = aggregate::StreamingAggregateIterator::new(
+                    input_iter,
+                    group_keys,
+                    aggregates,
+                    having,
+                    schema.clone(),
+                )
+                .with_memory_policy(memory.cloned());
+                return Ok((
+                    Box::new(iter),
+                    projection,
+                    schema,
+                    PhysicalOrdering::None,
+                    None,
+                ));
+            }
             if grouping_sets.is_none()
                 && let Some(policy) = memory
                 && policy.spill_directory().is_some()
             {
-                if group_keys.is_empty() {
-                    let iter = aggregate::StreamingAggregateIterator::new(
-                        input_iter,
-                        group_keys,
-                        aggregates,
-                        having,
-                        schema.clone(),
-                    );
-                    return Ok((Box::new(iter), projection, schema));
-                }
+                diagnostic_choice("aggregate_streaming_grouped");
                 let order_by = group_keys
                     .iter()
                     .cloned()
@@ -1323,8 +2554,15 @@ fn build_iterator_pipeline_with_outer<
                     aggregates,
                     having,
                     schema.clone(),
-                );
-                return Ok((Box::new(iter), projection, schema));
+                )
+                .with_memory_policy(Some(policy.clone()));
+                return Ok((
+                    Box::new(iter),
+                    projection,
+                    schema,
+                    PhysicalOrdering::None,
+                    None,
+                ));
             }
 
             let parallelism = std::thread::available_parallelism()
@@ -1333,6 +2571,8 @@ fn build_iterator_pipeline_with_outer<
             if grouping_sets.is_none()
                 && !aggregate::should_use_single_for_parallel(parallelism, &aggregates)
             {
+                diagnostic_choice("aggregate_parallel");
+                let aggregate_started = diagnostic_start();
                 let rows = aggregate::execute_parallel_aggregate_rows_with_policy(
                     input_iter,
                     group_keys,
@@ -1343,9 +2583,18 @@ fn build_iterator_pipeline_with_outer<
                     memory.cloned(),
                     1_000_000,
                 )?;
+                diagnostic_stage("aggregate_parallel_build", aggregate_started);
                 let iter = iterator::VecIterator::new(rows, schema.clone());
-                return Ok((Box::new(iter), projection, schema));
+                return Ok((
+                    Box::new(iter),
+                    projection,
+                    schema,
+                    PhysicalOrdering::None,
+                    None,
+                ));
             }
+
+            diagnostic_choice("aggregate_iterator");
 
             let mut iter = aggregate::AggregateIterator::new(
                 input_iter,
@@ -1358,16 +2607,17 @@ fn build_iterator_pipeline_with_outer<
             if let Some(policy) = memory {
                 iter = iter.with_memory_policy(Some(policy.clone()));
             }
-            Ok((Box::new(iter), projection, schema))
+            Ok((
+                Box::new(iter),
+                projection,
+                schema,
+                PhysicalOrdering::None,
+                None,
+            ))
         }
         LogicalPlan::Window { input, windows } => {
-            let (input_iter, _projection, input_schema) =
-                build_iterator_pipeline_with_outer(txn, catalog, *input, memory, outer, context)?;
-            // A correlated PARTITION BY / ORDER BY key addresses the outer row
-            // past the input width (D16). The window iterator appends its
-            // results after the whole input row, so the outer values are cut
-            // back out of the middle and the declared schema stays
-            // `input columns + window columns`.
+            let (input_iter, _projection, input_schema, input_ord, deferred_leaf) =
+                build_pipeline_node(txn, catalog, *input, memory, outer, context, prune_hint)?;
             if let Some(outer_row) = outer {
                 let inner_width = input_schema.len();
                 let outer_width = outer_row.len();
@@ -1394,13 +2644,25 @@ fn build_iterator_pipeline_with_outer<
                 let projection =
                     Projection::All(schema.iter().map(|column| column.name.clone()).collect());
                 let iter = iterator::VecIterator::new(rows, schema.clone());
-                return Ok((Box::new(iter), projection, schema));
+                return Ok((
+                    Box::new(iter),
+                    projection,
+                    schema,
+                    PhysicalOrdering::None,
+                    deferred_leaf,
+                ));
             }
-            let iter = window::WindowIterator::new(input_iter, windows, memory)?;
+            let iter = window::WindowIterator::new_with_ordering(
+                input_iter,
+                windows,
+                to_window_ordering(&input_ord),
+                memory,
+            )?;
+            let out_ord = from_window_ordering(iter.output_ordering().clone());
             let schema = iter.schema().to_vec();
             let projection =
                 Projection::All(schema.iter().map(|column| column.name.clone()).collect());
-            Ok((Box::new(iter), projection, schema))
+            Ok((Box::new(iter), projection, schema, out_ord, deferred_leaf))
         }
         LogicalPlan::SetOperation {
             left,
@@ -1408,10 +2670,75 @@ fn build_iterator_pipeline_with_outer<
             operator,
             all,
         } => {
-            let left_result =
-                execute_query_result_with_context(txn, catalog, *left, outer, memory, context)?;
-            let right_result =
-                execute_query_result_with_context(txn, catalog, *right, outer, memory, context)?;
+            if outer.is_none()
+                && !plan_contains_recursive_cte(&left)
+                && !plan_contains_recursive_cte(&right)
+            {
+                let (left_iter, left_proj, left_schema, _, _) = build_pipeline_node(
+                    Rc::clone(&txn),
+                    catalog,
+                    *left,
+                    memory,
+                    None,
+                    context,
+                    None,
+                )?;
+                let left_rows = drain_rows(left_iter)?;
+                let left_result = project::execute_project(left_rows, &left_proj, &left_schema)?;
+                let (right_iter, right_proj, right_schema, _, _) =
+                    build_pipeline_node(txn, catalog, *right, memory, None, context, None)?;
+                let right_rows = drain_rows(right_iter)?;
+                let right_result =
+                    project::execute_project(right_rows, &right_proj, &right_schema)?;
+                let rows =
+                    execute_set_operation(operator, all, left_result.rows, right_result.rows)?;
+                let schema = left_result
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        crate::catalog::ColumnMetadata::new(&column.name, column.data_type.clone())
+                    })
+                    .collect::<Vec<_>>();
+                let projection = Projection::All(
+                    left_result
+                        .columns
+                        .iter()
+                        .map(|column| column.name.clone())
+                        .collect(),
+                );
+                let rows = rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, values)| Row::new(index as u64, values))
+                    .collect();
+                return Ok((
+                    Box::new(iterator::VecIterator::new(rows, schema.clone())),
+                    projection,
+                    schema,
+                    PhysicalOrdering::None,
+                    None,
+                ));
+            }
+            let (left_result, right_result) = {
+                let mut txn_ref = txn.borrow_mut();
+                let left_result = execute_query_result_with_context(
+                    &mut **txn_ref,
+                    catalog,
+                    *left,
+                    outer,
+                    memory,
+                    context,
+                )?;
+                let right_result = execute_query_result_with_context(
+                    &mut **txn_ref,
+                    catalog,
+                    *right,
+                    outer,
+                    memory,
+                    context,
+                )?;
+                (left_result, right_result)
+            };
             let rows = execute_set_operation(operator, all, left_result.rows, right_result.rows)?;
             let schema = left_result
                 .columns
@@ -1436,41 +2763,48 @@ fn build_iterator_pipeline_with_outer<
                 Box::new(iterator::VecIterator::new(rows, schema.clone())),
                 projection,
                 schema,
+                PhysicalOrdering::None,
+                None,
             ))
         }
         LogicalPlan::Sort { input, order_by } => {
-            let (input_iter, projection, schema) =
-                build_iterator_pipeline_with_outer(txn, catalog, *input, memory, outer, context)?;
-            // A correlated sort key addresses the outer row past the input
-            // width, so sort over widened rows and narrow the output back to
-            // the operator's own width (D16).
+            let (input_iter, projection, schema, input_ord, deferred_leaf) =
+                build_pipeline_node(txn, catalog, *input, memory, outer, context, prune_hint)?;
             if let Some(outer_row) = outer {
                 let rows = widen_rows_with_outer(input_iter, outer_row)?;
                 let wide_iter = iterator::VecIterator::new(rows, schema.clone());
-                let sort_iter = if let Some(policy) = memory {
-                    SortIterator::new_with_policy(wide_iter, &order_by, Some(policy.clone()))?
-                } else {
-                    SortIterator::new(wide_iter, &order_by)?
-                };
+                let sort_iter =
+                    SortIterator::new_with_policy(wide_iter, &order_by, memory.cloned())?;
                 let rows =
                     narrow_rows_from_outer(drain_rows(Box::new(sort_iter))?, outer_row.len());
                 let iter = iterator::VecIterator::new(rows, schema.clone());
-                return Ok((Box::new(iter), projection, schema));
+                return Ok((
+                    Box::new(iter),
+                    projection,
+                    schema,
+                    PhysicalOrdering::ByExprs(order_by),
+                    deferred_leaf,
+                ));
             }
-            let sort_iter = if let Some(policy) = memory {
-                SortIterator::new_with_policy(input_iter, &order_by, Some(policy.clone()))?
-            } else {
-                SortIterator::new(input_iter, &order_by)?
-            };
-            Ok((Box::new(sort_iter), projection, schema))
+            if satisfies_ordering(&input_ord, &order_by) {
+                return Ok((input_iter, projection, schema, input_ord, deferred_leaf));
+            }
+            let sort_iter = SortIterator::new_with_policy(input_iter, &order_by, memory.cloned())?;
+            Ok((
+                Box::new(sort_iter),
+                projection,
+                schema,
+                PhysicalOrdering::ByExprs(order_by),
+                deferred_leaf,
+            ))
         }
         LogicalPlan::DistinctOn {
             input,
             key_count,
             order_by,
         } => {
-            let (input_iter, projection, schema) =
-                build_iterator_pipeline_with_outer(txn, catalog, *input, memory, outer, context)?;
+            let (input_iter, projection, schema, _ordering, deferred_leaf) =
+                build_pipeline_node(txn, catalog, *input, memory, outer, context, prune_hint)?;
             if let Some(outer_row) = outer {
                 let rows = widen_rows_with_outer(input_iter, outer_row)?;
                 let wide_iter = iterator::VecIterator::new(rows, schema.clone());
@@ -1479,11 +2813,23 @@ fn build_iterator_pipeline_with_outer<
                 let rows =
                     narrow_rows_from_outer(drain_rows(Box::new(distinct_iter))?, outer_row.len());
                 let iter = iterator::VecIterator::new(rows, schema.clone());
-                return Ok((Box::new(iter), projection, schema));
+                return Ok((
+                    Box::new(iter),
+                    projection,
+                    schema,
+                    PhysicalOrdering::ByExprs(order_by),
+                    deferred_leaf,
+                ));
             }
             let distinct_iter =
                 DistinctOnIterator::new(input_iter, &order_by, key_count, memory.cloned())?;
-            Ok((Box::new(distinct_iter), projection, schema))
+            Ok((
+                Box::new(distinct_iter),
+                projection,
+                schema,
+                PhysicalOrdering::ByExprs(order_by),
+                deferred_leaf,
+            ))
         }
         LogicalPlan::Limit {
             input,
@@ -1492,25 +2838,84 @@ fn build_iterator_pipeline_with_outer<
             ties,
             ..
         } => {
-            let (input_iter, projection, schema) =
-                build_iterator_pipeline_with_outer(txn, catalog, *input, memory, outer, context)?;
-            // Only WITH TIES evaluates expressions here, so a plain
-            // LIMIT/OFFSET needs no widening even when correlated (D16).
+            if outer.is_none()
+                && ties.is_none()
+                && let Some(limit_val) = limit
+                && let LogicalPlan::Sort {
+                    input: sort_input,
+                    order_by,
+                } = *input
+            {
+                let (child_iter, projection, schema, child_ord, deferred_leaf) =
+                    build_pipeline_node(
+                        txn,
+                        catalog,
+                        *sort_input,
+                        memory,
+                        outer,
+                        context,
+                        prune_hint,
+                    )?;
+                if satisfies_ordering(&child_ord, &order_by) {
+                    let limit_iter = LimitIterator::new(child_iter, Some(limit_val), offset);
+                    return Ok((
+                        Box::new(limit_iter),
+                        projection,
+                        schema,
+                        child_ord,
+                        deferred_leaf,
+                    ));
+                }
+                let topn = TopNIterator::new_with_policy(
+                    child_iter,
+                    &order_by,
+                    limit_val,
+                    offset.unwrap_or(0),
+                    memory.cloned(),
+                )?;
+                return Ok((
+                    Box::new(topn),
+                    projection,
+                    schema,
+                    PhysicalOrdering::ByExprs(order_by),
+                    deferred_leaf,
+                ));
+            }
+
+            let (input_iter, projection, schema, ordering, deferred_leaf) =
+                build_pipeline_node(txn, catalog, *input, memory, outer, context, prune_hint)?;
             if let (Some(outer_row), Some(tie_keys)) = (outer, ties.as_ref()) {
                 let rows = widen_rows_with_outer(input_iter, outer_row)?;
                 let wide_iter = iterator::VecIterator::new(rows, schema.clone());
-                let limit_iter =
-                    LimitIterator::with_ties(wide_iter, limit, offset, tie_keys.clone());
+                let limit_iter = LimitIterator::with_ties_and_policy(
+                    wide_iter,
+                    limit,
+                    offset,
+                    tie_keys.clone(),
+                    memory.cloned(),
+                );
                 let rows =
                     narrow_rows_from_outer(drain_rows(Box::new(limit_iter))?, outer_row.len());
                 let iter = iterator::VecIterator::new(rows, schema.clone());
-                return Ok((Box::new(iter), projection, schema));
+                return Ok((Box::new(iter), projection, schema, ordering, deferred_leaf));
             }
             let limit_iter = match ties {
-                Some(tie_keys) => LimitIterator::with_ties(input_iter, limit, offset, tie_keys),
+                Some(tie_keys) => LimitIterator::with_ties_and_policy(
+                    input_iter,
+                    limit,
+                    offset,
+                    tie_keys,
+                    memory.cloned(),
+                ),
                 None => LimitIterator::new(input_iter, limit, offset),
             };
-            Ok((Box::new(limit_iter), projection, schema))
+            Ok((
+                Box::new(limit_iter),
+                projection,
+                schema,
+                ordering,
+                deferred_leaf,
+            ))
         }
         other => Err(ExecutorError::UnsupportedOperation(format!(
             "unsupported query plan: {other:?}"
@@ -1563,89 +2968,20 @@ pub fn build_streaming_pipeline_with_policy<
     Projection,
     Vec<crate::catalog::ColumnMetadata>,
 )> {
-    // Subqueries need transaction access during evaluation, which streaming
-    // iterators borrow exclusively. Execute through the materializing path
-    // (the same one used by `execute_query`) so results are identical to the
-    // non-streaming API instead of failing or silently dropping rows
-    // (GitHub issues #23 / #24).
+    let txn_memory = txn.memory_policy().cloned();
+    let effective_memory = memory.or(txn_memory.as_ref());
     if subquery::plan_contains_subquery(&plan)
         || plan_contains_recursive_cte(&plan)
         || plan_contains_lateral(&plan)
     {
-        let result = execute_query_result_with_outer_and_policy(txn, catalog, plan, None, memory)?;
+        let result =
+            execute_query_result_with_outer_and_policy(txn, catalog, plan, None, effective_memory)?;
         return Ok(materialize_query_result(result));
     }
 
-    match plan {
-        LogicalPlan::SetOperation {
-            left,
-            right,
-            operator,
-            all,
-        } => build_streaming_set_operation(txn, catalog, *left, *right, operator, all, memory),
-        other => build_streaming_pipeline_inner(txn, catalog, other, memory),
-    }
-}
-
-fn build_streaming_set_operation<
-    'a,
-    'txn: 'a,
-    S: KVStore + 'txn,
-    C: Catalog + ?Sized,
-    T: SqlTxn<'txn, S>,
->(
-    txn: &'a mut T,
-    catalog: &C,
-    left: LogicalPlan,
-    right: LogicalPlan,
-    operator: SetOperator,
-    all: bool,
-    memory: Option<&MemoryPolicy>,
-) -> Result<(
-    Box<dyn RowIterator + 'a>,
-    Projection,
-    Vec<crate::catalog::ColumnMetadata>,
-)> {
-    let (mut left_iter, left_projection, left_schema) =
-        build_streaming_pipeline_with_policy(txn, catalog, left, memory)?;
-    let mut left_rows = Vec::new();
-    while let Some(result) = left_iter.next_row() {
-        left_rows.push(result?);
-    }
-    drop(left_iter);
-    let left_result = project::execute_project(left_rows, &left_projection, &left_schema)?;
-
-    let (mut right_iter, right_projection, right_schema) =
-        build_streaming_pipeline_with_policy(txn, catalog, right, memory)?;
-    let mut right_rows = Vec::new();
-    while let Some(result) = right_iter.next_row() {
-        right_rows.push(result?);
-    }
-    let right_result = project::execute_project(right_rows, &right_projection, &right_schema)?;
-
-    let rows = execute_set_operation(operator, all, left_result.rows, right_result.rows)?;
-    let schema = left_result
-        .columns
-        .iter()
-        .map(|column| crate::catalog::ColumnMetadata::new(&column.name, column.data_type.clone()))
-        .collect::<Vec<_>>();
-    let projection = Projection::All(
-        left_result
-            .columns
-            .iter()
-            .map(|column| column.name.clone())
-            .collect(),
-    );
-    let rows = rows
-        .into_iter()
-        .enumerate()
-        .map(|(index, values)| Row::new(index as u64, values))
-        .collect();
-    Ok((
-        Box::new(iterator::VecIterator::new(rows, schema.clone())),
-        projection,
-        schema,
-    ))
+    let context = QueryExecutionContext::default().with_btree_plan(&plan);
+    let shared_txn = Rc::new(RefCell::new(txn));
+    build_iterator_pipeline_with_outer(shared_txn, catalog, plan, effective_memory, None, &context)
 }
 
 fn execute_set_operation(
@@ -1719,291 +3055,6 @@ fn execute_set_operation(
     Ok(output)
 }
 
-/// Inner implementation of streaming pipeline builder.
-fn build_streaming_pipeline_inner<
-    'a,
-    'txn: 'a,
-    S: KVStore + 'txn,
-    C: Catalog + ?Sized,
-    T: SqlTxn<'txn, S>,
->(
-    txn: &'a mut T,
-    catalog: &C,
-    plan: LogicalPlan,
-    memory: Option<&MemoryPolicy>,
-) -> Result<(
-    Box<dyn RowIterator + 'a>,
-    Projection,
-    Vec<crate::catalog::ColumnMetadata>,
-)> {
-    match plan {
-        LogicalPlan::Scan { table, projection } => {
-            if table == LITERAL_TABLE {
-                let schema = Vec::new();
-                let rows = vec![Row::new(0, Vec::new())];
-                let iter = iterator::VecIterator::new(rows, schema.clone());
-                return Ok((Box::new(iter), projection, schema));
-            }
-            let table_meta = catalog
-                .get_table(&table)
-                .cloned()
-                .ok_or_else(|| ExecutorError::TableNotFound(table.clone()))?;
-
-            if table_meta.storage_options.storage_type == StorageType::Columnar {
-                // Columnar storage: use ColumnarScanIterator for FR-7 streaming
-                let columnar_scan = columnar_scan::build_columnar_scan(&table_meta, &projection);
-                let schema = table_meta.columns.clone();
-                let iter =
-                    columnar_scan::create_columnar_scan_iterator(txn, &table_meta, &columnar_scan)?;
-                return Ok((Box::new(iter), projection, schema));
-            }
-
-            // Row-based storage: use ScanIterator for true streaming (FR-7)
-            let schema = table_meta.columns.clone();
-            let scan_iter = scan::create_scan_iterator(txn, &table_meta)?;
-            Ok((Box::new(scan_iter), projection, schema))
-        }
-        LogicalPlan::Values { rows, schema } => {
-            let projection =
-                Projection::All(schema.iter().map(|column| column.name.clone()).collect());
-            let iterator = iterator::ValuesIterator::new(rows, schema.clone(), None);
-            Ok((Box::new(iterator), projection, schema))
-        }
-        LogicalPlan::Filter { input, predicate } => {
-            if let LogicalPlan::Scan { table, projection } = input.as_ref()
-                && let Some(table_meta) = catalog.get_table(table)
-                && table_meta.storage_options.storage_type == StorageType::Columnar
-            {
-                // Columnar storage with filter: use ColumnarScanIterator for FR-7 streaming
-                let columnar_scan = columnar_scan::build_columnar_scan_for_filter(
-                    table_meta,
-                    projection.clone(),
-                    &predicate,
-                );
-                let schema = table_meta.columns.clone();
-                let iter =
-                    columnar_scan::create_columnar_scan_iterator(txn, table_meta, &columnar_scan)?;
-                return Ok((Box::new(iter), projection.clone(), schema));
-            }
-            if !subquery::contains_subquery(&predicate)
-                && let LogicalPlan::Scan { table, projection } = input.as_ref()
-                && let Some(table_meta) = catalog.get_table(table)
-                && let Some(rows) = (crate::executor::dml::lookup_primary_key_equality(
-                    txn, catalog, table_meta, &predicate,
-                )?)
-                .or(crate::executor::dml::lookup_fts_match(
-                    txn, catalog, table_meta, &predicate,
-                )?)
-            {
-                let schema = table_meta.columns.clone();
-                let iter = iterator::VecIterator::new(rows, schema.clone());
-                return Ok((
-                    Box::new(FilterIterator::new(iter, predicate)),
-                    projection.clone(),
-                    schema,
-                ));
-            }
-            let (input_iter, projection, schema) =
-                build_streaming_pipeline_with_policy(txn, catalog, *input, memory)?;
-            let filter_iter = FilterIterator::new(input_iter, predicate);
-            Ok((Box::new(filter_iter), projection, schema))
-        }
-        LogicalPlan::Project { input, projection } => {
-            let (mut input_iter, _input_projection, schema) =
-                build_streaming_pipeline_with_policy(txn, catalog, *input, memory)?;
-            let mut rows = Vec::new();
-            while let Some(result) = input_iter.next_row() {
-                rows.push(result?);
-            }
-            drop(input_iter);
-            let projected = project::execute_project(rows, &projection, &schema)?;
-            let output_schema = projected
-                .columns
-                .iter()
-                .map(|col| crate::catalog::ColumnMetadata::new(&col.name, col.data_type.clone()))
-                .collect::<Vec<_>>();
-            let rows = projected
-                .rows
-                .into_iter()
-                .enumerate()
-                .map(|(idx, values)| Row::new(idx as u64, values))
-                .collect::<Vec<_>>();
-            let output_projection =
-                Projection::All(output_schema.iter().map(|col| col.name.clone()).collect());
-            let iter = iterator::VecIterator::new(rows, output_schema.clone());
-            Ok((Box::new(iter), output_projection, output_schema))
-        }
-        LogicalPlan::Join {
-            left,
-            right,
-            join_type,
-            condition,
-            using: _,
-        } => {
-            let (mut left_iter, _left_projection, left_schema) =
-                build_streaming_pipeline_with_policy(txn, catalog, *left, memory)?;
-            let mut left_rows = Vec::new();
-            while let Some(result) = left_iter.next_row() {
-                left_rows.push(result?);
-            }
-            drop(left_iter);
-            let (mut right_iter, _right_projection, right_schema) =
-                build_streaming_pipeline_with_policy(txn, catalog, *right, memory)?;
-            let mut right_rows = Vec::new();
-            while let Some(result) = right_iter.next_row() {
-                right_rows.push(result?);
-            }
-            let rows = join::execute_join_with_widths(
-                left_rows,
-                right_rows,
-                join_type,
-                condition.as_ref(),
-                left_schema.len(),
-                right_schema.len(),
-            )?;
-            let mut schema = left_schema;
-            schema.extend(right_schema);
-            let projection = Projection::All(schema.iter().map(|col| col.name.clone()).collect());
-            let iter = iterator::VecIterator::new(rows, schema.clone());
-            Ok((Box::new(iter), projection, schema))
-        }
-        LogicalPlan::Aggregate {
-            input,
-            group_keys,
-            aggregates,
-            having,
-            projection,
-            grouping_sets,
-        } => {
-            let (input_iter, _projection, _schema) =
-                build_streaming_pipeline_with_policy(txn, catalog, *input, memory)?;
-            let mut schema = aggregate::build_aggregate_schema(&group_keys, &aggregates);
-            if grouping_sets.is_some() {
-                schema.push(crate::catalog::ColumnMetadata::new(
-                    crate::planner::GROUPING_ID_COLUMN,
-                    crate::planner::ResolvedType::BigInt,
-                ));
-            }
-            // Same single-pass gate as the materialized pipeline (D9).
-            if grouping_sets.is_none()
-                && let Some(policy) = memory
-                && policy.spill_directory().is_some()
-            {
-                if group_keys.is_empty() {
-                    let iter = aggregate::StreamingAggregateIterator::new(
-                        input_iter,
-                        group_keys,
-                        aggregates,
-                        having,
-                        schema.clone(),
-                    );
-                    return Ok((Box::new(iter), projection, schema));
-                }
-                let order_by = group_keys
-                    .iter()
-                    .cloned()
-                    .map(|expr| SortExpr {
-                        expr,
-                        asc: true,
-                        nulls_first: false,
-                    })
-                    .collect::<Vec<_>>();
-                let sort_iter =
-                    SortIterator::new_with_policy(input_iter, &order_by, Some(policy.clone()))?;
-                let iter = aggregate::StreamingAggregateIterator::new(
-                    Box::new(sort_iter),
-                    group_keys,
-                    aggregates,
-                    having,
-                    schema.clone(),
-                );
-                return Ok((Box::new(iter), projection, schema));
-            }
-
-            let parallelism = std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1);
-            if grouping_sets.is_none()
-                && !aggregate::should_use_single_for_parallel(parallelism, &aggregates)
-            {
-                let rows = aggregate::execute_parallel_aggregate_rows_with_policy(
-                    input_iter,
-                    group_keys,
-                    aggregates,
-                    having,
-                    schema.clone(),
-                    parallelism,
-                    memory.cloned(),
-                    1_000_000,
-                )?;
-                let iter = iterator::VecIterator::new(rows, schema.clone());
-                return Ok((Box::new(iter), projection, schema));
-            }
-
-            let mut iter = aggregate::AggregateIterator::new(
-                input_iter,
-                group_keys,
-                aggregates,
-                having,
-                schema.clone(),
-            )
-            .with_grouping_sets(grouping_sets);
-            if let Some(policy) = memory {
-                iter = iter.with_memory_policy(Some(policy.clone()));
-            }
-            Ok((Box::new(iter), projection, schema))
-        }
-        LogicalPlan::Window { input, windows } => {
-            let (input_iter, _projection, _schema) =
-                build_streaming_pipeline_inner(txn, catalog, *input, memory)?;
-            let iter = window::WindowIterator::new(input_iter, windows, memory)?;
-            let schema = iter.schema().to_vec();
-            let projection =
-                Projection::All(schema.iter().map(|column| column.name.clone()).collect());
-            Ok((Box::new(iter), projection, schema))
-        }
-        LogicalPlan::Sort { input, order_by } => {
-            let (input_iter, projection, schema) =
-                build_streaming_pipeline_with_policy(txn, catalog, *input, memory)?;
-            let sort_iter = if let Some(policy) = memory {
-                SortIterator::new_with_policy(input_iter, &order_by, Some(policy.clone()))?
-            } else {
-                SortIterator::new(input_iter, &order_by)?
-            };
-            Ok((Box::new(sort_iter), projection, schema))
-        }
-        LogicalPlan::DistinctOn {
-            input,
-            key_count,
-            order_by,
-        } => {
-            let (input_iter, projection, schema) =
-                build_streaming_pipeline_with_policy(txn, catalog, *input, memory)?;
-            let distinct_iter =
-                DistinctOnIterator::new(input_iter, &order_by, key_count, memory.cloned())?;
-            Ok((Box::new(distinct_iter), projection, schema))
-        }
-        LogicalPlan::Limit {
-            input,
-            limit,
-            offset,
-            ties,
-            ..
-        } => {
-            let (input_iter, projection, schema) =
-                build_streaming_pipeline_with_policy(txn, catalog, *input, memory)?;
-            let limit_iter = match ties {
-                Some(tie_keys) => LimitIterator::with_ties(input_iter, limit, offset, tie_keys),
-                None => LimitIterator::new(input_iter, limit, offset),
-            };
-            Ok((Box::new(limit_iter), projection, schema))
-        }
-        other => Err(ExecutorError::UnsupportedOperation(format!(
-            "unsupported query plan: {other:?}"
-        ))),
-    }
-}
-
 /// Run a LATERAL join by re-executing the correlated right side per left row.
 ///
 /// The right plan is correlated, so it cannot be materialized once and joined:
@@ -2073,6 +3124,37 @@ fn execute_lateral_join<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<
 ///
 /// Arguments are evaluated against the outer row alone: the node has no input
 /// of its own, so its expression indexes address the outer row directly.
+fn prepare_fts_args<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<'txn, S>>(
+    txn: &mut T,
+    catalog: &C,
+    args: &[TypedExpr],
+    row: Option<&Row>,
+    memory: Option<&MemoryPolicy>,
+    context: &QueryExecutionContext,
+) -> Result<(Vec<SqlValue>, crate::executor::memory::CheckedMemoryBudget)> {
+    let mut budget =
+        crate::executor::memory::CheckedMemoryBudget::new(memory.cloned()).with_stage("source");
+    budget.try_reserve((args.len() * size_of::<SqlValue>()) as u64)?;
+    let mut values = Vec::with_capacity(args.len());
+    let empty = Row::new(0, Vec::new());
+    let row = row.unwrap_or(&empty);
+    for arg in args {
+        let value = if subquery::contains_subquery(arg) {
+            let value = subquery::evaluate_expr_with_subqueries_with_context(
+                txn, catalog, arg, row, context,
+            )?;
+            budget.try_reserve(value.owned_heap_bytes() as u64)?;
+            value
+        } else {
+            let mut ctx = EvalContext::new(&row.values);
+            ctx.source = Some(RefCell::new(&mut budget));
+            crate::executor::evaluator::fts::owned_argument(arg, &ctx)?
+        };
+        values.push(value);
+    }
+    Ok((values, budget))
+}
+
 fn execute_table_function<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<'txn, S>>(
     txn: &mut T,
     catalog: &C,
@@ -2092,6 +3174,18 @@ fn execute_table_function<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTx
     else {
         unreachable!("table function execution requires a table function plan");
     };
+    if *function == TableFunctionKind::FtsSearch {
+        let (values, budget) = prepare_fts_args(txn, catalog, args, outer, memory, context)?;
+        let shared = Rc::new(RefCell::new(txn));
+        return drain_rows(Box::new(FtsSearchIterator::new(
+            shared,
+            catalog,
+            values,
+            schema.clone(),
+            None,
+            budget,
+        )?));
+    }
     let function = *function;
     let empty = Row::new(0, Vec::new());
     let eval_row = combine_outer_for_eval(&empty, outer);
@@ -2162,7 +3256,7 @@ fn execute_table_function<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTx
                     .collect()
             })
         }
-        TableFunctionKind::FtsSearch => execute_fts_search(txn, catalog, &values),
+        TableFunctionKind::FtsSearch => unreachable!("FTS uses a budgeted argument vector"),
         TableFunctionKind::ReadParquet => {
             let Some(SqlValue::Text(path)) = values.first() else {
                 return Err(ExecutorError::InvalidOperation {
@@ -2185,147 +3279,6 @@ fn execute_table_function<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTx
                 })
         }
     }
-}
-
-fn execute_fts_search<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<'txn, S>>(
-    txn: &mut T,
-    catalog: &C,
-    values: &[SqlValue],
-) -> Result<Vec<Row>> {
-    let argument = |index: usize| match values.get(index) {
-        Some(SqlValue::Text(value)) => Ok(value.as_str()),
-        Some(value) => Err(ExecutorError::InvalidOperation {
-            operation: "FTS_SEARCH".into(),
-            reason: format!("expected TEXT, found {}", value.type_name()),
-        }),
-        None => Err(ExecutorError::InvalidOperation {
-            operation: "FTS_SEARCH".into(),
-            reason: "missing argument".into(),
-        }),
-    };
-    let table_name = argument(0)?;
-    let column_name = argument(1)?;
-    let query_text = argument(2)?;
-    let config = if values.len() == 4 {
-        argument(3)?
-    } else {
-        "simple"
-    };
-    let table = catalog
-        .get_table(table_name)
-        .cloned()
-        .ok_or_else(|| ExecutorError::TableNotFound(table_name.into()))?;
-    let column = table
-        .get_column_index(column_name)
-        .ok_or_else(|| ExecutorError::ColumnNotFound(column_name.into()))?;
-    if table.columns[column].data_type != crate::planner::ResolvedType::Text {
-        return Err(ExecutorError::InvalidOperation {
-            operation: "FTS_SEARCH".into(),
-            reason: "the searched column must be TEXT".into(),
-        });
-    }
-    let primary_key_indices = table
-        .primary_key
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .map(|name| {
-            table
-                .get_column_index(name)
-                .ok_or_else(|| ExecutorError::InvalidOperation {
-                    operation: "FTS_SEARCH".into(),
-                    reason: format!("unknown primary key column '{name}'"),
-                })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let index = catalog
-        .get_indexes_for_table(table_name)
-        .into_iter()
-        .find(|index| {
-            matches!(index.method, Some(crate::ast::ddl::IndexMethod::Fts))
-                && index.column_indices == [column]
-                && crate::executor::fts_bridge::config(index).eq_ignore_ascii_case(config)
-        });
-    if index.is_some_and(|index| {
-        index.get_option("fts_format_version") != Some(crate::fts::INDEX_FORMAT_VERSION)
-    }) {
-        return Err(ExecutorError::InvalidOperation {
-            operation: "FTS_SEARCH".into(),
-            reason: "unsupported or missing FTS index format version".into(),
-        });
-    }
-    let query = crate::fts::parse_tsquery(config, query_text).map_err(|reason| {
-        ExecutorError::InvalidOperation {
-            operation: "FTS_SEARCH".into(),
-            reason,
-        }
-    })?;
-
-    let candidates = if let Some(index) = index {
-        crate::executor::fts_bridge::lookup_query(txn, index, &query)?
-    } else {
-        None
-    };
-
-    let mut output = Vec::new();
-    let mut start_row_id = 0u64;
-    loop {
-        let rows = txn.with_table(&table, |storage| {
-            storage
-                .range_scan(start_row_id, u64::MAX)?
-                .take(2048)
-                .collect::<std::result::Result<Vec<_>, _>>()
-        })?;
-        if rows.is_empty() {
-            break;
-        }
-        for (row_id, row) in rows {
-            start_row_id = row_id.saturating_add(1);
-            if candidates
-                .as_ref()
-                .is_some_and(|ids| !ids.contains(&row_id))
-            {
-                continue;
-            }
-            let SqlValue::Text(document) = &row[column] else {
-                continue;
-            };
-            let tokens = crate::fts::tokenize(config, document).map_err(|reason| {
-                ExecutorError::InvalidOperation {
-                    operation: "FTS_SEARCH".into(),
-                    reason,
-                }
-            })?;
-            if !crate::fts::matches_query(&tokens, &query) {
-                continue;
-            }
-            let row_id = i64::try_from(row_id).map_err(|_| ExecutorError::InvalidOperation {
-                operation: "FTS_SEARCH".into(),
-                reason: "row id exceeds BIGINT".into(),
-            })?;
-            let headline = crate::fts::headline(config, document, &query).map_err(|reason| {
-                ExecutorError::InvalidOperation {
-                    operation: "FTS_SEARCH".into(),
-                    reason,
-                }
-            })?;
-            if output.len() == 100_000 {
-                return Err(ExecutorError::InvalidOperation {
-                    operation: "FTS_SEARCH".into(),
-                    reason: "result exceeds 100000 rows".into(),
-                });
-            }
-            let mut values = vec![
-                SqlValue::BigInt(row_id),
-                SqlValue::Text(document.clone()),
-                SqlValue::Double(crate::fts::rank(&tokens, &query)),
-                SqlValue::Text(headline),
-            ];
-            values.extend(primary_key_indices.iter().map(|index| row[*index].clone()));
-            output.push(Row::new(row_id as u64, values));
-        }
-    }
-    Ok(output)
 }
 
 const MAX_GENERATED_SERIES_ROWS: usize = 100_000;
@@ -2497,7 +3450,10 @@ fn combine_outer_for_eval(row: &Row, outer: Option<&Row>) -> Row {
 /// internal `invalid column reference` (issue #151, D16). Widening the input
 /// once makes every one of those indexes resolve without teaching each
 /// operator about correlation.
-fn widen_rows_with_outer(mut input: Box<dyn RowIterator>, outer: &Row) -> Result<Vec<Row>> {
+fn widen_rows_with_outer<'a>(
+    mut input: Box<dyn RowIterator + 'a>,
+    outer: &Row,
+) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     while let Some(result) = input.next_row() {
         rows.push(combine_outer_for_eval(&result?, Some(outer)));
@@ -2520,7 +3476,7 @@ fn narrow_rows_from_outer(rows: Vec<Row>, outer_width: usize) -> Vec<Row> {
         .collect()
 }
 
-fn drain_rows(mut input: Box<dyn RowIterator>) -> Result<Vec<Row>> {
+fn drain_rows<'a>(mut input: Box<dyn RowIterator + 'a>) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     while let Some(result) = input.next_row() {
         rows.push(result?);

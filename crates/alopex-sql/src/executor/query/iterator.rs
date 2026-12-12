@@ -15,18 +15,24 @@
 //! composed into a pipeline that processes rows one at a time.
 
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::marker::PhantomData;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::catalog::{ColumnMetadata, TableMetadata};
 use crate::executor::evaluator::EvalContext;
-use crate::executor::memory::{MemoryPolicy, MemoryTracker, map_core_memory_error};
+use crate::executor::memory::{
+    CheckedMemoryBudget, MemoryPolicy, keys_accounted_bytes, memory_limit_exceeded,
+    row_accounted_bytes, sort_entry_bytes,
+};
 use crate::executor::{ExecutorError, Result, Row};
-use crate::planner::typed_expr::{SortExpr, TypedExpr};
+use crate::planner::typed_expr::{Projection, SortExpr, TypedExpr};
 use crate::storage::{RowCodec, SqlValue, TableScanIterator};
 use alopex_core::Error as CoreError;
 use alopex_core::sql::spill::{
     SpillMergeIterator, spill_io_error as core_spill_io_error, spill_run as core_spill_run,
+    write_sorted_spill_run,
 };
 
 /// A trait for row-producing iterators in the query execution pipeline.
@@ -105,12 +111,27 @@ impl RowIterator for ScanIterator<'_> {
 pub struct FilterIterator<I: RowIterator> {
     input: I,
     predicate: TypedExpr,
+    scalar_budget: Option<CheckedMemoryBudget>,
 }
 
 impl<I: RowIterator> FilterIterator<I> {
     /// Creates a new filter iterator with the given input and predicate.
     pub fn new(input: I, predicate: TypedExpr) -> Self {
-        Self { input, predicate }
+        Self::with_policy(input, predicate, None)
+    }
+
+    pub(crate) fn with_policy(
+        input: I,
+        predicate: TypedExpr,
+        policy: Option<&MemoryPolicy>,
+    ) -> Self {
+        let scalar_budget = contains_scalar_fts(&predicate)
+            .then(|| CheckedMemoryBudget::new(policy.cloned()).with_stage("filter"));
+        Self {
+            input,
+            predicate,
+            scalar_budget,
+        }
     }
 }
 
@@ -119,8 +140,26 @@ impl<I: RowIterator> RowIterator for FilterIterator<I> {
         loop {
             match self.input.next_row()? {
                 Ok(row) => {
-                    let ctx = EvalContext::new(&row.values);
-                    match crate::executor::evaluator::evaluate(&self.predicate, &ctx) {
+                    let mut ctx = EvalContext::new(&row.values);
+                    let result = if let Some(budget) = &mut self.scalar_budget {
+                        let bytes = size_of::<Row>()
+                            + row.values.capacity() * size_of::<SqlValue>()
+                            + row
+                                .values
+                                .iter()
+                                .map(SqlValue::owned_heap_bytes)
+                                .sum::<usize>();
+                        if let Err(err) = budget.try_reserve(bytes as u64) {
+                            return Some(Err(err));
+                        }
+                        ctx.source = Some(std::cell::RefCell::new(budget));
+                        let result = crate::executor::evaluator::evaluate(&self.predicate, &ctx);
+                        budget.reset();
+                        result
+                    } else {
+                        crate::executor::evaluator::evaluate(&self.predicate, &ctx)
+                    };
+                    match result {
                         Ok(SqlValue::Boolean(true)) => return Some(Ok(row)),
                         Ok(_) => continue, // false or null - skip this row
                         Err(e) => return Some(Err(e)),
@@ -158,15 +197,21 @@ enum SortOutput {
     External(ExternalSortState),
 }
 
-// Own complete runs while construction can still fail. Readers take ownership
-// only after every run has been opened successfully.
+#[derive(Clone, Debug)]
+struct SpillRunMeta {
+    path: PathBuf,
+    max_entry_bytes: u64,
+}
+
+// Own complete runs while construction/merging can still fail. Readers take ownership
+// only after every run in a merge batch has been opened successfully.
 #[derive(Default)]
-struct PendingSortRuns(Vec<PathBuf>);
+struct PendingSortRuns(Vec<SpillRunMeta>);
 
 impl Drop for PendingSortRuns {
     fn drop(&mut self) {
-        for path in &self.0 {
-            let _ = std::fs::remove_file(path);
+        for meta in &self.0 {
+            let _ = std::fs::remove_file(&meta.path);
         }
     }
 }
@@ -190,18 +235,15 @@ impl<I: RowIterator> SortIterator<I> {
         policy: Option<MemoryPolicy>,
     ) -> Result<Self> {
         let schema = input.schema().to_vec();
-        let mut tracker = policy.clone().map(MemoryTracker::new);
+        let mut budget = CheckedMemoryBudget::new(policy.clone()).with_stage("sort");
 
         if order_by.is_empty() {
             let mut rows = Vec::new();
             while let Some(result) = input.next_row() {
-                rows.push(result?);
-                if let Some(tracker) = &mut tracker {
-                    let row = rows.last().expect("row just pushed");
-                    tracker
-                        .add_row(&row.values)
-                        .map_err(map_core_memory_error)?;
-                }
+                let row = result?;
+                let row_bytes = row_accounted_bytes(&row)?;
+                budget.try_reserve(row_bytes)?;
+                rows.push(row);
             }
             return Ok(Self {
                 output: SortOutput::InMemory(rows.into_iter()),
@@ -210,12 +252,9 @@ impl<I: RowIterator> SortIterator<I> {
             });
         }
 
-        let allow_spill = policy
-            .as_ref()
-            .and_then(|policy| policy.spill_directory())
-            .is_some();
         let mut runs = PendingSortRuns::default();
         let mut keyed: Vec<(Row, Vec<SqlValue>)> = Vec::new();
+        let mut run_max_bytes = 0u64;
 
         while let Some(result) = input.next_row() {
             let row = result?;
@@ -224,27 +263,23 @@ impl<I: RowIterator> SortIterator<I> {
                 let ctx = EvalContext::new(&row.values);
                 keys.push(crate::executor::evaluator::evaluate(&expr.expr, &ctx)?);
             }
-            if let Some(tracker) = &mut tracker {
-                tracker
-                    .add_row(&row.values)
-                    .map_err(map_core_memory_error)?;
-                tracker.add_values(&keys).map_err(map_core_memory_error)?;
-            }
-            keyed.push((row, keys));
+            let entry_bytes = sort_entry_bytes(&row, &keys)?;
+            budget.check_single(entry_bytes)?;
 
-            if allow_spill && tracker.as_ref().map(|t| t.over_limit()).unwrap_or(false) {
-                let policy = policy
-                    .as_ref()
-                    .ok_or_else(|| ExecutorError::InvalidOperation {
-                        operation: "sort spill".into(),
-                        reason: "spill policy missing".into(),
-                    })?;
-                let path = spill_run(&mut keyed, order_by, policy)?;
-                runs.0.push(path);
-                if let Some(tracker) = &mut tracker {
-                    tracker.reset();
+            if !budget.fits(entry_bytes)? {
+                if budget.allow_spill() && !keyed.is_empty() {
+                    let policy_ref = policy.as_ref().expect("allow_spill implies policy");
+                    let meta = spill_run(&mut keyed, run_max_bytes, order_by, policy_ref)?;
+                    runs.0.push(meta);
+                    run_max_bytes = 0;
+                    budget.reset();
+                } else {
+                    budget.try_reserve(entry_bytes)?;
                 }
             }
+            budget.try_reserve(entry_bytes)?;
+            run_max_bytes = run_max_bytes.max(entry_bytes);
+            keyed.push((row, keys));
         }
 
         if runs.0.is_empty() {
@@ -258,18 +293,13 @@ impl<I: RowIterator> SortIterator<I> {
         }
 
         if !keyed.is_empty() {
-            let policy = policy
-                .as_ref()
-                .ok_or_else(|| ExecutorError::InvalidOperation {
-                    operation: "sort spill".into(),
-                    reason: "spill policy missing".into(),
-                })?;
-            let path = spill_run(&mut keyed, order_by, policy)?;
-            runs.0.push(path);
+            let policy_ref = policy.as_ref().expect("allow_spill implies policy");
+            let meta = spill_run(&mut keyed, run_max_bytes, order_by, policy_ref)?;
+            runs.0.push(meta);
+            budget.reset();
         }
 
-        let external = ExternalSortState::new(order_by.to_vec(), runs.0.clone())?;
-        runs.0.clear();
+        let external = merge_runs_with_budget(runs, order_by, policy.as_ref())?;
 
         Ok(Self {
             output: SortOutput::External(external),
@@ -294,10 +324,11 @@ impl<I: RowIterator> RowIterator for SortIterator<I> {
 
 fn spill_run(
     entries: &mut Vec<(Row, Vec<SqlValue>)>,
+    max_entry_bytes: u64,
     order_by: &[SortExpr],
     policy: &MemoryPolicy,
-) -> Result<PathBuf> {
-    core_spill_run(
+) -> Result<SpillRunMeta> {
+    let path = core_spill_run(
         entries,
         policy,
         "sort-run",
@@ -306,7 +337,117 @@ fn spill_run(
         |keys| RowCodec::encode(keys),
         |row| RowCodec::encode(&row.values),
     )
+    .map_err(map_core_spill_error)?;
+    Ok(SpillRunMeta {
+        path,
+        max_entry_bytes,
+    })
+}
+
+fn open_spill_merge_iter(
+    order_by: Vec<SortExpr>,
+    runs: Vec<PathBuf>,
+) -> Result<SpillMergeIterator<Row, Vec<SqlValue>>> {
+    SpillMergeIterator::new(
+        runs,
+        move |left, right| compare_key_values(left, right, &order_by),
+        |row: &Row| row.row_id,
+        decode_spill_values,
+        |row_id, bytes| decode_spill_values(bytes).map(|values| Row::new(row_id, values)),
+    )
     .map_err(map_core_spill_error)
+}
+
+fn merge_runs_with_budget(
+    mut runs: PendingSortRuns,
+    order_by: &[SortExpr],
+    policy: Option<&MemoryPolicy>,
+) -> Result<ExternalSortState> {
+    let limit = policy.and_then(MemoryPolicy::limit_bytes);
+
+    while runs.0.len() >= 2 {
+        let mut total_worst = Some(0u64);
+        for meta in &runs.0 {
+            total_worst = total_worst.and_then(|acc| acc.checked_add(meta.max_entry_bytes));
+        }
+        let fits_single_pass = match (limit, total_worst) {
+            (None, _) => true,
+            (Some(lim), Some(total)) => total <= lim,
+            (Some(_), None) => false,
+        };
+        if fits_single_pass {
+            break;
+        }
+
+        let Some(lim) = limit else {
+            break;
+        };
+        runs.0.sort_by_key(|meta| meta.max_entry_bytes);
+        let two_way_min = runs.0[0]
+            .max_entry_bytes
+            .checked_add(runs.0[1].max_entry_bytes);
+        if two_way_min.is_none_or(|sum| sum > lim) {
+            return Err(memory_limit_exceeded(two_way_min.unwrap_or(u64::MAX), lim));
+        }
+
+        let policy_ref = policy.ok_or_else(|| ExecutorError::InvalidOperation {
+            operation: "sort spill".into(),
+            reason: "spill policy missing".into(),
+        })?;
+
+        let mut fan_in = 0usize;
+        let mut batch_worst = 0u64;
+        for meta in &runs.0 {
+            if let Some(next_worst) = batch_worst.checked_add(meta.max_entry_bytes)
+                && next_worst <= lim
+            {
+                batch_worst = next_worst;
+                fan_in += 1;
+            } else {
+                break;
+            }
+        }
+        debug_assert!(fan_in >= 2);
+
+        let batch: Vec<SpillRunMeta> = runs.0.drain(..fan_in).collect();
+        let batch_max = batch
+            .iter()
+            .map(|meta| meta.max_entry_bytes)
+            .max()
+            .unwrap_or(0);
+        let batch_paths: Vec<PathBuf> = batch.into_iter().map(|meta| meta.path).collect();
+        let mut merge_iter = open_spill_merge_iter(order_by.to_vec(), batch_paths)?;
+        let (merged_path, _) = write_sorted_spill_run(
+            std::iter::from_fn(move || {
+                merge_iter
+                    .next_entry()
+                    .map(|res| res.map(|e| (e.row, e.keys)))
+            }),
+            policy_ref,
+            "sort-merge",
+            |row: &Row| row.row_id,
+            |keys| RowCodec::encode(keys),
+            |row| RowCodec::encode(&row.values),
+        )
+        .map_err(map_core_spill_error)?;
+        runs.0.push(SpillRunMeta {
+            path: merged_path,
+            max_entry_bytes: batch_max,
+        });
+    }
+
+    if let (Some(lim), Some(only)) = (limit, runs.0.first())
+        && runs.0.len() == 1
+        && only.max_entry_bytes > lim
+    {
+        return Err(memory_limit_exceeded(only.max_entry_bytes, lim));
+    }
+
+    let final_runs = std::mem::take(&mut runs.0)
+        .into_iter()
+        .map(|meta| meta.path)
+        .collect();
+    ExternalSortState::new(order_by.to_vec(), final_runs)
 }
 
 struct ExternalSortState {
@@ -315,15 +456,7 @@ struct ExternalSortState {
 
 impl ExternalSortState {
     fn new(order_by: Vec<SortExpr>, runs: Vec<PathBuf>) -> Result<Self> {
-        let iter = SpillMergeIterator::new(
-            runs,
-            move |left, right| compare_key_values(left, right, &order_by),
-            |row: &Row| row.row_id,
-            decode_spill_values,
-            |row_id, bytes| decode_spill_values(bytes).map(|values| Row::new(row_id, values)),
-        )
-        .map_err(map_core_spill_error)?;
-
+        let iter = open_spill_merge_iter(order_by, runs)?;
         Ok(Self { iter })
     }
 
@@ -331,6 +464,439 @@ impl ExternalSortState {
         self.iter
             .next_item()
             .map(|result| result.map_err(map_core_spill_error))
+    }
+}
+
+/// Streaming bounded heap Top-N (`ORDER BY ... LIMIT N [OFFSET M]`) with `CheckedMemoryBudget`,
+/// replacement non-accumulation, and `SpillToDisk` external-merge fallback.
+pub struct TopNIterator<I: RowIterator> {
+    output: TopNOutput,
+    schema: Vec<ColumnMetadata>,
+    _marker: PhantomData<I>,
+}
+
+enum TopNOutput {
+    InMemory(std::vec::IntoIter<Row>),
+    External {
+        state: ExternalSortState,
+        offset: u64,
+        limit: u64,
+        skipped: u64,
+        yielded: u64,
+    },
+}
+
+struct TopNHeapItem {
+    row: Row,
+    keys: Vec<SqlValue>,
+    seq: u64,
+    bytes: u64,
+    order_by: Arc<[SortExpr]>,
+}
+
+impl PartialEq for TopNHeapItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.seq == other.seq
+    }
+}
+
+impl Eq for TopNHeapItem {}
+
+impl PartialOrd for TopNHeapItem {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopNHeapItem {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Max-heap keeps the worst item (largest in final output order) at the top.
+        compare_key_values(&self.keys, &other.keys, &self.order_by)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+impl<I: RowIterator> TopNIterator<I> {
+    /// Consume `input` and yield rows matching `ORDER BY` + `LIMIT`/`OFFSET`.
+    pub fn new_with_policy(
+        mut input: I,
+        order_by: &[SortExpr],
+        limit: u64,
+        offset: u64,
+        policy: Option<MemoryPolicy>,
+    ) -> Result<Self> {
+        let schema = input.schema().to_vec();
+        if limit == 0 {
+            while let Some(result) = input.next_row() {
+                let _ = result?;
+            }
+            return Ok(Self {
+                output: TopNOutput::InMemory(Vec::new().into_iter()),
+                schema,
+                _marker: PhantomData,
+            });
+        }
+
+        let target_k = usize::try_from(limit.saturating_add(offset)).unwrap_or(usize::MAX);
+        let shared_order: Arc<[SortExpr]> = Arc::from(order_by.to_vec());
+        let mut heap: BinaryHeap<TopNHeapItem> = BinaryHeap::with_capacity(target_k.min(4096));
+        let mut budget = CheckedMemoryBudget::new(policy.clone()).with_stage("topn");
+        let mut runs = PendingSortRuns::default();
+        let mut keyed: Vec<(Row, Vec<SqlValue>)> = Vec::new();
+        let mut run_max_bytes = 0u64;
+        let mut spilling = false;
+        let mut seq = 0u64;
+
+        while let Some(result) = input.next_row() {
+            let row = result?;
+            let mut keys = Vec::with_capacity(order_by.len());
+            for expr in order_by {
+                let ctx = EvalContext::new(&row.values);
+                keys.push(crate::executor::evaluator::evaluate(&expr.expr, &ctx)?);
+            }
+            let entry_bytes = sort_entry_bytes(&row, &keys)?;
+
+            if !spilling {
+                if heap.len() < target_k {
+                    budget.check_single(entry_bytes)?;
+                    if budget.fits(entry_bytes)? {
+                        budget.try_reserve(entry_bytes)?;
+                        run_max_bytes = run_max_bytes.max(entry_bytes);
+                        heap.push(TopNHeapItem {
+                            row,
+                            keys,
+                            seq,
+                            bytes: entry_bytes,
+                            order_by: Arc::clone(&shared_order),
+                        });
+                        seq = seq.saturating_add(1);
+                        continue;
+                    }
+                    if budget.allow_spill() {
+                        spilling = true;
+                        let policy_ref = policy.as_ref().expect("allow_spill implies policy");
+                        for item in heap.drain() {
+                            keyed.push((item.row, item.keys));
+                        }
+                        if !keyed.is_empty() {
+                            let meta = spill_run(&mut keyed, run_max_bytes, order_by, policy_ref)?;
+                            runs.0.push(meta);
+                        }
+                        budget.reset();
+                        budget.try_reserve(entry_bytes)?;
+                        run_max_bytes = entry_bytes;
+                        keyed.push((row, keys));
+                        seq = seq.saturating_add(1);
+                        continue;
+                    }
+                    budget.try_reserve(entry_bytes)?;
+                    unreachable!("over-limit reserve returns Err");
+                }
+
+                // Heap is at capacity target_k: only accept if strictly better than worst.
+                let replaces_worst = heap.peek().is_some_and(|worst| {
+                    compare_key_values(&keys, &worst.keys, order_by) == Ordering::Less
+                });
+                if !replaces_worst {
+                    seq = seq.saturating_add(1);
+                    continue;
+                }
+                budget.check_single(entry_bytes)?;
+                let worst_bytes = heap.peek().expect("heap has target_k items").bytes;
+                if entry_bytes <= worst_bytes {
+                    budget.release(worst_bytes - entry_bytes)?;
+                    heap.pop();
+                    heap.push(TopNHeapItem {
+                        row,
+                        keys,
+                        seq,
+                        bytes: entry_bytes,
+                        order_by: Arc::clone(&shared_order),
+                    });
+                    seq = seq.saturating_add(1);
+                    continue;
+                }
+                let delta = entry_bytes - worst_bytes;
+                if budget.fits(delta)? {
+                    budget.release(worst_bytes)?;
+                    budget.try_reserve(entry_bytes)?;
+                    heap.pop();
+                    heap.push(TopNHeapItem {
+                        row,
+                        keys,
+                        seq,
+                        bytes: entry_bytes,
+                        order_by: Arc::clone(&shared_order),
+                    });
+                    seq = seq.saturating_add(1);
+                    continue;
+                }
+                if budget.allow_spill() {
+                    spilling = true;
+                    let policy_ref = policy.as_ref().expect("allow_spill implies policy");
+                    heap.pop();
+                    let mut spill_max = 0u64;
+                    for item in heap.drain() {
+                        spill_max = spill_max.max(item.bytes);
+                        keyed.push((item.row, item.keys));
+                    }
+                    if !keyed.is_empty() {
+                        let meta = spill_run(&mut keyed, spill_max, order_by, policy_ref)?;
+                        runs.0.push(meta);
+                    }
+                    budget.reset();
+                    budget.try_reserve(entry_bytes)?;
+                    run_max_bytes = entry_bytes;
+                    keyed.push((row, keys));
+                    seq = seq.saturating_add(1);
+                    continue;
+                }
+                budget.try_reserve(delta)?;
+                unreachable!("over-limit delta reserve returns Err");
+            }
+
+            // Spill fallback mode once K exceeded the budget.
+            budget.check_single(entry_bytes)?;
+            if !budget.fits(entry_bytes)? {
+                let policy_ref = policy.as_ref().expect("allow_spill implies policy");
+                if !keyed.is_empty() {
+                    let meta = spill_run(&mut keyed, run_max_bytes, order_by, policy_ref)?;
+                    runs.0.push(meta);
+                    run_max_bytes = 0;
+                    budget.reset();
+                }
+            }
+            budget.try_reserve(entry_bytes)?;
+            run_max_bytes = run_max_bytes.max(entry_bytes);
+            keyed.push((row, keys));
+            seq = seq.saturating_add(1);
+        }
+
+        if !spilling {
+            let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+            let take = usize::try_from(limit).unwrap_or(usize::MAX);
+            let rows = heap
+                .into_sorted_vec()
+                .into_iter()
+                .skip(skip)
+                .take(take)
+                .map(|item| item.row)
+                .collect::<Vec<_>>();
+            return Ok(Self {
+                output: TopNOutput::InMemory(rows.into_iter()),
+                schema,
+                _marker: PhantomData,
+            });
+        }
+
+        if !keyed.is_empty() {
+            let policy_ref = policy.as_ref().expect("allow_spill implies policy");
+            let meta = spill_run(&mut keyed, run_max_bytes, order_by, policy_ref)?;
+            runs.0.push(meta);
+            budget.reset();
+        }
+        let state = merge_runs_with_budget(runs, order_by, policy.as_ref())?;
+        Ok(Self {
+            output: TopNOutput::External {
+                state,
+                offset,
+                limit,
+                skipped: 0,
+                yielded: 0,
+            },
+            schema,
+            _marker: PhantomData,
+        })
+    }
+}
+
+impl<I: RowIterator> RowIterator for TopNIterator<I> {
+    fn next_row(&mut self) -> Option<Result<Row>> {
+        match &mut self.output {
+            TopNOutput::InMemory(iter) => iter.next().map(Ok),
+            TopNOutput::External {
+                state,
+                offset,
+                limit,
+                skipped,
+                yielded,
+            } => {
+                if *yielded >= *limit {
+                    return None;
+                }
+                loop {
+                    let row = match state.next_row()? {
+                        Ok(row) => row,
+                        Err(err) => return Some(Err(err)),
+                    };
+                    if *skipped < *offset {
+                        *skipped += 1;
+                        continue;
+                    }
+                    *yielded += 1;
+                    return Some(Ok(row));
+                }
+            }
+        }
+    }
+
+    fn schema(&self) -> &[ColumnMetadata] {
+        &self.schema
+    }
+}
+
+/// Streaming row projection iterator preserving `row.row_id`.
+pub struct ProjectIterator<I: RowIterator> {
+    pub(super) project_winner: bool,
+    scalar_fts: bool,
+    budget: CheckedMemoryBudget,
+    input: I,
+    projection: Projection,
+    input_schema: Vec<ColumnMetadata>,
+    output_schema: Vec<ColumnMetadata>,
+}
+
+pub(super) fn contains_scalar_fts(expr: &TypedExpr) -> bool {
+    use crate::planner::typed_expr::TypedExprKind;
+    match &expr.kind {
+        TypedExprKind::BinaryOp {
+            op: crate::ast::expr::BinaryOp::TsMatch,
+            ..
+        } => true,
+        TypedExprKind::FunctionCall { name, .. }
+            if ["ts_rank", "ts_headline"]
+                .iter()
+                .any(|f| name.eq_ignore_ascii_case(f)) =>
+        {
+            true
+        }
+        _ => super::subquery_plan::expr_children(expr)
+            .into_iter()
+            .any(contains_scalar_fts),
+    }
+}
+
+impl<I: RowIterator> ProjectIterator<I> {
+    /// Creates a streaming projection iterator over `input`.
+    pub fn new(input: I, projection: Projection) -> Result<Self> {
+        Self::with_policy(input, projection, None)
+    }
+
+    pub(crate) fn with_policy(
+        input: I,
+        projection: Projection,
+        policy: Option<&MemoryPolicy>,
+    ) -> Result<Self> {
+        let input_schema = input.schema().to_vec();
+        let columns =
+            crate::executor::query::project::projected_columns(&projection, &input_schema)?;
+        let output_schema = columns
+            .into_iter()
+            .map(|col| ColumnMetadata::new(col.name, col.data_type))
+            .collect();
+        Ok(Self {
+            input,
+            project_winner: false,
+            scalar_fts: matches!(&projection, Projection::Columns(columns) if columns.iter().any(|c| contains_scalar_fts(&c.expr))),
+            projection,
+            input_schema,
+            output_schema,
+            budget: CheckedMemoryBudget::new(policy.cloned()).with_stage("projection"),
+        })
+    }
+}
+
+fn column_index(expr: &TypedExpr) -> Option<usize> {
+    match expr.kind {
+        crate::planner::typed_expr::TypedExprKind::ColumnRef { column_index, .. } => {
+            Some(column_index)
+        }
+        _ => None,
+    }
+}
+
+impl<I: RowIterator> RowIterator for ProjectIterator<I> {
+    fn next_row(&mut self) -> Option<Result<Row>> {
+        let mut row = match self.input.next_row()? {
+            Ok(row) => row,
+            Err(err) => return Some(Err(err)),
+        };
+        let row_id = row.row_id;
+        if self.project_winner
+            && let Projection::Columns(columns) = &self.projection
+            && columns
+                .iter()
+                .all(|column| column_index(&column.expr).is_some_and(|idx| idx < row.values.len()))
+        {
+            let result = (|| {
+                let incoming = size_of::<Row>()
+                    + row.values.capacity() * size_of::<SqlValue>()
+                    + row
+                        .values
+                        .iter()
+                        .map(SqlValue::owned_heap_bytes)
+                        .sum::<usize>();
+                self.budget
+                    .try_reserve((incoming + columns.len() * size_of::<SqlValue>()) as u64)?;
+                let mut output = Vec::with_capacity(columns.len());
+                for (position, column) in columns.iter().enumerate() {
+                    let idx = column_index(&column.expr).expect("checked column projection");
+                    let value = &mut row.values[idx];
+                    let needed_again = columns[position + 1..]
+                        .iter()
+                        .any(|later| column_index(&later.expr) == Some(idx));
+                    if needed_again {
+                        self.budget.try_reserve(value.owned_heap_bytes() as u64)?;
+                        output.push(value.clone());
+                    } else {
+                        output.push(std::mem::replace(value, SqlValue::Null));
+                    }
+                }
+                Ok(Row::new(row_id, output))
+            })();
+            drop(row);
+            self.budget.reset();
+            return Some(result);
+        }
+        if self.scalar_fts
+            && let Projection::Columns(columns) = &self.projection
+        {
+            let result = (|| {
+                let input = size_of::<Row>()
+                    + row.values.capacity() * size_of::<SqlValue>()
+                    + row
+                        .values
+                        .iter()
+                        .map(SqlValue::owned_heap_bytes)
+                        .sum::<usize>();
+                self.budget
+                    .try_reserve((input + columns.len() * size_of::<SqlValue>()) as u64)?;
+                let mut values = Vec::with_capacity(columns.len());
+                for column in columns {
+                    let mut ctx = EvalContext::new(&row.values);
+                    ctx.source = Some(std::cell::RefCell::new(&mut self.budget));
+                    let value =
+                        crate::executor::evaluator::fts::owned_argument(&column.expr, &ctx)?;
+                    values.push(value);
+                }
+                Ok(Row::new(row_id, values))
+            })();
+            drop(row);
+            self.budget.reset();
+            return Some(result);
+        }
+        match crate::executor::query::project::project_row_values(
+            &row,
+            &self.projection,
+            &self.input_schema,
+        ) {
+            Ok(values) => Some(Ok(Row::new(row_id, values))),
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    fn schema(&self) -> &[ColumnMetadata] {
+        &self.output_schema
     }
 }
 
@@ -560,6 +1126,10 @@ pub struct LimitIterator<I: RowIterator> {
     tie_keys: Vec<SortExpr>,
     /// Sort-key values of the most recently yielded row (WITH TIES).
     boundary: Option<Vec<SqlValue>>,
+    /// Byte size currently charged in `budget` for `boundary`.
+    boundary_bytes: u64,
+    /// Checked memory budget for WITH TIES boundary key retention.
+    budget: CheckedMemoryBudget,
     /// Set once a non-peer row ends the tie scan.
     done: bool,
 }
@@ -567,7 +1137,7 @@ pub struct LimitIterator<I: RowIterator> {
 impl<I: RowIterator> LimitIterator<I> {
     /// Creates a new limit iterator with the given LIMIT and OFFSET.
     pub fn new(input: I, limit: Option<u64>, offset: Option<u64>) -> Self {
-        Self::with_ties(input, limit, offset, Vec::new())
+        Self::with_ties_and_policy(input, limit, offset, Vec::new(), None)
     }
 
     /// Creates a limit iterator that keeps boundary peers (FETCH ... WITH TIES).
@@ -580,6 +1150,17 @@ impl<I: RowIterator> LimitIterator<I> {
         offset: Option<u64>,
         tie_keys: Vec<SortExpr>,
     ) -> Self {
+        Self::with_ties_and_policy(input, limit, offset, tie_keys, None)
+    }
+
+    /// Creates a limit iterator keeping boundary peers while enforcing `policy`.
+    pub fn with_ties_and_policy(
+        input: I,
+        limit: Option<u64>,
+        offset: Option<u64>,
+        tie_keys: Vec<SortExpr>,
+        policy: Option<MemoryPolicy>,
+    ) -> Self {
         Self {
             input,
             limit,
@@ -588,8 +1169,30 @@ impl<I: RowIterator> LimitIterator<I> {
             yielded: 0,
             tie_keys,
             boundary: None,
+            boundary_bytes: 0,
+            budget: CheckedMemoryBudget::new(policy).with_stage("limit_ties"),
             done: false,
         }
+    }
+
+    fn clear_boundary(&mut self) {
+        self.boundary = None;
+        self.boundary_bytes = 0;
+        self.budget.reset();
+    }
+
+    fn set_boundary(&mut self, keys: Vec<SqlValue>) -> Result<()> {
+        let new_bytes = keys_accounted_bytes(&keys)?;
+        let prev_bytes = self.boundary_bytes;
+        if prev_bytes > 0 {
+            self.budget.release(prev_bytes)?;
+            self.boundary = None;
+            self.boundary_bytes = 0;
+        }
+        self.budget.try_reserve(new_bytes)?;
+        self.boundary_bytes = new_bytes;
+        self.boundary = Some(keys);
+        Ok(())
     }
 
     fn row_keys(&self, row: &Row) -> Result<Vec<SqlValue>> {
@@ -618,6 +1221,7 @@ impl<I: RowIterator> RowIterator for LimitIterator<I> {
             // counted row's key. LIMIT 0 (no boundary) yields nothing.
             let Some(boundary) = self.boundary.clone() else {
                 self.done = true;
+                self.clear_boundary();
                 return None;
             };
             return match self.input.next_row() {
@@ -630,12 +1234,14 @@ impl<I: RowIterator> RowIterator for LimitIterator<I> {
                         Some(Ok(row))
                     } else {
                         self.done = true;
+                        self.clear_boundary();
                         None
                     }
                 }
                 Some(Err(error)) => Some(Err(error)),
                 None => {
                     self.done = true;
+                    self.clear_boundary();
                     None
                 }
             };
@@ -658,8 +1264,8 @@ impl<I: RowIterator> RowIterator for LimitIterator<I> {
                     }
 
                     if !self.tie_keys.is_empty() {
-                        match self.row_keys(&row) {
-                            Ok(keys) => self.boundary = Some(keys),
+                        match self.row_keys(&row).and_then(|keys| self.set_boundary(keys)) {
+                            Ok(()) => {}
                             Err(error) => return Some(Err(error)),
                         }
                     }

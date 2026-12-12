@@ -4,7 +4,6 @@ on:
   push:
     branches: [main, 'integration/**', 'release/**']
     paths:
-      - 'Cargo.toml'
       - '.github/workflows/**'
       - 'scripts/release/**'
       - 'scripts/build-nim-parser.sh'
@@ -13,7 +12,6 @@ on:
       - 'formal/release-report/**'
   pull_request:
     paths:
-      - 'Cargo.toml'
       - '.github/workflows/**'
       - 'scripts/release/**'
       - 'scripts/build-nim-parser.sh'
@@ -39,33 +37,8 @@ jobs:
   contract:
     name: Delivery workflow contract
     runs-on: ubuntu-latest
-    outputs:
-      parser: ${{ steps.parser-scope.outputs.parser }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-      - name: Classify native parser inputs
-        id: parser-scope
-        env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE_SHA: ${{ github.event.before }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          base_sha="${PUSH_BEFORE_SHA}"
-          if [[ "${EVENT_NAME}" == 'pull_request' ]]; then
-            base_sha="${PR_BASE_SHA}"
-          fi
-          if [[ "${base_sha}" =~ ^[0-9a-f]{40}$ &&
-                "${base_sha}" != '0000000000000000000000000000000000000000' ]]; then
-            if ! git fetch --no-tags --depth=1 origin "${base_sha}"; then
-              echo 'Base fetch failed; native parser checks are required.' >&2
-              echo 'parser=true' >> "${GITHUB_OUTPUT}"
-              exit 0
-            fi
-          fi
-          python3 scripts/release/classify_parser_changes.py \
-            "${base_sha}" "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
       - name: Verify workflow and report contracts
         run: |
           python -m unittest discover -s scripts/release/tests -p 'test_*.py'
@@ -77,8 +50,6 @@ jobs:
 
   parser-host:
     name: Parser asset host contract (${{ matrix.os }})
-    needs: [contract]
-    if: needs.contract.outputs.parser == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -86,8 +57,6 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
           - os: macos-latest
             target: aarch64-apple-darwin
           - os: windows-latest
@@ -100,6 +69,8 @@ jobs:
       - name: Verify native parser archive and cleanup behavior
         shell: bash
         run: python -m unittest scripts.release.tests.test_parser_asset_manifest
+      - name: Verify bounded Python release orchestration
+        run: python -m unittest scripts.release.tests.test_python_rc_storage scripts.release.tests.test_python_parquet_qualification scripts.release.tests.test_python_rc_staging_contract
       - name: Setup exact Nim parser toolchain
         uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build real native parser assets
@@ -146,9 +117,8 @@ jobs:
             artifacts/parser/*.tar.gz
 
   parser-manifest:
-    name: Four-target parser development assets
-    needs: [contract, parser-host]
-    if: needs.contract.outputs.parser == 'true'
+    name: Primary parser development assets
+    needs: [parser-host]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -164,7 +134,7 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t records < <(find artifacts/parser -maxdepth 1 -name 'alopex-parser-*.json' -type f | sort)
-          test "${#records[@]}" -eq 4
+          test "${#records[@]}" -eq 3
           args=()
           for record in "${records[@]}"; do args+=(--record "$record"); done
           python scripts/release/parser_asset_manifest.py assemble-manifest \

@@ -48,8 +48,6 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
-#[cfg(not(target_arch = "wasm32"))]
-use tracing::warn;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::lsm::checkpoint::{save_checkpoint_meta, CheckpointMeta};
@@ -61,7 +59,7 @@ use crate::lsm::wal::{WalConfig, WalWriter, WAL_FORMAT_VERSION};
 use crate::storage::compression::CompressionAlgorithm;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::storage::format::{
-    AlopexFileReader, AlopexFileWriter, FileFlags, FileReader, FileSource, FileVersion, SectionType,
+    AlopexFileReader, AlopexFileWriter, FileFlags, FileReader, FileVersion, SectionType,
 };
 
 /// Manifest 形式のバージョン。前方互換を明示的に拒否するために使う。
@@ -302,11 +300,32 @@ pub(crate) fn write_container(
     tables: &[SSTableMeta],
     converged_lsn: u64,
 ) -> Result<ConvergeResult> {
+    write_container_version(
+        container,
+        sst_dir,
+        tables,
+        converged_lsn,
+        WAL_FORMAT_VERSION,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_container_version(
+    container: &Path,
+    sst_dir: &Path,
+    tables: &[SSTableMeta],
+    converged_lsn: u64,
+    wal_format_version: u16,
+) -> Result<ConvergeResult> {
+    let version = if wal_format_version == super::wal::overflow::FORMAT_VERSION {
+        FileVersion::WAL_OVERFLOW
+    } else {
+        FileVersion::CURRENT
+    };
     let started = std::time::Instant::now();
     let created_at_ms = now_ms();
 
-    let mut writer =
-        AlopexFileWriter::new(container.to_path_buf(), FileVersion::CURRENT, FileFlags(0))?;
+    let mut writer = AlopexFileWriter::new(container.to_path_buf(), version, FileFlags(0))?;
 
     let mut manifest_tables = Vec::with_capacity(tables.len());
     let mut total_entries = 0u64;
@@ -344,7 +363,7 @@ pub(crate) fn write_container(
             next_timestamp: converged_lsn.saturating_add(1),
             created_at_ms,
             sstable_format_version: sstable_format_version(),
-            wal_format_version: WAL_FORMAT_VERSION,
+            wal_format_version,
             tables: manifest_tables.clone(),
         };
         writer.add_section_with_compression(
@@ -400,8 +419,15 @@ pub(crate) fn rehydrate(
     data_dir: &Path,
     wal_config: &WalConfig,
 ) -> Result<RehydrateOutcome> {
-    let reader = AlopexFileReader::open(FileSource::Path(container.to_path_buf()))?;
-    reader.header().check_compatibility(&FileVersion::CURRENT)?;
+    let reader = AlopexFileReader::open_lsm_container(container)?;
+    reader
+        .header()
+        .check_compatibility(&FileVersion::MAX_SUPPORTED)?;
+    let wal_version = if reader.header().version == FileVersion::WAL_OVERFLOW {
+        super::wal::overflow::FORMAT_VERSION
+    } else {
+        WAL_FORMAT_VERSION
+    };
 
     let entries = reader.section_index().entries.clone();
     let sstable_count = entries
@@ -419,9 +445,9 @@ pub(crate) fn rehydrate(
         None if sstable_count == 0 => {
             // No payload at all: a legitimately empty database. This is also the
             // shape the v0.1 compatibility fixtures use.
-            fs::create_dir_all(data_dir.join(SIDECAR_SST_DIR))?;
+            crate::storage::publication::create_dir_all(&data_dir.join(SIDECAR_SST_DIR))?;
             let converged_lsn = reader.footer().wal_sequence_number;
-            finish_rehydrate(data_dir, wal_config, converged_lsn)?;
+            finish_rehydrate(data_dir, wal_config, converged_lsn, wal_version)?;
             return Ok(RehydrateOutcome {
                 converged_lsn,
                 tables_restored: 0,
@@ -437,8 +463,13 @@ pub(crate) fn rehydrate(
         }
     };
 
+    if manifest.wal_format_version > wal_version {
+        return Err(Error::InvalidFormat(
+            "container manifest WAL version exceeds its fence".into(),
+        ));
+    }
     let sst_dir = data_dir.join(SIDECAR_SST_DIR);
-    fs::create_dir_all(&sst_dir)?;
+    crate::storage::publication::create_dir_all(&sst_dir)?;
 
     let mut bytes_read = 0u64;
     for table in &manifest.tables {
@@ -463,13 +494,13 @@ pub(crate) fn rehydrate(
             .truncate(true)
             .open(&tmp)?;
         file.write_all(&bytes)?;
-        file.sync_data()?;
+        file.sync_all()?;
         drop(file);
-        fs::rename(&tmp, &target)?;
+        crate::storage::publication::replace_file(&tmp, &target)?;
     }
     sync_dir(&sst_dir)?;
 
-    finish_rehydrate(data_dir, wal_config, manifest.converged_lsn)?;
+    finish_rehydrate(data_dir, wal_config, manifest.converged_lsn, wal_version)?;
     Ok(RehydrateOutcome {
         converged_lsn: manifest.converged_lsn,
         tables_restored: manifest.tables.len(),
@@ -512,7 +543,12 @@ fn read_manifest(
 /// Recreate `checkpoint.meta` and a fresh empty WAL so the normal recovery path
 /// resumes the timestamp oracle above `converged_lsn` (裁定 D5).
 #[cfg(not(target_arch = "wasm32"))]
-fn finish_rehydrate(data_dir: &Path, wal_config: &WalConfig, converged_lsn: u64) -> Result<()> {
+fn finish_rehydrate(
+    data_dir: &Path,
+    wal_config: &WalConfig,
+    converged_lsn: u64,
+    wal_version: u16,
+) -> Result<()> {
     let checkpoint_path = data_dir.join(SIDECAR_CHECKPOINT_FILE);
     save_checkpoint_meta(
         &checkpoint_path,
@@ -520,12 +556,24 @@ fn finish_rehydrate(data_dir: &Path, wal_config: &WalConfig, converged_lsn: u64)
     )?;
 
     let wal_path = data_dir.join(SIDECAR_WAL_FILE);
-    let writer = WalWriter::create(
-        &wal_path,
-        wal_config.clone(),
-        1,
-        converged_lsn.saturating_add(1),
-    )?;
+    let writer = if wal_version == super::wal::overflow::FORMAT_VERSION {
+        crate::storage::publication::create_dir_all(
+            &data_dir.join(super::overflow::SPOOL_DIRECTORY),
+        )?;
+        WalWriter::create_overflow(
+            &wal_path,
+            wal_config.clone(),
+            1,
+            converged_lsn.saturating_add(1),
+        )?
+    } else {
+        WalWriter::create(
+            &wal_path,
+            wal_config.clone(),
+            1,
+            converged_lsn.saturating_add(1),
+        )?
+    };
     drop(writer);
     sync_parent_dir(&wal_path)?;
     Ok(())
@@ -533,9 +581,12 @@ fn finish_rehydrate(data_dir: &Path, wal_config: &WalConfig, converged_lsn: u64)
 
 /// Delete a sidecar working directory that a container has fully superseded.
 ///
-/// Removal order is fixed (裁定 D8): the WAL goes first, so a crash mid-prune
+/// Removal order is fixed (裁定 D8): the live WAL name goes first, so a crash mid-prune
 /// leaves a directory that [`sidecar_is_live`] classifies as dead and the next
 /// open safely discards and re-hydrates it.
+/// Windows retires the WAL with a non-replacing write-through move before any
+/// deletion. Later removals need not serve as the durability boundary: even if
+/// debris reappears after a crash, the live WAL name has already been retired.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn prune_sidecar(data_dir: &Path) -> Result<()> {
     if !data_dir.exists() {
@@ -543,6 +594,13 @@ pub(crate) fn prune_sidecar(data_dir: &Path) -> Result<()> {
     }
     let wal_path = data_dir.join(SIDECAR_WAL_FILE);
     if wal_path.exists() {
+        #[cfg(windows)]
+        crate::storage::publication::windows::publish(
+            &wal_path,
+            &data_dir.join("lsm.wal.pruned"),
+            false,
+        )?;
+        #[cfg(not(windows))]
         fs::remove_file(&wal_path)?;
         sync_parent_dir(&wal_path)?;
     }
@@ -561,10 +619,12 @@ pub(crate) fn prune_sidecar(data_dir: &Path) -> Result<()> {
 
 /// Discard a dead sidecar left over from an interrupted prune.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn discard_dead_sidecar(data_dir: &Path) {
-    if let Err(err) = fs::remove_dir_all(data_dir) {
-        warn!(error = %err, path = ?data_dir, "failed to discard a dead sidecar directory");
-    }
+pub(crate) fn discard_dead_sidecar(data_dir: &Path) -> Result<()> {
+    // Rehydrating over debris after a sharing/permission failure could publish
+    // a live WAL beside stale SST files. Reject open and leave the container as
+    // the authority until the entire dead sidecar can be removed.
+    fs::remove_dir_all(data_dir)?;
+    Ok(())
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

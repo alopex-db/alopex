@@ -14,9 +14,50 @@ use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod operations;
+/// Explicit native WAL v3 reference writing and bounded spool recovery.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod overflow;
+/// Bounded overflow spool framing, shared by the explicit native v3 APIs.
+pub mod spool;
+
 #[cfg(test)]
 thread_local! {
     static WAL_SYNC_CALLS: Cell<usize> = const { Cell::new(0) };
+    static WAL_FAIL_AFTER_PREFIX: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+#[cfg(all(test, not(windows), not(target_arch = "wasm32")))]
+pub(crate) fn fail_next_wal_payload_after(prefix_bytes: usize) {
+    WAL_FAIL_AFTER_PREFIX.with(|fault| fault.set(Some(prefix_bytes)));
+}
+
+fn write_all_bytes(writer: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    writer.write_all(bytes)
+}
+
+#[cfg(test)]
+struct FailAfterPrefix<'a> {
+    file: &'a mut File,
+    remaining: usize,
+}
+
+#[cfg(test)]
+impl Write for FailAfterPrefix<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 {
+            return Err(std::io::Error::other("injected WAL payload write failure"));
+        }
+        let count = bytes.len().min(self.remaining);
+        let written = self.file.write(&bytes[..count])?;
+        self.remaining -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
 }
 
 #[cfg(test)]
@@ -193,12 +234,16 @@ impl WalSegmentHeader {
 
     /// Deserialize and validate a header.
     pub fn from_bytes(bytes: &[u8; WAL_SEGMENT_HEADER_SIZE]) -> Result<Self> {
+        Self::from_bytes_version(bytes, WAL_VERSION)
+    }
+
+    fn from_bytes_version(bytes: &[u8; WAL_SEGMENT_HEADER_SIZE], expected: u16) -> Result<Self> {
         if bytes[0..4] != WAL_MAGIC {
             return Err(Error::InvalidFormat("WAL magic mismatch".into()));
         }
 
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != WAL_VERSION {
+        if version != expected {
             return Err(Error::InvalidFormat(format!(
                 "unsupported WAL version: {version}"
             )));
@@ -426,7 +471,9 @@ impl WalEntry {
         let lsn = u64::from_le_bytes(buf[0..8].try_into().expect("fixed slice length"));
         let payload_and_crc_len =
             u32::from_le_bytes(buf[8..12].try_into().expect("fixed slice length")) as usize;
-        let total_len = WAL_ENTRY_FIXED_HEADER + payload_and_crc_len;
+        let total_len = WAL_ENTRY_FIXED_HEADER
+            .checked_add(payload_and_crc_len)
+            .ok_or_else(|| Error::InvalidFormat("WAL entry length overflow".into()))?;
         if buf.len() < total_len {
             return Err(Error::InvalidFormat(
                 "buffer truncated for WAL entry payload".into(),
@@ -455,8 +502,9 @@ impl WalEntry {
             WalEntryType::Put => {
                 let (key_len, key_len_bytes) = decode_varint(&body[cursor..])?;
                 cursor += key_len_bytes;
-                let key_len = key_len as usize;
-                if body_len < cursor + key_len {
+                let key_len = usize::try_from(key_len)
+                    .map_err(|_| Error::InvalidFormat("WAL key length overflow".into()))?;
+                if key_len > body_len - cursor {
                     return Err(Error::InvalidFormat("WAL entry truncated (key)".into()));
                 }
                 let key = body[cursor..cursor + key_len].to_vec();
@@ -464,8 +512,9 @@ impl WalEntry {
 
                 let (val_len, val_len_bytes) = decode_varint(&body[cursor..])?;
                 cursor += val_len_bytes;
-                let val_len = val_len as usize;
-                if body_len < cursor + val_len {
+                let val_len = usize::try_from(val_len)
+                    .map_err(|_| Error::InvalidFormat("WAL value length overflow".into()))?;
+                if val_len > body_len - cursor {
                     return Err(Error::InvalidFormat("WAL entry truncated (value)".into()));
                 }
                 let value = body[cursor..cursor + val_len].to_vec();
@@ -482,8 +531,9 @@ impl WalEntry {
             WalEntryType::Delete => {
                 let (key_len, key_len_bytes) = decode_varint(&body[cursor..])?;
                 cursor += key_len_bytes;
-                let key_len = key_len as usize;
-                if body_len < cursor + key_len {
+                let key_len = usize::try_from(key_len)
+                    .map_err(|_| Error::InvalidFormat("WAL key length overflow".into()))?;
+                if key_len > body_len - cursor {
                     return Err(Error::InvalidFormat("WAL entry truncated (key)".into()));
                 }
                 let key = body[cursor..cursor + key_len].to_vec();
@@ -506,8 +556,11 @@ impl WalEntry {
             WalEntryType::Batch => {
                 let (op_count, op_count_bytes) = decode_varint(&body[cursor..])?;
                 cursor += op_count_bytes;
-                let op_count = op_count as usize;
-                let mut ops = Vec::with_capacity(op_count);
+                let op_count = usize::try_from(op_count)
+                    .map_err(|_| Error::InvalidFormat("WAL operation count overflow".into()))?;
+                // Never reserve from an untrusted count. Only validated operations
+                // grow this vector; malformed counts stop at the bounded body.
+                let mut ops = Vec::new();
                 for _ in 0..op_count {
                     if cursor >= body_len {
                         return Err(Error::InvalidFormat(
@@ -519,8 +572,9 @@ impl WalEntry {
 
                     let (key_len, key_len_bytes) = decode_varint(&body[cursor..])?;
                     cursor += key_len_bytes;
-                    let key_len = key_len as usize;
-                    if body_len < cursor + key_len {
+                    let key_len = usize::try_from(key_len)
+                        .map_err(|_| Error::InvalidFormat("WAL key length overflow".into()))?;
+                    if key_len > body_len - cursor {
                         return Err(Error::InvalidFormat("WAL batch truncated (key)".into()));
                     }
                     let key = body[cursor..cursor + key_len].to_vec();
@@ -528,8 +582,9 @@ impl WalEntry {
 
                     let (val_len, val_len_bytes) = decode_varint(&body[cursor..])?;
                     cursor += val_len_bytes;
-                    let val_len = val_len as usize;
-                    if body_len < cursor + val_len {
+                    let val_len = usize::try_from(val_len)
+                        .map_err(|_| Error::InvalidFormat("WAL value length overflow".into()))?;
+                    if val_len > body_len - cursor {
                         return Err(Error::InvalidFormat("WAL batch truncated (value)".into()));
                     }
                     let value = if op_type == WalOpType::Delete {
@@ -578,6 +633,9 @@ fn decode_varint(data: &[u8]) -> Result<(u64, usize)> {
     let mut shift = 0;
     for (i, &byte) in data.iter().enumerate() {
         let bits = (byte & 0x7F) as u64;
+        if shift == 63 && bits > 1 {
+            return Err(Error::InvalidFormat("varint overflow".into()));
+        }
         result |= bits << shift;
         if byte & 0x80 == 0 {
             return Ok((result, i + 1));
@@ -644,16 +702,26 @@ fn segment_header_offset(segment_size: u64, segment_index: u64) -> u64 {
     (WAL_SECTION_HEADER_SIZE as u64) + (segment_index * segment_size)
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
 fn read_segment_header(
     file: &mut File,
     segment_size: u64,
     segment_index: u64,
 ) -> Result<WalSegmentHeader> {
+    read_segment_header_version(file, segment_size, segment_index, WAL_VERSION)
+}
+
+fn read_segment_header_version(
+    file: &mut File,
+    segment_size: u64,
+    segment_index: u64,
+    version: u16,
+) -> Result<WalSegmentHeader> {
     let off = segment_header_offset(segment_size, segment_index);
     file.seek(SeekFrom::Start(off))?;
     let mut bytes = [0u8; WAL_SEGMENT_HEADER_SIZE];
     file.read_exact(&mut bytes)?;
-    WalSegmentHeader::from_bytes(&bytes).map_err(|err| Error::CorruptedSegment {
+    WalSegmentHeader::from_bytes_version(&bytes, version).map_err(|err| Error::CorruptedSegment {
         segment_id: segment_index,
         reason: format!("WAL segment header invalid: {err}"),
     })
@@ -743,7 +811,10 @@ impl WalWriter {
             let offset_in_segment = logical_offset % self.segment_data_len;
             if offset_in_segment == 0 {
                 let segment_index = logical_offset / self.segment_data_len;
-                let header = WalSegmentHeader::new(self.segment_id_base + segment_index, entry_lsn);
+                let mut header =
+                    WalSegmentHeader::new(self.segment_id_base + segment_index, entry_lsn);
+                header.version = self.format_version;
+                header.crc32 = header.compute_crc();
                 write_segment_header(&mut self.file, self.segment_size, segment_index, &header)?;
             }
             let remaining_in_segment = (self.segment_data_len - offset_in_segment) as usize;
@@ -752,7 +823,18 @@ impl WalWriter {
             let phys =
                 ring_logical_to_physical(logical_offset, self.segment_size, self.segment_data_len)?;
             self.file.seek(SeekFrom::Start(phys))?;
-            self.file.write_all(&data[..chunk_len])?;
+            #[cfg(test)]
+            if let Some(prefix_len) = WAL_FAIL_AFTER_PREFIX.with(|fault| fault.take()) {
+                let mut writer = FailAfterPrefix {
+                    file: &mut self.file,
+                    remaining: prefix_len.min(chunk_len),
+                };
+                write_all_bytes(&mut writer, &data[..chunk_len])?;
+            } else {
+                write_all_bytes(&mut self.file, &data[..chunk_len])?;
+            }
+            #[cfg(not(test))]
+            write_all_bytes(&mut self.file, &data[..chunk_len])?;
 
             logical_offset = (logical_offset + (chunk_len as u64)) % self.ring_len;
             data = &data[chunk_len..];
@@ -780,6 +862,34 @@ mod tests {
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
     use tempfile::tempdir;
+
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        max_write: usize,
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let count = bytes.len().min(self.max_write);
+            self.bytes.extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_all_retries_successful_short_writes() {
+        let expected = b"short writes are completed";
+        let mut writer = ShortWriter {
+            bytes: Vec::new(),
+            max_write: 3,
+        };
+        write_all_bytes(&mut writer, expected).unwrap();
+        assert_eq!(writer.bytes, expected);
+    }
 
     #[test]
     fn segment_header_roundtrip() {
@@ -1282,6 +1392,8 @@ impl WalSectionHeader {
 #[derive(Debug)]
 pub struct WalWriter {
     file: File,
+    format_version: u16,
+    poisoned: bool,
     config: WalConfig,
     section_header: WalSectionHeader,
     segment_id_base: u64,
@@ -1321,6 +1433,16 @@ impl WalWriter {
         segment_id_base: u64,
         first_lsn: u64,
     ) -> Result<Self> {
+        Self::create_version(path, config, segment_id_base, first_lsn, WAL_VERSION)
+    }
+
+    fn create_version(
+        path: &Path,
+        config: WalConfig,
+        segment_id_base: u64,
+        first_lsn: u64,
+        format_version: u16,
+    ) -> Result<Self> {
         let mut file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -1344,13 +1466,18 @@ impl WalWriter {
 
         for segment_index in 0..max_segments {
             let header_first_lsn = if segment_index == 0 { first_lsn } else { 0 };
-            let header = WalSegmentHeader::new(segment_id_base + segment_index, header_first_lsn);
+            let mut header =
+                WalSegmentHeader::new(segment_id_base + segment_index, header_first_lsn);
+            header.version = format_version;
+            header.crc32 = header.compute_crc();
             write_segment_header(&mut file, segment_size, segment_index, &header)?;
         }
         sync_file(&file)?;
 
         Ok(Self {
             file,
+            format_version,
+            poisoned: false,
             config,
             section_header,
             segment_id_base,
@@ -1365,6 +1492,10 @@ impl WalWriter {
 
     /// Open an existing WAL writer, resuming from the stored end offset.
     pub fn open(path: &Path, config: WalConfig) -> Result<Self> {
+        Self::open_version(path, config, WAL_VERSION)
+    }
+
+    fn open_version(path: &Path, config: WalConfig, format_version: u16) -> Result<Self> {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         let (segment_size, segment_data_len, max_segments, ring_len) =
             compute_ring_layout(&config)?;
@@ -1397,7 +1528,12 @@ impl WalWriter {
         // Validate all segment headers (magic/version/crc).
         let mut segment_id_base: Option<u64> = None;
         for segment_index in 0..max_segments {
-            let header = read_segment_header(&mut file, segment_size, segment_index)?;
+            let header = read_segment_header_version(
+                &mut file,
+                segment_size,
+                segment_index,
+                format_version,
+            )?;
             if segment_index == 0 {
                 segment_id_base = Some(header.segment_id);
             } else if let Some(base) = segment_id_base {
@@ -1416,6 +1552,8 @@ impl WalWriter {
 
         Ok(Self {
             file,
+            format_version,
+            poisoned: false,
             config,
             section_header,
             segment_id_base: segment_id_base.unwrap_or(0),
@@ -1430,13 +1568,18 @@ impl WalWriter {
 
     /// Advance the read pointer (start_offset) after a checkpoint.
     pub fn advance_start(&mut self, new_start: u64) -> Result<()> {
+        self.ensure_healthy()?;
         if new_start >= self.ring_len {
             return Err(Error::InvalidFormat(
                 "WAL start offset exceeds ring length".into(),
             ));
         }
         let current = self.section_header.start_offset;
-        let distance = ring_distance(current, new_start, self.ring_len);
+        let distance = if self.section_header.is_full && new_start == current {
+            self.ring_len
+        } else {
+            ring_distance(current, new_start, self.ring_len)
+        };
         if distance > self.used_bytes {
             return Err(Error::InvalidFormat(
                 "WAL start offset advances beyond written data".into(),
@@ -1454,8 +1597,17 @@ impl WalWriter {
         }
 
         self.section_header.refresh_crc();
-        persist_section_header(&mut self.file, 0, &self.section_header)?;
-        Ok(())
+        self.write_section_header()?;
+        self.sync_or_poison()
+    }
+
+    fn write_section_header(&mut self) -> Result<()> {
+        persist_section_header(&mut self.file, 0, &self.section_header)
+            .inspect_err(|_| self.poisoned = true)
+    }
+
+    fn sync_or_poison(&mut self) -> Result<()> {
+        sync_file(&self.file).inspect_err(|_| self.poisoned = true)
     }
 
     /// Truncate the logical WAL tail after recovery stopped at the last valid boundary.
@@ -1465,6 +1617,7 @@ impl WalWriter {
     /// landing behind that corrupt tail, which would otherwise hide newly-written
     /// records on the next replay.
     pub fn truncate_tail_to(&mut self, new_end: u64) -> Result<()> {
+        self.ensure_healthy()?;
         if new_end >= self.ring_len {
             return Err(Error::InvalidFormat(
                 "WAL end offset exceeds ring length".into(),
@@ -1475,8 +1628,8 @@ impl WalWriter {
         self.section_header.is_full = false;
         self.used_bytes = ring_distance(self.section_header.start_offset, new_end, self.ring_len);
         self.section_header.refresh_crc();
-        persist_section_header(&mut self.file, 0, &self.section_header)?;
-        sync_file(&self.file)?;
+        self.write_section_header()?;
+        self.sync_or_poison()?;
         Ok(())
     }
 
@@ -1487,19 +1640,34 @@ impl WalWriter {
 
     /// WAL へ追記しつつ、メトリクス用の統計も返す。
     pub fn append_with_stats(&mut self, entry: &WalEntry) -> Result<WalAppendStats> {
+        self.ensure_healthy()?;
         let encoded = entry.encode()?;
+        self.append_encoded(&encoded, entry.lsn)
+    }
+
+    pub(crate) fn ensure_healthy(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::InvalidFormat(
+                "WAL outcome uncertain; reopen before further writes".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn append_encoded(&mut self, encoded: &[u8], lsn: u64) -> Result<WalAppendStats> {
+        self.ensure_healthy()?;
         let entry_len = encoded.len() as u64;
         if entry_len > self.ring_len {
-            return Err(Error::InvalidFormat(
-                "WAL entry exceeds ring capacity".into(),
-            ));
+            return Err(Error::WalCapacityExceeded {
+                reason: "WAL entry exceeds ring capacity".into(),
+            });
         }
 
         let free_space = self.ring_len - self.used_bytes;
         if entry_len > free_space {
-            return Err(Error::InvalidFormat(
-                "WAL buffer is full; cannot append entry".into(),
-            ));
+            return Err(Error::WalCapacityExceeded {
+                reason: "WAL buffer is full; cannot append entry".into(),
+            });
         }
 
         // If the buffer is empty, always start from the beginning of the data region.
@@ -1511,14 +1679,15 @@ impl WalWriter {
         let write_offset = self.section_header.end_offset;
         let file_offset =
             ring_logical_to_physical(write_offset, self.segment_size, self.segment_data_len)?;
-        self.write_ring(write_offset, &encoded, entry.lsn)?;
+        self.write_ring(write_offset, encoded, lsn)
+            .inspect_err(|_| self.poisoned = true)?;
 
         let new_end = write_offset + entry_len;
         self.section_header.end_offset = new_end % self.ring_len;
         self.used_bytes += entry_len;
         self.section_header.is_full = self.used_bytes == self.ring_len;
         self.section_header.refresh_crc();
-        persist_section_header(&mut self.file, 0, &self.section_header)?;
+        self.write_section_header()?;
 
         let sync_duration_ms = self.maybe_sync_with_stats(encoded.len())?;
         Ok(WalAppendStats {
@@ -1532,7 +1701,7 @@ impl WalWriter {
         match self.config.sync_mode {
             SyncMode::EveryWrite => {
                 let start = Instant::now();
-                sync_file(&self.file)?;
+                self.sync_or_poison()?;
                 let ms = start.elapsed().as_millis() as u64;
                 self.pending_sync = 0;
                 self.last_sync = Instant::now();
@@ -1548,7 +1717,7 @@ impl WalWriter {
                     || elapsed >= Duration::from_millis(max_wait_ms);
                 if should_sync {
                     let start = Instant::now();
-                    sync_file(&self.file)?;
+                    self.sync_or_poison()?;
                     let ms = start.elapsed().as_millis() as u64;
                     self.pending_sync = 0;
                     self.last_sync = Instant::now();
@@ -1565,8 +1734,9 @@ impl WalWriter {
 
     /// Force fsync regardless of configured SyncMode.
     pub fn force_sync(&mut self) -> Result<u64> {
+        self.ensure_healthy()?;
         let start = Instant::now();
-        sync_file(&self.file)?;
+        self.sync_or_poison()?;
         let ms = start.elapsed().as_millis() as u64;
         self.pending_sync = 0;
         self.last_sync = Instant::now();
@@ -1606,6 +1776,7 @@ pub struct WalReplay {
 #[derive(Debug)]
 pub struct WalReader {
     file: File,
+    format_version: u16,
     config: WalConfig,
     section_header: WalSectionHeader,
     segment_id_base: u64,
@@ -1621,6 +1792,10 @@ impl WalReader {
     /// The reader replays entries from `start_offset` (inclusive) up to `end_offset` (exclusive)
     /// within the logical ring.
     pub fn open(path: &Path, config: WalConfig) -> Result<Self> {
+        Self::open_version(path, config, WAL_VERSION)
+    }
+
+    fn open_version(path: &Path, config: WalConfig, format_version: u16) -> Result<Self> {
         let mut file = OpenOptions::new().read(true).open(path)?;
 
         let (segment_size, segment_data_len, max_segments, ring_len) =
@@ -1670,7 +1845,12 @@ impl WalReader {
 
         let mut segment_id_base: Option<u64> = None;
         for segment_index in 0..max_segments {
-            let header = read_segment_header(&mut file, segment_size, segment_index)?;
+            let header = read_segment_header_version(
+                &mut file,
+                segment_size,
+                segment_index,
+                format_version,
+            )?;
             if segment_index == 0 {
                 segment_id_base = Some(header.segment_id);
             } else if let Some(base) = segment_id_base {
@@ -1689,6 +1869,7 @@ impl WalReader {
 
         Ok(Self {
             file,
+            format_version,
             config,
             section_header,
             segment_id_base: segment_id_base.unwrap_or(0),
@@ -1769,6 +1950,7 @@ impl WalReader {
 
         Ok(Self {
             file,
+            format_version: WAL_FORMAT_VERSION_V04,
             config,
             section_header,
             segment_id_base: segment_id_base.unwrap_or(0),
@@ -1798,6 +1980,11 @@ impl WalReader {
     /// scans forward up to that many bytes (bounded by remaining bytes) to find the next valid
     /// entry boundary by validating entry framing and CRC.
     pub fn replay_with_resync(&mut self, max_resync_scan_bytes: usize) -> Result<WalReplay> {
+        if self.format_version > WAL_VERSION {
+            return Err(Error::InvalidFormat(
+                "use overflow recovery for WAL v3".into(),
+            ));
+        }
         let mut entries = Vec::new();
         let mut warnings = Vec::new();
         let mut cursor = self.section_header.start_offset;
@@ -2030,6 +2217,60 @@ mod reader {
     }
 
     #[test]
+    fn failed_wal_writes_require_reopen() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal");
+        let config = WalConfig {
+            segment_size: 4096,
+            max_segments: 1,
+            ..Default::default()
+        };
+        let entry = WalEntry::put(1, b"k".to_vec(), b"v".to_vec());
+        for operation in ["reclaim", "truncate", "append"] {
+            let mut writer = WalWriter::create(&path, config.clone(), 10, 1).unwrap();
+            writer.append(&entry).unwrap();
+            writer.file = File::open(&path).unwrap();
+            let result = match operation {
+                "reclaim" => writer.advance_start(writer.end_offset()),
+                "truncate" => writer.truncate_tail_to(0),
+                _ => writer.append(&entry).map(|_| ()),
+            };
+            assert!(result.is_err(), "{operation}");
+            writer.file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            assert!(writer.append(&entry).is_err(), "{operation}");
+            assert!(writer.force_sync().is_err(), "{operation}");
+            drop(writer);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_wal_sync_requires_reopen() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal");
+        let config = WalConfig {
+            segment_size: 4096,
+            max_segments: 1,
+            ..Default::default()
+        };
+        let mut writer = WalWriter::create(&path, config, 10, 1).unwrap();
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let wal_file = std::mem::replace(&mut writer.file, File::from(OwnedFd::from(socket)));
+        assert!(writer.force_sync().is_err());
+        writer.file = wal_file;
+        assert!(writer.advance_start(0).is_err());
+        assert!(writer.force_sync().is_err());
+    }
+
+    #[test]
     fn wal_reader_skips_entries_before_start_offset() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("wal_reader_start");
@@ -2046,7 +2287,12 @@ mod reader {
         writer.append(&e1).unwrap();
         writer.append(&e2).unwrap();
 
+        reset_sync_calls();
         writer.advance_start(e1_len).unwrap();
+        assert!(
+            sync_calls() >= 1,
+            "checkpoint reclaim must force WAL metadata"
+        );
 
         let mut reader = WalReader::open(&path, config).unwrap();
         let replay = reader.replay().unwrap();
@@ -2158,3 +2404,6 @@ mod reader {
         assert!(!replay.warnings.is_empty());
     }
 }
+
+#[cfg(test)]
+mod decode_bounds_tests;

@@ -954,6 +954,16 @@ impl Database {
                 plan_stmt(&*catalog, &*overlay, stmt, None)?
             };
 
+            if alopex_sql::executor::is_store_direct_plan(&plan) {
+                drop(borrowed);
+                txn.commit_self().map_err(Error::Core)?;
+                let mut executor = Executor::new(self.store.clone(), self.sql_catalog.clone());
+                let result = executor
+                    .execute(plan)
+                    .map_err(|e| Error::Sql(alopex_sql::SqlError::from(e)))?;
+                return Ok(SqlStreamingResult::from(result));
+            }
+
             let (mut sql_txn, _overlay) = borrowed.split_parts();
 
             let catalog = self.sql_catalog.read().expect("catalog lock poisoned");
@@ -970,10 +980,15 @@ impl Database {
         }
 
         // Fall back to standard execution for non-streaming cases
-        let result = self.execute_sql(sql)?;
+        self.execute_sql(sql).map(SqlStreamingResult::from)
+    }
+}
+
+impl From<ExecutionResult> for SqlStreamingResult {
+    fn from(result: ExecutionResult) -> Self {
         match result {
-            alopex_sql::ExecutionResult::Success => Ok(SqlStreamingResult::Success),
-            alopex_sql::ExecutionResult::RowsAffected(n) => Ok(SqlStreamingResult::RowsAffected(n)),
+            ExecutionResult::Success => Self::Success,
+            ExecutionResult::RowsAffected(n) => Self::RowsAffected(n),
             alopex_sql::ExecutionResult::Query(qr) => {
                 // Convert materialized result to streaming iterator
                 use alopex_sql::executor::query::iterator::VecIterator;
@@ -995,7 +1010,7 @@ impl Database {
                 let iter = VecIterator::new(rows, schema.clone());
                 let query_iter =
                     QueryRowIterator::new(Box::new(iter), Projection::All(column_names), schema);
-                Ok(SqlStreamingResult::Query(query_iter))
+                Self::Query(query_iter)
             }
         }
     }

@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use crate::catalog::ColumnMetadata;
 use crate::executor::evaluator::EvalContext;
-use crate::executor::memory::{MemoryPolicy, MemoryTracker, map_core_memory_error};
+use crate::executor::memory::{
+    CheckedMemoryBudget, MemoryPolicy, MemoryTracker, keys_accounted_bytes, map_core_memory_error,
+    memory_limit_exceeded,
+};
 use crate::executor::{EvaluationError, ExecutorError, Result};
 use crate::planner::aggregate_expr::{AggregateExpr, AggregateFunction};
 use crate::planner::typed_expr::TypedExpr;
@@ -2400,7 +2403,7 @@ impl<'a> AggregateIterator<'a> {
 
     /// Attach a memory policy for enforcing in-flight aggregation limits.
     pub fn with_memory_policy(mut self, policy: Option<MemoryPolicy>) -> Self {
-        self.memory_tracker = policy.map(MemoryTracker::new);
+        self.memory_tracker = policy.map(|p| MemoryTracker::new(p).with_stage("aggregate"));
         self
     }
 
@@ -2744,6 +2747,8 @@ pub struct StreamingAggregateIterator<'a> {
     finished: bool,
     next_row_id: u64,
     saw_row: bool,
+    budget: CheckedMemoryBudget,
+    charged_bytes: u64,
 }
 
 impl<'a> StreamingAggregateIterator<'a> {
@@ -2766,7 +2771,47 @@ impl<'a> StreamingAggregateIterator<'a> {
             finished: false,
             next_row_id: 0,
             saw_row: false,
+            budget: CheckedMemoryBudget::new(None).with_stage("aggregate"),
+            charged_bytes: 0,
         }
+    }
+
+    pub fn with_memory_policy(mut self, policy: Option<MemoryPolicy>) -> Self {
+        self.budget = CheckedMemoryBudget::new(policy).with_stage("aggregate");
+        self
+    }
+
+    fn current_retained_bytes(&self) -> Result<u64> {
+        let mut total = match &self.current_key {
+            Some(keys) => keys_accounted_bytes(keys)?,
+            None => 0,
+        };
+        let limit = self.budget.limit_bytes();
+        for acc in &self.accumulators {
+            let acc_bytes = acc.retained_bytes();
+            total = total.checked_add(acc_bytes).ok_or_else(|| match limit {
+                Some(lim) => memory_limit_exceeded(u64::MAX, lim),
+                None => ExecutorError::ResourceExhausted {
+                    message: "query memory limit exceeded: aggregate state overflow".into(),
+                },
+            })?;
+        }
+        Ok(total)
+    }
+
+    fn rebalance_budget(&mut self) -> Result<()> {
+        if self.budget.limit_bytes().is_none() {
+            return Ok(());
+        }
+        let target = self.current_retained_bytes()?;
+        if target > self.charged_bytes {
+            self.budget.try_reserve(target - self.charged_bytes)?;
+            self.charged_bytes = target;
+        } else if target < self.charged_bytes {
+            self.budget.release(self.charged_bytes - target)?;
+            self.charged_bytes = target;
+        }
+        Ok(())
     }
 
     fn init_accumulators(&self) -> Vec<Box<dyn Accumulator>> {
@@ -2845,12 +2890,18 @@ impl<'a> RowIterator for StreamingAggregateIterator<'a> {
                         None => {
                             self.current_key = Some(key_values);
                             self.accumulators = self.init_accumulators();
-                            if let Err(err) = self.update_accumulators(&ctx) {
+                            if let Err(err) = self
+                                .update_accumulators(&ctx)
+                                .and_then(|()| self.rebalance_budget())
+                            {
                                 return Some(Err(err));
                             }
                         }
                         Some(current_key) if *current_key == key_values => {
-                            if let Err(err) = self.update_accumulators(&ctx) {
+                            if let Err(err) = self
+                                .update_accumulators(&ctx)
+                                .and_then(|()| self.rebalance_budget())
+                            {
                                 return Some(Err(err));
                             }
                         }
@@ -2862,7 +2913,10 @@ impl<'a> RowIterator for StreamingAggregateIterator<'a> {
                             };
                             self.current_key = Some(key_values);
                             self.accumulators = self.init_accumulators();
-                            if let Err(err) = self.update_accumulators(&ctx) {
+                            if let Err(err) = self
+                                .update_accumulators(&ctx)
+                                .and_then(|()| self.rebalance_budget())
+                            {
                                 return Some(Err(err));
                             }
                             if let Some(row) = output {
@@ -2875,7 +2929,10 @@ impl<'a> RowIterator for StreamingAggregateIterator<'a> {
                 None => {
                     self.finished = true;
                     if let Some(current_key) = self.current_key.take() {
-                        return match self.finalize_group(&current_key) {
+                        let res = self.finalize_group(&current_key);
+                        self.accumulators.clear();
+                        let _ = self.rebalance_budget();
+                        return match res {
                             Ok(Some(row)) => Some(Ok(row)),
                             Ok(None) => None,
                             Err(err) => Some(Err(err)),
@@ -2884,7 +2941,10 @@ impl<'a> RowIterator for StreamingAggregateIterator<'a> {
 
                     if self.group_keys.is_empty() && !self.saw_row {
                         self.accumulators = self.init_accumulators();
-                        return match self.finalize_group(&[]) {
+                        let res = self.finalize_group(&[]);
+                        self.accumulators.clear();
+                        let _ = self.rebalance_budget();
+                        return match res {
                             Ok(Some(row)) => Some(Ok(row)),
                             Ok(None) => None,
                             Err(err) => Some(Err(err)),
@@ -3639,6 +3699,74 @@ mod tests {
             },
             resolved_type,
             span: Span::default(),
+        }
+    }
+
+    #[test]
+    fn literal_group_key_boundaries_observe_both_aggregate_owners() {
+        use crate::executor::memory::{SpillMetricsSink, SpillPolicy};
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<(&'static str, u64, u64, u64)>>);
+        impl SpillMetricsSink for Sink {
+            fn record_spill(&self, _: u64, _: u64) {}
+            fn record_memory(&self, stage: &'static str, owner: u64, used: u64, peak: u64) {
+                self.0.lock().unwrap().push((stage, owner, used, peak));
+            }
+        }
+        // No accumulators: hash owns the four-byte INTEGER key plus its output clone;
+        // streaming additionally accounts the 24-byte key Vec header.
+        // Literal ABI contract is for the supported 64-bit target.
+        for (streaming, required) in [(false, 8u64), (true, 28u64)] {
+            for limit in [required - 1, required, required + 1] {
+                let sink = Arc::new(Sink::default());
+                let policy = MemoryPolicy::new(Some(limit), SpillPolicy::FailFast)
+                    .with_metrics(sink.clone());
+                let keys = vec![column_expr(0, "k", ResolvedType::Integer)];
+                let schema = vec![ColumnMetadata::new("k", ResolvedType::Integer)];
+                let input = Box::new(VecIterator::new(
+                    vec![Row::new(1, vec![SqlValue::Integer(7)])],
+                    schema.clone(),
+                ));
+                let mut iter: Box<dyn RowIterator> = if streaming {
+                    Box::new(
+                        StreamingAggregateIterator::new(input, keys, vec![], None, schema)
+                            .with_memory_policy(Some(policy)),
+                    )
+                } else {
+                    Box::new(
+                        AggregateIterator::new(input, keys, vec![], None, schema)
+                            .with_memory_policy(Some(policy)),
+                    )
+                };
+                let result = iter.next_row().expect("one group or typed error");
+                if limit < required {
+                    assert!(
+                        matches!(result, Err(ExecutorError::ResourceExhausted { message })
+                        if message == format!("query memory limit exceeded: {required} bytes (limit {limit})"))
+                    );
+                    let events = sink.0.lock().unwrap();
+                    if streaming {
+                        assert!(events.is_empty());
+                    } else {
+                        // Key reservation and a zero-byte accumulator reservation both report the retained key.
+                        assert_eq!(events.len(), 2);
+                        assert!(
+                            events
+                                .iter()
+                                .all(|e| (e.0, e.2, e.3) == ("aggregate", 4, 4))
+                        );
+                    }
+                } else {
+                    assert_eq!(result.unwrap().values, vec![SqlValue::Integer(7)]);
+                    assert!(iter.next_row().is_none());
+                    let events = sink.0.lock().unwrap();
+                    assert!(!events.is_empty());
+                    let owner = events[0].1;
+                    assert!(events.iter().all(|e| e.0 == "aggregate" && e.1 == owner));
+                    assert_eq!(events.iter().map(|e| e.3).max(), Some(required));
+                }
+            }
         }
     }
 

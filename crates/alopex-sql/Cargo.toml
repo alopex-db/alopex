@@ -34,6 +34,7 @@ lane_fuzz = []
 # Forward-compatible table-function coverage kept out of the v0.8.9 gate.
 generate_series = []
 [dependencies]
+
 cap-primitives = "=4.0.3"
 cap-fs-ext = { version = "=4.0.3", default-features = false }
 thiserror = "2.0"
@@ -45,6 +46,7 @@ hex = "0.4"
 md-5 = "0.10"
 sha2 = "0.10"
 uuid.workspace = true
+tracing.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 alopex-core.workspace = true
 parquet = { workspace = true, features = ["experimental"] }
@@ -70,7 +72,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+libloading = "0.8.9"
+
 [dev-dependencies]
+tracing-subscriber.workspace = true
 alopex-core = { workspace = true, features = ["test-utils"] }
 proptest = "1.4"
 criterion = "0.5"

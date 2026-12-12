@@ -148,10 +148,10 @@ class AsyncTransaction(_AsyncLocalHandle):
     async def scan_prefix(
         self, prefix: bytes, *, limit: Optional[int] = None, page_size: int = 100,
         cursor: Optional[bytes] = None, scan_budget: int = 10_000,
-        max_bytes: int = 16_777_216, max_total_bytes: int = 104_857_600,
+        max_bytes: int = 16_777_216, max_total_bytes: Optional[int] = 104_857_600,
         include_internal: bool = False, strict_budget: bool = False,
     ) -> Iterator[Tuple[bytes, bytes]]:
-        """Collect a complete snapshot, or fail on its total byte budget."""
+        """Collect in one native call without yielding to another coroutine."""
         return self._handle.scan_prefix(
             prefix, limit=limit, page_size=page_size, cursor=cursor,
             scan_budget=scan_budget, max_bytes=max_bytes,
@@ -201,10 +201,10 @@ class AsyncTransaction(_AsyncLocalHandle):
     async def scan_range(
         self, start: bytes, end: bytes, *, limit: Optional[int] = None, page_size: int = 100,
         cursor: Optional[bytes] = None, scan_budget: int = 10_000,
-        max_bytes: int = 16_777_216, max_total_bytes: int = 104_857_600,
+        max_bytes: int = 16_777_216, max_total_bytes: Optional[int] = 104_857_600,
         include_internal: bool = False, strict_budget: bool = False,
     ) -> Iterator[Tuple[bytes, bytes]]:
-        """Collect a complete snapshot, or fail on its total byte budget."""
+        """Collect in one native call without yielding to another coroutine."""
         return self._handle.scan_range(
             start, end, limit=limit, page_size=page_size, cursor=cursor,
             scan_budget=scan_budget, max_bytes=max_bytes,

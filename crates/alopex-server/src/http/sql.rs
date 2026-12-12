@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use alopex_cluster::{
@@ -27,17 +28,27 @@ use axum::Json;
 use bincode::Options;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
+use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
-use crate::http::{error_response, json_response, RequestContext};
+use crate::http::{error_response, json_response, json_response_with_output_limit, RequestContext};
 use crate::ops::distributed_read::{
     PreparedReadLease, ReadCancellation, ReadExecutionOutcome, ReadExecutionSummary,
 };
-use crate::ops::memory::MemoryControlPolicy;
 use crate::server::{CatalogTxnOperation, ServerState};
-use crate::session::{CatalogRollbackEffect, SessionCatalogTxnGuardKind, SessionId, TxnHandle};
+use crate::session::{
+    CatalogRollbackEffect, CatalogTableState, SessionCatalogTxnGuardKind, SessionId, TxnHandle,
+};
+
+#[cfg(test)]
+thread_local! {
+    static POISON_BEFORE_EFFECT_COLLECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Current-thread tests can hold the coordinator alive after its response.
+    static CATALOG_RESPONSE_BARRIER: std::cell::RefCell<Option<tokio::sync::oneshot::Receiver<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 #[derive(Debug, Deserialize)]
 pub struct SqlRequest {
@@ -144,7 +155,12 @@ struct TableLifecycleState {
     table: TableMetadata,
 }
 
+#[derive(Clone)]
 enum TableLifecycleCandidate {
+    SchemaTables {
+        before: Vec<CatalogTableState>,
+        renames: Vec<(String, String)>,
+    },
     Created {
         table_name: String,
         before: Option<TableLifecycleState>,
@@ -164,6 +180,140 @@ enum TableLifecycleCandidate {
     },
 }
 
+// This diagnostic is disabled unless the dedicated private lane opts in.
+// A parsed UUID cannot carry SQL, row values, a URL or a machine path into logs.
+fn sql_timing_id(correlation_id: &str) -> Option<Uuid> {
+    #[cfg(test)]
+    if let Some(enabled) = SQL_TIMING_TEST_OVERRIDE.with(|override_| override_.get()) {
+        return sql_timing_id_when(enabled, correlation_id);
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = *ENABLED
+        .get_or_init(|| matches!(std::env::var("ALOPEX_SQL_TIMING"), Ok(value) if value == "1"));
+    sql_timing_id_when(enabled, correlation_id)
+}
+
+#[cfg(test)]
+thread_local! {
+    static SQL_TIMING_TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn sql_timing_id_when(enabled: bool, correlation_id: &str) -> Option<Uuid> {
+    enabled
+        .then(|| {
+            correlation_id
+                .strip_prefix("diag-")
+                .and_then(|id| Uuid::parse_str(id).ok())
+        })
+        .flatten()
+}
+
+#[cfg(test)]
+mod sql_timing_tests {
+    use super::{log_sql_inner_timing, log_sql_timing, sql_timing_id_when};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tracing::{Event, Subscriber};
+    use tracing_subscriber::layer::{Context, Layer};
+    use tracing_subscriber::prelude::*;
+
+    struct EventCounter(Arc<AtomicUsize>);
+
+    impl<S: Subscriber> Layer<S> for EventCounter {
+        fn on_event(&self, _event: &Event<'_>, _ctx: Context<'_, S>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct TargetCounter {
+        outer: Arc<AtomicUsize>,
+        inner: Arc<AtomicUsize>,
+    }
+
+    impl<S: Subscriber> Layer<S> for TargetCounter {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            match event.metadata().target() {
+                "alopex_sql_private_timing" => {
+                    self.outer.fetch_add(1, Ordering::SeqCst);
+                }
+                "alopex_sql_private_inner" => {
+                    self.inner.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn disabled_diagnostic_emits_no_id() {
+        assert!(sql_timing_id_when(false, "diag-550e8400-e29b-41d4-a716-446655440000").is_none());
+    }
+
+    #[test]
+    fn rejects_correlation_text_that_could_leak_private_data() {
+        assert!(sql_timing_id_when(true, "SELECT secret FROM /private/path").is_none());
+        assert!(sql_timing_id_when(true, "550e8400-e29b-41d4-a716-446655440000").is_none());
+        let id = sql_timing_id_when(true, "diag-550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(
+            id.unwrap().to_string(),
+            "550e8400-e29b-41d4-a716-446655440000"
+        );
+    }
+
+    #[test]
+    fn diagnostic_event_emits_only_with_trace_id() {
+        let events = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(EventCounter(Arc::clone(&events)));
+        tracing::subscriber::with_default(subscriber, || {
+            log_sql_timing(None, "result_map", Duration::from_nanos(7));
+            assert_eq!(events.load(Ordering::SeqCst), 0);
+            let trace_id = sql_timing_id_when(true, "diag-550e8400-e29b-41d4-a716-446655440000");
+            log_sql_timing(trace_id, "result_map", Duration::from_nanos(7));
+        });
+        assert_eq!(events.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn inner_diagnostic_uses_separate_target() {
+        let outer = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry().with(TargetCounter {
+            outer: outer.clone(),
+            inner: inner.clone(),
+        });
+        tracing::subscriber::with_default(subscriber, || {
+            let trace_id = sql_timing_id_when(true, "diag-550e8400-e29b-41d4-a716-446655440000");
+            log_sql_inner_timing(None, "session_txn_wait", Duration::from_nanos(7));
+            assert_eq!(inner.load(Ordering::SeqCst), 0);
+            log_sql_inner_timing(trace_id, "session_txn_wait", Duration::from_nanos(7));
+            assert_eq!(inner.load(Ordering::SeqCst), 1);
+            assert_eq!(outer.load(Ordering::SeqCst), 0);
+            log_sql_timing(trace_id, "result_map", Duration::from_nanos(7));
+        });
+        assert_eq!(outer.load(Ordering::SeqCst), 1);
+    }
+}
+
+fn log_sql_timing(trace_id: Option<Uuid>, stage: &'static str, elapsed: Duration) {
+    if let Some(trace_id) = trace_id {
+        tracing::info!(
+            target: "alopex_sql_private_timing",
+            %trace_id,
+            stage,
+            duration_ns = elapsed.as_nanos(),
+            "sql diagnostic stage"
+        );
+    }
+}
+
+pub(crate) fn log_sql_inner_timing(trace_id: Option<Uuid>, stage: &'static str, elapsed: Duration) {
+    if let Some(trace_id) = trace_id {
+        tracing::info!(target: "alopex_sql_private_inner", %trace_id, stage,
+            duration_ns = elapsed.as_nanos(), "sql inner diagnostic stage");
+    }
+}
+
 pub async fn handle(
     Extension(state): Extension<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
@@ -180,11 +330,23 @@ pub async fn handle(
         return stream_response(state, request, &ctx);
     }
 
+    let trace_id = sql_timing_id(&ctx.correlation_id);
+    let started = Instant::now();
     let result = execute_non_streaming(state.clone(), &request, &ctx).await;
-    match result {
-        Ok(response) => json_response(response, state.config.max_response_size, &ctx),
+    log_sql_timing(trace_id, "execute_and_map", started.elapsed());
+    let response_started = Instant::now();
+    let memory_policy = state.effective_memory_policy();
+    let response = match result {
+        Ok(response) => json_response_with_output_limit(
+            response,
+            state.config.max_response_size,
+            &memory_policy,
+            &ctx,
+        ),
         Err(err) => error_response(err, &ctx),
-    }
+    };
+    log_sql_timing(trace_id, "response_build", response_started.elapsed());
+    response
 }
 
 /// Reject an explicit distributed-read request when this server has no
@@ -443,7 +605,14 @@ pub(crate) async fn execute_non_streaming(
 
     state.metrics.record_query(start.elapsed(), true);
 
-    Ok(map_execution_results(exec_result.0, exec_result.1))
+    let map_started = Instant::now();
+    let response = map_execution_results(exec_result.0, exec_result.1);
+    log_sql_timing(
+        sql_timing_id(&ctx.correlation_id),
+        "result_map",
+        map_started.elapsed(),
+    );
+    Ok(response)
 }
 
 pub(crate) async fn execute_session_statements_with_routing(
@@ -457,6 +626,11 @@ pub(crate) async fn execute_session_statements_with_routing(
     Vec<RoutingDiagnostics>,
 )> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let trace_id = sql_timing_id(correlation_id);
+    // Session SQL reuses an open transaction. Keep its acquisition and
+    // bookkeeping stages distinct from non-session begin/commit timings.
+    let setup_started = trace_id.map(|_| Instant::now());
+    let operation_started = trace_id.map(|_| Instant::now());
     let handle = match wait_until_deadline(
         deadline,
         state.session_manager.get_transaction(session_id),
@@ -468,13 +642,20 @@ pub(crate) async fn execute_session_statements_with_routing(
             return Err(ServerError::Timeout("query timeout".into()));
         }
     };
+    if let Some(started) = operation_started {
+        log_sql_inner_timing(trace_id, "session_lookup_wait", started.elapsed());
+    }
+    let operation_started = trace_id.map(|_| Instant::now());
     let operation = match wait_until_deadline(deadline, handle.lock_operation()).await {
         SqlDeadline::Completed(operation) => operation,
         SqlDeadline::TimedOut { .. } => {
             return Err(ServerError::Timeout("query timeout".into()));
         }
     };
-    let schema_mutation = is_ddl(sql);
+    if let Some(started) = operation_started {
+        log_sql_inner_timing(trace_id, "session_operation_wait", started.elapsed());
+    }
+    let schema_mutation = mutates_catalog(sql);
     let retain_catalog_reader = is_write_sql(sql) && !schema_mutation;
     let guard_kind = handle.catalog_txn_guard_kind(&operation).await;
     let catalog_txn_operation = match (guard_kind, schema_mutation) {
@@ -551,6 +732,10 @@ pub(crate) async fn execute_session_statements_with_routing(
             Some(CatalogTxnOperation::Read { _guard: catalog })
         }
     };
+    if let Some(started) = setup_started {
+        log_sql_timing(trace_id, "session_setup", started.elapsed());
+    }
+    let plan_started = trace_id.map(|_| Instant::now());
     let routing_plan = match wait_until_deadline(
         deadline,
         route_session_sql(&state, &handle, sql, correlation_id),
@@ -562,6 +747,9 @@ pub(crate) async fn execute_session_statements_with_routing(
             return Err(ServerError::Timeout("query timeout".into()));
         }
     };
+    if let Some(started) = plan_started {
+        log_sql_timing(trace_id, "route_plan", started.elapsed());
+    }
     if let Some(diagnostic) = future_distributed_diagnostic(&routing_plan.diagnostics) {
         return Err(future_distributed_error(diagnostic));
     }
@@ -607,8 +795,10 @@ pub(crate) async fn execute_session_statements_with_routing(
             }
             operation => operation,
         };
+        let execution_started = trace_id.map(|_| Instant::now());
         let execution_outcome = {
-            let execution = handle.execute_multi_with_operation(&sql, &operation);
+            let execution =
+                handle.execute_multi_with_operation_and_trace(&sql, &operation, trace_id);
             tokio::pin!(execution);
             match wait_for_sql_deadline(execution.as_mut(), deadline).await {
                 SqlDeadline::TimedOut { started: false } => {
@@ -626,6 +816,9 @@ pub(crate) async fn execute_session_statements_with_routing(
                 SqlDeadline::Completed(result) => Some((result, false)),
             }
         };
+        if let Some(started) = execution_started {
+            log_sql_timing(trace_id, "execute_multi", started.elapsed());
+        }
         let Some((result, timed_out)) = execution_outcome else {
             if acquired_catalog_writer || retain_catalog_reader {
                 drop(handle.take_catalog_txn_guard(&operation).await);
@@ -634,7 +827,8 @@ pub(crate) async fn execute_session_statements_with_routing(
             return;
         };
 
-        let bookkeeping = statement_effects_after_execution(&state, lifecycle_candidates);
+        let completion_started = trace_id.map(|_| Instant::now());
+        let bookkeeping = statement_effects_after_execution(&state, &lifecycle_candidates);
         let completion = match bookkeeping {
             Ok((lifecycle_effects, catalog_rollback_effects)) => {
                 if acquired_catalog_writer
@@ -652,9 +846,37 @@ pub(crate) async fn execute_session_statements_with_routing(
                     .await;
                 result.map_err(|err| ServerError::Sql(err.into()))
             }
-            Err(err) => Err(err),
+            Err(effect_error) => {
+                let mut rollback = handle
+                    .clone()
+                    .finalize_rollback_with_operation(&operation)
+                    .await;
+                rollback.catalog_rollback_effects.extend(
+                    catalog_rollback_effects_after_bookkeeping_failure(
+                        &state,
+                        &lifecycle_candidates,
+                    ),
+                );
+                let transaction_rollback = rollback
+                    .transaction
+                    .map_err(|err| ServerError::Sql(err.into()));
+                let catalog_rollback =
+                    state.rollback_catalog(rollback.catalog_rollback_effects, true);
+                drop(handle.take_catalog_txn_guard(&operation).await);
+                match (transaction_rollback, catalog_rollback) {
+                    (Ok(()), Ok(())) => Err(effect_error),
+                    (transaction, catalog) => Err(ServerError::Internal(format!(
+                        "SQL effect collection failed: {effect_error}; transaction rollback: {}; catalog rollback: {}",
+                        cleanup_result(&transaction),
+                        cleanup_result(&catalog),
+                    ))),
+                }
+            }
         };
 
+        if let Some(started) = completion_started {
+            log_sql_timing(trace_id, "session_completion", started.elapsed());
+        }
         if timed_out {
             if let Err(err) = completion {
                 tracing::error!(error = %err, "timed-out session SQL coordinator failed after responding");
@@ -710,7 +932,7 @@ pub(crate) async fn execute_non_session_statements_with_routing_under_catalog_re
     Vec<alopex_sql::executor::ExecutionResult>,
     Vec<RoutingDiagnostics>,
 )> {
-    if is_ddl(sql) {
+    if mutates_catalog(sql) {
         return Err(ServerError::Internal(
             "pre-acquired catalog read guard cannot execute DDL".into(),
         ));
@@ -736,11 +958,13 @@ async fn execute_non_session_statements_with_routing_inner(
     Vec<RoutingDiagnostics>,
 )> {
     let deadline = tokio::time::Instant::now() + timeout;
+    let trace_id = sql_timing_id(correlation_id);
     let sql = sql.to_string();
     let correlation_id = correlation_id.to_string();
-    let schema_mutation = is_ddl(&sql);
+    let schema_mutation = mutates_catalog(&sql);
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
+        let setup_started = Instant::now();
         let mut response_tx = Some(response_tx);
         let catalog_txn_operation = if schema_mutation {
             let ordering = match wait_until_deadline(
@@ -789,7 +1013,12 @@ async fn execute_non_session_statements_with_routing_inner(
                 }
             }
         };
-        let mut txn = match wait_until_deadline(deadline, state.begin_sql_txn()).await {
+        let mut txn = match wait_until_deadline(
+            deadline,
+            state.begin_sql_txn_with_mode(sql_transaction_mode(is_write_sql(&sql))),
+        )
+        .await
+        {
             SqlDeadline::Completed(Ok(txn)) => txn,
             SqlDeadline::Completed(Err(err)) => {
                 let _ = response_tx.take().expect("response sender").send(Err(err));
@@ -803,6 +1032,8 @@ async fn execute_non_session_statements_with_routing_inner(
                 return;
             }
         };
+        log_sql_timing(trace_id, "transaction_setup", setup_started.elapsed());
+        let plan_started = Instant::now();
         let routing_plan = match wait_until_deadline(
             deadline,
             route_non_session_sql(&state, &txn, &sql, &correlation_id),
@@ -824,6 +1055,7 @@ async fn execute_non_session_statements_with_routing_inner(
                 return;
             }
         };
+        log_sql_timing(trace_id, "route_plan", plan_started.elapsed());
         if let Some(diagnostic) = future_distributed_diagnostic(&routing_plan.diagnostics) {
             let err = future_distributed_error(diagnostic);
             let _ = txn.async_rollback().await;
@@ -847,8 +1079,9 @@ async fn execute_non_session_statements_with_routing_inner(
             drop(catalog_txn_operation);
             return;
         }
+        let execution_started = Instant::now();
         let execution_outcome = {
-            let execution = txn.async_execute_multi(&sql);
+            let execution = txn.async_execute_multi_with_trace(&sql, trace_id);
             tokio::pin!(execution);
             match wait_for_sql_deadline(execution.as_mut(), deadline).await {
                 SqlDeadline::TimedOut { started: false } => {
@@ -866,6 +1099,7 @@ async fn execute_non_session_statements_with_routing_inner(
                 SqlDeadline::Completed(result) => Some((result, false)),
             }
         };
+        log_sql_timing(trace_id, "execute_multi", execution_started.elapsed());
         let Some((execution_result, timed_out)) = execution_outcome else {
             let _ = txn.async_rollback().await;
             drop(catalog_txn_operation);
@@ -873,9 +1107,17 @@ async fn execute_non_session_statements_with_routing_inner(
         };
 
         if timed_out {
-            let catalog_rollback_effects =
-                statement_effects_after_execution(&state, lifecycle_candidates)
-                    .map(|(_, effects)| effects);
+            let (catalog_rollback_effects, bookkeeping_error) =
+                match statement_effects_after_execution(&state, &lifecycle_candidates) {
+                    Ok((_, effects)) => (effects, None),
+                    Err(error) => (
+                        catalog_rollback_effects_after_bookkeeping_failure(
+                            &state,
+                            &lifecycle_candidates,
+                        ),
+                        Some(error),
+                    ),
+                };
             let execution_status = execution_result
                 .as_ref()
                 .map(|_| "ok".to_string())
@@ -884,8 +1126,8 @@ async fn execute_non_session_statements_with_routing_inner(
                 .async_rollback()
                 .await
                 .map_err(|err| ServerError::Sql(err.into()));
-            let catalog_rollback = catalog_rollback_effects
-                .and_then(|effects| state.apply_catalog_rollback_effects(effects));
+            let catalog_rollback =
+                state.rollback_catalog(catalog_rollback_effects, bookkeeping_error.is_some());
             if transaction_rollback.is_err() || catalog_rollback.is_err() {
                 tracing::error!(
                     execution = %execution_status,
@@ -894,12 +1136,16 @@ async fn execute_non_session_statements_with_routing_inner(
                     "timed-out non-session SQL coordinator cleanup failed after responding"
                 );
             }
+            if let Some(error) = bookkeeping_error {
+                tracing::error!(error = %error, "timed-out non-session SQL bookkeeping failed; rollback was attempted");
+            }
             drop(catalog_txn_operation);
             return;
         }
 
+        let completion_started = Instant::now();
         let completion = match execution_result {
-            Ok(result) => match statement_effects_after_execution(&state, lifecycle_candidates) {
+            Ok(result) => match statement_effects_after_execution(&state, &lifecycle_candidates) {
                 Ok((lifecycle_effects, catalog_rollback_effects)) => {
                     match txn.async_commit().await {
                         Ok(()) => state
@@ -925,28 +1171,44 @@ async fn execute_non_session_statements_with_routing_inner(
                     }
                 }
                 Err(effect_error) => {
+                    let catalog_rollback_effects =
+                        catalog_rollback_effects_after_bookkeeping_failure(
+                            &state,
+                            &lifecycle_candidates,
+                        );
                     let transaction_rollback = txn
                         .async_rollback()
                         .await
                         .map_err(|err| ServerError::Sql(err.into()));
-                    match transaction_rollback {
-                        Ok(()) => Err(effect_error),
-                        Err(rollback_error) => Err(ServerError::Internal(format!(
-                            "SQL effect collection failed: {effect_error}; transaction rollback: {rollback_error}"
+                    let catalog_rollback = state.rollback_catalog(catalog_rollback_effects, true);
+                    match (transaction_rollback, catalog_rollback) {
+                        (Ok(()), Ok(())) => Err(effect_error),
+                        (transaction, catalog) => Err(ServerError::Internal(format!(
+                            "SQL effect collection failed: {effect_error}; transaction rollback: {}; catalog rollback: {}",
+                            cleanup_result(&transaction),
+                            cleanup_result(&catalog),
                         ))),
                     }
                 }
             },
             Err(execution_error) => {
-                let catalog_rollback_effects =
-                    statement_effects_after_execution(&state, lifecycle_candidates)
-                        .map(|(_, effects)| effects);
+                let (catalog_rollback_effects, bookkeeping_failed) =
+                    match statement_effects_after_execution(&state, &lifecycle_candidates) {
+                        Ok((_, effects)) => (effects, false),
+                        Err(_) => (
+                            catalog_rollback_effects_after_bookkeeping_failure(
+                                &state,
+                                &lifecycle_candidates,
+                            ),
+                            true,
+                        ),
+                    };
                 let transaction_rollback = txn
                     .async_rollback()
                     .await
                     .map_err(|err| ServerError::Sql(err.into()));
-                let catalog_rollback = catalog_rollback_effects
-                    .and_then(|effects| state.apply_catalog_rollback_effects(effects));
+                let catalog_rollback =
+                    state.rollback_catalog(catalog_rollback_effects, bookkeeping_failed);
                 match (transaction_rollback, catalog_rollback) {
                     (Ok(()), Ok(())) => Err(ServerError::Sql(execution_error.into())),
                     (transaction, catalog) => Err(ServerError::Internal(format!(
@@ -957,10 +1219,25 @@ async fn execute_non_session_statements_with_routing_inner(
                 }
             }
         };
+        log_sql_timing(
+            trace_id,
+            "completion_and_commit",
+            completion_started.elapsed(),
+        );
+        // Completion is observable on another runtime worker as soon as we send.
+        // Release both gates first so a following session upgrade cannot mistake
+        // this completed DDL for a foreign writer waiting on its read guard.
+        drop(catalog_txn_operation);
         if let Some(response_tx) = response_tx.take() {
             let _ = response_tx.send(completion.map(|result| (result, diagnostics)));
         }
-        drop(catalog_txn_operation);
+        #[cfg(test)]
+        {
+            let barrier = CATALOG_RESPONSE_BARRIER.with(|slot| slot.borrow_mut().take());
+            if let Some(barrier) = barrier {
+                let _ = barrier.await;
+            }
+        }
     });
     await_sql_coordinator_response_until(response_rx, deadline).await
 }
@@ -1031,8 +1308,107 @@ enum StreamStart<T> {
     Closed,
 }
 
+// Queue payload only: excludes decoded rows and bytes handed to HTTP transport.
+#[derive(Default)]
+struct QueueAllocationObservation {
+    current: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+struct QueueAllocationGuard {
+    observation: Arc<QueueAllocationObservation>,
+    bytes: usize,
+}
+impl Drop for QueueAllocationGuard {
+    fn drop(&mut self) {
+        self.observation
+            .current
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl EncodedStreamFrame {
+    fn observe_queue_allocation(&mut self, observation: Arc<QueueAllocationObservation>) {
+        let bytes = self.bytes.len();
+        let current = observation
+            .current
+            .fetch_add(bytes, std::sync::atomic::Ordering::SeqCst)
+            + bytes;
+        observation
+            .peak
+            .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
+        self._allocation = Some(QueueAllocationGuard { observation, bytes });
+    }
+}
+
+struct EncodedStreamFrame {
+    bytes: axum::body::Bytes,
+    is_terminal: bool,
+    _queue_permit: Option<OwnedSemaphorePermit>,
+    _allocation: Option<QueueAllocationGuard>,
+}
+
+// Count before reserving: no encoded payload is staged outside the queue budget.
+fn stream_frame_len(item: &StreamItem) -> std::result::Result<usize, serde_json::Error> {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_add(bytes.len())
+                .ok_or_else(|| std::io::Error::other("stream frame length overflow"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(1); // JSONL newline
+    serde_json::to_writer(&mut counter, item)?;
+    Ok(counter.0)
+}
+
+fn encode_stream_frame_bytes(
+    item: &StreamItem,
+) -> std::result::Result<axum::body::Bytes, serde_json::Error> {
+    encode_stream_frame_sized(item, stream_frame_len(item)?)
+}
+
+// A fixed slice writer cannot grow beyond the reservation, even if the count
+// and serialization ever disagree. Bytes owns the boxed allocation directly.
+fn encode_stream_frame_sized(
+    item: &StreamItem,
+    expected: usize,
+) -> std::result::Result<axum::body::Bytes, serde_json::Error> {
+    use std::io::Write;
+    let mut storage = vec![0u8; expected].into_boxed_slice();
+    let mut writer = std::io::Cursor::new(storage.as_mut());
+    serde_json::to_writer(&mut writer, item)?;
+    writer.write_all(b"\n").map_err(serde_json::Error::io)?;
+    if writer.position() != expected as u64 {
+        return Err(serde_json::Error::io(std::io::Error::other(
+            "stream frame count mismatch",
+        )));
+    }
+    Ok(axum::body::Bytes::from_owner(storage))
+}
+
+fn encode_stream_error_frame(err: ServerError, correlation_id: &str) -> EncodedStreamFrame {
+    let item = stream_item_error(err, correlation_id);
+    let bytes = encode_stream_frame_bytes(&item).unwrap_or_else(|_| {
+        axum::body::Bytes::from_static(
+            br#"{"row":null,"error":{"code":"INTERNAL","message":"stream error serialization failed","correlation_id":""},"done":false}
+"#,
+        )
+    });
+    EncodedStreamFrame {
+        bytes,
+        is_terminal: true,
+        _queue_permit: None,
+        _allocation: None,
+    }
+}
+
 async fn wait_for_stream_start<F>(
-    sender: &mpsc::Sender<StreamItem>,
+    sender: &mpsc::Sender<EncodedStreamFrame>,
     deadline: tokio::time::Instant,
     future: F,
 ) -> StreamStart<F::Output>
@@ -1051,8 +1427,8 @@ where
 }
 
 async fn send_stream_item_until(
-    sender: &mpsc::Sender<StreamItem>,
-    item: StreamItem,
+    sender: &mpsc::Sender<EncodedStreamFrame>,
+    item: EncodedStreamFrame,
     deadline: tokio::time::Instant,
 ) -> bool {
     tokio::select! {
@@ -1064,19 +1440,55 @@ async fn send_stream_item_until(
 }
 
 async fn send_stream_error_until(
-    sender: &mpsc::Sender<StreamItem>,
+    sender: &mpsc::Sender<EncodedStreamFrame>,
     err: ServerError,
     correlation_id: &str,
     deadline: tokio::time::Instant,
 ) {
-    let _ = send_stream_item_until(sender, stream_item_error(err, correlation_id), deadline).await;
+    let _ = send_stream_item_until(
+        sender,
+        encode_stream_error_frame(err, correlation_id),
+        deadline,
+    )
+    .await;
+}
+
+enum QueuePermitWait {
+    Acquired(OwnedSemaphorePermit),
+    Closed,
+    TimedOut,
+}
+
+async fn acquire_stream_queue_permit(
+    queue_bytes_sem: &Arc<Semaphore>,
+    sender: &mpsc::Sender<EncodedStreamFrame>,
+    permits: u32,
+    deadline: tokio::time::Instant,
+    metrics: &crate::metrics::Metrics,
+) -> QueuePermitWait {
+    if sender.is_closed() {
+        return QueuePermitWait::Closed;
+    }
+    if let Ok(permit) = queue_bytes_sem.clone().try_acquire_many_owned(permits) {
+        return QueuePermitWait::Acquired(permit);
+    }
+    metrics.record_backpressure();
+    tokio::select! {
+        biased;
+        _ = sender.closed() => QueuePermitWait::Closed,
+        _ = tokio::time::sleep_until(deadline) => QueuePermitWait::TimedOut,
+        result = queue_bytes_sem.clone().acquire_many_owned(permits) => match result {
+            Ok(permit) => QueuePermitWait::Acquired(permit),
+            Err(_) => QueuePermitWait::Closed,
+        },
+    }
 }
 
 fn response_stream_until(
-    receiver: mpsc::Receiver<StreamItem>,
+    receiver: mpsc::Receiver<EncodedStreamFrame>,
     deadline: tokio::time::Instant,
     correlation_id: String,
-) -> impl futures::Stream<Item = StreamItem> + Send + 'static {
+) -> impl futures::Stream<Item = axum::body::Bytes> + Send + 'static {
     futures::stream::unfold(Some(receiver), move |receiver| {
         let correlation_id = correlation_id.clone();
         async move {
@@ -1084,18 +1496,15 @@ fn response_stream_until(
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => Some((
-                    stream_item_error(
+                    encode_stream_error_frame(
                         ServerError::Timeout("query timeout".into()),
                         &correlation_id,
-                    ),
+                    ).bytes,
                     None,
                 )),
-                item = receiver.recv() => item.map(|item| {
-                    let timeout = item.error.as_ref().is_some_and(|error| {
-                        error.code == ServerError::Timeout("query timeout".into()).error_code()
-                    });
-                    let next = (!item.done && !timeout).then_some(receiver);
-                    (item, next)
+                item = receiver.recv() => item.map(|frame| {
+                    let next = (!frame.is_terminal).then_some(receiver);
+                    (frame.bytes, next)
                 }),
             }
         }
@@ -1170,10 +1579,32 @@ fn route_planned_sql(
     let router = QueryRouter::new(&placement_catalog, &membership);
 
     let mut diagnostics = Vec::with_capacity(planned.len());
+    let trace_id = sql_timing_id(correlation_id);
     for (index, statement) in planned.iter().enumerate() {
         let plan_id = PlanId::new(format!("{correlation_id}:{index}"));
         let request = query_routing_request(plan_id, statement, &catalog_snapshot);
-        diagnostics.push(router.route(request));
+        let diagnostic = router.route(request);
+        if let Some(trace_id) = trace_id.filter(|_| index < 16) {
+            let route = match diagnostic.decision {
+                RoutingDecisionKind::LocalOnly => "local_only",
+                RoutingDecisionKind::FutureDistributedExecutionRequired => {
+                    "future_distributed_required"
+                }
+                RoutingDecisionKind::ScatterGatherSimulated => "scatter_gather_simulated",
+            };
+            let root = match &statement.plan {
+                LogicalPlan::Aggregate { .. } => "aggregate",
+                LogicalPlan::Sort { .. } => "sort",
+                LogicalPlan::Filter { .. } => "filter",
+                LogicalPlan::Scan { .. } => "scan",
+                LogicalPlan::Limit { .. } => "limit",
+                LogicalPlan::Project { .. } => "project",
+                _ => "other",
+            };
+            tracing::info!(target: "alopex_sql_private_inner", %trace_id,
+                statement_index = index, route, root, "sql diagnostic route");
+        }
+        diagnostics.push(diagnostic);
     }
     Ok(RoutingPlan {
         planned,
@@ -1286,6 +1717,69 @@ fn table_lifecycle_candidates(
     state: &ServerState,
     planned: &[PlannedStatement],
 ) -> Result<Vec<TableLifecycleCandidate>> {
+    fn executing_plan(statement: &PlannedStatement) -> &LogicalPlan {
+        let mut plan = &statement.plan;
+        while let LogicalPlan::Explain {
+            analyze: true,
+            input,
+            ..
+        } = plan
+        {
+            plan = input;
+        }
+        plan
+    }
+    // An ALTER can change metadata without changing the table ID, or rename a
+    // table used by another statement in the batch. Snapshot the affected names
+    // together so mixed CREATE/DROP/ALTER batches can be undone atomically.
+    if planned
+        .iter()
+        .any(|statement| matches!(executing_plan(statement), LogicalPlan::AlterTable { .. }))
+    {
+        let guard = state
+            .catalog
+            .read()
+            .map_err(|_| ServerError::Internal("catalog lock poisoned".into()))?;
+        let mut names = std::collections::BTreeSet::new();
+        let mut renames = Vec::new();
+        for statement in planned {
+            match executing_plan(statement) {
+                LogicalPlan::CreateTable { table, .. }
+                | LogicalPlan::CreateTableAs { table, .. }
+                | LogicalPlan::CreateView { table, .. } => {
+                    names.insert(table.name.clone());
+                }
+                LogicalPlan::AlterTable { name, action, .. } => {
+                    names.insert(name.clone());
+                    if let alopex_sql::ast::AlterTableAction::RenameTable { new_name } = action {
+                        names.insert(new_name.clone());
+                        renames.push((name.clone(), new_name.clone()));
+                    }
+                }
+                LogicalPlan::DropTable { name, .. }
+                | LogicalPlan::DropView { name, .. }
+                | LogicalPlan::Truncate { name } => {
+                    names.insert(name.clone());
+                }
+                LogicalPlan::CreateIndex { index, .. } => {
+                    names.insert(index.table.clone());
+                }
+                LogicalPlan::DropIndex { name, .. } => {
+                    if let Some(index) = guard.get_index(name) {
+                        names.insert(index.table.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Ok(vec![TableLifecycleCandidate::SchemaTables {
+            before: crate::catalog_rollback::capture(
+                &*guard,
+                &names.into_iter().collect::<Vec<_>>(),
+            ),
+            renames,
+        }]);
+    }
     let mut candidates = Vec::new();
     for statement in planned {
         let mut plan = &statement.plan;
@@ -1298,13 +1792,15 @@ fn table_lifecycle_candidates(
             plan = input;
         }
         match plan {
-            LogicalPlan::CreateTable { table, .. } | LogicalPlan::CreateTableAs { table, .. } => {
+            LogicalPlan::CreateTable { table, .. }
+            | LogicalPlan::CreateTableAs { table, .. }
+            | LogicalPlan::CreateView { table, .. } => {
                 candidates.push(TableLifecycleCandidate::Created {
                     table_name: table.name.clone(),
                     before: table_lifecycle_state(state, &table.name)?,
                 });
             }
-            LogicalPlan::DropTable { name, .. } => {
+            LogicalPlan::DropTable { name, .. } | LogicalPlan::DropView { name, .. } => {
                 // Capture the table and its dependent indexes under one read guard.
                 // Other statements do not need an all-index snapshot.
                 let guard = state
@@ -1347,12 +1843,102 @@ fn table_lifecycle_candidates(
 
 fn statement_effects_after_execution(
     state: &ServerState,
-    candidates: Vec<TableLifecycleCandidate>,
+    candidates: &[TableLifecycleCandidate],
 ) -> Result<(Vec<TableLifecycleEffect>, Vec<CatalogRollbackEffect>)> {
+    #[cfg(test)]
+    if POISON_BEFORE_EFFECT_COLLECTION.with(|flag| flag.replace(false)) {
+        let catalog = state.catalog.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = catalog.write().expect("catalog lock");
+            panic!("inject DDL bookkeeping failure");
+        })
+        .join()
+        .is_err());
+    }
     let mut lifecycle_effects = Vec::new();
     let mut catalog_rollback_effects = Vec::new();
-    for candidate in candidates {
+    for candidate in candidates.iter().cloned() {
         match candidate {
+            TableLifecycleCandidate::SchemaTables { before, renames } => {
+                let after = {
+                    let guard = state
+                        .catalog
+                        .read()
+                        .map_err(|_| ServerError::Internal("catalog lock poisoned".into()))?;
+                    crate::catalog_rollback::capture(
+                        &*guard,
+                        &before
+                            .iter()
+                            .map(|state| state.name.clone())
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                let mut changed = false;
+                let initial: std::collections::HashSet<_> = before
+                    .iter()
+                    .filter_map(|entry| entry.table.as_ref().map(|table| table.table_id))
+                    .collect();
+                let surviving: std::collections::HashSet<_> = after
+                    .iter()
+                    .filter_map(|entry| entry.table.as_ref().map(|table| table.table_id))
+                    .collect();
+                let mut moving = std::collections::HashMap::new();
+                for entry in &before {
+                    if let Some(table) = &entry.table {
+                        if surviving.contains(&table.table_id) {
+                            moving.insert(table.name.clone(), table.clone());
+                        } else {
+                            lifecycle_effects.push(TableLifecycleEffect::Dropped {
+                                table_ref: TableRef::new(table_fqn_string(table)),
+                                table_id: table.table_id,
+                            });
+                        }
+                    }
+                }
+                // Replay the actual intermediate names of surviving tables so a
+                // swap cannot mark the other table's placement stale.
+                for (old, new) in renames {
+                    if let Some(mut table) = moving.remove(&old) {
+                        let old_ref = TableRef::new(table_fqn_string(&table));
+                        table.name.clone_from(&new);
+                        lifecycle_effects.push(TableLifecycleEffect::Renamed {
+                            old_ref,
+                            new_ref: TableRef::new(table_fqn_string(&table)),
+                            table_id: table.table_id,
+                        });
+                        moving.insert(new, table);
+                    }
+                }
+                for (old, new) in before.iter().zip(&after) {
+                    if crate::catalog_rollback::same(old, new)? {
+                        continue;
+                    }
+                    changed = true;
+                    if let Some(table) = &new.table {
+                        let table_ref = TableRef::new(table_fqn_string(table));
+                        let table_id = table.table_id;
+                        if !initial.contains(&table_id) {
+                            lifecycle_effects.push(TableLifecycleEffect::Created {
+                                table_ref,
+                                table_id,
+                            });
+                        } else if old
+                            .table
+                            .as_ref()
+                            .is_some_and(|old| old.table_id == table_id)
+                        {
+                            lifecycle_effects.push(TableLifecycleEffect::SchemaChanged {
+                                table_ref,
+                                table_id,
+                            });
+                        }
+                    }
+                }
+                if changed {
+                    catalog_rollback_effects
+                        .push(CatalogRollbackEffect::RestoreTables { before, after });
+                }
+            }
             TableLifecycleCandidate::Created { table_name, before } => {
                 let after = table_lifecycle_state(state, &table_name)?;
                 if let Some(after) = after {
@@ -1457,6 +2043,80 @@ fn statement_effects_after_execution(
         }
     }
     Ok((lifecycle_effects, catalog_rollback_effects))
+}
+
+fn catalog_rollback_effects_after_bookkeeping_failure(
+    state: &ServerState,
+    candidates: &[TableLifecycleCandidate],
+) -> Vec<CatalogRollbackEffect> {
+    // Effect collection can fail after the executor has already changed the
+    // in-memory catalog. Re-read through a poisoned lock so the owner can still
+    // construct rollback effects while it retains the catalog transaction gate.
+    let catalog = state
+        .catalog
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut effects = Vec::new();
+    for candidate in candidates {
+        match candidate {
+            TableLifecycleCandidate::SchemaTables { before, .. } => {
+                effects.push(
+                    CatalogRollbackEffect::RestoreTablesAfterBookkeepingFailure {
+                        before: before.clone(),
+                    },
+                );
+            }
+            TableLifecycleCandidate::Created { table_name, before } => {
+                if let Some(after) = catalog.get_table(table_name) {
+                    if before.as_ref().map(|table| table.table_id) != Some(after.table_id) {
+                        effects.push(CatalogRollbackEffect::DropTable {
+                            table_name: after.name.clone(),
+                            table_id: after.table_id,
+                        });
+                    }
+                }
+            }
+            TableLifecycleCandidate::Dropped {
+                table_name,
+                before,
+                indexes,
+            } => {
+                if let Some(before) = before {
+                    if catalog.get_table(table_name).map(|table| table.table_id)
+                        != Some(before.table_id)
+                    {
+                        effects.push(CatalogRollbackEffect::CreateTable {
+                            table: Box::new(before.table.clone()),
+                            indexes: indexes.clone(),
+                        });
+                    }
+                }
+            }
+            TableLifecycleCandidate::CreateIndex { index_name, before } => {
+                if let Some(after) = catalog.get_index(index_name) {
+                    if before.as_ref().map(|(_, index)| index.index_id) != Some(after.index_id) {
+                        effects.push(CatalogRollbackEffect::DropIndex {
+                            index_name: after.name.clone(),
+                            index_id: after.index_id,
+                        });
+                    }
+                }
+            }
+            TableLifecycleCandidate::DropIndex { before, .. } => {
+                if let Some((table, index)) = before {
+                    if catalog.get_index(&index.name).map(|after| after.index_id)
+                        != Some(index.index_id)
+                    {
+                        effects.push(CatalogRollbackEffect::CreateIndex {
+                            index: Box::new(index.clone()),
+                            table_id: table.table_id,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    effects
 }
 
 fn push_lifecycle_effect(effects: &mut Vec<TableLifecycleEffect>, effect: TableLifecycleEffect) {
@@ -1616,18 +2276,31 @@ fn table_key(catalog_name: &str, namespace_name: &str, table_name: &str) -> Vec<
 }
 
 fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestContext) -> Response {
-    if is_write_sql(&request.sql) {
+    let requires_write = is_write_sql(&request.sql);
+    if requires_write {
         if let Err(err) = state.lifecycle_state.check_write_allowed() {
             return error_response(err, ctx);
         }
     }
-    let (sender, receiver) = mpsc::channel(32);
+    let (sender, receiver) = mpsc::channel::<EncodedStreamFrame>(256);
     let sql = request.sql.clone();
     let correlation_id = ctx.correlation_id.clone();
     let max_response_size = state.config.max_response_size;
     let timeout = state.config.query_timeout;
-    let memory_policy = MemoryControlPolicy::from_env();
+    let memory_policy = state.effective_memory_policy();
+    let queue_max_bytes = memory_policy.stream_queue_max_bytes();
+    let queue_bytes_sem = Arc::new(Semaphore::new(queue_max_bytes));
+    let done_bytes = encode_stream_frame_bytes(&StreamItem {
+        row: None,
+        error: None,
+        done: true,
+    })
+    .unwrap_or_else(|_| {
+        axum::body::Bytes::from_static(b"{\"row\":null,\"error\":null,\"done\":true}\n")
+    });
+    let done_len = done_bytes.len();
     let metrics = state.metrics.clone();
+    let actor = ctx.actor.clone();
     let mut audit = None;
     if state.config.audit_log_enabled && is_ddl(&sql) {
         audit = Some(state.audit.clone());
@@ -1644,6 +2317,7 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
             return;
         }
         let mut bytes_sent = 0usize;
+        let queue_observation = Arc::new(QueueAllocationObservation::default());
         let mut success = true;
         let mut source = match session_id {
             Some(id) => {
@@ -1785,7 +2459,7 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                 }
             }
             None => {
-                let catalog_txn_operation = if is_ddl(&sql) {
+                let catalog_txn_operation = if mutates_catalog(&sql) {
                     let ordering = match wait_for_stream_start(
                         &sender,
                         deadline,
@@ -1853,7 +2527,14 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                         }
                     }
                 };
-                match wait_for_stream_start(&sender, deadline, state_clone.begin_sql_txn()).await {
+                let txn_mode = sql_transaction_mode(requires_write);
+                match wait_for_stream_start(
+                    &sender,
+                    deadline,
+                    state_clone.begin_sql_txn_with_mode(txn_mode),
+                )
+                .await
+                {
                     StreamStart::Completed(Ok(txn)) => StreamSource::Txn {
                         txn,
                         _catalog_txn_operation: catalog_txn_operation,
@@ -1931,36 +2612,8 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                                 error: None,
                                 done: false,
                             };
-                            match serde_json::to_vec(&item) {
-                                Ok(bytes) => {
-                                    bytes_sent += bytes.len();
-                                    if let Err(err) =
-                                        memory_policy.enforce_output_bytes(bytes_sent as u64)
-                                    {
-                                        send_stream_error_until(
-                                            &sender,
-                                            err,
-                                            &correlation_id,
-                                            deadline,
-                                        )
-                                        .await;
-                                        success = false;
-                                        break;
-                                    }
-                                    if bytes_sent > max_response_size {
-                                        send_stream_error_until(
-                                            &sender,
-                                            ServerError::PayloadTooLarge(
-                                                "response size exceeds limit".into(),
-                                            ),
-                                            &correlation_id,
-                                            deadline,
-                                        )
-                                        .await;
-                                        success = false;
-                                        break;
-                                    }
-                                }
+                            let frame_len = match stream_frame_len(&item) {
+                                Ok(bytes) => bytes,
                                 Err(err) => {
                                     send_stream_error_until(
                                         &sender,
@@ -1972,12 +2625,107 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
                                     success = false;
                                     break;
                                 }
+                            };
+                            if frame_len > queue_max_bytes || frame_len > u32::MAX as usize {
+                                send_stream_error_until(
+                                    &sender,
+                                    ServerError::PayloadTooLarge("stream frame exceeds queue byte limit".into()),
+                                    &correlation_id,
+                                    deadline,
+                                ).await;
+                                success = false;
+                                break;
                             }
-                            match sender.try_send(item) {
+                            let projected_total = bytes_sent
+                                .checked_add(frame_len)
+                                .and_then(|total| total.checked_add(done_len));
+                            let Some(projected_total) = projected_total else {
+                                send_stream_error_until(
+                                    &sender,
+                                    ServerError::PayloadTooLarge("response size exceeds limit".into()),
+                                    &correlation_id,
+                                    deadline,
+                                )
+                                .await;
+                                success = false;
+                                break;
+                            };
+                            if let Err(err) =
+                                memory_policy.enforce_output_bytes(projected_total as u64)
+                            {
+                                send_stream_error_until(
+                                    &sender,
+                                    err,
+                                    &correlation_id,
+                                    deadline,
+                                )
+                                .await;
+                                success = false;
+                                break;
+                            }
+                            if projected_total > max_response_size {
+                                send_stream_error_until(
+                                    &sender,
+                                    ServerError::PayloadTooLarge(
+                                        "response size exceeds limit".into(),
+                                    ),
+                                    &correlation_id,
+                                    deadline,
+                                )
+                                .await;
+                                success = false;
+                                break;
+                            }
+                            let permits = u32::try_from(frame_len)
+                                .unwrap_or(u32::MAX);
+                            let permit = match acquire_stream_queue_permit(
+                                &queue_bytes_sem,
+                                &sender,
+                                permits,
+                                deadline,
+                                &metrics,
+                            )
+                            .await
+                            {
+                                QueuePermitWait::Acquired(permit) => permit,
+                                QueuePermitWait::Closed => {
+                                    success = false;
+                                    break;
+                                }
+                                QueuePermitWait::TimedOut => {
+                                    send_stream_error_until(
+                                        &sender,
+                                        ServerError::Timeout("query timeout".into()),
+                                        &correlation_id,
+                                        deadline,
+                                    )
+                                    .await;
+                                    success = false;
+                                    break;
+                                }
+                            };
+                            let frame_bytes = match encode_stream_frame_bytes(&item) {
+                                Ok(bytes) => bytes,
+                                Err(err) => {
+                                    drop(permit);
+                                    send_stream_error_until(&sender, ServerError::Internal(err.to_string()), &correlation_id, deadline).await;
+                                    success = false;
+                                    break;
+                                }
+                            };
+                            bytes_sent += frame_len;
+                            let mut frame = EncodedStreamFrame {
+                                bytes: frame_bytes,
+                                is_terminal: false,
+                                _queue_permit: Some(permit),
+                                _allocation: None,
+                            };
+                            frame.observe_queue_allocation(queue_observation.clone());
+                            match sender.try_send(frame) {
                                 Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Full(item)) => {
+                                Err(mpsc::error::TrySendError::Full(frame)) => {
                                     metrics.record_backpressure();
-                                    if !send_stream_item_until(&sender, item, deadline).await {
+                                    if !send_stream_item_until(&sender, frame, deadline).await {
                                         success = false;
                                         break;
                                     }
@@ -2013,28 +2761,58 @@ fn stream_response(state: Arc<ServerState>, request: SqlRequest, ctx: &RequestCo
             let _ = handle.wait_for_idle_with_operation(operation).await;
         }
         if let StreamSource::Txn { txn, .. } = source {
-            let _ = txn.async_rollback().await;
+            // A SELECT can allocate a sequence value. Finalize that write only
+            // after successful streaming; errors or cancellation roll it back.
+            let result = if success && !sender.is_closed() && requires_write {
+                txn.async_commit().await
+            } else {
+                txn.async_rollback().await
+            };
+            if let Err(err) = result {
+                success = false;
+                send_stream_error_until(
+                    &sender,
+                    ServerError::Sql(err.into()),
+                    &correlation_id,
+                    deadline,
+                )
+                .await;
+            }
         }
         if let Some(logger) = audit {
-            logger.log_ddl(&sql, None, &correlation_id);
+            logger.log_ddl(&sql, actor.as_deref(), &correlation_id);
         }
         metrics.record_query(start.elapsed(), success);
-        let _ = send_stream_item_until(
-            &sender,
-            StreamItem {
-                row: None,
-                error: None,
-                done: true,
-            },
-            deadline,
-        )
-        .await;
+        if success && !sender.is_closed() {
+            let final_total = bytes_sent.saturating_add(done_len);
+            if let Err(err) = memory_policy.enforce_output_bytes(final_total as u64) {
+                send_stream_error_until(&sender, err, &correlation_id, deadline).await;
+            } else if final_total > max_response_size {
+                send_stream_error_until(
+                    &sender,
+                    ServerError::PayloadTooLarge("response size exceeds limit".into()),
+                    &correlation_id,
+                    deadline,
+                )
+                .await;
+            } else {
+                let _ = send_stream_item_until(
+                    &sender,
+                    EncodedStreamFrame {
+                        bytes: done_bytes,
+                        is_terminal: true,
+                        _queue_permit: None,
+                        _allocation: None,
+                    },
+                    deadline,
+                )
+                .await;
+            }
+        }
     });
 
-    let stream = response_stream_until(receiver, deadline, response_correlation_id).map(|item| {
-        let json = serde_json::to_string(&item).unwrap_or_else(|_| "{}".to_string());
-        Ok::<axum::body::Bytes, Infallible>(axum::body::Bytes::from(json + "\n"))
-    });
+    let stream = response_stream_until(receiver, deadline, response_correlation_id)
+        .map(Ok::<axum::body::Bytes, Infallible>);
 
     let body = axum::body::Body::from_stream(stream);
     axum::response::Response::builder()
@@ -2134,13 +2912,14 @@ fn type_to_string(data_type: &alopex_sql::planner::ResolvedType) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatementSchemaClass {
     SchemaMutation,
+    SequenceDdl,
     NonSchema,
     Unsupported,
 }
 
 impl StatementSchemaClass {
     fn is_schema_mutation(self) -> bool {
-        matches!(self, Self::SchemaMutation)
+        matches!(self, Self::SchemaMutation | Self::SequenceDdl)
     }
 }
 
@@ -2159,8 +2938,15 @@ fn classify_statement_schema(
         alopex_sql::ast::StatementKind::Explain { .. } => StatementSchemaClass::NonSchema,
         alopex_sql::ast::StatementKind::CreateTable(_)
         | alopex_sql::ast::StatementKind::DropTable(_)
+        | alopex_sql::ast::StatementKind::CreateView(_)
+        | alopex_sql::ast::StatementKind::DropView(_)
+        | alopex_sql::ast::StatementKind::AlterTable(_)
+        | alopex_sql::ast::StatementKind::Truncate(_)
         | alopex_sql::ast::StatementKind::CreateIndex(_)
         | alopex_sql::ast::StatementKind::DropIndex(_) => StatementSchemaClass::SchemaMutation,
+        alopex_sql::ast::StatementKind::CreateSequence(_)
+        | alopex_sql::ast::StatementKind::AlterSequence(_)
+        | alopex_sql::ast::StatementKind::DropSequence(_) => StatementSchemaClass::SequenceDdl,
         alopex_sql::ast::StatementKind::Select(_)
         | alopex_sql::ast::StatementKind::Values(_)
         | alopex_sql::ast::StatementKind::Insert(_)
@@ -2172,13 +2958,21 @@ fn classify_statement_schema(
     }
 }
 
+fn mutates_catalog(sql: &str) -> bool {
+    has_schema_class(sql, |class| class == StatementSchemaClass::SchemaMutation)
+}
+
 fn is_ddl(sql: &str) -> bool {
+    has_schema_class(sql, StatementSchemaClass::is_schema_mutation)
+}
+
+fn has_schema_class(sql: &str, matches: impl Fn(StatementSchemaClass) -> bool) -> bool {
     let Ok(statements) = alopex_sql::parser::Parser::parse_sql(&AlopexDialect, sql) else {
         return false;
     };
     statements
         .iter()
-        .any(|statement| classify_statement_schema(&statement.kind).is_schema_mutation())
+        .any(|statement| matches(classify_statement_schema(&statement.kind)))
 }
 
 fn is_write_sql(sql: &str) -> bool {
@@ -2188,16 +2982,195 @@ fn is_write_sql(sql: &str) -> bool {
     statements.iter().any(|stmt| stmt.kind.requires_write())
 }
 
+fn sql_transaction_mode(requires_write: bool) -> TxnMode {
+    if requires_write {
+        TxnMode::ReadWrite
+    } else {
+        TxnMode::ReadOnly
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Subscriber};
+    use tracing_subscriber::layer::{Context, Layer};
+    use tracing_subscriber::prelude::*;
 
-    fn done_stream_item() -> StreamItem {
-        StreamItem {
+    struct TimingFields(BTreeMap<String, String>);
+
+    impl Visit for TimingFields {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_string(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_string(), value.to_string());
+        }
+    }
+
+    struct PrivateTimingEvents(Arc<Mutex<Vec<TimingFields>>>);
+
+    struct TimingOverrideReset;
+
+    impl Drop for TimingOverrideReset {
+        fn drop(&mut self) {
+            SQL_TIMING_TEST_OVERRIDE.with(|override_| override_.set(None));
+        }
+    }
+
+    impl<S: Subscriber> Layer<S> for PrivateTimingEvents {
+        fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+            if event.metadata().target() != "alopex_sql_private_timing" {
+                return;
+            }
+            let mut fields = TimingFields(BTreeMap::new());
+            event.record(&mut fields);
+            self.0.lock().expect("timing event lock").push(fields);
+        }
+    }
+
+    fn done_stream_item() -> EncodedStreamFrame {
+        EncodedStreamFrame {
+            bytes: encode_stream_frame_bytes(&StreamItem {
+                row: None,
+                error: None,
+                done: true,
+            })
+            .expect("done json"),
+            is_terminal: true,
+            _queue_permit: None,
+            _allocation: None,
+        }
+    }
+
+    #[test]
+    fn fixed_stream_encoder_rejects_count_mismatch() {
+        let item = StreamItem {
             row: None,
             error: None,
             done: true,
+        };
+        let wire = b"{\"row\":null,\"error\":null,\"done\":true}\n";
+        assert!(encode_stream_frame_sized(&item, 0).is_err());
+        assert!(encode_stream_frame_sized(&item, wire.len() - 1).is_err());
+        assert_eq!(
+            encode_stream_frame_sized(&item, wire.len())
+                .unwrap()
+                .as_ref(),
+            wire
+        );
+        assert!(encode_stream_frame_sized(&item, wire.len() + 1).is_err());
+    }
+
+    #[test]
+    fn stream_frame_count_matches_independent_jsonl_wire() {
+        // Literal wire contract, independent of the production encoder.
+        let item = StreamItem {
+            row: None,
+            error: None,
+            done: true,
+        };
+        let wire = b"{\"row\":null,\"error\":null,\"done\":true}\n";
+        assert_eq!(stream_frame_len(&item).unwrap(), wire.len());
+        assert_eq!(encode_stream_frame_bytes(&item).unwrap().as_ref(), wire);
+    }
+
+    #[tokio::test]
+    async fn fixed_queue_allocation_peak_and_release() {
+        // Exact boxed storage has no spare capacity; only queue-owned payload is measured.
+        let sem = Arc::new(Semaphore::new(256));
+        let (tx, rx) = mpsc::channel(8);
+        let literal = b"{\"row\":null,\"error\":null,\"done\":true}\n";
+        let observation = Arc::new(QueueAllocationObservation::default());
+        for n in 1..=4 {
+            let mut frame = done_stream_item();
+            assert_eq!(frame.bytes.as_ref(), literal);
+            frame._queue_permit = Some(
+                sem.clone()
+                    .acquire_many_owned(literal.len() as u32)
+                    .await
+                    .unwrap(),
+            );
+            frame.observe_queue_allocation(observation.clone());
+            tx.send(frame)
+                .await
+                .unwrap_or_else(|_| panic!("receiver open"));
+            let owned = observation
+                .current
+                .load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(owned, n * literal.len());
         }
+        assert_eq!(
+            observation.peak.load(std::sync::atomic::Ordering::SeqCst),
+            4 * literal.len()
+        );
+        drop(rx);
+        assert_eq!(
+            observation
+                .current
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(sem.available_permits(), 256);
+    }
+
+    #[tokio::test]
+    async fn queue_retained_bytes_release_and_blocked_wait_termination() {
+        let sem = Arc::new(Semaphore::new(128));
+        let (sender, receiver) = mpsc::channel(2);
+        let permit = sem.clone().acquire_many_owned(100).await.unwrap();
+        let mut frame = done_stream_item();
+        frame._queue_permit = Some(permit);
+        sender
+            .send(frame)
+            .await
+            .unwrap_or_else(|_| panic!("open receiver"));
+        assert_eq!(sem.available_permits(), 28, "queued bytes remain reserved");
+        let (_dir, state) = catalog_guard_test_server();
+        assert!(matches!(
+            acquire_stream_queue_permit(
+                &sem,
+                &sender,
+                29,
+                tokio::time::Instant::now(),
+                &state.metrics
+            )
+            .await,
+            QueuePermitWait::TimedOut
+        ));
+        assert_eq!(
+            sem.available_permits(),
+            28,
+            "timeout cannot leak a reservation"
+        );
+        drop(receiver);
+        assert_eq!(
+            sem.available_permits(),
+            128,
+            "disconnect drops queued reservations"
+        );
+        assert!(matches!(
+            acquire_stream_queue_permit(
+                &sem,
+                &sender,
+                1,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+                &state.metrics
+            )
+            .await,
+            QueuePermitWait::Closed
+        ));
+        let recovered = sem
+            .clone()
+            .try_acquire_many_owned(128)
+            .expect("full capacity reusable");
+        drop(recovered);
+        assert_eq!(sem.available_permits(), 128);
     }
 
     #[tokio::test]
@@ -2239,9 +3212,14 @@ mod tests {
             tokio::time::advance(Duration::from_secs(5)).await;
             next.await.expect("timeout item")
         };
+        let timeout: serde_json::Value = serde_json::from_slice(&timeout).expect("timeout json");
         assert_eq!(
-            timeout.error.expect("timeout error").code,
-            ServerError::Timeout("query timeout".into()).error_code()
+            timeout["error"]["code"].as_str(),
+            Some(
+                ServerError::Timeout("query timeout".into())
+                    .error_code()
+                    .as_str()
+            )
         );
         cleanup_started_rx
             .await
@@ -2289,6 +3267,205 @@ mod tests {
         })
         .expect("server");
         (temp_dir, server.state)
+    }
+
+    #[tokio::test]
+    async fn session_sql_http_route_emits_seven_private_stages_only_when_enabled() {
+        let (_temp_dir, state) = catalog_guard_test_server();
+        let session_id = state
+            .session_manager
+            .create_session()
+            .await
+            .expect("session");
+        state
+            .session_manager
+            .begin_transaction(&session_id)
+            .await
+            .expect("transaction");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(PrivateTimingEvents(events.clone()));
+        let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+        let sql = "SELECT 1 AS private_sql_marker";
+        let diagnostic_id = "diag-550e8400-e29b-41d4-a716-446655440000";
+        let _override_reset = TimingOverrideReset;
+        SQL_TIMING_TEST_OVERRIDE.with(|override_| override_.set(Some(true)));
+        let response = handle(
+            Extension(state.clone()),
+            Extension(RequestContext {
+                correlation_id: diagnostic_id.into(),
+                actor: None,
+            }),
+            Json(SqlRequest {
+                sql: sql.into(),
+                session_id: Some(session_id.to_string()),
+                streaming: false,
+            }),
+        )
+        .await;
+        assert!(response.status().is_success(), "session SQL response");
+        {
+            let captured = events.lock().expect("timing event lock");
+            let mut stages = BTreeMap::<String, usize>::new();
+            for event in captured.iter() {
+                let stage = event.0.get("stage").expect("stage field");
+                *stages
+                    .entry(stage.trim_matches('"').to_string())
+                    .or_default() += 1;
+                assert_eq!(
+                    event.0.get("trace_id").map(|value| value.trim_matches('"')),
+                    Some("550e8400-e29b-41d4-a716-446655440000")
+                );
+                assert_eq!(
+                    event.0.keys().map(String::as_str).collect::<Vec<_>>(),
+                    ["duration_ns", "message", "stage", "trace_id"]
+                );
+                let payload = format!("{:?}", event.0);
+                assert!(
+                    !payload.contains("private_sql_marker"),
+                    "SQL leaked into timing event"
+                );
+                assert!(!payload.contains("/sql"), "URL leaked into timing event");
+            }
+            assert_eq!(
+                stages,
+                BTreeMap::from([
+                    ("execute_and_map".into(), 1),
+                    ("execute_multi".into(), 1),
+                    ("response_build".into(), 1),
+                    ("result_map".into(), 1),
+                    ("route_plan".into(), 1),
+                    ("session_completion".into(), 1),
+                    ("session_setup".into(), 1),
+                ])
+            );
+        }
+
+        for (enabled, correlation_id) in [(false, diagnostic_id), (true, "ordinary-request")] {
+            SQL_TIMING_TEST_OVERRIDE.with(|override_| override_.set(Some(enabled)));
+            let response = handle(
+                Extension(state.clone()),
+                Extension(RequestContext {
+                    correlation_id: correlation_id.into(),
+                    actor: None,
+                }),
+                Json(SqlRequest {
+                    sql: sql.into(),
+                    session_id: Some(session_id.to_string()),
+                    streaming: false,
+                }),
+            )
+            .await;
+            assert!(response.status().is_success(), "session SQL response");
+            assert_eq!(events.lock().expect("timing event lock").len(), 7);
+        }
+    }
+
+    #[tokio::test]
+    async fn alter_table_rename_preserves_rows_and_moves_active_placement() {
+        use alopex_cluster::{
+            ClusterId, ClusterIdentity, ClusterManager, ClusterManagerConfig, Endpoint,
+            MemberIdentity, MemberStatus, MembershipSource, MembershipView, NodeId, NodeRole,
+            NodeState, PlacementMetadata, RoutingTarget,
+        };
+
+        let (_temp_dir, state) = catalog_guard_test_server();
+        for sql in [
+            "CREATE TABLE users(id INTEGER PRIMARY KEY)",
+            "INSERT INTO users VALUES (7)",
+        ] {
+            execute_non_session_statements_with_routing(
+                state.clone(),
+                sql,
+                "rename-setup",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        }
+        let table_id = state
+            .catalog
+            .read()
+            .unwrap()
+            .get_table("users")
+            .unwrap()
+            .table_id;
+        let old_ref = TableRef::new("default.default.users");
+        let new_ref = TableRef::new("default.default.accounts");
+        let mut placement = PlacementMetadata::new(old_ref.clone(), table_id, 1);
+        placement
+            .targets
+            .push(RoutingTarget::table("local", old_ref.clone(), table_id));
+        let identity = ClusterIdentity {
+            cluster_id: Some(ClusterId::new("cluster-a")),
+            advertised_endpoint: Some(Endpoint::new("127.0.0.1:7001")),
+            ..ClusterIdentity::new("local", NodeRole::Worker, NodeState::Active)
+        };
+        let mut membership = MembershipView::new(MembershipSource::Persisted, 1);
+        membership.members.push(MemberStatus {
+            identity: MemberIdentity {
+                node_id: NodeId::new("local"),
+                cluster_id: Some(ClusterId::new("cluster-a")),
+                advertised_endpoint: Some(Endpoint::new("127.0.0.1:7001")),
+                role: NodeRole::Worker,
+            },
+            raw_reachability_state: None,
+            derived_state: NodeState::Active,
+            transition_reason: Some("test".to_string()),
+        });
+        let mut config = ClusterManagerConfig::cluster_aware(identity);
+        config.membership_source = MembershipSource::Persisted;
+        config.initial_membership = Some(membership);
+        config.initial_placements.push(placement);
+        *state.cluster_manager.write().unwrap() = ClusterManager::new(config).unwrap();
+
+        execute_non_session_statements_with_routing(
+            state.clone(),
+            "ALTER TABLE users RENAME TO accounts",
+            "rename",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            state
+                .catalog
+                .read()
+                .unwrap()
+                .get_table("accounts")
+                .unwrap()
+                .table_id,
+            table_id
+        );
+        let (results, diagnostics) = execute_non_session_statements_with_routing(
+            state.clone(),
+            "SELECT id FROM accounts",
+            "rename-read",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let [alopex_sql::executor::ExecutionResult::Query(rows)] = results.as_slice() else {
+            panic!("expected one query result");
+        };
+        assert_eq!(rows.rows, vec![vec![alopex_sql::SqlValue::Integer(7)]]);
+        let manager = state.cluster_manager.read().unwrap();
+        assert!(manager
+            .placement_catalog()
+            .active_placement_for(&old_ref, table_id)
+            .is_none());
+        let moved = manager
+            .placement_catalog()
+            .active_placement_for(&new_ref, table_id)
+            .expect("renamed placement remains active");
+        assert_eq!(moved.targets.len(), 1);
+        assert_eq!(moved.targets[0].table_ref, new_ref);
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic
+                .targets
+                .iter()
+                .any(|target| { target.table_ref == new_ref && target.table_id == table_id })),
+            "{diagnostics:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2423,6 +3600,30 @@ mod tests {
             .get(&KeyEncoder::sequence_key(table_id))
             .expect("sequence key")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn non_session_ddl_response_releases_both_catalog_gates() {
+        let (_temp_dir, state) = catalog_guard_test_server();
+        let (release, barrier) = tokio::sync::oneshot::channel();
+        CATALOG_RESPONSE_BARRIER.with(|slot| *slot.borrow_mut() = Some(barrier));
+        execute_non_session_statements_with_routing(
+            state.clone(),
+            "CREATE TABLE response_boundary (value INTEGER)",
+            "ddl-response-boundary",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("table creation");
+        // The coordinator cannot exit until we release it below. No sleeps or
+        // scheduler timing determine whether these assertions catch a held guard.
+        let _ordering = Arc::clone(&state.catalog_ddl_order_gate)
+            .try_lock_owned()
+            .expect("completed DDL must not look like a waiting foreign DDL");
+        let _catalog = Arc::clone(&state.catalog_txn_gate)
+            .try_write_owned()
+            .expect("completed DDL must release the catalog before responding");
+        release.send(()).expect("release coordinator");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2906,6 +4107,124 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn non_session_fts_selects_use_read_only_transactions() {
+        let (_temp_dir, state) = catalog_guard_test_server();
+        for sql in [
+            "CREATE TABLE docs (id INTEGER PRIMARY KEY, body TEXT)",
+            "INSERT INTO docs VALUES (1, 'token'), (2, 'other'), (3, 'other')",
+        ] {
+            execute_non_session_statements_with_routing(
+                state.clone(),
+                sql,
+                "streaming-fts-fixture",
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("fixture SQL");
+        }
+
+        let response = handle(
+            Extension(state.clone()),
+            Extension(RequestContext {
+                correlation_id: "non-session-fts-json".into(),
+                actor: None,
+            }),
+            Json(SqlRequest {
+                sql: "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1"
+                    .into(),
+                session_id: None,
+                streaming: false,
+            }),
+        )
+        .await;
+        assert!(
+            response.status().is_success(),
+            "HTTP response: {:?}",
+            response.status()
+        );
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("JSON response body");
+        let body = String::from_utf8(body.to_vec()).expect("JSON response text");
+        assert!(
+            body.contains("\"BigInt\":1"),
+            "unexpected non-streaming FTS response: {body}"
+        );
+
+        let response = handle(
+            Extension(state.clone()),
+            Extension(RequestContext {
+                correlation_id: "non-session-fts-stream".into(),
+                actor: None,
+            }),
+            Json(SqlRequest {
+                sql: "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1"
+                    .into(),
+                session_id: None,
+                streaming: true,
+            }),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("stream response body");
+        let body = String::from_utf8(body.to_vec()).expect("stream text");
+        assert!(
+            body.contains("\"BigInt\":1"),
+            "unexpected FTS response: {body}"
+        );
+        assert!(
+            body.contains("\"done\":true"),
+            "stream did not complete: {body}"
+        );
+
+        state.set_memory_policy(Some(
+            crate::ops::memory::MemoryControlPolicy::from_env().with_limit_bytes(None),
+        ));
+        let response = handle(
+            Extension(state.clone()),
+            Extension(RequestContext {
+                correlation_id: "non-session-fts-stream-owned-cursor".into(),
+                actor: None,
+            }),
+            Json(SqlRequest {
+                sql: "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1"
+                    .into(),
+                session_id: None,
+                streaming: true,
+            }),
+        )
+        .await;
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .expect("unlimited-policy stream body");
+        let body = String::from_utf8(body.to_vec()).expect("unlimited-policy stream text");
+        assert!(
+            body.contains("\"BigInt\":1") && body.contains("\"done\":true"),
+            "unexpected owned-cursor FTS response: {body}"
+        );
+
+        let read_only = state
+            .begin_sql_txn_with_mode(TxnMode::ReadOnly)
+            .await
+            .expect("read-only transaction");
+        assert_eq!(read_only.mode(), TxnMode::ReadOnly);
+        read_only
+            .async_rollback()
+            .await
+            .expect("read-only rollback");
+        let read_write = state
+            .begin_sql_txn_with_mode(TxnMode::ReadWrite)
+            .await
+            .expect("read-write transaction");
+        assert_eq!(read_write.mode(), TxnMode::ReadWrite);
+        read_write
+            .async_rollback()
+            .await
+            .expect("read-write rollback");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn non_ddl_session_finalization_shares_the_catalog_read_gate() {
         let (_temp_dir, state) = catalog_guard_test_server();
         for action in [
@@ -3241,6 +4560,173 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standalone_ddl_bookkeeping_failure_restores_usable_catalog() {
+        for (setup, statement, expected_table, expected_index) in [
+            ("", "CREATE TABLE t (id INTEGER)", false, false),
+            ("CREATE TABLE t (id INTEGER)", "DROP TABLE t", true, false),
+            (
+                "CREATE TABLE t (id INTEGER)",
+                "CREATE INDEX idx ON t (id)",
+                true,
+                false,
+            ),
+            (
+                "CREATE TABLE t (id INTEGER); CREATE INDEX idx ON t (id)",
+                "DROP INDEX idx",
+                true,
+                true,
+            ),
+        ] {
+            let (_temp_dir, state) = catalog_guard_test_server();
+            let timeout = Duration::from_secs(2);
+            for prerequisite in setup.split("; ").filter(|sql| !sql.is_empty()) {
+                execute_non_session_statements_with_routing(
+                    state.clone(),
+                    prerequisite,
+                    "setup",
+                    timeout,
+                )
+                .await
+                .expect("prepare DDL state");
+            }
+            POISON_BEFORE_EFFECT_COLLECTION.with(|flag| flag.set(true));
+            let error = execute_non_session_statements_with_routing(
+                state.clone(),
+                statement,
+                "fault",
+                timeout,
+            )
+            .await
+            .expect_err(statement);
+            assert!(
+                error.to_string().contains("catalog lock poisoned"),
+                "{statement}: {error}"
+            );
+            {
+                let catalog = state.catalog.read().expect("catalog usable after rollback");
+                assert_eq!(catalog.table_exists("t"), expected_table, "{statement}");
+                assert_eq!(
+                    catalog.get_index("idx").is_some(),
+                    expected_index,
+                    "{statement}"
+                );
+            }
+            execute_non_session_statements_with_routing(
+                state.clone(),
+                "CREATE TABLE follow_up (id INTEGER)",
+                "recovery",
+                timeout,
+            )
+            .await
+            .expect("subsequent DDL succeeds");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_schema_effect_collection_restores_catalog_snapshot() {
+        let (_temp_dir, state) = catalog_guard_test_server();
+        let timeout = Duration::from_secs(2);
+        execute_non_session_statements_with_routing(
+            state.clone(),
+            "CREATE TABLE bookkeeping_items (id INTEGER)",
+            "setup",
+            timeout,
+        )
+        .await
+        .expect("create table");
+        POISON_BEFORE_EFFECT_COLLECTION.with(|flag| flag.set(true));
+        let failure = execute_non_session_statements_with_routing(
+            state.clone(),
+            "ALTER TABLE bookkeeping_items ADD COLUMN added INTEGER",
+            "fault",
+            timeout,
+        )
+        .await
+        .expect_err("bookkeeping must fail the transaction");
+        assert!(
+            failure.to_string().contains("catalog lock poisoned"),
+            "{failure}"
+        );
+        execute_non_session_statements_with_routing(
+            state.clone(),
+            "SELECT id FROM bookkeeping_items",
+            "bookkeeping-recovery",
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("subsequent routed query sees the restored catalog");
+        let catalog = state.catalog.read().expect("restored catalog lock");
+        let restored = catalog
+            .get_table("bookkeeping_items")
+            .expect("restored table");
+        assert_eq!(restored.columns.len(), 1);
+        assert_eq!(restored.columns[0].name, "id");
+    }
+
+    #[tokio::test]
+    async fn rename_then_recreate_old_name_emits_rename_and_create_effects() {
+        use alopex_sql::planner::plan_sql_for_routing;
+        let (_temp_dir, state) = catalog_guard_test_server();
+        let timeout = Duration::from_secs(3);
+        execute_non_session_statements_with_routing(
+            state.clone(),
+            "CREATE TABLE lifecycle_a (id INTEGER); CREATE TABLE lifecycle_b (id INTEGER); CREATE TABLE external_parent(id INTEGER PRIMARY KEY)",
+            "setup",
+            timeout,
+        )
+        .await
+        .expect("create original tables");
+        let table_id = |name: &str| {
+            state
+                .catalog
+                .read()
+                .unwrap()
+                .get_table(name)
+                .unwrap()
+                .table_id
+        };
+        let a = table_id("lifecycle_a");
+        let b = table_id("lifecycle_b");
+        let batch = "DROP TABLE lifecycle_b; ALTER TABLE lifecycle_a RENAME TO lifecycle_b; CREATE TABLE lifecycle_a (id INTEGER REFERENCES external_parent(id))";
+        let planned =
+            plan_sql_for_routing(&*state.catalog.read().unwrap(), batch).expect("plan real batch");
+        let candidates = table_lifecycle_candidates(&state, &planned).expect("snapshot");
+        execute_non_session_statements_with_routing(state.clone(), batch, "rename", timeout)
+            .await
+            .expect("execute batch");
+        let replacement = table_id("lifecycle_a");
+        assert_eq!(table_id("lifecycle_b"), a);
+        assert_ne!(replacement, a);
+        let (effects, _) = statement_effects_after_execution(&state, &candidates).expect("effects");
+        assert!(matches!(effects.as_slice(), [
+            TableLifecycleEffect::Dropped { table_id: dropped, .. },
+            TableLifecycleEffect::Renamed { table_id: moved, .. },
+            TableLifecycleEffect::Created { table_id: created, .. },
+        ] if (*dropped,*moved,*created) == (b,a,replacement)));
+        let missing_parent = execute_non_session_statements_with_routing(
+            state.clone(),
+            "INSERT INTO lifecycle_a VALUES(123)",
+            "fk",
+            timeout,
+        )
+        .await
+        .expect_err("foreign key to a table outside the DDL batch survives");
+        assert!(
+            missing_parent
+                .to_string()
+                .to_lowercase()
+                .contains("foreign key"),
+            "{missing_parent}"
+        );
+        let swap = "ALTER TABLE lifecycle_a RENAME TO tmp; ALTER TABLE lifecycle_b RENAME TO lifecycle_a; ALTER TABLE tmp RENAME TO lifecycle_b";
+        execute_non_session_statements_with_routing(state.clone(), swap, "swap", timeout)
+            .await
+            .expect("swap via temporary name");
+        assert_eq!(table_id("lifecycle_b"), replacement);
+        assert_eq!(table_id("lifecycle_a"), a);
+    }
+
+    #[tokio::test]
     async fn index_replacement_rollback_restores_original_metadata() {
         use alopex_sql::ast::ddl::IndexMethod;
         use alopex_sql::planner::plan_sql_for_routing;
@@ -3311,7 +4797,7 @@ mod tests {
         }
 
         let (_, rollback) =
-            statement_effects_after_execution(state, candidates).expect("replacement effects");
+            statement_effects_after_execution(state, &candidates).expect("replacement effects");
         state
             .apply_catalog_rollback_effects(rollback)
             .expect("rollback replacement");
@@ -3361,7 +4847,7 @@ mod tests {
             .create_table(table.clone())
             .expect("register created table");
         let (effects, rollback) =
-            statement_effects_after_execution(state, candidates).expect("creation effects");
+            statement_effects_after_execution(state, &candidates).expect("creation effects");
         assert!(matches!(
             effects.as_slice(),
             [TableLifecycleEffect::Created { table_id, .. }] if *table_id == table.table_id
@@ -3381,7 +4867,7 @@ mod tests {
         };
         let no_op_candidates = table_lifecycle_candidates(state, &no_op).expect("no-op candidates");
         let (no_op_effects, no_op_rollback) =
-            statement_effects_after_execution(state, no_op_candidates).expect("no-op effects");
+            statement_effects_after_execution(state, &no_op_candidates).expect("no-op effects");
         assert!(no_op_effects.is_empty());
         assert!(no_op_rollback.is_empty());
         state
@@ -3458,11 +4944,187 @@ mod tests {
         assert!(!is_ddl("INSERT INTO items (id) VALUES (1);"));
     }
 
+    #[tokio::test]
+    async fn sequence_ddl_audits_the_request_actor_without_a_catalog_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("audit.jsonl");
+        let state = crate::Server::new(crate::config::ServerConfig {
+            data_dir: temp.path().join("data"),
+            audit_log_enabled: true,
+            audit_log_output: crate::audit::AuditLogOutput::File { path: path.clone() },
+            ..Default::default()
+        })
+        .unwrap()
+        .state;
+        let ctx = RequestContext {
+            actor: Some("sequence-owner".into()),
+            correlation_id: "seq-audit".into(),
+        };
+        let _reader = state.catalog_txn_gate.clone().read_owned().await;
+        let request = SqlRequest {
+            sql: "CREATE SEQUENCE ids".into(),
+            session_id: None,
+            streaming: false,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            execute_non_streaming(state.clone(), &request, &ctx),
+        )
+        .await
+        .unwrap()
+        .expect("ordinary sequence request");
+        let response = stream_response(
+            state.clone(),
+            SqlRequest {
+                sql: "DROP SEQUENCE ids".into(),
+                streaming: true,
+                ..request
+            },
+            &ctx,
+        );
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(3),
+            axum::body::to_bytes(response.into_body(), 8192),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let body = std::str::from_utf8(&bytes).unwrap();
+        assert!(body.contains("query API requires SELECT"), "{body}");
+        // The stream only accepts reads: the rejected DROP must leave ids available.
+        let session_id = state.session_manager.create_session().await.unwrap();
+        state
+            .session_manager
+            .begin_transaction(&session_id)
+            .await
+            .unwrap();
+        let session_request = SqlRequest {
+            sql: "ALTER SEQUENCE ids RESTART WITH 17".into(),
+            session_id: Some(session_id.to_string()),
+            streaming: false,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            execute_non_streaming(state.clone(), &session_request, &ctx),
+        )
+        .await
+        .unwrap()
+        .expect("session sequence request with concurrent catalog reader");
+        state
+            .finalize_session(
+                &session_id,
+                crate::server::SessionFinalizationAction::Commit,
+            )
+            .await
+            .unwrap();
+        state.audit.flush().unwrap();
+        let log = std::fs::read_to_string(path).unwrap();
+        let entries: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 3, "{log}");
+        for (entry, sql) in entries.iter().zip([
+            "CREATE SEQUENCE ids",
+            "DROP SEQUENCE ids",
+            "ALTER SEQUENCE ids RESTART WITH 17",
+        ]) {
+            assert_eq!(entry["event_type"], "ddl_execute");
+            assert_eq!(entry["actor"], "sequence-owner");
+            assert_eq!(entry["correlation_id"], "seq-audit");
+            assert_eq!(entry["details"]["sql"], sql);
+        }
+    }
+
+    #[test]
+    fn sequence_ddl_is_included_in_schema_audit_classification() {
+        assert!(is_ddl("CREATE SEQUENCE ids"));
+        assert!(!mutates_catalog("CREATE SEQUENCE ids"));
+        assert!(mutates_catalog(
+            "CREATE SEQUENCE ids; CREATE TABLE items (id INTEGER)"
+        ));
+        assert!(is_ddl("ALTER SEQUENCE ids RESTART WITH 10"));
+        assert!(is_ddl("DROP SEQUENCE ids"));
+        assert!(!is_ddl("SELECT nextval('ids')"));
+    }
+
     #[test]
     fn explain_only_inherits_nested_write_classification_when_analyzing() {
         assert!(!is_write_sql("EXPLAIN INSERT INTO items VALUES (1)"));
         assert!(is_write_sql("EXPLAIN ANALYZE INSERT INTO items VALUES (1)"));
         assert!(!is_ddl("EXPLAIN CREATE TABLE items (id INT)"));
         assert!(is_ddl("EXPLAIN ANALYZE CREATE TABLE items (id INT)"));
+    }
+    #[tokio::test]
+    async fn schema_evolution_retains_catalog_writer_until_rollback() {
+        let (_temp_dir, state) = catalog_guard_test_server();
+        for sql in [
+            "CREATE TABLE items (id INTEGER)",
+            "CREATE VIEW visible AS SELECT id FROM items",
+        ] {
+            execute_non_session_statements_with_routing(
+                state.clone(),
+                sql,
+                "schema-setup",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        }
+        for sql in [
+            "ALTER TABLE items ADD COLUMN value TEXT",
+            "TRUNCATE TABLE items",
+            "CREATE VIEW another AS SELECT id FROM items",
+            "DROP VIEW visible",
+        ] {
+            // The existing view prevents ALTER; remove it for that case only.
+            if sql.starts_with("ALTER") {
+                execute_non_session_statements_with_routing(
+                    state.clone(),
+                    "DROP VIEW visible",
+                    "schema-drop",
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            }
+            let session = state.session_manager.create_session().await.unwrap();
+            state
+                .session_manager
+                .begin_transaction(&session)
+                .await
+                .unwrap();
+            execute_session_statements_with_routing(
+                state.clone(),
+                &session,
+                sql,
+                "schema-change",
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            assert!(
+                state.catalog_txn_gate.clone().try_read_owned().is_err(),
+                "{sql}"
+            );
+            state
+                .finalize_session(&session, crate::server::SessionFinalizationAction::Rollback)
+                .await
+                .unwrap();
+            assert!(
+                state.catalog_txn_gate.clone().try_write_owned().is_ok(),
+                "{sql}"
+            );
+            if sql.starts_with("ALTER") {
+                execute_non_session_statements_with_routing(
+                    state.clone(),
+                    "CREATE VIEW visible AS SELECT id FROM items",
+                    "schema-view",
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            }
+        }
     }
 }

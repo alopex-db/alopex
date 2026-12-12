@@ -1487,8 +1487,9 @@ fn sql_text_btree_comparisons_match_scan_and_report_safe_access_paths() {
     // NULL exclusion, and literal-on-the-left comparisons through the SQL parser.
     // TEXT key encoding does not preserve SQL ordering for every string (for
     // example, embedded NULs), so only equality may use the index.
-    let cases: [(&str, &[i32], bool); 10] = [
+    let cases: [(&str, &[i32], bool); 11] = [
         ("label = 'b'", &[2, 4], true),
+        ("label = 'missing'", &[], true),
         ("label > 'b'", &[1], false),
         ("label >= 'b'", &[1, 2, 4], false),
         ("label < 'b'", &[3], false),
@@ -1542,6 +1543,19 @@ fn sql_text_btree_comparisons_match_scan_and_report_safe_access_paths() {
             let access_path = &plan["physical_plan"]["access_path"];
             if uses_index {
                 assert_eq!(access_path["node"], "IndexScan", "{predicate}: {plan}");
+                let ExecutionResult::Query(actual) =
+                    execute(&format!("EXPLAIN (ANALYZE, FORMAT JSON) {query}"))
+                else {
+                    panic!("runtime plan expected")
+                };
+                let SqlValue::Text(actual) = &actual.rows[0][0] else {
+                    panic!("text expected")
+                };
+                let runtime: serde_json::Value = serde_json::from_str(actual).unwrap();
+                let access = &runtime["physical_plan"]["access_path"];
+                assert_eq!(access["index"], "idx_text_items_label", "{predicate}");
+                assert_eq!(access["actual"]["path"], "IndexScan", "{predicate}");
+                assert_eq!(access["actual"]["loops"], 1, "{predicate}");
                 assert_eq!(
                     access_path["index"], "idx_text_items_label",
                     "{predicate}: {plan}"
