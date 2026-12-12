@@ -192,6 +192,7 @@ fn closed_owned_cursor_does_not_pin_rolled_back_transaction() {
     drop(cursor);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn deleted_sstable_value_is_not_resurrected_before_or_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
@@ -263,6 +264,7 @@ fn administrative_clear_closes_old_borrowed_transactions_and_restarts_versions()
     );
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn administrative_clear_closes_open_owned_cursor_without_waiting_for_it() {
     let store = seeded();
@@ -326,6 +328,7 @@ fn administrative_clear_rejects_staged_owned_writes() {
 
 // At most three keys, eight mutations, and three live generations per API.
 // This is a reference-model correctness check, not a scale or load workload.
+#[cfg(not(target_arch = "wasm32"))]
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(32))]
     #[test]
