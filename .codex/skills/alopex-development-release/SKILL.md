@@ -9,7 +9,7 @@ Use this skill for an end-to-end Alopex version. Keep requirements, design, impl
 
 ## Non-negotiable rules
 
-- Work from `/home/roomtv/works/alopex-db`; treat `alopex/` as the source repository and `.spec-workflow/` as the management state.
+- Work from the `alopex-db` workspace directory (the parent of the `alopex/` checkout); treat `alopex/` as the source repository and `.spec-workflow/` as the management state.
 - Prefix shell commands with `rtk`. Confirm cwd, branch, worktree, remotes, and clean/dirty state before changing anything.
 - Keep the 50 GiB workspace limit. Run the cache-budget check before and after Cargo, maturin, pytest, CI, stress, or other artifact-generating work; clean generated artifacts at each stage.
 - Never publish, push a release tag, create a GitHub Release, or deploy without explicit user authorization. “Release-ready” means stop before publication.
@@ -53,7 +53,7 @@ gate and an “any one document” mapping are insufficient.
 
 ## spec-workflow documents and approval flow
 
-Call `mcp__spec_workflow__spec_workflow_guide` first whenever a user requests a spec or feature workflow. Work on exactly one kebab-case spec at a time and use the absolute project root `/home/roomtv/works/alopex-db` for every spec-workflow tool call. Never use a stale approval ID or a dashboard status copied from an earlier request.
+Call `mcp__spec_workflow__spec_workflow_guide` first whenever a user requests a spec or feature workflow. Work on exactly one kebab-case spec at a time and use the absolute path of the `alopex-db` workspace directory, resolved on the current machine (for example with `pwd` there), as the project root for every spec-workflow tool call. Never use a stale approval ID or a dashboard status copied from an earlier request.
 
 1. **Requirements.** Read steering documents when present, then check user templates before the standard requirements template. Create `.spec-workflow/specs/<spec-name>/requirements.md`. Write user stories and observable EARS-style acceptance criteria: what users and operators can do, compatibility assumptions, failure/limit behavior, SQL statements/functions, CLI commands, and Python/DataFrame/distributed-read surfaces. Keep implementation mechanisms out of requirements. Separate feature scope from policy/gate criteria, and group broad phases instead of creating a phase for every feature.
 2. **Request requirements approval.** Call `mcp__spec_workflow__approvals` with `action: "request"`, `category: "spec"`, `categoryName: "<spec-name>"`, `type: "document"`, the relative `filePath` only, an accurate title, and `projectPath` set to the management root. Never send document content in the request. Poll with `action: "status"` until the dashboard reports `approved` or `needs-revision`; verbal approval is not sufficient. On `needs-revision`, apply the review comments, create a new request, and do not proceed. After `approved`, delete that exact request with `action: "delete"`; if deletion fails, stop and poll again.
