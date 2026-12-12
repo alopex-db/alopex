@@ -43,6 +43,14 @@ jobs:
         run: |
           cargo test --features test-hooks,lane_ci --test stress_* -- --test-threads=1
 
+      - name: Run nightly correctness scenarios
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 2 * * *'
+        env:
+          STRESS_REPORT_DIR: ""
+          STRESS_ARTIFACTS_DIR: ""
+          LD_LIBRARY_PATH: ${{ github.workspace }}/${{ env.NIM_SQL_PARSER_DIR }}:${{ env.LD_LIBRARY_PATH }}
+        run: bash scripts/ci/run_nightly_stress.sh
+
       - name: Upload stress reports
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
