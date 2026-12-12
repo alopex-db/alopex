@@ -264,8 +264,9 @@ jobs:
           TARGET_TRIPLE: ${{ matrix.target_triple }}
         run: |
           set -euo pipefail
+          bash_bin="$(cygpath -w "${BASH:-/usr/bin/bash}" 2>/dev/null || command -v bash)"
           python scripts/release/release_storage.py --log artifacts/python-release/staging.jsonl \
-            --additional-bytes 2000000000 -- bash -euo pipefail <<'BOUNDED_PARSER_STAGE'
+            --additional-bytes 2000000000 -- "$bash_bin" -euo pipefail <<'BOUNDED_PARSER_STAGE'
           rm -rf .core-parser-assets && mkdir -p .core-parser-assets
           for attempt in $(seq 1 30); do
             if gh release download "${CORE_TAG}" --repo alopex-db/alopex \
@@ -416,8 +417,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          bash_bin="$(cygpath -w "${BASH:-/usr/bin/bash}" 2>/dev/null || command -v bash)"
           python scripts/release/release_storage.py --log artifacts/python-release/staging.jsonl \
-            --additional-bytes 2000000000 -- bash -euo pipefail <<'BOUNDED_PARSER_STAGE'
+            --additional-bytes 2000000000 -- "$bash_bin" -euo pipefail <<'BOUNDED_PARSER_STAGE'
           rm -rf .core-parser-assets && mkdir -p .core-parser-assets
           for attempt in $(seq 1 30); do
             if gh release download "${CORE_TAG}" --repo alopex-db/alopex \

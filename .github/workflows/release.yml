@@ -134,8 +134,9 @@ jobs:
       - name: Build Nim SQL parser library
         shell: bash
         run: |
+          bash_bin="$(cygpath -w "${BASH:-/usr/bin/bash}" 2>/dev/null || command -v bash)"
           python scripts/compatibility/storage.py --log artifacts/rc-storage/parser.jsonl \
-            --additional-bytes 2000000000 -- bash scripts/build-nim-parser.sh --backend host \
+            --additional-bytes 2000000000 -- "$bash_bin" scripts/build-nim-parser.sh --backend host \
               --target "${{ matrix.target }}" --archive-dir artifacts/parser
       - name: Verify parser target record
         shell: bash

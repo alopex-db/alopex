@@ -286,6 +286,18 @@ class PythonReleaseTests(unittest.TestCase):
         self.assertIn("steps.manylinux_cleanup.outcome == 'success'", linux)
         self.assertIn("CARGO_TARGET_DIR: ${{ github.workspace }}/target", text)
 
+    def test_windows_bare_bash_is_rejected_and_explicit_git_bash_allowed(self):
+        with patch.object(monitor.sys, "platform", "win32"):
+            for bad in ("bash", "bash.exe", r"C:\Windows\System32\bash.exe", "C:/Windows/System32/bash.exe"):
+                with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeError, "System32/WSL"):
+                    monitor.main(["--log", "unused", "--", bad, "-euo", "pipefail"])
+            with patch.object(monitor.storage, "main") as run_storage:
+                monitor.main(["--log", "unused", "--", r"C:\Program Files\Git\usr\bin\bash.exe", "-euo", "pipefail"])
+                run_storage.assert_called_once()
+        with patch.object(monitor.sys, "platform", "linux"), patch.object(monitor.storage, "main") as run_storage:
+            monitor.main(["--log", "unused", "--", "bash", "-euo", "pipefail"])
+            run_storage.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

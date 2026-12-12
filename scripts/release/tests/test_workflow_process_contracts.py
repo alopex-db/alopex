@@ -86,6 +86,81 @@ jobs:
         findings = contracts.audit_workflow_text(".github/workflows/parity-performance.yml", wf)
         self.assertEqual(findings, [])
 
+    def test_rejects_bare_bash_under_python_wrapper_in_windows_job(self) -> None:
+        wf = """
+name: Release
+jobs:
+  build-matrix:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: windows-latest
+    steps:
+      - name: Wrapped single-line bare bash
+        run: |
+          python scripts/compatibility/storage.py --log a.jsonl --additional-bytes 1000 -- bash scripts/build.sh
+  windows-direct:
+    runs-on: windows-latest
+    steps:
+      - name: Wrapped continuation bare bash
+        run: |
+          python scripts/release/release_storage.py --log b.jsonl -- \\
+            bash -euo pipefail <<'EOF'
+          echo hi
+          EOF
+"""
+        findings = contracts.audit_workflow_text(".github/workflows/release.yml", wf)
+        self.assertEqual(
+            [f.rule_id for f in findings],
+            [
+                "WINDOWS_PYTHON_BARE_BASH_FORBIDDEN",
+                "WINDOWS_PYTHON_BARE_BASH_FORBIDDEN",
+            ],
+        )
+
+    def test_accepts_resolved_git_bash_and_non_windows_steps(self) -> None:
+        wf = """
+name: Release
+jobs:
+  build-matrix:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: windows-latest
+    steps:
+      - name: Resolved Git Bash on Windows
+        run: |
+          bash_bin="$(cygpath -w "${BASH:-/usr/bin/bash}" 2>/dev/null || command -v bash)"
+          python scripts/compatibility/storage.py --log a.jsonl -- "$bash_bin" scripts/build.sh
+      - name: Linux-only step may use bare bash
+        if: ${{ !env.ACT && matrix.os == 'ubuntu-latest' }}
+        run: |
+          python scripts/compatibility/storage.py --log b.jsonl -- bash scripts/linux.sh
+  linux-only:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Linux job may use bare bash
+        run: |
+          python scripts/compatibility/storage.py --log c.jsonl -- bash -euo pipefail <<'EOF'
+          echo ok
+          EOF
+"""
+        findings = contracts.audit_workflow_text(".github/workflows/release.yml", wf)
+        self.assertEqual(findings, [])
+
+    def test_repository_workflows_have_no_windows_bare_bash_violations(self) -> None:
+        repo_root = Path(__file__).resolve().parents[3]
+        findings = [
+            f
+            for f in contracts.audit_repository(repo_root)
+            if f.rule_id == "WINDOWS_PYTHON_BARE_BASH_FORBIDDEN"
+        ]
+        self.assertEqual(findings, [])
+
 
 if __name__ == "__main__":
     unittest.main()

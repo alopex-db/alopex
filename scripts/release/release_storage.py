@@ -56,10 +56,26 @@ def tool_roots() -> list[Path]:
     return roots
 
 
+def _reject_windows_wsl_bash(remaining: list[str]) -> None:
+    if sys.platform != "win32" or "--" not in remaining:
+        return
+    sep = remaining.index("--")
+    if sep + 1 >= len(remaining):
+        return
+    executable = remaining[sep + 1]
+    normalized = executable.replace("/", "\\").lower()
+    if normalized in {"bash", "bash.exe"} or normalized.endswith("\\system32\\bash.exe"):
+        raise RuntimeError(
+            "bare 'bash' or System32/WSL bash.exe is forbidden on Windows; "
+            "resolve Git Bash explicitly (e.g. cygpath -w \"${BASH:-/usr/bin/bash}\")"
+        )
+
+
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--docker", action="store_true")
     options, remaining = parser.parse_known_args(argv)
+    _reject_windows_wsl_bash(remaining)
     original_inventory = storage.inventory
 
     def inventory(extra=()):

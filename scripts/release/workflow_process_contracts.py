@@ -15,6 +15,10 @@ Checks:
   - LONG_JOB_EARLY_STOP_REQUIRED: requires jobs with `timeout-minutes > 60` in
     measurement/verification workflows to reference an explicit budget,
     checkpoint, or early-stop control.
+  - WINDOWS_PYTHON_BARE_BASH_FORBIDDEN: forbids Windows-capable jobs from
+    passing bare `-- bash` to a Python wrapper (on GitHub-hosted Windows
+    runners, Windows Python resolves `C:\\Windows\\System32\\bash.exe` (WSL)
+    ahead of Git Bash).
 """
 
 from __future__ import annotations
@@ -50,6 +54,20 @@ RAW_STRESS_UPLOAD_RE = re.compile(
     r"target/stress-(?:reports|artifacts)\b"
 )
 CMS_UPLOAD_RE = re.compile(r"\.cms\b")
+JOB_HEADER_RE = re.compile(r"^  ([A-Za-z0-9_-]+):\s*$")
+RUNS_ON_RE = re.compile(r"^    runs-on\s*:\s*(.+)$")
+STEP_ITEM_RE = re.compile(r"^      - ")
+STEP_IF_RE = re.compile(r"^        if\s*:\s*(.+)$")
+NON_WINDOWS_IF_RE = re.compile(
+    r"(?:runner\.os\s*==\s*['\"](?:Linux|macOS)['\"]|"
+    r"runner\.os\s*!=\s*['\"]Windows['\"]|"
+    r"matrix\.os\s*==\s*['\"](?:ubuntu|macos)[^'\"]*['\"]|"
+    r"matrix\.os\s*!=\s*['\"]windows[^'\"]*['\"])",
+    re.IGNORECASE,
+)
+BARE_BASH_AFTER_DOUBLE_DASH_RE = re.compile(r"(?:^|\s)--\s+bash(?:\.exe)?(?:\s|$)", re.IGNORECASE)
+TRAILING_DOUBLE_DASH_CONT_RE = re.compile(r"(?:^|\s)--\s*\\\s*$")
+LEADING_BARE_BASH_RE = re.compile(r"^\s*bash(?:\.exe)?(?:\s|$)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -70,9 +88,82 @@ def audit_workflow_text(rel_path: str, text: str) -> list[Finding]:
     in_upload_block = False
     upload_indent = 0
 
+    # Pre-scan job blocks to determine which jobs can run on Windows runners.
+    job_spans: list[tuple[int, int, str]] = []
+    in_jobs = False
+    current_job_start: int | None = None
+    current_job_name = ""
+    for lineno, line in enumerate(lines, start=1):
+        if re.match(r"^jobs:\s*$", line):
+            in_jobs = True
+            continue
+        if in_jobs and line and not line.startswith(" ") and not line.startswith("#"):
+            if current_job_start is not None:
+                job_spans.append((current_job_start, lineno - 1, current_job_name))
+                current_job_start = None
+            in_jobs = False
+            continue
+        if in_jobs:
+            jm = JOB_HEADER_RE.match(line)
+            if jm:
+                if current_job_start is not None:
+                    job_spans.append((current_job_start, lineno - 1, current_job_name))
+                current_job_start = lineno
+                current_job_name = jm.group(1)
+    if current_job_start is not None:
+        job_spans.append((current_job_start, len(lines), current_job_name))
+
+    windows_job_lines: set[int] = set()
+    for start, end, _job_name in job_spans:
+        block = lines[start - 1 : end]
+        runs_on_val = ""
+        for bline in block:
+            rm = RUNS_ON_RE.match(bline)
+            if rm:
+                runs_on_val = rm.group(1).strip()
+                break
+        block_text = "\n".join(block)
+        is_win_job = False
+        if "windows" in runs_on_val.lower():
+            is_win_job = True
+        elif "matrix." in runs_on_val and "windows" in block_text.lower():
+            is_win_job = True
+        if is_win_job:
+            windows_job_lines.update(range(start, end + 1))
+
+    step_excludes_windows = False
+    prev_was_double_dash_cont = False
+
     for lineno, line in enumerate(lines, start=1):
         stripped = line.lstrip(" ")
         indent = len(line) - len(stripped)
+
+        if JOB_HEADER_RE.match(line) or STEP_ITEM_RE.match(line):
+            step_excludes_windows = False
+            prev_was_double_dash_cont = False
+        else:
+            if_m = STEP_IF_RE.match(line)
+            if if_m and NON_WINDOWS_IF_RE.search(if_m.group(1)):
+                step_excludes_windows = True
+
+        if lineno in windows_job_lines and not step_excludes_windows and not stripped.startswith("#"):
+            if BARE_BASH_AFTER_DOUBLE_DASH_RE.search(line) or (
+                prev_was_double_dash_cont and LEADING_BARE_BASH_RE.match(line)
+            ):
+                findings.append(
+                    Finding(
+                        rule_id="WINDOWS_PYTHON_BARE_BASH_FORBIDDEN",
+                        workflow=rel_path,
+                        line=lineno,
+                        detail=(
+                            "Windows-capable job passes bare `-- bash` to a Python wrapper; "
+                            "resolve Git Bash explicitly (e.g. cygpath -w) to avoid System32/WSL bash.exe"
+                        ),
+                    )
+                )
+            prev_was_double_dash_cont = bool(TRAILING_DOUBLE_DASH_CONT_RE.search(line))
+        else:
+            prev_was_double_dash_cont = False
 
         if PRIV_RE.search(line):
             findings.append(
