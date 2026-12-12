@@ -12,10 +12,10 @@ class InputTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
         import bounded_maturin as producer
-        base = {'build_exit': 0, 'cleanup': 'success', 'kind': 'windows',
+        base = {'build_exit': 0, 'cleanup': 'success', 'kind': 'windows', 'owner': '123-1',
                 'action_sha': producer.ACTION_SHA, 'maturin_version': producer.MATURIN_VERSION}
         for record in ({'release_qualified': True}, base,
-                       dict(base, producer={'schema': 'bounded-maturin-v1', 'source': {'sha': 'wrong'}}),
+                       dict(base, source_sha='wrong'),
                        dict(base, build_exit=17), dict(base, cleanup='failure')):
             with self.subTest(record=record), tempfile.TemporaryDirectory() as root:
                 path = Path(root) / 'receipt.json'

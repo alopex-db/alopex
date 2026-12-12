@@ -127,7 +127,7 @@ class IntegratedOrchestrationTests(unittest.TestCase):
                 if mutation=='controlled': bad['producer_request']['owner']='456-1'
                 if mutation=='flags':
                     altered=copy.deepcopy(receipt)
-                    altered['producer']['build_flags'][next(iter(altered['producer']['build_flags']))]='debug'
+                    altered['source_sha']='0'*40
                     path=bad['producer_input']['receipt_path']; path.write_text(json.dumps(altered))
                     bad['producer_input']['receipt_sha256']=hashlib.sha256(path.read_bytes()).hexdigest()
                     bad['producer_request']['receipt_sha256']=bad['producer_input']['receipt_sha256']

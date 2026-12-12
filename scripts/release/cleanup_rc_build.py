@@ -5,6 +5,12 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import stat
+
+
+def _remove_readonly(func, path, _exc_info) -> None:
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
 
 
 def cleanup(workspace: Path, temporary: Path, target: Path, kind: str) -> None:
@@ -42,7 +48,7 @@ def cleanup(workspace: Path, temporary: Path, target: Path, kind: str) -> None:
         elif path.exists():
             if not path.is_dir():
                 raise ValueError(f"expected owned output directory: {path}")
-            shutil.rmtree(path)
+            shutil.rmtree(path, onerror=_remove_readonly)
 
 
 def main() -> None:

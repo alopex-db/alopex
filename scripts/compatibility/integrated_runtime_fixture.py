@@ -63,8 +63,9 @@ def fixture(case):
     import bounded_maturin as producer
     source = dict(sha=sha, tree=git('rev-parse', 'HEAD^{tree}').decode().strip(), lock_sha256=hashlib.sha256(git('show', 'HEAD:Cargo.lock')).hexdigest())
     receipt = f.root/'receipt.json'
-    record = dict(build_exit=0, cleanup='success', kind='windows', owner='123-1', action_sha=producer.ACTION_SHA, maturin_version=producer.MATURIN_VERSION,
-        producer=dict(schema='bounded-maturin-v1', source=source, parser={k:kw[k] for k in ('manifest_sha256','envelope_sha256')}, build_flags={k:None for k in producer.BUILD_FLAGS}, action_inputs={k:v for k,v in producer.action_environment('windows','123-1').items() if k.startswith('INPUT_')}, argv=['python','release_storage.py','a','b','c','node','index.js'], wheels=[dict(name=wheel.name, sha256=digest(wheel), files=producer.wheel_inventory(wheel))]))
+    record = dict(build_exit=0, cleanup='success', kind='windows', owner='123-1',
+                  action_sha=producer.ACTION_SHA, maturin_version=producer.MATURIN_VERSION,
+                  source_sha=sha, image_was_present=None)
     receipt.write_text(json.dumps(record))
     inventory_dir=f.root/'inventory'; inventory_dir.mkdir()
     (inventory_dir/wheel.name).write_bytes(wheel.read_bytes())

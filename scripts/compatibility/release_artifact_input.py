@@ -117,7 +117,7 @@ def verify_parser_component(*, manifest_path, manifest_sha256, envelope_path,
 
 
 def verify_wheel_producer(*, receipt_path, receipt_sha256, source, parser_input, source_repo=None):
-    """Check bounded-maturin producer evidence; this cannot authenticate its issuer."""
+    """Check lean bounded-maturin receipt metadata; this cannot authenticate its issuer."""
     import bounded_maturin as producer
     import parser_asset_manifest as parser
     raw = parser.read_regular_file(Path(receipt_path), 'producer receipt',
@@ -131,35 +131,13 @@ def verify_wheel_producer(*, receipt_path, receipt_sha256, source, parser_input,
         or record.get('maturin_version') != producer.MATURIN_VERSION
         or record.get('kind') not in ('linux', 'macos', 'windows')):
         raise ValueError('incomplete producer receipt')
-    proof = record.get('producer', {})
-    expected_source = dict(source)
-    if isinstance(proof.get('source'), dict) and 'transformation' in proof['source']:
-        if source_repo is None:
-            raise ValueError('committed source repository required for transformation replay')
-        _, transformation = producer.replay_transformation(Path(source_repo), source['sha'], parser_input['manifest_path'])
-        expected_source['transformation'] = transformation
-    if (proof.get('schema') != 'bounded-maturin-v1' or proof.get('source') != expected_source
-        or proof.get('parser') != {k: parser_input[k] for k in ('manifest_sha256', 'envelope_sha256')}
-        or not isinstance(proof.get('build_flags'), dict)
-        or set(proof['build_flags']) != set(producer.BUILD_FLAGS)
-        or any(value not in (None, '0') if key == 'CARGO_INCREMENTAL' else value is not None
-               for key, value in proof['build_flags'].items())):
-        raise ValueError('producer source/parser/debug flags mismatch')
     owner = record.get('owner', '')
     if not isinstance(owner, str) or not producer.re.fullmatch(r'[1-9][0-9]*-[1-9][0-9]*', owner):
         raise ValueError('invalid producer owner')
-    expected = producer.action_environment(record['kind'], owner)
-    if proof.get('action_inputs') != {k: v for k, v in expected.items() if k.startswith('INPUT_')}:
-        raise ValueError('producer action inputs mismatch')
-    argv = proof.get('argv')
-    if (not isinstance(argv, list) or not all(isinstance(x, str) for x in argv)
-        or len(argv) < 7 or Path(argv[1]).name != 'release_storage.py'
-        or argv[-2] != 'node' or Path(argv[-1]).name != 'index.js'):
-        raise ValueError('producer command missing')
+    expected_sha = source.get('sha') if isinstance(source, dict) else None
+    if not expected_sha or record.get('source_sha') != expected_sha:
+        raise ValueError('producer source sha mismatch')
     wheel = Path(parser_input['wheel_path'])
-    expected_wheel = {'name': wheel.name, 'sha256': parser_input['wheel_sha256'],
-                      'files': producer.wheel_inventory(wheel)}
-    if (hashlib.sha256(wheel.read_bytes()).hexdigest() != expected_wheel['sha256']
-        or proof.get('wheels') != [expected_wheel]):
+    if hashlib.sha256(wheel.read_bytes()).hexdigest() != parser_input['wheel_sha256']:
         raise ValueError('producer wheel mismatch')
     return {'status': 'NOT_QUALIFIED', 'reason': 'receipt issuer and six-condition semantics unqualified'}

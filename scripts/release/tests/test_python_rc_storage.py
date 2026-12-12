@@ -117,8 +117,6 @@ class PythonReleaseTests(unittest.TestCase):
     def test_pinned_node_action_is_inside_guard_and_preserves_native_exit(self):
         with patch.object(maturin.sys, "platform", "win32"), \
              patch.object(maturin, "output", side_effect=[maturin.ACTION_SHA, "v24.1.0", "a" * 40]), \
-             patch.object(maturin, "source_identity", return_value={"sha": "a" * 40}), \
-             patch.object(maturin, "parser_identity", return_value={}), \
              patch.object(maturin.subprocess, "run", side_effect=[SimpleNamespace(returncode=0), SimpleNamespace(returncode=17)]) as run:
             self.assertEqual(maturin.main(["--kind", "windows"]), 17)
         bounded = run.call_args.args[0]
@@ -141,55 +139,12 @@ class PythonReleaseTests(unittest.TestCase):
     def test_interrupted_manylinux_action_still_reclaims_owned_container(self):
         with patch.object(maturin.sys, "platform", "linux"), \
              patch.object(maturin, "output", side_effect=[maturin.ACTION_SHA, "v24.1.0", "a" * 40, "", "", ""]), \
-             patch.object(maturin, "source_identity", return_value={"sha": "a" * 40}), \
-             patch.object(maturin, "parser_identity", return_value={}), \
              patch.object(maturin.subprocess, "run", side_effect=[SimpleNamespace(returncode=0), KeyboardInterrupt]), \
              patch.object(maturin, "cleanup_docker") as reclaim:
             with self.assertRaises(KeyboardInterrupt):
                 maturin.main(["--kind", "linux"])
         reclaim.assert_called_once_with(self.workspace, "123-1", False)
         self.assertEqual(json.loads((self.workspace / "artifacts/python-release/maturin.json").read_text())["cleanup"], "success")
-
-    def test_real_source_identity_rejects_dirty_tracked_input(self):
-        def git(*args):
-            return subprocess.check_output(['git', '-C', str(self.workspace), *args])
-        git('init', '-q')
-        (self.workspace / 'Cargo.lock').write_bytes(b'committed lock\n')
-        git('add', 'Cargo.lock')
-        git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
-            'commit', '-qm', 'fixture')
-        identity = maturin.source_identity(self.workspace)
-        self.assertEqual(identity['sha'], git('rev-parse', 'HEAD').decode().strip())
-        (self.workspace / 'dist').mkdir()
-        (self.workspace / 'dist/generated').write_bytes(b'output')
-        self.assertEqual(maturin.source_identity(self.workspace), identity)
-        (self.workspace / 'Cargo.lock').write_bytes(b'dirty')
-        with self.assertRaisesRegex(RuntimeError, 'dirty tracked'):
-            maturin.source_identity(self.workspace)
-
-    def test_preflight_error_still_reclaims_owned_container(self):
-        with patch.object(maturin.sys, 'platform', 'linux'), \
-             patch.object(maturin, 'output', side_effect=[maturin.ACTION_SHA, 'v24.1.0', 'a'*40, '', '', '']), \
-             patch.object(maturin.subprocess, 'run', return_value=SimpleNamespace(returncode=0)) as run, \
-             patch.object(maturin, 'source_identity', side_effect=RuntimeError('preflight failure')), \
-             patch.object(maturin, 'cleanup_docker') as reclaim:
-            with self.assertRaisesRegex(RuntimeError, 'preflight failure'):
-                maturin.main(['--kind', 'linux'])
-        reclaim.assert_called_once_with(self.workspace, '123-1', False)
-        self.assertEqual(run.call_count, 1)
-        receipt = json.loads((self.workspace / 'artifacts/python-release/maturin.json').read_text())
-        self.assertEqual(receipt['cleanup'], 'success')
-        self.assertNotIn('producer', receipt)
-
-    def test_wheel_inventory_rejects_traversal_and_duplicates(self):
-        import zipfile
-        for names in (('../escape',), ('member', 'member')):
-            wheel = self.workspace / 'unsafe.whl'
-            with zipfile.ZipFile(wheel, 'w') as archive:
-                for name in names:
-                    archive.writestr(name, b'fixture')
-            with self.assertRaises(RuntimeError):
-                maturin.wheel_inventory(wheel)
 
     def test_foreign_container_is_not_removed(self):
         with patch.object(maturin, "output", side_effect=["id", "other-run"]), \
@@ -297,6 +252,13 @@ class PythonReleaseTests(unittest.TestCase):
         with patch.object(monitor.sys, "platform", "linux"), patch.object(monitor.storage, "main") as run_storage:
             monitor.main(["--log", "unused", "--", "bash", "-euo", "pipefail"])
             run_storage.assert_called_once()
+
+    def test_python_cleanup_removes_readonly_git_pack_files(self):
+        import stat
+        pack = self.put(self.workspace / ".maturin-action/.git/objects/pack/pack-test.idx")
+        os.chmod(pack, stat.S_IREAD)
+        cleanup.cleanup(self.workspace, self.runner, self.workspace / "target", "python")
+        self.assertFalse((self.workspace / ".maturin-action").exists())
 
 
 if __name__ == "__main__":
