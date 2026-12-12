@@ -1,0 +1,19 @@
+{
+  "schema": "alopex-report-publication/v1",
+  "repository": "alopex-db/alopex",
+  "version": "0.8.17",
+  "run_id": "48946449191",
+  "publication_attempt": 1,
+  "publisher_commit": "62e890258a775a33f1e7d1fb823a6ac621938a88",
+  "outcome": "failure",
+  "stage": "docs_ingestion",
+  "source_artifact": "release-verification-48946449191-1",
+  "verification": {
+    "producing_attempt": 1,
+    "outcome": "failure",
+    "sha256": {
+      "json": "125175b5dd1064950d1d4c53cdcf869eed082df56a3d93fb171a20f1938c6ebb",
+      "md": "d68281147fdeb44adced51c6ea8accfd88a702a7e211b75429c2477df4ecc3ee"
+    }
+  }
+}
