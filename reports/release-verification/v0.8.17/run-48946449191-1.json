@@ -1,0 +1,58 @@
+{
+  "schema": "alopex-release-verification/v2",
+  "version": "0.8.17",
+  "started_at": "2026-12-12T07:21:07.499164Z",
+  "completed_at": "2026-12-12T07:21:11.008602Z",
+  "outcome": "failure",
+  "failure_stage": "workflow orchestration",
+  "environment": {
+    "package_source": "crates.io / PyPI",
+    "rust": "1.96",
+    "nim": "nimlang/nim:2.2",
+    "python": "3.11"
+  },
+  "identity": {
+    "commit": "62e890258a775a33f1e7d1fb823a6ac621938a88",
+    "tag": "alopex-py-v0.8.17",
+    "run_id": "48946449191",
+    "run_attempt": 1,
+    "run_url": "https://github.com/alopex-db/alopex/actions/runs/48946449191",
+    "responsibility": "Stable Delivery / downstream availability"
+  },
+  "steps": [
+    {
+      "name": "public package availability",
+      "status": "success",
+      "description": "PyPIから完全一致wheelを取得し、隔離先へ導入してimportできることを確認する。既知機能の正しさは対象commitのDevelopment CI/Extended Verificationが所有する。",
+      "duration_ms": null,
+      "log_excerpt": [
+        "Collecting alopex==0.8.17",
+        "  Downloading alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (18 kB)",
+        "Downloading alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (13.5 MB)",
+        "   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 13.5/13.5 MB 13.7 MB/s eta 0:00:00",
+        "Saved /home/runner/work/_temp/pypi-readiness-v0.8.17/alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "Successfully downloaded alopex",
+        "Looking in links: /home/runner/work/_temp/pypi-readiness-v0.8.17",
+        "Processing /home/runner/work/_temp/pypi-readiness-v0.8.17/alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "Installing collected packages: alopex",
+        "Successfully installed alopex-0.8.17",
+        "0.8.17"
+      ],
+      "diagnostics": []
+    },
+    {
+      "name": "workflow orchestration",
+      "status": "failure",
+      "description": "A verification workflow step failed or was skipped; see the recorded step outcomes.",
+      "duration_ms": null,
+      "log_excerpt": [
+        "release=success",
+        "availability=success",
+        "latest_identity=skipped"
+      ],
+      "diagnostics": [
+        "latest_identity=skipped"
+      ]
+    }
+  ]
+}
