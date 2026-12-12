@@ -104,14 +104,29 @@ def unreleased_product_paths(
         ),
         None,
     )
+    conflicts: set[str] = set()
+    released: dict[str, str] = {}
     if incoming:
-        expected = entries(repo, merged_tree(repo, base, f"refs/tags/{incoming}"))
+        release_ref = f"refs/tags/{incoming}"
+        expected = entries(repo, merged_tree(repo, base, release_ref))
+        # A merge-tree conflict is not an admissible file. For those paths,
+        # admit only the exact published entry as the resolution.
+        _, conflict_output = git(
+            repo, "merge-tree", "--write-tree", "--name-only", "--no-messages",
+            base, release_ref, ok=(0, 1),
+        )
+        conflicts = set(conflict_output.splitlines()[1:])
+        released = entries(repo, release_ref)
     elif contained:
         expected = entries(repo, f"refs/tags/{contained}")
     else:
         return changed
 
-    return [path for path in changed if result.get(path) != expected.get(path)]
+    return [
+        path for path in changed
+        if result.get(path) != expected.get(path)
+        and not (path in conflicts and result.get(path) == released.get(path))
+    ]
 
 
 def main(argv: list[str] | None = None) -> int:
