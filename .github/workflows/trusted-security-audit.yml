@@ -22,6 +22,7 @@ jobs:
       - name: Check out trusted base policy
         uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Fetch and stage PR dependency data
         shell: bash
@@ -32,7 +33,7 @@ jobs:
           set -euo pipefail
           [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]
           [[ "${PR_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]
-          git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/head"
+          git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
           [[ "$(git rev-parse FETCH_HEAD)" == "${PR_HEAD_SHA}" ]]
           python3 - <<'PY'
           import os
@@ -109,12 +110,31 @@ jobs:
               if not manifest.is_relative_to(root) or not manifest.is_file():
                   raise ValueError("local dependency manifest escapes PR data")
           PY
+      - name: Select trusted dependency duplication policy
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "${PR_BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          [[ "${PR_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          stable="${RUNNER_TEMP}/stable-releases.txt"
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name' > "${stable}"
+          python3 scripts/release/select_trusted_deny_config.py \
+            --repo . \
+            --base "${PR_BASE_SHA}" \
+            --head "${PR_HEAD_SHA}" \
+            --stable-releases "${stable}" \
+            --output trusted-deny.toml
       - name: Enforce trusted dependency duplication policy
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25
         with:
           command: check bans
           manifest-path: audit-input/Cargo.toml
-          arguments: --all-features --locked --config deny.toml
+          arguments: --all-features --locked --config trusted-deny.toml
           command-arguments: >-
             --hide-inclusion-graph
             --deny unmatched-skip
