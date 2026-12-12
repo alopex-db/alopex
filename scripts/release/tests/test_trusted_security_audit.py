@@ -68,6 +68,8 @@ def _run_selector(
 class SelectTrustedDenyConfigTests(unittest.TestCase):
     def _init_repo(self, root: Path) -> str:
         _git(root, "init", "-q", "-b", "main")
+        _git(root, "config", "user.name", "Audit Test")
+        _git(root, "config", "user.email", "audit@example.invalid")
         (root / "deny.toml").write_text("# base policy\nskip = []\n", encoding="utf-8")
         return _commit(root, "base main")
 
