@@ -1,0 +1,8 @@
+{
+  "advisory_only": true,
+  "commit": "62e890258a775a33f1e7d1fb823a6ac621938a88",
+  "reason": "artifact_unavailable",
+  "schema_version": 1,
+  "status": "not_measured",
+  "tag": "v0.8.17-rc.3"
+}
