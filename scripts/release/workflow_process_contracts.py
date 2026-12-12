@@ -137,6 +137,17 @@ def audit_workflow_text(rel_path: str, text: str) -> list[Finding]:
         if is_win_job:
             windows_job_lines.update(range(start, end + 1))
 
+        delegated_native_install = bool(re.search(
+            r"(?m)^\s*(?:(?:- run:|--)\s*)?(?:bash\s+)?"
+            r"scripts/release/verify-release/run\.sh(?!\s+--verify-join)(?:\s|$)",
+            block_text,
+        ))
+        if delegated_native_install and not SETUP_PYTHON_RE.search(block_text):
+            findings.append(Finding(
+                rule_id="PINNED_PIP_REQUIRES_SETUP_PYTHON",
+                workflow=rel_path, line=start,
+                detail="public verifier installs pinned native wheels through run.sh; setup-python is required",
+            ))
         if not SETUP_PYTHON_RE.search(block_text):
             for offset, bline in enumerate(block):
                 if not bline.lstrip(" ").startswith("#") and PINNED_NATIVE_PIP_WHEEL_RE.search(bline):
