@@ -5264,6 +5264,45 @@
       "ref": "refs/heads/main",
       "schema_version": 1,
       "workload_signature": "a0c790ece6926d684dfd5a6936440dd32cf4cf84a845187655305fd5d277c26b"
+    },
+    {
+      "commit": "0adfd2f12fa5575154e354e41a74bcaf6c261c9e",
+      "dependencies": {
+        "alopex": "0.8.17",
+        "maturin": "1.14.1",
+        "numpy": "2.4.6",
+        "pip": "26.2",
+        "polars": "1.43.2",
+        "pytest": "9.1.1",
+        "pytest-benchmark": "5.2.3",
+        "python": "3.11.11"
+      },
+      "environment": {
+        "fingerprint": "5a0a4e550837d8a3"
+      },
+      "lock_hash": "a779410ed0ef5954a254c26a85b3c16d70988f44df37822b15213c510f5a11a3",
+      "measured_at": "2026-12-13T21:07:50.823933+00:00",
+      "metrics": {
+        "read_overhead_pct": {
+          "direction": "lower_is_better",
+          "unit": "%",
+          "value": 0.3756006464556458
+        },
+        "scan_overhead_ms": {
+          "direction": "lower_is_better",
+          "unit": "ms",
+          "value": 0.0010648999932527665
+        },
+        "write_overhead_pct": {
+          "direction": "lower_is_better",
+          "unit": "%",
+          "value": 0.3261451530663671
+        }
+      },
+      "profile": "gha-ubuntu-24.04-x64-single-core-v1",
+      "ref": "refs/heads/main",
+      "schema_version": 1,
+      "workload_signature": "a0c790ece6926d684dfd5a6936440dd32cf4cf84a845187655305fd5d277c26b"
     }
   ],
   "schema_version": 1

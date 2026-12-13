@@ -5,6 +5,7 @@ Only records with identical environment and workload fingerprints are compared.
 
 | Measured at | Commit | Profile | Environment | Workload | scan_overhead_ms | read_overhead_pct | write_overhead_pct |
 |---|---|---|---|---|---:|---:|---:|
+| 2026-12-13T21:07:50.823933+00:00 | `0adfd2f12fa5` | `gha-ubuntu-24.04-x64-single-core-v1` | `5a0a4e550837d8a3` | `a0c790ece692` | 0.0011 | 0.3756 | 0.3261 |
 | 2026-12-13T17:52:52.111180+00:00 | `15f49416feb8` | `gha-ubuntu-24.04-x64-single-core-v1` | `d28e7d2f03562ef6` | `a0c790ece692` | 0.0011 | 0.6548 | 0.6199 |
 | 2026-10-20T00:28:34.262123+00:00 | `9e90a3e698e3` | `gha-ubuntu-24.04-x64-single-core-v1` | `7cdec954640cccd4` | `24582af1beab` | 0.0012 | 0.3381 | 0.6211 |
 | 2026-10-20T00:02:19.783977+00:00 | `9e2e352b78e0` | `gha-ubuntu-24.04-x64-single-core-v1` | `000db0e5fbd485e0` | `24582af1beab` | -0.0003 | 0.4664 | 0.5596 |
