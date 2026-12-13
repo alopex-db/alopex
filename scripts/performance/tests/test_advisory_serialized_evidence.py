@@ -49,9 +49,9 @@ def test_rejection_preserves_validated_record_and_fixed_reason(tmp_path):
     result = diagnose(public, tmp_path / 'export/public-record.json', tmp_path / 'debug/diagnostic.json')
     assert result['reason'] == 'report_markdown_mismatch'
     exported = json.loads((tmp_path / 'export/public-record.json').read_text())
-    assert 'reason' not in exported and 'environment' not in exported
-    assert 'profile' not in exported and 'dependencies' not in exported
-    assert exported['metrics'] == json.loads((public / 'current.json').read_text())['metrics']
+    assert 'reason' not in exported and 'environment' not in exported['record']
+    assert 'profile' not in exported['record'] and 'dependencies' not in exported['record']
+    assert exported['record']['metrics'] == json.loads((public / 'current.json').read_text())['metrics']
     assert 'metrics' not in json.loads((tmp_path / 'debug/diagnostic.json').read_text())
 
 
@@ -106,6 +106,10 @@ def test_public_git_history_excludes_diagnostics_and_private_sentinel(tmp_path):
     assert 'PRIVATE_SENTINEL' not in stored
     assert 'reason' not in stored and 'environment' not in stored
     assert debug.exists() and debug not in destination.parents
+    from advisory_rejection_diagnostic import audit_evidence
+    export.unlink()
+    debug.unlink()
+    audit_evidence(json.loads(stored))  # Only committed Git bytes remain.
     from advisory_rejection_diagnostic import audit_public_tree
     audit_public_tree(repository)
     (repository / 'diagnostic.json').write_text('PRIVATE_SENTINEL')
@@ -130,11 +134,10 @@ def test_workflow_separates_transfer_debug_and_public_writer():
 
     def verify(text):
         public = text.split('      - name: Transfer public record for durable Git storage', 1)[1].split('      - name:', 1)[0]
-        debug = text.split('      - name: Retain separate sanitized debug report', 1)[1].split('      - name:', 1)[0]
         writer = text.split('  persist-public-record:', 1)[1]
         assert 'path: ${{ runner.temp }}/advisory-public/public-record.json' in public
-        assert 'path: ${{ runner.temp }}/advisory-debug/diagnostic.json' in debug
-        assert 'retention-days: 7' in debug
+        assert 'retention-days: 7' not in text
+        assert 'name: advisory-debug-' not in text
         assert 'advisory-debug' not in writer and 'diagnostic.json' not in writer
         assert 'validate-public public-transfer/public-record.json "$GITHUB_SHA"' in writer
         assert 'audit-public-tree "$RECORD_DIR"' in writer
@@ -146,3 +149,32 @@ def test_workflow_separates_transfer_debug_and_public_writer():
                               'path: ${{ runner.temp }}/advisory-debug/diagnostic.json'))
     with pytest.raises(AssertionError):
         verify(source.replace('audit-public-tree "$RECORD_DIR"', 'removed-public-audit'))
+
+
+def test_git_evidence_audit_ignores_debug_and_rejects_public_corruption(tmp_path):
+    from advisory_rejection_diagnostic import audit_evidence
+    public = produce(tmp_path)
+    exported = tmp_path / 'export.json'
+    diagnose(public, exported)
+    value = json.loads(exported.read_text())
+    audit_evidence(value)
+    (tmp_path / 'diagnostic.json').write_text('PRIVATE_SENTINEL')
+    audit_evidence(value)
+    (tmp_path / 'diagnostic.json').unlink()
+    audit_evidence(value)
+    mutated = dict(value, report_sha256='0' * 64)
+    with pytest.raises(ValueError):
+        audit_evidence(mutated)
+    mutated = dict(value, measurement_stages=dict(value['measurement_stages'], benchmark='failure'))
+    with pytest.raises(ValueError):
+        audit_evidence(mutated)
+
+
+def test_debug_write_failure_cannot_block_public_evidence(tmp_path):
+    from advisory_rejection_diagnostic import audit_evidence
+    public = produce(tmp_path)
+    exported = tmp_path / 'export.json'
+    blocked = tmp_path / 'not-a-directory'
+    blocked.write_text('file')
+    diagnose(public, exported, blocked / 'debug.json')
+    audit_evidence(json.loads(exported.read_text()))

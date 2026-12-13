@@ -217,7 +217,7 @@ jobs:
           echo "The measurement pipeline did not produce a comparable record." >> "$GITHUB_STEP_SUMMARY"
           echo "This workflow is advisory and does not gate normal CI or a release." >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Audit public measurement evidence
+      - name: Validate producer transfer format
         id: public_audit
         if: always()
         run: python scripts/performance/advisory_public_evidence.py measurement performance-artifacts
@@ -237,15 +237,6 @@ jobs:
           path: ${{ runner.temp }}/advisory-public/public-record.json
           if-no-files-found: ignore
           retention-days: 30
-
-      - name: Retain separate sanitized debug report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: advisory-debug-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/advisory-debug/diagnostic.json
-          if-no-files-found: error
-          retention-days: 7
 
       - name: Upload read-only measurement evidence
         if: always() && steps.public_audit.outcome == 'success'
@@ -283,7 +274,7 @@ jobs:
           name: alopex-py-performance-measurement-${{ github.run_id }}-${{ github.run_attempt }}
           path: performance-artifacts
 
-      - name: Audit downloaded evidence
+      - name: Validate legacy comparison transfer format
         run: python scripts/performance/advisory_public_evidence.py measurement performance-artifacts
 
       - name: Inspect measurement evidence
@@ -519,13 +510,19 @@ jobs:
           mkdir -p "$RECORD_DIR/records/$GITHUB_SHA"
           if [[ -e "$RECORD_DIR/$destination" ]]; then
             cmp public-transfer/public-record.json "$RECORD_DIR/$destination"
-            exit 0
+          else
+            cp public-transfer/public-record.json "$RECORD_DIR/$destination"
           fi
-          cp public-transfer/public-record.json "$RECORD_DIR/$destination"
           python scripts/performance/advisory_rejection_diagnostic.py validate-public "$RECORD_DIR/$destination" "$GITHUB_SHA"
           python scripts/performance/advisory_rejection_diagnostic.py audit-public-tree "$RECORD_DIR"
           git -C "$RECORD_DIR" config user.name 'github-actions[bot]'
           git -C "$RECORD_DIR" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git -C "$RECORD_DIR" add -- "$destination"
-          git -C "$RECORD_DIR" commit -m "perf: retain public record ${GITHUB_SHA::12}"
-          git -C "$RECORD_DIR" push origin HEAD:advisory-public-records
+          if ! git -C "$RECORD_DIR" diff --cached --quiet; then
+            git -C "$RECORD_DIR" commit -m "perf: retain public record ${GITHUB_SHA::12}"
+            git -C "$RECORD_DIR" push origin HEAD:advisory-public-records
+          fi
+          git fetch origin refs/heads/advisory-public-records:refs/remotes/origin/advisory-public-records
+          git show "refs/remotes/origin/advisory-public-records:$destination" > "$RUNNER_TEMP/public-evidence-from-git.json"
+          python scripts/performance/advisory_rejection_diagnostic.py validate-public "$RUNNER_TEMP/public-evidence-from-git.json" "$GITHUB_SHA"
+          python scripts/performance/advisory_rejection_diagnostic.py audit-evidence "$RUNNER_TEMP/public-evidence-from-git.json"
