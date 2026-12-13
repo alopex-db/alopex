@@ -74,8 +74,8 @@ index with the same configuration and otherwise performs an equivalent scan.
   lengths. Alternatives at one query position are joined by OR.
   Japanese document analysis includes both lemma and surface forms at the
   same position. Prefix input is analyzed in its surface form. Fullwidth Latin
-  letters are folded before analysis. Digits retain their original width, and
-  highlight byte offsets always reference the original text. Rank counts
+  letters and digits are folded before analysis. For example, a query for
+  `42` matches `４２`, and the headline highlights the original `４２`. Rank counts
   covered positions once, and headline merges overlapping byte ranges.
   `TO_TSVECTOR` returns an error if the position lengths cannot be represented
   in its current format. Existing simple and English indexes remain readable.
