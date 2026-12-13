@@ -418,7 +418,7 @@ def render_comparison_markdown(report: Mapping[str, Any]) -> str:
         "| Metric | Current | Baseline median | MAD | Samples | Status |",
         "|---|---:|---:|---:|---:|---|",
     ]
-    for name, metric in (report.get("metrics") or {}).items():
+    for name, metric in sorted((report.get("metrics") or {}).items()):
         lines.append(
             "| `{name}` | {current} {unit} | {median} | {mad} | {samples} | {status} |".format(
                 name=name,

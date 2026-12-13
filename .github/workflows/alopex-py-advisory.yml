@@ -222,6 +222,19 @@ jobs:
         if: always()
         run: python scripts/performance/advisory_public_evidence.py measurement performance-artifacts
 
+      - name: Preserve allowlisted advisory rejection evidence
+        if: always() && steps.public_audit.outcome == 'failure'
+        run: python scripts/performance/advisory_rejection_diagnostic.py performance-artifacts "$RUNNER_TEMP/advisory-rejection.json"
+
+      - name: Upload allowlisted advisory rejection evidence
+        if: always() && steps.public_audit.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: advisory-rejection-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+          path: ${{ runner.temp }}/advisory-rejection.json
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Upload read-only measurement evidence
         if: always() && steps.public_audit.outcome == 'success'
         uses: actions/upload-artifact@v4
