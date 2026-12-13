@@ -208,3 +208,30 @@ def test_polars_1432_csv_parquet_and_streaming_contracts(tmp_path):
             alopex_rows = sum(batch.height for batch in batches)
         polars_rows = sum(batch.height for batch in polars_lazy.collect_batches())
         assert alopex_rows == polars_rows == expected.height
+
+@pytest.mark.parametrize("values", [[True, False, None], [None, False, True], [1, True]])
+def test_dataframe_infers_boolean_before_integer(values):
+    import polars as pl
+
+    expected = pl.DataFrame({"flag": values})["flag"].to_list()
+    for factory in (DataFrame, DataFrame.from_columns):
+        actual = factory({"flag": values}).to_dict()["flag"].to_list()
+        assert actual == expected
+        assert list(map(type, actual)) == list(map(type, expected))
+
+
+def test_dataframe_strict_boolean_rejects_following_integer():
+    import polars as pl
+
+    for factory in (DataFrame, DataFrame.from_columns, pl.DataFrame):
+        with pytest.raises(TypeError):
+            factory({"flag": [True, 1]})
+
+
+@pytest.mark.parametrize("values", [[], [None], [False, None]])
+def test_dataframe_explicit_boolean_schema(values):
+    import polars as pl
+
+    expected = pl.DataFrame({"flag": values}, schema={"flag": pl.Boolean})
+    actual = DataFrame({"flag": values}, schema={"flag": "bool"})
+    assert actual.to_dict(as_series=False) == expected.to_dict(as_series=False)
