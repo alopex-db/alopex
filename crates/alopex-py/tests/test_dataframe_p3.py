@@ -13,6 +13,7 @@ def test_scan_csv_collect_to_dict_preserves_all_arrow_batches(tmp_path, row_coun
     frame = LazyFrame.scan_csv(str(path)).collect()
     values = frame.to_dict(as_series=False)
 
+    assert frame.shape == (row_count, 2)
     assert frame.height == row_count
     assert values["id"] == list(range(row_count))
     assert values["label"] == [f"row-{index}" for index in range(row_count)]

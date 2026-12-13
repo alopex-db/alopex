@@ -539,6 +539,15 @@
       "evidence": "crates/alopex-py/tests/test_dataframe_empty_reference.py",
       "issue": 722,
       "notes": "Local implementation slice only; candidate qualification is pending. Do not promote compatibility status from this uncommitted slice."
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.shape",
+      "status": "not-yet-implemented",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_dataframe_shape_reference.py",
+      "issue": 722,
+      "notes": "Candidate package qualification is pending."
     }
   ],
   "entries": [
@@ -1210,8 +1219,10 @@
       "surface": "DataFrame",
       "api": "DataFrame.shape",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_dataframe_shape_reference.py",
+      "issue": 722,
+      "notes": "Candidate package qualification is pending."
     },
     {
       "surface": "DataFrame",

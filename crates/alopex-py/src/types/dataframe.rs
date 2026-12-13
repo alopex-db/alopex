@@ -127,6 +127,13 @@ impl PyDataFrame {
         Ok(self.inner.width())
     }
 
+    /// Return the row and column counts in Polars order.
+    #[getter]
+    fn shape(&self) -> PyResult<(usize, usize)> {
+        self.ensure_access()?;
+        Ok((self.inner.height(), self.inner.width()))
+    }
+
     /// Return whether the frame contains no rows, irrespective of its schema width.
     fn is_empty(&self) -> PyResult<bool> {
         self.ensure_access()?;
@@ -1685,14 +1692,32 @@ mod tests {
             .unwrap();
             let frame = PyDataFrame::with_control(typed_empty, control.clone());
             assert_eq!(frame.width().unwrap(), 1);
+            assert_eq!(frame.shape().unwrap(), (0, 1));
             assert!(frame.is_empty().unwrap());
             let nonempty = PyDataFrame::new(expression_dataframe(vec![1], vec!["x"]));
             assert!(!nonempty.is_empty().unwrap());
             assert!(control.begin_close().unwrap());
             assert!(frame.is_empty().is_err());
+            assert!(frame.shape().is_err());
             control.finish_close().unwrap();
             assert!(frame.is_empty().is_err());
+            assert!(frame.shape().is_err());
         });
+    }
+
+    #[test]
+    fn shape_checks_single_thread_ownership() {
+        Python::initialize();
+        let frame = PyDataFrame::with_control(
+            expression_dataframe(vec![1], vec!["x"]),
+            Arc::new(DatabaseControl::new(ThreadMode::Single)),
+        );
+        assert_eq!(frame.shape().unwrap(), (1, 3));
+        std::thread::spawn(move || {
+            Python::attach(|_| assert!(frame.shape().is_err()));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
