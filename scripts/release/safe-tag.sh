@@ -38,6 +38,11 @@ if [[ ! "${TAG_NAME}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
     exit 1
 fi
 
+CLOSURE_VERSION="${TAG_NAME#alopex-py-}"
+CLOSURE_VERSION="${CLOSURE_VERSION#v}"
+CLOSURE_VERSION="${CLOSURE_VERSION%%-rc.*}"
+python3 "${RELEASE_TRUSTED_CONTROLLER:?reviewed controller required}/scripts/release/live_gate.py" --version "$CLOSURE_VERSION" --sha "${TARGET_SHA}"
+
 FAILED=0
 fail() { log_fail "$1"; FAILED=1; }
 

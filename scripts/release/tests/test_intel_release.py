@@ -19,6 +19,13 @@ ROOT = Path(__file__).resolve().parents[3]
 
 class IntelReleaseTests(unittest.TestCase):
     def setUp(self):
+        # This suite owns publication planning/byte retries; gate refusal is
+        # exercised separately against these real entry points.
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        closure = patch("publication_closure.require_closure")
+        closure.start()
+        self.addCleanup(closure.stop)
         self.fixture = fixtures.ParserSupplementTests(methodName="runTest")
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)

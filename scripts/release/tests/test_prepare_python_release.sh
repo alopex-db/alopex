@@ -7,6 +7,15 @@ PREPARE="${REPO_ROOT}/scripts/release/prepare-python-release.sh"
 TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/alopex-python-release.XXXXXX")"
 trap 'rm -rf "${TEMP_ROOT}"' EXIT
 
+# Identity/retry tests isolate the closure boundary. Real API predicate and
+# allowlist tests live in test_closure_live_adapter.py; no network is used here.
+mkdir -p "${TEMP_ROOT}/controller/scripts/release"
+cat >"${TEMP_ROOT}/controller/scripts/release/live_gate.py" <<'PYFIXTURE'
+import os
+raise SystemExit(int(os.environ.get("TEST_CLOSURE_EXIT", "0")))
+PYFIXTURE
+export RELEASE_TRUSTED_CONTROLLER="${TEMP_ROOT}/controller"
+
 assert_fail() {
     if "$@" >"${TEMP_ROOT}/out" 2>&1; then
         echo "expected failure: $*" >&2
@@ -62,6 +71,12 @@ fi
 EOF
 chmod +x "${TEMP_ROOT}/bin/gh"
 
+# Closure refusal stops the real tag-creating path before fetch/API/tag/push.
+export TEST_CLOSURE_EXIT=1
+assert_fail run_prepare 1001
+test -z "$(git -C "${TEMP_ROOT}/repo" tag --list alopex-py-v0.8.5)"
+test -z "$(git --git-dir="${TEMP_ROOT}/origin.git" tag --list alopex-py-v0.8.5)"
+export TEST_CLOSURE_EXIT=0
 assert_success run_prepare 1001
 [[ "$(git -C "${TEMP_ROOT}/repo" cat-file -t refs/tags/alopex-py-v0.8.5)" == tag ]]
 [[ "$(git -C "${TEMP_ROOT}/repo" rev-parse 'alopex-py-v0.8.5^{commit}')" == "${CANDIDATE_SHA}" ]]

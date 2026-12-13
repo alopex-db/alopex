@@ -127,6 +127,12 @@ impl PyDataFrame {
         Ok(self.inner.width())
     }
 
+    /// Return whether the frame contains no rows, irrespective of its schema width.
+    fn is_empty(&self) -> PyResult<bool> {
+        self.ensure_access()?;
+        Ok(self.inner.height() == 0)
+    }
+
     #[pyo3(signature = (*, as_series = true))]
     fn to_dict(&self, py: Python<'_>, as_series: bool) -> PyResult<Py<PyDict>> {
         self.ensure_access()?;
@@ -1665,6 +1671,29 @@ mod tests {
         array_to_py_list, DataFrameStreamRegistry, DatabaseControl, PyDataFrame, PyDataFrameStream,
         ThreadMode,
     };
+
+    #[test]
+    fn dataframe_is_empty_uses_rows_and_checks_lifecycle() {
+        pyo3::Python::initialize();
+        Python::attach(|_| {
+            let control = Arc::new(DatabaseControl::new(ThreadMode::Multi));
+            let typed_empty = DataFrame::new(vec![Series::from_arrow(
+                "a",
+                vec![Arc::new(Int64Array::from(Vec::<i64>::new())) as ArrayRef],
+            )
+            .unwrap()])
+            .unwrap();
+            let frame = PyDataFrame::with_control(typed_empty, control.clone());
+            assert_eq!(frame.width().unwrap(), 1);
+            assert!(frame.is_empty().unwrap());
+            let nonempty = PyDataFrame::new(expression_dataframe(vec![1], vec!["x"]));
+            assert!(!nonempty.is_empty().unwrap());
+            assert!(control.begin_close().unwrap());
+            assert!(frame.is_empty().is_err());
+            control.finish_close().unwrap();
+            assert!(frame.is_empty().is_err());
+        });
+    }
 
     #[test]
     fn large_utf8_arrow_values_convert_to_python_lists() {

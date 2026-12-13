@@ -277,6 +277,9 @@ def missing_pypi(version, item):
 
 
 def publication(args):
+    from publication_closure import require_closure
+    if args.command == "publish":
+        require_closure()
     ctx = context(args.context)
     value, wheel = verify_bundle(args.bundle, ctx)
     if value["qualification_run_id"] != args.run_id:
