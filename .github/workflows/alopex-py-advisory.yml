@@ -222,16 +222,28 @@ jobs:
         if: always()
         run: python scripts/performance/advisory_public_evidence.py measurement performance-artifacts
 
-      - name: Preserve allowlisted advisory rejection evidence
-        if: always() && steps.public_audit.outcome == 'failure'
-        run: python scripts/performance/advisory_rejection_diagnostic.py performance-artifacts "$RUNNER_TEMP/advisory-rejection.json"
+      - name: Export public record and separate sanitized debug report
+        if: always()
+        run: |
+          python scripts/performance/advisory_rejection_diagnostic.py performance-artifacts \
+            "$RUNNER_TEMP/advisory-public/public-record.json" \
+            "$RUNNER_TEMP/advisory-debug/diagnostic.json"
 
-      - name: Upload allowlisted advisory rejection evidence
-        if: always() && steps.public_audit.outcome == 'failure'
+      - name: Transfer public record for durable Git storage
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: advisory-rejection-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
-          path: ${{ runner.temp }}/advisory-rejection.json
+          name: advisory-public-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/advisory-public/public-record.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Retain separate sanitized debug report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: advisory-debug-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/advisory-debug/diagnostic.json
           if-no-files-found: error
           retention-days: 7
 
@@ -464,3 +476,56 @@ jobs:
               });
             }
 
+
+  persist-public-record:
+    name: persist allowlisted public record without diagnostics
+    needs: measure
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download public record only
+        id: public_download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: advisory-public-${{ github.run_id }}-${{ github.run_attempt }}
+          path: public-transfer
+      - name: Validate and commit public record only
+        if: steps.public_download.outcome == 'success'
+        env:
+          RECORD_DIR: ${{ runner.temp }}/advisory-public-history
+        run: |
+          set -euo pipefail
+          test "$(find public-transfer -type f | wc -l | tr -d ' ')" = 1
+          python scripts/performance/advisory_rejection_diagnostic.py validate-public public-transfer/public-record.json "$GITHUB_SHA"
+          set +e
+          git ls-remote --exit-code --heads origin advisory-public-records >/dev/null
+          branch_status=$?
+          set -e
+          if [[ "$branch_status" == 0 ]]; then
+            git fetch origin refs/heads/advisory-public-records:refs/remotes/origin/advisory-public-records
+            git worktree add --detach "$RECORD_DIR" refs/remotes/origin/advisory-public-records
+          elif [[ "$branch_status" == 2 ]]; then
+            git worktree add --detach "$RECORD_DIR" HEAD
+            git -C "$RECORD_DIR" switch --orphan advisory-public-records-local
+            git -C "$RECORD_DIR" clean -fdx
+          else
+            exit "$branch_status"
+          fi
+          destination="records/$GITHUB_SHA/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          mkdir -p "$RECORD_DIR/records/$GITHUB_SHA"
+          if [[ -e "$RECORD_DIR/$destination" ]]; then
+            cmp public-transfer/public-record.json "$RECORD_DIR/$destination"
+            exit 0
+          fi
+          cp public-transfer/public-record.json "$RECORD_DIR/$destination"
+          python scripts/performance/advisory_rejection_diagnostic.py validate-public "$RECORD_DIR/$destination" "$GITHUB_SHA"
+          python scripts/performance/advisory_rejection_diagnostic.py audit-public-tree "$RECORD_DIR"
+          git -C "$RECORD_DIR" config user.name 'github-actions[bot]'
+          git -C "$RECORD_DIR" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -C "$RECORD_DIR" add -- "$destination"
+          git -C "$RECORD_DIR" commit -m "perf: retain public record ${GITHUB_SHA::12}"
+          git -C "$RECORD_DIR" push origin HEAD:advisory-public-records

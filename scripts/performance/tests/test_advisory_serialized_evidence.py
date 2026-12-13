@@ -46,9 +46,13 @@ def test_rejection_preserves_validated_record_and_fixed_reason(tmp_path):
     (public / 'report.md').write_text('injected corruption')
     with pytest.raises(ValueError):
         measurement(public)
-    result = diagnose(public, tmp_path / 'diagnostic.json')
+    result = diagnose(public, tmp_path / 'export/public-record.json', tmp_path / 'debug/diagnostic.json')
     assert result['reason'] == 'report_markdown_mismatch'
-    assert result['public_record'] == json.loads((public / 'current.json').read_text())
+    exported = json.loads((tmp_path / 'export/public-record.json').read_text())
+    assert 'reason' not in exported and 'environment' not in exported
+    assert 'profile' not in exported and 'dependencies' not in exported
+    assert exported['metrics'] == json.loads((public / 'current.json').read_text())['metrics']
+    assert 'metrics' not in json.loads((tmp_path / 'debug/diagnostic.json').read_text())
 
 
 def test_unsafe_record_never_enters_rejection_artifact(tmp_path):
@@ -57,25 +61,88 @@ def test_unsafe_record_never_enters_rejection_artifact(tmp_path):
     current['environment']['host'] = 'PRIVATE_SENTINEL'
     (public / 'current.json').write_text(json.dumps(current))
     output = tmp_path / 'diagnostic.json'
-    result = diagnose(public, output)
-    assert 'public_record' not in result
+    result = diagnose(public, tmp_path / 'export/public-record.json', output)
+    assert not (tmp_path / 'export/public-record.json').exists()
     assert 'PRIVATE_SENTINEL' not in output.read_text()
 
 
-def test_failure_evidence_wiring_rejects_raw_upload_and_missing_failure_condition():
+
+def test_public_export_rejects_debug_and_environment_fields(tmp_path):
+    from advisory_rejection_diagnostic import validate_public
+    public = produce(tmp_path)
+    exported = tmp_path / 'export/public-record.json'
+    debug = tmp_path / 'debug/diagnostic.json'
+    diagnose(public, exported, debug)
+    value = json.loads(exported.read_text())
+    for field in ('reason', 'environment', 'host', 'profile', 'dependencies'):
+        mutated = dict(value, **{field: 'PRIVATE_SENTINEL'})
+        with pytest.raises(ValueError):
+            validate_public(mutated)
+    with pytest.raises(ValueError):
+        diagnose(public, exported, exported)
+
+
+def test_public_git_history_excludes_diagnostics_and_private_sentinel(tmp_path):
+    import subprocess
+    public = produce(tmp_path)
+    export = tmp_path / 'public-export.json'
+    debug = tmp_path / 'debug/diagnostic.json'
+    diagnose(public, export, debug)
+    repository = tmp_path / 'history'
+    repository.mkdir()
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(repository), *args], text=True)
+    git('init', '-q')
+    git('config', 'user.name', 'test')
+    git('config', 'user.email', 'test@example.invalid')
+    destination = repository / 'records' / ('a' * 40) / '1-1.json'
+    destination.parent.mkdir(parents=True)
+    destination.write_bytes(export.read_bytes())
+    git('add', '--', str(destination.relative_to(repository)))
+    git('commit', '-qm', 'record')
+    paths = git('ls-tree', '-r', '--name-only', 'HEAD').splitlines()
+    assert paths == [str(destination.relative_to(repository))]
+    stored = git('show', 'HEAD:' + paths[0])
+    assert 'PRIVATE_SENTINEL' not in stored
+    assert 'reason' not in stored and 'environment' not in stored
+    assert debug.exists() and debug not in destination.parents
+    from advisory_rejection_diagnostic import audit_public_tree
+    audit_public_tree(repository)
+    (repository / 'diagnostic.json').write_text('PRIVATE_SENTINEL')
+    with pytest.raises(ValueError):
+        audit_public_tree(repository)
+
+
+def test_receiver_rejects_debug_file_and_wrong_commit(tmp_path):
+    import subprocess
+    public = produce(tmp_path)
+    exported = tmp_path / 'public-record.json'
+    debug = tmp_path / 'diagnostic.json'
+    diagnose(public, exported, debug)
+    command = [sys.executable, str(MODULE_DIR / 'advisory_rejection_diagnostic.py'), 'validate-public']
+    assert subprocess.run(command + [str(exported), 'a' * 40], capture_output=True).returncode == 0
+    assert subprocess.run(command + [str(debug), 'a' * 40], capture_output=True).returncode != 0
+    assert subprocess.run(command + [str(exported), 'b' * 40], capture_output=True).returncode != 0
+
+
+def test_workflow_separates_transfer_debug_and_public_writer():
     source = (MODULE_DIR.parents[1] / '.github/workflows/alopex-py-advisory.yml').read_text()
 
     def verify(text):
-        start = text.index('      - name: Preserve allowlisted advisory rejection evidence')
-        end = text.index('          retention-days: 7', start)
-        block = text[start:end]
-        assert block.count("if: always() && steps.public_audit.outcome == 'failure'") == 2
-        assert 'advisory_rejection_diagnostic.py performance-artifacts' in block
-        assert 'path: ${{ runner.temp }}/advisory-rejection.json' in block
-        assert 'path: performance-artifacts' not in block
+        public = text.split('      - name: Transfer public record for durable Git storage', 1)[1].split('      - name:', 1)[0]
+        debug = text.split('      - name: Retain separate sanitized debug report', 1)[1].split('      - name:', 1)[0]
+        writer = text.split('  persist-public-record:', 1)[1]
+        assert 'path: ${{ runner.temp }}/advisory-public/public-record.json' in public
+        assert 'path: ${{ runner.temp }}/advisory-debug/diagnostic.json' in debug
+        assert 'retention-days: 7' in debug
+        assert 'advisory-debug' not in writer and 'diagnostic.json' not in writer
+        assert 'validate-public public-transfer/public-record.json "$GITHUB_SHA"' in writer
+        assert 'audit-public-tree "$RECORD_DIR"' in writer
+        assert 'git -C "$RECORD_DIR" add -- "$destination"' in writer
 
     verify(source)
     with pytest.raises(AssertionError):
-        verify(source.replace('path: ${{ runner.temp }}/advisory-rejection.json', 'path: performance-artifacts'))
+        verify(source.replace('path: ${{ runner.temp }}/advisory-public/public-record.json',
+                              'path: ${{ runner.temp }}/advisory-debug/diagnostic.json'))
     with pytest.raises(AssertionError):
-        verify(source.replace("if: always() && steps.public_audit.outcome == 'failure'", "if: success()", 1))
+        verify(source.replace('audit-public-tree "$RECORD_DIR"', 'removed-public-audit'))
