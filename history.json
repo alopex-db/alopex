@@ -5242,22 +5242,22 @@
         "fingerprint": "d28e7d2f03562ef6"
       },
       "lock_hash": "a779410ed0ef5954a254c26a85b3c16d70988f44df37822b15213c510f5a11a3",
-      "measured_at": "2026-12-13T03:16:41.436113+00:00",
+      "measured_at": "2026-12-13T17:52:52.111180+00:00",
       "metrics": {
         "read_overhead_pct": {
           "direction": "lower_is_better",
           "unit": "%",
-          "value": 1.3010897719757497
+          "value": 0.6547846523715116
         },
         "scan_overhead_ms": {
           "direction": "lower_is_better",
           "unit": "ms",
-          "value": 0.0010616999873036541
+          "value": 0.0010767000048872422
         },
         "write_overhead_pct": {
           "direction": "lower_is_better",
           "unit": "%",
-          "value": 1.2296166863709383
+          "value": 0.6199471314934252
         }
       },
       "profile": "gha-ubuntu-24.04-x64-single-core-v1",
