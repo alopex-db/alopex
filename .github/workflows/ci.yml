@@ -473,8 +473,8 @@ jobs:
           tree_file="${RUNNER_TEMP}/alopex-security-dependency-tree.txt"
           # Remove tree drawing prefixes so an indented reachable crate cannot evade the check.
           cargo tree --locked --workspace --all-features --target all --prefix none --format '{p}' > "${tree_file}"
-          if grep -Eq '^rkyv v0\.7\.46([[:space:]]|$)' "${tree_file}"; then
-            echo "::error::RUSTSEC-2026-0235 is reachable; remove the exception and upgrade rkyv"
+          if grep -Eq '^rkyv v[0-9]' "${tree_file}"; then
+            echo "::error::rkyv is reachable; remove the RUSTSEC-2026-0235 exception and run the unignored audit"
             exit 1
           fi
       - name: Install pinned cargo-audit
@@ -482,8 +482,7 @@ jobs:
       - name: Run RustSec audit
         # rust_decimal's `std` feature weakly forwards `rkyv?/std`, so Cargo.lock
         # contains rkyv 0.7.46 even though no resolved target/feature path uses it.
-        # The preceding full dependency-tree check must fail before this exception
-        # can conceal a reachable RUSTSEC-2026-0235 path. Tracking: #94.
+        # The exception applies only while every rkyv version is unreachable (#820).
         run: cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0235
 
   build:
