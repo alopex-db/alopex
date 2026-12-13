@@ -13,6 +13,8 @@ core_tag="v${version}"
 python_tag="alopex-py-v${version}"
 candidate_sha="$(git rev-parse HEAD)"
 
+python3 "${RELEASE_TRUSTED_CONTROLLER:?reviewed controller required}/scripts/release/live_gate.py" --version "${version}" --sha "${candidate_sha}"
+
 git fetch --force origin "refs/tags/${core_tag}:refs/tags/${core_tag}"
 core_sha="$(git rev-parse "${core_tag}^{commit}")"
 test "${core_sha}" = "${candidate_sha}"

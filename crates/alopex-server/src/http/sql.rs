@@ -756,7 +756,8 @@ pub(crate) async fn execute_session_statements_with_routing(
     let diagnostics = routing_plan.diagnostics;
     let planned = routing_plan.planned;
     let sql = sql.to_string();
-    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    let (sender, response_rx) = tokio::sync::oneshot::channel();
+    let response_tx = TimedSqlSender(sender);
     tokio::spawn(async move {
         let mut response_tx = Some(response_tx);
         let lifecycle_candidates = match table_lifecycle_candidates(&state, &planned) {
@@ -770,7 +771,7 @@ pub(crate) async fn execute_session_statements_with_routing(
         };
         if response_tx
             .as_ref()
-            .is_some_and(tokio::sync::oneshot::Sender::is_closed)
+            .is_some_and(|sender| sender.0.is_closed())
         {
             drop(operation);
             return;
@@ -962,7 +963,8 @@ async fn execute_non_session_statements_with_routing_inner(
     let sql = sql.to_string();
     let correlation_id = correlation_id.to_string();
     let schema_mutation = mutates_catalog(&sql);
-    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    let (sender, response_rx) = tokio::sync::oneshot::channel();
+    let response_tx = TimedSqlSender(sender);
     tokio::spawn(async move {
         let setup_started = Instant::now();
         let mut response_tx = Some(response_tx);
@@ -1073,7 +1075,7 @@ async fn execute_non_session_statements_with_routing_inner(
         };
         if response_tx
             .as_ref()
-            .is_some_and(tokio::sync::oneshot::Sender::is_closed)
+            .is_some_and(|sender| sender.0.is_closed())
         {
             let _ = txn.async_rollback().await;
             drop(catalog_txn_operation);
@@ -1249,15 +1251,33 @@ fn cleanup_result(result: &Result<()>) -> String {
     }
 }
 
+struct TimedSqlSender<T>(tokio::sync::oneshot::Sender<(tokio::time::Instant, Result<T>)>);
+
+impl<T> TimedSqlSender<T> {
+    fn send(self, result: Result<T>) -> std::result::Result<(), ()> {
+        self.0
+            .send((tokio::time::Instant::now(), result))
+            .map_err(|_| ())
+    }
+}
+
 async fn await_sql_coordinator_response_until<T>(
-    response_rx: tokio::sync::oneshot::Receiver<Result<T>>,
+    mut response_rx: tokio::sync::oneshot::Receiver<(tokio::time::Instant, Result<T>)>,
     deadline: tokio::time::Instant,
 ) -> Result<T> {
-    match wait_until_deadline(deadline, response_rx).await {
-        SqlDeadline::Completed(result) => result.map_err(|_| {
-            ServerError::Internal("SQL coordinator stopped before responding".into())
-        })?,
-        SqlDeadline::TimedOut { .. } => Err(ServerError::Timeout("query timeout".into())),
+    tokio::select! {
+        biased;
+        response = &mut response_rx => {
+            let (completed_at, result) = response.map_err(|_| {
+                ServerError::Internal("SQL coordinator stopped before responding".into())
+            })?;
+            if completed_at > deadline {
+                Err(ServerError::Timeout("query timeout".into()))
+            } else {
+                result
+            }
+        },
+        _ = tokio::time::sleep_until(deadline) => Err(ServerError::Timeout("query timeout".into())),
     }
 }
 
@@ -3032,6 +3052,85 @@ mod tests {
             event.record(&mut fields);
             self.0.lock().expect("timing event lock").push(fields);
         }
+    }
+
+    async fn controlled_response(completed_ms: u64, observed_ms: u64) -> Result<u8> {
+        let start = tokio::time::Instant::now();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::time::advance(Duration::from_millis(completed_ms)).await;
+        TimedSqlSender(sender).send(Ok(1)).unwrap();
+        tokio::time::advance(Duration::from_millis(observed_ms - completed_ms)).await;
+        await_sql_coordinator_response_until(receiver, start + Duration::from_millis(10)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controlled_completion_before_deadline() {
+        assert_eq!(controlled_response(2, 3).await.unwrap(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controlled_completion_after_deadline() {
+        assert!(matches!(
+            controlled_response(12, 15).await,
+            Err(ServerError::Timeout(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controlled_observation_delay_preserves_completion() {
+        assert_eq!(controlled_response(2, 30).await.unwrap(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controlled_start_after_deadline_remains_timeout() {
+        assert!(matches!(
+            controlled_response(15, 16).await,
+            Err(ServerError::Timeout(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controlled_deadline_equality_is_accepted() {
+        assert_eq!(controlled_response(10, 30).await.unwrap(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controlled_disconnected_coordinator_is_internal_error() {
+        let (sender, receiver) =
+            tokio::sync::oneshot::channel::<(tokio::time::Instant, Result<()>)>();
+        drop(sender);
+        assert!(matches!(
+            await_sql_coordinator_response_until(
+                receiver,
+                tokio::time::Instant::now() + Duration::from_millis(10)
+            )
+            .await,
+            Err(ServerError::Internal(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controlled_json_delay_does_not_change_query_completion() {
+        let result = controlled_response(2, 3).await.unwrap();
+        tokio::time::advance(Duration::from_millis(30)).await;
+        assert_eq!(serde_json::to_string(&result).unwrap(), "1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn controlled_cleanup_guard_hold_does_not_reclassify_completed_response() {
+        let (_dir, state) = catalog_guard_test_server();
+        let guard = Arc::clone(&state.catalog_txn_gate).read_owned().await;
+        let start = tokio::time::Instant::now();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        TimedSqlSender(sender).send(Ok(1)).unwrap();
+        tokio::time::advance(Duration::from_millis(50)).await;
+        assert_eq!(
+            await_sql_coordinator_response_until(receiver, start + Duration::from_millis(10))
+                .await
+                .unwrap(),
+            1
+        );
+        drop(guard);
     }
 
     fn done_stream_item() -> EncodedStreamFrame {

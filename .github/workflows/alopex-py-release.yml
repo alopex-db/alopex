@@ -674,8 +674,32 @@ jobs:
     needs: [linux, macos, windows, japanese-bundle, sdist]
     if: ${{ inputs.mode == 'qualification' }}
     permissions:
+      issues: read
       contents: write
     steps:
+      - name: Enforce release issue closure from trusted controller
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: release-controller
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Stop before release side effects
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOSURE_TAG: ${{ inputs.core_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          cp -R release-controller "${RUNNER_TEMP}/release-controller"
+          echo "RELEASE_TRUSTED_CONTROLLER=${RUNNER_TEMP}/release-controller" >> "$GITHUB_ENV"
+          closure_version="${CLOSURE_TAG}"
+          closure_version="${closure_version#alopex-py-}"
+          closure_version="${closure_version#v}"
+          closure_version="${closure_version%%-rc.*}"
+          echo "RELEASE_TARGET_VERSION=$closure_version" >> "$GITHUB_ENV"
+          source_sha="$(git -C release-controller rev-parse "${CLOSURE_TAG}^{commit}")"
+          echo "RELEASE_TARGET_SHA=$source_sha" >> "$GITHUB_ENV"
+          python3 "${RUNNER_TEMP}/release-controller/scripts/release/live_gate.py" --version "$closure_version" --sha "$source_sha"
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_ref || github.ref }}
@@ -708,9 +732,33 @@ jobs:
     if: ${{ inputs.mode == 'promotion' }}
     environment: pypi
     permissions:
+      issues: read
       id-token: write
       contents: read
     steps:
+      - name: Enforce release issue closure from trusted controller
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: release-controller
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Stop before release side effects
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOSURE_TAG: ${{ inputs.core_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          cp -R release-controller "${RUNNER_TEMP}/release-controller"
+          echo "RELEASE_TRUSTED_CONTROLLER=${RUNNER_TEMP}/release-controller" >> "$GITHUB_ENV"
+          closure_version="${CLOSURE_TAG}"
+          closure_version="${closure_version#alopex-py-}"
+          closure_version="${closure_version#v}"
+          closure_version="${closure_version%%-rc.*}"
+          echo "RELEASE_TARGET_VERSION=$closure_version" >> "$GITHUB_ENV"
+          source_sha="$(git -C release-controller rev-parse "${CLOSURE_TAG}^{commit}")"
+          echo "RELEASE_TARGET_SHA=$source_sha" >> "$GITHUB_ENV"
+          python3 "${RUNNER_TEMP}/release-controller/scripts/release/live_gate.py" --version "$closure_version" --sha "$source_sha"
       - name: Download qualified candidate artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -736,8 +784,32 @@ jobs:
     runs-on: ubuntu-latest
     if: ${{ inputs.mode == 'promotion' }}
     permissions:
+      issues: read
       contents: write
     steps:
+      - name: Enforce release issue closure from trusted controller
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: release-controller
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Stop before release side effects
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOSURE_TAG: ${{ inputs.core_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          cp -R release-controller "${RUNNER_TEMP}/release-controller"
+          echo "RELEASE_TRUSTED_CONTROLLER=${RUNNER_TEMP}/release-controller" >> "$GITHUB_ENV"
+          closure_version="${CLOSURE_TAG}"
+          closure_version="${closure_version#alopex-py-}"
+          closure_version="${closure_version#v}"
+          closure_version="${closure_version%%-rc.*}"
+          echo "RELEASE_TARGET_VERSION=$closure_version" >> "$GITHUB_ENV"
+          source_sha="$(git -C release-controller rev-parse "${CLOSURE_TAG}^{commit}")"
+          echo "RELEASE_TARGET_SHA=$source_sha" >> "$GITHUB_ENV"
+          python3 "${RUNNER_TEMP}/release-controller/scripts/release/live_gate.py" --version "$closure_version" --sha "$source_sha"
       - name: Checkout tagged source
         uses: actions/checkout@v4
         with:
@@ -1090,6 +1162,7 @@ jobs:
       group: optional-intel-publish-${{ inputs.core_tag }}
       cancel-in-progress: false
     permissions:
+      issues: read
       contents: write
       actions: read
       id-token: write
@@ -1097,6 +1170,29 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       QUALIFICATION_RUN_ID: ${{ inputs.intel_artifact_run_id || github.run_id }}
     steps:
+      - name: Enforce release issue closure from trusted controller
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: release-controller
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Stop before release side effects
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLOSURE_TAG: ${{ inputs.core_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          cp -R release-controller "${RUNNER_TEMP}/release-controller"
+          echo "RELEASE_TRUSTED_CONTROLLER=${RUNNER_TEMP}/release-controller" >> "$GITHUB_ENV"
+          closure_version="${CLOSURE_TAG}"
+          closure_version="${closure_version#alopex-py-}"
+          closure_version="${closure_version#v}"
+          closure_version="${closure_version%%-rc.*}"
+          echo "RELEASE_TARGET_VERSION=$closure_version" >> "$GITHUB_ENV"
+          source_sha="$(git -C release-controller rev-parse "${CLOSURE_TAG}^{commit}")"
+          echo "RELEASE_TARGET_SHA=$source_sha" >> "$GITHUB_ENV"
+          python3 "${RUNNER_TEMP}/release-controller/scripts/release/live_gate.py" --version "$closure_version" --sha "$source_sha"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0

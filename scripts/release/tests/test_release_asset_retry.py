@@ -53,6 +53,13 @@ class FakeGh:
 
 class ReleaseAssetRetryTests(unittest.TestCase):
     def setUp(self):
+        # This suite owns publication planning/byte retries; gate refusal is
+        # exercised separately against these real entry points.
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        closure = patch("publication_closure.require_closure")
+        closure.start()
+        self.addCleanup(closure.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.directory = Path(self.tmp.name)
