@@ -70,6 +70,8 @@ def verify_asset(repo, tag, path, asset):
 
 
 def upload(repo, tag, directory):
+    from publication_closure import require_closure
+    require_closure()
     parts = repo.split("/")
     if (len(parts) != 2 or any(re.fullmatch(r"[A-Za-z0-9_.-]+", part) is None or part in (".", "..") for part in parts)
             or re.fullmatch(r"[A-Za-z0-9._-]+", tag) is None or tag in (".", "..")):

@@ -121,6 +121,8 @@ def request_body(metadata: dict[str, Any], archive: Path) -> bytes:
 
 
 def upload(archive: Path, metadata_path: Path, api: str, token: str) -> None:
+    from publication_closure import require_closure
+    require_closure()
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     body = request_body(metadata, archive)
     request = Request(

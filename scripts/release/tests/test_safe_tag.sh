@@ -7,6 +7,15 @@ SAFE_TAG="${REPO_ROOT}/scripts/release/safe-tag.sh"
 TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/alopex-safe-tag.XXXXXX")"
 trap 'rm -rf "${TEMP_ROOT}"' EXIT
 
+# Identity/retry tests isolate the closure boundary. Real API predicate and
+# allowlist tests live in test_closure_live_adapter.py; no network is used here.
+mkdir -p "${TEMP_ROOT}/controller/scripts/release"
+cat >"${TEMP_ROOT}/controller/scripts/release/live_gate.py" <<'PYFIXTURE'
+import os
+raise SystemExit(int(os.environ.get("TEST_CLOSURE_EXIT", "0")))
+PYFIXTURE
+export RELEASE_TRUSTED_CONTROLLER="${TEMP_ROOT}/controller"
+
 assert_fail() {
     if "$@" >"${TEMP_ROOT}/out" 2>&1; then
         echo "expected failure: $*" >&2
@@ -40,6 +49,11 @@ git -C "${TEMP_ROOT}/repo" push origin main >/dev/null
 git -C "${TEMP_ROOT}/repo" fetch origin main >/dev/null
 TARGET="$(git -C "${TEMP_ROOT}/repo" rev-parse HEAD)"
 
+# Closure failure must stop the actual helper before a caller can create a tag.
+export TEST_CLOSURE_EXIT=1
+assert_fail run_safe_tag v0.8.4 "${TARGET}"
+test -z "$(git -C "${TEMP_ROOT}/repo" tag --list v0.8.4)"
+export TEST_CLOSURE_EXIT=0
 assert_success run_safe_tag v0.8.4 "${TARGET}"
 
 git -C "${TEMP_ROOT}/repo" switch -c feature/candidate >/dev/null
