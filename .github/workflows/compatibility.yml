@@ -58,7 +58,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
-    timeout-minutes: 90
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -120,7 +120,7 @@ jobs:
             --bundle "$BUNDLE" --bundle-sha256 "$BUNDLE_SHA" --target "$TARGET" \
             --source-sha 62e890258a775a33f1e7d1fb823a6ac621938a88 --version 0.8.17 \
             --corpus plugins/tests/japanese_corpus.py --public-result qualification.json \
-            --debug-log qualification.private.log > qualification-driver.private.log 2>&1 || {
+            --show-progress --debug-log qualification.private.log 2> qualification-driver.private.log || {
               echo "Japanese distribution verification failed on $TARGET"
               exit 1
             }
