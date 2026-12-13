@@ -119,3 +119,18 @@ def verify_bundle(record, blobs):
             "alopex-release-verification/v2", record["version"], record["verification"]["outcome"],
             record["run_id"], record["verification"]["producing_attempt"]):
             raise ValueError("original verification identity mismatch")
+
+
+def bundle_digest(blobs):
+    """Content identity of the existing public files; no new report fields."""
+    inventory = {path: digest(data) for path, data in blobs.items()}
+    return digest(json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode())
+
+
+def projection_failure_stem(record, content_digest):
+    validate(record)
+    if not re.fullmatch(r"[0-9a-f]{64}", content_digest):
+        raise ValueError("invalid public projection digest")
+    return (f"reports/release-verification/v{record['version']}/"
+            f"publication-failure-projections/{content_digest}/"
+            f"run-{record['run_id']}-{record['publication_attempt']}-publication-failure")

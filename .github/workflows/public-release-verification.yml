@@ -140,10 +140,10 @@ jobs:
           docs_branch=""
           docs_destination=""
           if [[ -n "${RECOVERY_RUN_ID}" ]]; then
-            [[ "${EVENT_NAME}" == "workflow_dispatch" ]]
-            [[ "${RECOVERY_RUN_ID}" =~ ^[1-9][0-9]*$ ]]
-            [[ -z "${PUBLISH_RUN_ID}" && -z "${BASELINE_RUN_ID}" ]]
-            [[ "${SOURCE_REF}" == "refs/heads/fix/v0817-431-current-ingestion" ]]
+            [[ "${EVENT_NAME}" == "workflow_dispatch" ]] || { echo "recovery requires workflow_dispatch" >&2; exit 1; }
+            [[ "${RECOVERY_RUN_ID}" =~ ^[1-9][0-9]*$ ]] || { echo "invalid recovery run identity" >&2; exit 1; }
+            [[ -z "${PUBLISH_RUN_ID}" && -z "${BASELINE_RUN_ID}" ]] || { echo "recovery inputs are mutually exclusive" >&2; exit 1; }
+            [[ "${SOURCE_REF}" == "refs/heads/main" || "${SOURCE_REF}" == "refs/heads/integration/v0.8.18-candidate" || "${SOURCE_REF}" == "refs/heads/fix/v0817-431-current-ingestion" ]] || { echo "unsupported recovery source" >&2; exit 1; }
             case "${DESTINATION}" in
               candidate)
                 docs_branch="fix/431-report-failure-ingest"
@@ -791,7 +791,7 @@ jobs:
           [[ "${ATTEMPT}" =~ ^[1-9][0-9]*$ ]]
           if [[ -n "${DOCS_DESTINATION}" ]]; then
             [[ "${EVENT_NAME}" == "workflow_dispatch" ]]
-            [[ "${SOURCE_REF}" == "refs/heads/fix/v0817-431-current-ingestion" ]]
+            [[ "${SOURCE_REF}" == "refs/heads/main" || "${SOURCE_REF}" == "refs/heads/integration/v0.8.18-candidate" || "${SOURCE_REF}" == "refs/heads/fix/v0817-431-current-ingestion" ]]
             [[ "${DOCS_DESTINATION}" == "candidate" || "${DOCS_DESTINATION}" == "main" ]]
             if [[ "${DOCS_DESTINATION}" == "candidate" ]]; then
               [[ "${DOCS_BRANCH}" == "fix/431-report-failure-ingest" ]]
@@ -807,7 +807,21 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/issue431-recovery"
           git ls-remote --exit-code https://github.com/alopex-db/docs.git refs/heads/main \
             | cut -f1 > "${RUNNER_TEMP}/issue431-recovery/docs-main-before.sha"
+      - name: Project exact legacy input to the public contract
+        if: inputs.publication_recovery_run_id == '48946449191' || inputs.publication_recovery_run_id == '48951009361'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.publication_recovery_run_id }}
+          ATTEMPT: ${{ inputs.publication_recovery_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/issue431-recovery"
+          cp scripts/release/publication_failure.py scripts/release/publication_record.py scripts/release/dispatch_docs_ingestion.py scripts/release/legacy-v0817-48946449191.json "${RUNNER_TEMP}/issue431-recovery/"
+          python3 scripts/release/legacy_recovery.py --root retained-source-report --output publication-failure-bundle --inputs scripts/release/legacy_recovery_inputs.json --run "$RUN_ID" --attempt "$ATTEMPT"
+          printf '%s\n' publication-failure-bundle > "${RUNNER_TEMP}/issue431-recovery/bundle-path.txt"
+          printf '%s\n' 0.8.17 > "${RUNNER_TEMP}/issue431-recovery/version"
       - name: Rebuild the failure bundle from the exact source report artifact
+        if: inputs.publication_recovery_run_id != '48946449191' && inputs.publication_recovery_run_id != '48951009361'
         env:
           RUN_ID: ${{ inputs.publication_recovery_run_id }}
           ATTEMPT: ${{ inputs.publication_recovery_attempt }}
@@ -818,7 +832,7 @@ jobs:
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/issue431-recovery"
           cp scripts/release/publication_failure.py scripts/release/publication_record.py \
-            scripts/release/dispatch_docs_ingestion.py "${RUNNER_TEMP}/issue431-recovery/"
+            scripts/release/dispatch_docs_ingestion.py scripts/release/legacy-v0817-48946449191.json "${RUNNER_TEMP}/issue431-recovery/"
           report_count="$(find retained-source-report -type f -name 'v*.json' -print | wc -l | tr -d ' ')"
           [[ "${report_count}" == 1 ]] || {
             echo "source artifact must contain one versioned JSON report" >&2
@@ -866,7 +880,7 @@ jobs:
         run: |
           set -euo pipefail
           bundle="$(cat "${RUNNER_TEMP}/issue431-recovery/bundle-path.txt")"
-          python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" retain --root "${bundle}"
+          python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" retain --root "${bundle}" --projection
       - name: Dispatch docs recovery and wait for receiver
         env:
           DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}
@@ -898,7 +912,7 @@ jobs:
           set -euo pipefail
           bundle="$(cat "${RUNNER_TEMP}/issue431-recovery/bundle-path.txt")"
           python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" confirm \
-            --root "${bundle}" --branch "${DOCS_BRANCH}"
+            --root "${bundle}" --projection --branch "${DOCS_BRANCH}"
       - name: Verify public docs main stayed unchanged
         if: success() && needs.validate-request.outputs.docs_destination == 'candidate'
         shell: bash
@@ -913,7 +927,7 @@ jobs:
         run: |
           set -euo pipefail
           bundle="$(cat "${RUNNER_TEMP}/issue431-recovery/bundle-path.txt")"
-          python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" cleanup --root "${bundle}"
+          python3 "${RUNNER_TEMP}/issue431-recovery/publication_failure.py" cleanup --root "${bundle}" --projection --source-ref-inventory "${RUNNER_TEMP}/issue431-recovery/legacy-v0817-48946449191.json"
 
   notify-publication-failure:
     name: Notify immutable report publication failure
