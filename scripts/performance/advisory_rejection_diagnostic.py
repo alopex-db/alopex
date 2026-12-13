@@ -46,6 +46,9 @@ def validate_public(value):
 
 def audit_evidence(value):
     validate_public(value)
+    for name, metric in value['record']['metrics'].items():
+        if value['comparison']['metrics'][name]['current'] != metric['value']:
+            raise ValueError('comparison current-value mismatch')
     expected = hashlib.sha256(render_comparison_markdown(value['comparison']).encode()).hexdigest()
     if value['report_sha256'] != expected:
         raise ValueError("report digest mismatch")

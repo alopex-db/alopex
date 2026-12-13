@@ -178,3 +178,16 @@ def test_debug_write_failure_cannot_block_public_evidence(tmp_path):
     blocked.write_text('file')
     diagnose(public, exported, blocked / 'debug.json')
     audit_evidence(json.loads(exported.read_text()))
+
+
+def test_public_comparison_must_match_record_values(tmp_path):
+    from advisory_rejection_diagnostic import audit_evidence
+    public = produce(tmp_path)
+    exported = tmp_path / 'export.json'
+    diagnose(public, exported)
+    value = json.loads(exported.read_text())
+    value['comparison']['metrics']['scan_overhead_ms']['current'] += 1
+    import hashlib
+    value['report_sha256'] = hashlib.sha256(render_comparison_markdown(value['comparison']).encode()).hexdigest()
+    with pytest.raises(ValueError):
+        audit_evidence(value)
