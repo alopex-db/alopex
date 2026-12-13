@@ -7,7 +7,7 @@ on:
         description: Manual compatibility suite
         type: choice
         default: full
-        options: [full, windows-overflow-pilot, windows-overflow]
+        options: [full, windows-overflow-pilot, windows-overflow, japanese-distribution]
       pilot_run_id:
         description: Successful exact-source Windows overflow pilot run ID
         type: string
@@ -52,6 +52,85 @@ env:
   NIM_SQL_PARSER_DIR: crates/alopex-sql/nim-sql-parser
 
 jobs:
+  japanese-distribution:
+    if: github.event_name == 'workflow_dispatch' && inputs.acceptance_suite == 'japanese-distribution'
+    name: Japanese search with v0.8.17 distribution (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            wheel_tag: manylinux_2_17_x86_64.manylinux2014_x86_64
+            wheel_sha: eab45809637ec95a066b5b81886463689a195e9cbbbcf549fe46ac1a30c4aa35
+            bundle_sha: 4e436b1966e43d09e0d1471fa4f7c6f5baf8c9e009a700c9284e7aa380ba8084
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            wheel_tag: win_amd64
+            wheel_sha: 3d05186ecfe2e5562a45b1603f47872aba51841e82faf518652287655501f7a4
+            bundle_sha: cc0f89e33d1a47da50dd6210730efae25cf63936a76f3b4c4892e1d78801b393
+    defaults:
+      run:
+        shell: bash
+    env:
+      WHEEL: alopex-0.8.17-cp38-abi3-${{ matrix.wheel_tag }}.whl
+      BUNDLE: alopex-fts-japanese-0.8.17-${{ matrix.target }}.tar.gz
+      TARGET: ${{ matrix.target }}
+      WHEEL_SHA: ${{ matrix.wheel_sha }}
+      BUNDLE_SHA: ${{ matrix.bundle_sha }}
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Stage pinned release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.8.17 --pattern "$WHEEL" --pattern "$BUNDLE"
+          echo "$WHEEL_SHA  $WHEEL" | sha256sum -c -
+          echo "$BUNDLE_SHA  $BUNDLE" | sha256sum -c -
+          python -m venv .qualification
+      - name: Block outbound connections from Windows Python
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $executables = @((Get-Command python).Source, (Resolve-Path .qualification/Scripts/python.exe).Path)
+          foreach ($program in $executables) {
+            New-NetFirewallRule -DisplayName "Offline Japanese qualification" -Direction Outbound -Program $program -Action Block | Out-Null
+          }
+      - name: Install offline and verify the indexed database across processes
+        run: |
+          offline=()
+          interpreter=.qualification/Scripts/python.exe
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            offline=(sudo unshare --net -- env "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}")
+            interpreter=.qualification/bin/python
+          fi
+          "${offline[@]}" "$interpreter" -m pip --disable-pip-version-check install --no-index --no-deps "$WHEEL"
+          "${offline[@]}" "$interpreter" scripts/release/qualify_fts_distribution.py \
+            --python "$interpreter" --wheel "$WHEEL" --wheel-sha256 "$WHEEL_SHA" \
+            --bundle "$BUNDLE" --bundle-sha256 "$BUNDLE_SHA" --target "$TARGET" \
+            --source-sha 62e890258a775a33f1e7d1fb823a6ac621938a88 --version 0.8.17 \
+            --corpus plugins/tests/japanese_corpus.py --public-result qualification.json \
+            --debug-log qualification.private.log > qualification-driver.private.log 2>&1 || {
+              echo "Japanese distribution verification failed on $TARGET"
+              exit 1
+            }
+          cat qualification.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: japanese-distribution-${{ matrix.target }}
+          path: qualification.json
+          if-no-files-found: error
+
   windows-overflow-pilot:
     name: Bounded Windows overflow source pilot
     if: github.event_name == 'workflow_dispatch' && inputs.acceptance_suite == 'windows-overflow-pilot'
