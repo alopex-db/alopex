@@ -473,6 +473,65 @@ impl HnswGraph {
         Ok(true)
     }
 
+    /// Renames live nodes' keys, keeping their vectors and edges: what a
+    /// moved row needs, since edges refer to node ids, not keys. All old keys
+    /// are released before any new key is taken, so renames may form chains
+    /// or cycles. Returns the positions in `renames` that were not applied
+    /// (old key absent or deleted, or new key held by a node outside the
+    /// batch); the caller re-inserts those.
+    pub fn rekey_batch(&mut self, renames: &[(&[u8], &[u8])]) -> Vec<usize> {
+        let mut skipped = Vec::new();
+        let mut live = Vec::with_capacity(renames.len());
+        for (position, (old, _)) in renames.iter().enumerate() {
+            match self.key_to_node.get(old).copied() {
+                Some(id) if self.node(id).is_some_and(|node| !node.deleted) => {
+                    live.push((position, id));
+                }
+                _ => skipped.push(position),
+            }
+        }
+        // A new key is free when nobody holds it or its holder is renamed in
+        // this batch too. Dropping one rename can take that cover away from
+        // another, so repeat until the applied set is stable.
+        let mut applied = live;
+        loop {
+            let moving: HashSet<u32> = applied.iter().map(|&(_, id)| id).collect();
+            let mut kept = Vec::with_capacity(applied.len());
+            let mut taken = HashSet::new();
+            for &(position, id) in &applied {
+                let new = renames[position].1;
+                let free = self
+                    .key_to_node
+                    .get(new)
+                    .is_none_or(|holder| moving.contains(holder));
+                if free && taken.insert(new) {
+                    kept.push((position, id));
+                } else {
+                    skipped.push(position);
+                }
+            }
+            let stable = kept.len() == applied.len();
+            applied = kept;
+            if stable {
+                break;
+            }
+        }
+        for &(position, _) in &applied {
+            self.key_to_node.remove(renames[position].0);
+        }
+        for &(position, id) in &applied {
+            let new = renames[position].1;
+            self.mark_node_changed(id);
+            let node = self.nodes[id as usize]
+                .as_mut()
+                .expect("live node checked above");
+            node.key = new.into();
+            self.key_to_node.insert(new.to_vec(), id);
+        }
+        skipped.sort_unstable();
+        skipped
+    }
+
     /// Returns the node id for the given key, if present.
     pub fn find_node_id(&self, key: &[u8]) -> Option<u32> {
         self.key_to_node.get(key).copied()

@@ -735,3 +735,99 @@ fn cost_fixture_recall_survives_upper_layer_local_minima() {
         );
     }
 }
+
+fn keyed(graph: &HnswGraph, key: &[u8]) -> Option<u32> {
+    graph.find_node_id(key)
+}
+
+fn top_keys(graph: &HnswGraph, query: &[f32]) -> Vec<(Vec<u8>, f32)> {
+    graph
+        .search(query, 10, 64)
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|result| (result.key.to_vec(), result.distance))
+        .collect()
+}
+
+#[test]
+fn rekey_batch_renames_chains_and_cycles_without_touching_vectors() {
+    let mut graph = make_graph();
+    for i in 0..6u8 {
+        graph.insert(&[i], &[f32::from(i), 0.0], b"").unwrap();
+    }
+    let before = top_keys(&graph, &[2.2, 0.0]);
+    let ids: Vec<u32> = (0..4u8).map(|i| keyed(&graph, &[i]).unwrap()).collect();
+
+    // 0 -> 1 -> 2 is a chain onto a key that is itself moving away; 3 <-> 4 is a cycle.
+    let renames: Vec<(&[u8], &[u8])> = vec![
+        (&[1], &[2]),
+        (&[0], &[1]),
+        (&[2], &[10]),
+        (&[3], &[4]),
+        (&[4], &[3]),
+    ];
+    assert!(graph.rekey_batch(&renames).is_empty());
+    assert_eq!(keyed(&graph, &[1]), Some(ids[0]));
+    assert_eq!(keyed(&graph, &[2]), Some(ids[1]));
+    assert_eq!(keyed(&graph, &[10]), Some(ids[2]));
+    assert_eq!(keyed(&graph, &[0]), None);
+    assert_eq!(keyed(&graph, &[4]), Some(ids[3]));
+
+    let rename = |key: &[u8]| -> Vec<u8> {
+        match key {
+            [0] => vec![1],
+            [1] => vec![2],
+            [2] => vec![10],
+            [3] => vec![4],
+            [4] => vec![3],
+            other => other.to_vec(),
+        }
+    };
+    let expected: Vec<(Vec<u8>, f32)> = before
+        .into_iter()
+        .map(|(key, distance)| (rename(&key), distance))
+        .collect();
+    assert_eq!(top_keys(&graph, &[2.2, 0.0]), expected);
+}
+
+#[test]
+fn rekey_batch_skips_renames_it_cannot_apply() {
+    let mut graph = make_graph();
+    for i in 0..6u8 {
+        graph.insert(&[i], &[f32::from(i), 1.0], b"").unwrap();
+    }
+    graph.delete(&[5]).unwrap();
+    let renames: Vec<(&[u8], &[u8])> = vec![
+        (&[0], &[5]),  // 5 is a tombstone outside the batch: still held.
+        (&[1], &[20]), // free.
+        (&[2], &[21]), // duplicate target ...
+        (&[3], &[21]), // ... so only the first takes it.
+        (&[9], &[30]), // old key absent.
+        (&[5], &[31]), // old key deleted.
+    ];
+    assert_eq!(graph.rekey_batch(&renames), vec![0, 3, 4, 5]);
+    assert!(keyed(&graph, &[0]).is_some());
+    assert!(keyed(&graph, &[20]).is_some());
+    assert!(keyed(&graph, &[21]).is_some());
+    assert!(keyed(&graph, &[3]).is_some());
+    assert_eq!(graph.find_node_id(&[30]), None);
+    assert_eq!(graph.find_node_id(&[31]), None);
+}
+
+#[test]
+fn rekey_batch_never_takes_a_key_whose_holder_stays_put() {
+    let mut graph = make_graph();
+    for i in 0..4u8 {
+        graph.insert(&[i], &[f32::from(i), 2.0], b"").unwrap();
+    }
+    let ids: Vec<u32> = (0..4u8).map(|i| keyed(&graph, &[i]).unwrap()).collect();
+    // 1 would make room for 0, but 1 cannot move (3 holds its target and
+    // stays), so 0 must not move either.
+    let renames: Vec<(&[u8], &[u8])> = vec![(&[0], &[1]), (&[1], &[3]), (&[2], &[9])];
+    assert_eq!(graph.rekey_batch(&renames), vec![0, 1]);
+    assert_eq!(keyed(&graph, &[0]), Some(ids[0]));
+    assert_eq!(keyed(&graph, &[1]), Some(ids[1]));
+    assert_eq!(keyed(&graph, &[3]), Some(ids[3]));
+    assert_eq!(keyed(&graph, &[9]), Some(ids[2]));
+}

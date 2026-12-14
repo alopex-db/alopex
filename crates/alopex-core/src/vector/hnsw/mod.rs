@@ -361,6 +361,32 @@ impl HnswIndex {
         Ok(deleted)
     }
 
+    /// Stages key renames that keep each node's vector and edges, for rows
+    /// that move to another key. All old keys are released before any new
+    /// key is taken, so renames may form chains or cycles. Returns the positions in `renames` that
+    /// were not applied; the caller deletes and re-inserts those.
+    pub fn rekey_staged_batch(
+        &mut self,
+        renames: &[(&[u8], &[u8])],
+        state: &mut HnswTransactionState,
+    ) -> Result<Vec<usize>> {
+        self.wait_for_compaction("rekey")?;
+        let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
+        state.ensure_snapshot(&graph);
+        let skipped = graph.rekey_batch(renames);
+        let mut skipped_at = skipped.iter().copied().peekable();
+        for (position, (_, new)) in renames.iter().enumerate() {
+            if skipped_at.peek() == Some(&position) {
+                skipped_at.next();
+                continue;
+            }
+            if let Some(node_id) = graph.find_node_id(new) {
+                state.record_upsert(node_id, false);
+            }
+        }
+        Ok(skipped)
+    }
+
     /// ステージした変更を保存する。
     pub fn commit_staged<'a, T: KVTransaction<'a>>(
         &mut self,
