@@ -35,6 +35,8 @@ class AlopexError(Exception):
     code: str
 
 
+class SchemaError(AlopexError): ...
+
 class InvalidCursor(ValueError):
     code: str
 
