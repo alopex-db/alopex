@@ -12,7 +12,8 @@ def test_eager_file_cross_reads_real_reference(tmp_path, format):
     import alopex as ap
     import polars as pl
 
-    data = {"id": [1, 2, 3, 4], "label": ["quoted, text", None, 'a"b', "三\n行"]}
+    labels = ["quoted, text", None, 'a"b', "三\n行", "", "\0", "\0leading", 'comma,"quote"']
+    data = {"id": list(range(len(labels))), "label": labels}
     expected = pl.DataFrame(data)
     for writer in (ap, pl):
         path = tmp_path / f"{writer.__name__}.{format}"
@@ -51,3 +52,16 @@ def test_empty_files_retain_requested_schema_and_order(tmp_path):
     for reader in [ap, pl]:
         result = reader.read_csv(path, schema_overrides={"x": reader.Int64, "y": reader.String})
         assert observed(result) == observed(df)
+
+
+def test_csv_single_column_quoted_empty_and_null(tmp_path):
+    import alopex as ap
+    import polars as pl
+
+    for writer in [ap, pl]:
+        path = tmp_path / f"one-{writer.__name__}.csv"
+        writer.DataFrame({"v": [None, "", "\0", None, '"', None]}).write_csv(path)
+        for null_values in [None, "", "\0"]:
+            assert observed(ap.read_csv(path, null_values=null_values)) == observed(
+                pl.read_csv(path, null_values=null_values)
+            )

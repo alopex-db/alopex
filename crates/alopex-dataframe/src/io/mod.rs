@@ -1,5 +1,6 @@
 mod columnar_segment;
 mod csv;
+mod csv_text;
 mod options;
 mod parquet;
 mod streaming_csv;

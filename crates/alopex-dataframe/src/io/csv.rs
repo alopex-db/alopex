@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Seek};
+use std::io::{BufReader, BufWriter, Seek, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+use super::csv_text::{decode_text_fields, write_field, TextFields};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use arrow::util::display::{ArrayFormatter, FormatOptions};
 use arrow_csv::reader::{Format, ReaderBuilder};
-use arrow_csv::WriterBuilder;
 use regex::Regex;
 
 use crate::io::options::CsvReadOptions;
@@ -21,18 +22,50 @@ pub fn read_csv(_path: impl AsRef<Path>) -> Result<DataFrame> {
 /// Write a `DataFrame` to a CSV file (currently always includes a header row).
 pub fn write_csv(path: impl AsRef<Path>, df: &DataFrame) -> Result<()> {
     let path = path.as_ref();
-    let file = File::create(path).map_err(|source| DataFrameError::io_with_path(source, path))?;
-    let mut writer = WriterBuilder::new()
-        .with_header(true)
-        .build(BufWriter::new(file));
-
-    for batch in df.to_arrow() {
-        writer
-            .write(&batch)
-            .map_err(|source| DataFrameError::Arrow { source })?;
+    let schema = df.schema();
+    if let Some(field) = schema.fields().iter().find(|f| f.data_type().is_nested()) {
+        return Err(DataFrameError::invalid_operation(format!(
+            "nested {} is unsupported in CSV",
+            field.data_type()
+        )));
     }
-
-    Ok(())
+    let io_err = |source| DataFrameError::io_with_path(source, path);
+    let mut output = BufWriter::new(File::create(path).map_err(io_err)?);
+    if !schema.fields().is_empty() {
+        for (i, field) in schema.fields().iter().enumerate() {
+            if i != 0 {
+                output.write_all(b",").map_err(io_err)?;
+            }
+            write_field(&mut output, field.name()).map_err(io_err)?;
+        }
+        output.write_all(b"\n").map_err(io_err)?;
+    }
+    let options = FormatOptions::default();
+    let mut value = String::new();
+    for batch in df.to_arrow() {
+        let formatters = batch
+            .columns()
+            .iter()
+            .map(|a| ArrayFormatter::try_new(a.as_ref(), &options))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|source| DataFrameError::Arrow { source })?;
+        for row in 0..batch.num_rows() {
+            for (i, fmt) in formatters.iter().enumerate() {
+                if i != 0 {
+                    output.write_all(b",").map_err(io_err)?;
+                }
+                if !batch.column(i).is_null(row) {
+                    value.clear();
+                    fmt.value(row)
+                        .write(&mut value)
+                        .map_err(|source| DataFrameError::Arrow { source })?;
+                    write_field(&mut output, &value).map_err(io_err)?;
+                }
+            }
+            output.write_all(b"\n").map_err(io_err)?;
+        }
+    }
+    output.flush().map_err(io_err)
 }
 
 /// Read a CSV file eagerly into a `DataFrame` using the provided options.
@@ -67,17 +100,33 @@ pub fn read_csv_with_schema_overrides(
         let pattern = options
             .null_values
             .iter()
-            .map(|s| regex::escape(s))
+            .map(|s| {
+                if s.is_empty() {
+                    regex::escape("\0")
+                } else if s.starts_with('\0') {
+                    regex::escape(&format!("\0{s}"))
+                } else {
+                    regex::escape(s)
+                }
+            })
             .collect::<Vec<_>>()
             .join("|");
-        let regex = Regex::new(&format!("^(?:{pattern})$")).map_err(|e| {
+        let regex = Regex::new(&format!("^(?:|{pattern})$")).map_err(|e| {
             DataFrameError::configuration("null_values", format!("invalid regex: {e}"))
         })?;
         format = format.with_null_regex(regex);
     }
 
+    let encoded = |r| {
+        TextFields::new(
+            r,
+            options.delimiter,
+            options.quote_char.unwrap_or(b'"'),
+            options.has_header,
+        )
+    };
     let (schema, _) = format
-        .infer_schema(&mut reader, Some(options.infer_schema_length))
+        .infer_schema(encoded(&mut reader), Some(options.infer_schema_length))
         .map_err(|source| DataFrameError::Arrow { source })?;
     let mut fields = schema.fields().to_vec();
     for (name, dtype) in overrides {
@@ -97,12 +146,18 @@ pub fn read_csv_with_schema_overrides(
 
     let csv_reader = ReaderBuilder::new(schema.clone())
         .with_format(format)
-        .build(reader)
+        .build(TextFields::new(
+            reader,
+            options.delimiter,
+            options.quote_char.unwrap_or(b'"'),
+            options.has_header,
+        ))
         .map_err(|source| DataFrameError::Arrow { source })?;
 
     let mut batches = Vec::new();
     for maybe_batch in csv_reader {
-        let batch = maybe_batch.map_err(|source| DataFrameError::Arrow { source })?;
+        let batch =
+            decode_text_fields(maybe_batch.map_err(|source| DataFrameError::Arrow { source })?)?;
         let batch = if options.predicate.is_some() {
             batch
         } else {
