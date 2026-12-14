@@ -129,6 +129,12 @@ pub fn read_csv_with_schema_overrides(
         .infer_schema(encoded(&mut reader), Some(options.infer_schema_length))
         .map_err(|source| DataFrameError::Arrow { source })?;
     let mut fields = schema.fields().to_vec();
+    // Without a non-null sample, CSV columns default to String.
+    for field in &mut fields {
+        if field.data_type() == &DataType::Null {
+            *field = Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8));
+        }
+    }
     for (name, dtype) in overrides {
         let index = schema
             .index_of(name)

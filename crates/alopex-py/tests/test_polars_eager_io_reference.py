@@ -65,3 +65,13 @@ def test_csv_single_column_quoted_empty_and_null(tmp_path):
             assert observed(ap.read_csv(path, null_values=null_values)) == observed(
                 pl.read_csv(path, null_values=null_values)
             )
+
+
+@pytest.mark.parametrize("contents", ["a,b\n", "a,b\n,\n", "a\n\n"])
+def test_csv_infers_string_without_non_null_rows(tmp_path, contents):
+    import alopex as ap
+    import polars as pl
+
+    path = tmp_path / "nulls.csv"
+    path.write_text(contents, encoding="utf-8")
+    assert observed(ap.read_csv(path)) == observed(pl.read_csv(path))
