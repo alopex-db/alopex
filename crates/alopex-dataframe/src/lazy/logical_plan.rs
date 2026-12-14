@@ -315,6 +315,7 @@ fn fmt_expr(expr: &Expr) -> String {
                 Operator::Sub => "-",
                 Operator::Mul => "*",
                 Operator::Div => "/",
+                Operator::TrueDiv => "true_div",
                 Operator::Eq => "==",
                 Operator::Neq => "!=",
                 Operator::Gt => ">",
@@ -348,6 +349,11 @@ fn fmt_expr(expr: &Expr) -> String {
                         pattern,
                         replacement,
                     } => format!("str.replace({pattern:?}, {replacement:?})"),
+                    StringFunction::ReplaceFirst {
+                        pattern,
+                        replacement,
+                    } => format!("str.replace_first({pattern:?}, {replacement:?})"),
+                    StringFunction::LenCharsU32 => "str.len_chars_u32".to_string(),
                     StringFunction::StripChars { chars } => {
                         format!("str.strip_chars({chars:?})")
                     }

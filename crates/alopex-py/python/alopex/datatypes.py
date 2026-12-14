@@ -40,6 +40,10 @@ class Int64(DataType):
     pass
 
 
+class UInt32(DataType):
+    pass
+
+
 class UInt64(DataType):
     pass
 
