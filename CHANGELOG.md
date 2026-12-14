@@ -44,6 +44,22 @@ All notable changes to this project will be documented in this file.
   releases did not persist. Re-declare those defaults explicitly; the new
   persistence behavior preserves defaults recorded by v0.8.16 (#472).
 
+- Rows of a managed table with a single integer PRIMARY KEY are now stored
+  under that key (order-preserving handle, as in TiDB), so key lookups and
+  key ranges read the rows directly. Existing tables keep working unchanged and
+  move to the new layout a little at a time during `flush`, `converge` and
+  `close` (at most about 100 ms per call), or all at once with
+  `Database::migrate_row_keys`; once every table has moved, one full
+  compaction removes the old copies. While a table moves, reads give the same
+  results as before. Once a database holds such a table its catalog version is
+  3, and earlier releases refuse to open it instead of misreading it; keep a
+  backup made before the upgrade if you may need to go back (#920).
+- For those tables, `FTS_SEARCH`'s `row_id` and the 8-byte keys of the direct
+  HNSW API (`search_hnsw`, `upsert_to_hnsw`, `delete_from_hnsw`, HTTP
+  `/hnsw/*`) on an SQL-created HNSW index are the primary key value rather
+  than an insertion counter. Rows not yet moved show a large negative
+  `row_id` until they are (#920).
+
 - Opening a database created by v0.8.15 or earlier now rebuilds missing UNIQUE
   constraint indexes. If existing rows violate a UNIQUE constraint, opening
   fails without changing the database. Keep a backup, remove the conflicting

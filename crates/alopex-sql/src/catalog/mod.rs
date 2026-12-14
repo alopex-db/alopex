@@ -55,8 +55,11 @@ pub use memory::MemoryCatalog;
 pub use persistent::TxnCatalogView;
 pub use persistent::{CatalogError, CatalogOverlay, PersistentCatalog};
 pub use table::{
-    ColumnMetadata, Compression, RELATIONAL_CONSTRAINTS_PROPERTY, RowIdMode, StorageOptions,
-    StorageType, TableMetadata, VIEW_DEFINITION_PROPERTY, VIEW_DEPENDENCIES_PROPERTY,
+    ColumnMetadata, Compression, RELATIONAL_CONSTRAINTS_PROPERTY, ROW_KEY_LAYOUT_INT_PK,
+    ROW_KEY_LAYOUT_INT_PK_MIGRATING, ROW_KEY_LAYOUT_PROPERTY, ROW_KEY_LEGACY_MAX_PROPERTY,
+    ROW_KEY_MIGRATION_CURSOR_PROPERTY, RowIdMode, StorageOptions, StorageType, TableMetadata,
+    VIEW_DEFINITION_PROPERTY, VIEW_DEPENDENCIES_PROPERTY, flip_row_key_sign,
+    hnsw_index_rows_keyed_by_pk, int_pk_handle,
 };
 
 use crate::planner::PlannerError;

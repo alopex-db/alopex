@@ -33,7 +33,48 @@ pub const TABLES_PREFIX: &[u8] = b"__catalog__/tables/";
 pub const INDEXES_PREFIX: &[u8] = b"__catalog__/indexes/";
 pub const META_KEY: &[u8] = b"__catalog__/meta";
 
-const CATALOG_VERSION: u32 = 2;
+/// Newest catalog format this build reads. Older builds refuse a newer
+/// stored version, which is what keeps them from writing to a database that
+/// holds tables they cannot address.
+const CATALOG_VERSION: u32 = 3;
+/// Catalog format written while no table uses a newer feature, so such files
+/// stay readable by earlier releases.
+const BASE_CATALOG_VERSION: u32 = 2;
+/// First version whose files may hold tables keyed by primary key.
+const ROW_KEY_LAYOUT_CATALOG_VERSION: u32 = 3;
+
+/// Raise the stored catalog version so builds that predate primary-key row
+/// keys refuse to open the database instead of writing sequence RowIDs into
+/// a primary-keyed table. The version never goes back down.
+pub(crate) fn require_row_key_layout_version<'txn, T: KVTransaction<'txn>>(
+    txn: &mut T,
+) -> Result<(), CatalogError> {
+    let meta_key = META_KEY.to_vec();
+    let mut meta = match txn.get(&meta_key)? {
+        Some(bytes) => bincode::deserialize::<CatalogState>(&bytes)?,
+        None => CatalogState {
+            version: BASE_CATALOG_VERSION,
+            table_id_counter: 0,
+            index_id_counter: 0,
+        },
+    };
+    if meta.version >= ROW_KEY_LAYOUT_CATALOG_VERSION {
+        return Ok(());
+    }
+    meta.version = ROW_KEY_LAYOUT_CATALOG_VERSION;
+    txn.put(meta_key, bincode::serialize(&meta)?)?;
+    Ok(())
+}
+
+/// Version to store with a rewrite of the catalog metadata.
+fn stored_version_floor<'txn, T: KVTransaction<'txn>>(txn: &mut T) -> Result<u32, CatalogError> {
+    Ok(match txn.get(&META_KEY.to_vec())? {
+        Some(bytes) => bincode::deserialize::<CatalogState>(&bytes)?
+            .version
+            .max(BASE_CATALOG_VERSION),
+        None => BASE_CATALOG_VERSION,
+    })
+}
 const COLUMN_DEFAULTS_PROPERTY: &str = "alopex.column.defaults";
 
 #[derive(Debug, Error)]
@@ -1258,7 +1299,7 @@ impl<S: KVStore> PersistentCatalog<S> {
 
         let mut needs_migration = meta_state
             .as_ref()
-            .is_some_and(|meta| meta.version < CATALOG_VERSION);
+            .is_some_and(|meta| meta.version < BASE_CATALOG_VERSION);
         if !needs_migration && meta_state.is_none() {
             for (key, _) in txn.scan_prefix(TABLES_PREFIX)? {
                 let suffix = key_suffix(TABLES_PREFIX, &key)?;
@@ -1494,7 +1535,7 @@ impl<S: KVStore> PersistentCatalog<S> {
         let (mut table_id_counter, mut index_id_counter) = (max_table_id, max_index_id);
         if let Some(meta) = meta_state
             .as_ref()
-            .filter(|meta| meta.version == CATALOG_VERSION)
+            .filter(|meta| meta.version >= BASE_CATALOG_VERSION)
         {
             table_id_counter = table_id_counter.max(meta.table_id_counter);
             index_id_counter = index_id_counter.max(meta.index_id_counter);
@@ -1571,7 +1612,9 @@ impl<S: KVStore> PersistentCatalog<S> {
         inner.set_counters(table_id_counter, index_id_counter);
         let new_meta = if allocated {
             Some(bincode::serialize(&CatalogState {
-                version: CATALOG_VERSION,
+                version: meta_state.as_ref().map_or(BASE_CATALOG_VERSION, |meta| {
+                    meta.version.max(BASE_CATALOG_VERSION)
+                }),
                 table_id_counter,
                 index_id_counter,
             })?)
@@ -1806,7 +1849,7 @@ impl<S: KVStore> PersistentCatalog<S> {
             index_id_counter = index_id_counter.max(meta.index_id_counter);
         }
         let meta = CatalogState {
-            version: CATALOG_VERSION,
+            version: stored_version_floor(txn)?,
             table_id_counter,
             index_id_counter,
         };
@@ -2082,7 +2125,7 @@ impl<S: KVStore> PersistentCatalog<S> {
     fn write_meta(&self, txn: &mut S::Transaction<'_>) -> Result<(), CatalogError> {
         let (table_id_counter, index_id_counter) = self.inner.counters();
         let meta = CatalogState {
-            version: CATALOG_VERSION,
+            version: stored_version_floor(txn)?,
             table_id_counter,
             index_id_counter,
         };
@@ -2103,6 +2146,9 @@ impl<S: KVStore> PersistentCatalog<S> {
             value,
         )?;
         self.write_meta(txn)?;
+        if table.int_pk_placement_column().is_some() {
+            require_row_key_layout_version(txn)?;
+        }
         Ok(())
     }
 
@@ -3070,7 +3116,7 @@ mod tests {
         );
         let meta_bytes = txn.get(&META_KEY.to_vec()).unwrap().unwrap();
         let meta: CatalogState = bincode::deserialize(&meta_bytes).unwrap();
-        assert_eq!(meta.version, CATALOG_VERSION);
+        assert_eq!(meta.version, BASE_CATALOG_VERSION);
         txn.rollback_self().unwrap();
     }
 
@@ -3095,7 +3141,7 @@ mod tests {
         );
         let meta_bytes = txn.get(&META_KEY.to_vec()).unwrap().unwrap();
         let meta: CatalogState = bincode::deserialize(&meta_bytes).unwrap();
-        assert_eq!(meta.version, CATALOG_VERSION);
+        assert_eq!(meta.version, BASE_CATALOG_VERSION);
         txn.rollback_self().unwrap();
     }
 
@@ -3157,6 +3203,82 @@ mod tests {
         let store = Arc::new(alopex_core::kv::memory::MemoryKV::open(&wal_path).unwrap());
         let reloaded = PersistentCatalog::load(store).unwrap();
         assert!(reloaded.table_exists("users"));
+    }
+
+    fn stored_meta_version(store: &alopex_core::kv::memory::MemoryKV) -> u32 {
+        let mut txn = store.begin(TxnMode::ReadOnly).unwrap();
+        let bytes = txn.get(&META_KEY.to_vec()).unwrap().unwrap();
+        txn.rollback_self().unwrap();
+        bincode::deserialize::<CatalogState>(&bytes)
+            .unwrap()
+            .version
+    }
+
+    #[test]
+    fn primary_keyed_table_raises_the_catalog_version_for_good() {
+        let store = Arc::new(alopex_core::kv::memory::MemoryKV::new());
+        let mut catalog = PersistentCatalog::new(store.clone());
+        catalog.inner.set_counters(2, 0);
+
+        let legacy = test_table("legacy", 1);
+        let mut txn = store.begin(TxnMode::ReadWrite).unwrap();
+        catalog.persist_create_table(&mut txn, &legacy).unwrap();
+        txn.commit_self().unwrap();
+        assert_eq!(stored_meta_version(&store), BASE_CATALOG_VERSION);
+
+        let mut keyed = test_table("keyed", 2);
+        keyed.properties.insert(
+            crate::catalog::ROW_KEY_LAYOUT_PROPERTY.into(),
+            crate::catalog::ROW_KEY_LAYOUT_INT_PK.into(),
+        );
+        let mut txn = store.begin(TxnMode::ReadWrite).unwrap();
+        catalog.persist_create_table(&mut txn, &keyed).unwrap();
+        txn.commit_self().unwrap();
+        assert_eq!(stored_meta_version(&store), ROW_KEY_LAYOUT_CATALOG_VERSION);
+
+        let reloaded = PersistentCatalog::load(store.clone()).unwrap();
+        assert!(
+            reloaded
+                .get_table("keyed")
+                .unwrap()
+                .int_pk_handle_column()
+                .is_some()
+        );
+        assert!(
+            reloaded
+                .get_table("legacy")
+                .unwrap()
+                .int_pk_handle_column()
+                .is_none()
+        );
+
+        // Later metadata writes never lower it, even after the table is gone.
+        let mut catalog = reloaded;
+        let mut txn = store.begin(TxnMode::ReadWrite).unwrap();
+        catalog
+            .persist_drop_table(&mut txn, &TableFqn::from(&keyed))
+            .unwrap();
+        catalog
+            .persist_create_table(&mut txn, &test_table("other", 3))
+            .unwrap();
+        txn.commit_self().unwrap();
+        assert_eq!(stored_meta_version(&store), ROW_KEY_LAYOUT_CATALOG_VERSION);
+    }
+
+    #[test]
+    fn catalog_newer_than_this_build_is_refused() {
+        let store = Arc::new(alopex_core::kv::memory::MemoryKV::new());
+        let mut txn = store.begin(TxnMode::ReadWrite).unwrap();
+        let meta = CatalogState {
+            version: CATALOG_VERSION + 1,
+            table_id_counter: 0,
+            index_id_counter: 0,
+        };
+        txn.put(META_KEY.to_vec(), bincode::serialize(&meta).unwrap())
+            .unwrap();
+        txn.commit_self().unwrap();
+        let error = PersistentCatalog::load(store).err().expect("refused");
+        assert!(error.to_string().contains("unsupported catalog version"));
     }
 
     #[test]

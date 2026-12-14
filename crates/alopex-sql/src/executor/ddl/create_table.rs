@@ -40,6 +40,7 @@ pub fn execute_create_table<'txn, S: KVStore + 'txn, C: Catalog + ?Sized>(
 
     // WITH オプションを解析してストレージ設定へ反映
     table.storage_options = parse_storage_options(&with_options)?;
+    assign_row_key_layout(&mut table);
     resolve_and_validate_foreign_keys(catalog, &mut table)?;
 
     // Resolve unique indexes before mutating the catalog to avoid partial writes.
@@ -82,6 +83,16 @@ pub fn execute_create_table<'txn, S: KVStore + 'txn, C: Catalog + ?Sized>(
     }
 
     Ok(ExecutionResult::Success)
+}
+
+/// Key rows of a new table by its integer primary key when the table allows it.
+pub(crate) fn assign_row_key_layout(table: &mut TableMetadata) {
+    if table.supports_int_pk_handle() {
+        table.properties.insert(
+            crate::catalog::ROW_KEY_LAYOUT_PROPERTY.into(),
+            crate::catalog::ROW_KEY_LAYOUT_INT_PK.into(),
+        );
+    }
 }
 
 /// Allocate IDs for validated constraint definitions shared by both execution paths.

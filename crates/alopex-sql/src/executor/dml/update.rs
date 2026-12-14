@@ -61,7 +61,17 @@ pub fn execute_update_with_returning<
     // Subqueries and joined sources can read rows changed by an earlier
     // batch. Evaluate the entire statement before applying those writes.
     // Ordinary row-local UPDATE keeps its existing bounded batch path.
+    // A changed primary key moves a row ahead of the scan cursor on tables
+    // keyed by it, and a migrating table moves every legacy row it updates,
+    // so such statements apply their writes after the scan.
+    let moves_rows = table.row_key_migration_pending()
+        || table.int_pk_handle_column().is_some_and(|column| {
+            assignments
+                .iter()
+                .any(|assignment| assignment.column_index == column)
+        });
     let mut staged = (_join_source.is_some()
+        || moves_rows
         || filter.as_ref().is_some_and(contains_subquery)
         || assignments.iter().any(|a| contains_subquery(&a.value)))
     .then(|| super::statement_spool::StatementSpool::new(txn.memory_policy()));
@@ -314,6 +324,45 @@ where
     C: Catalog + ?Sized,
     T: SqlTxn<'txn, S>,
 {
+    // Rows placed by their primary key move when they are not under it:
+    // after a primary-key change, and on a table still migrating, any row
+    // not yet moved. Remove the old row and its index entries, then insert
+    // at the primary-key key.
+    let moved = |(row_id, _, new_row): &&(u64, Vec<SqlValue>, Vec<SqlValue>)| {
+        table
+            .row_placement_handle(new_row)
+            .is_some_and(|handle| handle != *row_id)
+    };
+    let owned_changes;
+    let changes = if changes.iter().any(|change| moved(&change)) {
+        let (moves, in_place): (Vec<_>, Vec<_>) = changes.iter().partition(|change| moved(change));
+        let deletes: Vec<(u64, Vec<SqlValue>)> = moves
+            .iter()
+            .map(|(row_id, old_row, _)| (*row_id, old_row.clone()))
+            .collect();
+        super::delete::apply_deletes(txn, catalog, table, &deletes)?;
+        let targets: Vec<u64> = moves
+            .iter()
+            .filter_map(|(_, _, new_row)| table.row_placement_handle(new_row))
+            .collect();
+        super::row_key_migration::clear_handle_slots(txn, catalog, table, &targets)?;
+        let inserts: Vec<(u64, Vec<SqlValue>)> = moves
+            .iter()
+            .map(|(_, _, new_row)| {
+                (
+                    table
+                        .row_placement_handle(new_row)
+                        .expect("moved rows have a handle"),
+                    new_row.clone(),
+                )
+            })
+            .collect();
+        super::insert::apply_inserts(txn, catalog, table, &inserts)?;
+        owned_changes = in_place.into_iter().cloned().collect::<Vec<_>>();
+        &owned_changes[..]
+    } else {
+        changes
+    };
     let indexes: Vec<IndexMetadata> = catalog
         .get_indexes_for_table(&table.name)
         .into_iter()
@@ -628,7 +677,10 @@ mod tests {
         // Verify storage updated
         {
             let mut table_storage = write_txn.table_storage(&stored_table);
-            let row = table_storage.get(1).unwrap().expect("row exists");
+            let row = table_storage
+                .get(crate::catalog::int_pk_handle(&SqlValue::Integer(1)).unwrap())
+                .unwrap()
+                .expect("row exists");
             assert_eq!(
                 row,
                 vec![SqlValue::Integer(1), SqlValue::Text("bob".into())]

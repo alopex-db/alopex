@@ -143,6 +143,51 @@ impl HnswBridge {
         Ok(())
     }
 
+    /// Index update for rows moved to another RowID with unchanged values:
+    /// each node keeps its vector and edges and only takes the new key. Rows
+    /// whose node cannot simply be renamed are deleted and inserted again.
+    pub fn on_move_batch<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
+        txn: &mut T,
+        table: &TableMetadata,
+        index: &IndexMetadata,
+        moves: &[(u64, u64, Vec<SqlValue>)],
+    ) -> Result<()> {
+        txn.ensure_write_txn().map_err(ExecutorError::from)?;
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<([u8; 8], [u8; 8])> = moves
+            .iter()
+            .map(|(old, new, _)| (old.to_be_bytes(), new.to_be_bytes()))
+            .collect();
+        let renames: Vec<(&[u8], &[u8])> = keys
+            .iter()
+            .map(|(old, new)| (old.as_slice(), new.as_slice()))
+            .collect();
+        let skipped = {
+            let entry = txn
+                .hnsw_entry_mut(&index.name)
+                .map_err(ExecutorError::from)?;
+            let skipped = entry
+                .index
+                .rekey_staged_batch(&renames, &mut entry.state)
+                .map_err(ExecutorError::from)?;
+            entry.dirty = true;
+            skipped
+        };
+        if skipped.is_empty() {
+            return Ok(());
+        }
+        for &position in &skipped {
+            Self::on_delete(txn, index, moves[position].0)?;
+        }
+        let reinserted: Vec<(u64, Vec<SqlValue>)> = skipped
+            .iter()
+            .map(|&position| (moves[position].1, moves[position].2.clone()))
+            .collect();
+        Self::on_insert_batch(txn, table, index, &reinserted)
+    }
+
     /// UPDATE 時のインデックス更新。
     pub fn on_update<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
         txn: &mut T,

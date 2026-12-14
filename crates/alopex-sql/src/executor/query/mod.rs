@@ -294,6 +294,9 @@ fn execute_index_scan<'txn, S: KVStore + 'txn>(
     let limits = btree::BtreeLimits::new(memory);
     let byte_limit = limits.max_bytes;
     let max_candidates = limits.max_candidates;
+    if let Some(bounds) = handle_bounds(table_meta, index, &predicate) {
+        return scan_rows_by_handle(txn, table_meta, bounds, max_candidates, byte_limit);
+    }
     let row_ids = txn.with_index(
         index.index_id,
         index.unique,
@@ -345,6 +348,114 @@ fn execute_index_scan<'txn, S: KVStore + 'txn>(
                 rows.push(Row::new(row_id, values));
             }
         }
+        Ok(btree::IndexScanOutcome::Rows { rows, candidates })
+    })?)
+}
+
+/// Inclusive row-handle bounds for a primary-key predicate on a table whose
+/// rows are keyed by that key; `None` keeps the index path. `Some(None)` is
+/// an empty range.
+fn handle_bounds(
+    table_meta: &crate::catalog::TableMetadata,
+    index: &crate::catalog::IndexMetadata,
+    predicate: &IndexPredicate,
+) -> Option<Option<(u64, u64)>> {
+    let column = table_meta.int_pk_handle_column()?;
+    if index.column_indices != [column] || !crate::executor::ddl::is_implicit_pk_index(&index.name)
+    {
+        return None;
+    }
+    let handle = |value: &SqlValue| crate::catalog::int_pk_handle(value);
+    match predicate {
+        IndexPredicate::Equality(value) if value.is_null() => Some(None),
+        IndexPredicate::Equality(value) => handle(value).map(|h| Some((h, h))),
+        IndexPredicate::Range {
+            start,
+            end,
+            start_inclusive,
+            end_inclusive,
+        } => {
+            let low = match start {
+                None => 0,
+                Some(value) if value.is_null() => return Some(None),
+                Some(value) => {
+                    let h = handle(value)?;
+                    if *start_inclusive {
+                        h
+                    } else {
+                        match h.checked_add(1) {
+                            Some(h) => h,
+                            None => return Some(None),
+                        }
+                    }
+                }
+            };
+            let high = match end {
+                None => u64::MAX,
+                Some(value) if value.is_null() => return Some(None),
+                Some(value) => {
+                    let h = handle(value)?;
+                    if *end_inclusive {
+                        h
+                    } else {
+                        match h.checked_sub(1) {
+                            Some(h) => h,
+                            None => return Some(None),
+                        }
+                    }
+                }
+            };
+            Some((low <= high).then_some((low, high)))
+        }
+    }
+}
+
+/// Read rows straight from the row keyspace for a primary-key range.
+fn scan_rows_by_handle<'txn, S: KVStore + 'txn>(
+    txn: &mut impl SqlTxn<'txn, S>,
+    table_meta: &crate::catalog::TableMetadata,
+    bounds: Option<(u64, u64)>,
+    max_candidates: usize,
+    byte_limit: u64,
+) -> Result<btree::IndexScanOutcome> {
+    let Some((low, high)) = bounds else {
+        return Ok(btree::IndexScanOutcome::Rows {
+            rows: Vec::new(),
+            candidates: 0,
+        });
+    };
+    Ok(txn.with_table(table_meta, |storage| {
+        if low == high {
+            let rows: Vec<Row> = storage
+                .get(low)?
+                .map(|values| Row::new(low, values))
+                .into_iter()
+                .collect();
+            let candidates = rows.len();
+            return Ok(btree::IndexScanOutcome::Rows { rows, candidates });
+        }
+        let mut rows = Vec::new();
+        let mut retained_bytes = 0u64;
+        for entry in storage.range_scan(low, high)? {
+            let (row_id, values) = entry?;
+            if rows.len() == max_candidates {
+                return Ok(btree::IndexScanOutcome::Fallback {
+                    candidates: rows.len() + 1,
+                    reason: btree::BtreeFallback::CandidateCap,
+                });
+            }
+            retained_bytes = retained_bytes
+                .saturating_add(std::mem::size_of::<Row>() as u64)
+                .saturating_add(values.iter().map(ByteSized::estimated_bytes).sum::<u64>());
+            if retained_bytes > byte_limit {
+                return Ok(btree::IndexScanOutcome::Fallback {
+                    candidates: rows.len() + 1,
+                    reason: btree::BtreeFallback::ByteBudget,
+                });
+            }
+            rows.push(Row::new(row_id, values));
+        }
+        let candidates = rows.len();
         Ok(btree::IndexScanOutcome::Rows { rows, candidates })
     })?)
 }

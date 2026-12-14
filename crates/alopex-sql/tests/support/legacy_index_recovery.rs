@@ -277,17 +277,11 @@ fn legacy_hnsw_recovery_rebuilds_graph_from_canonical_vectors() {
         txn.rollback_self().unwrap();
         hits.into_iter().map(|hit| hit.key).collect::<Vec<_>>()
     };
-    assert_eq!(
-        nearest(),
-        vec![1u64.to_be_bytes().to_vec(), 2u64.to_be_bytes().to_vec()]
-    );
+    assert_eq!(nearest(), vec![row_key(1), row_key(2)]);
     let rows = snapshot(&store, &KeyEncoder::table_prefix(table_id));
     let sequence = snapshot(&store, &KeyEncoder::sequence_key(table_id));
     PersistentCatalog::load(store.clone()).unwrap();
-    assert_eq!(
-        nearest(),
-        vec![2u64.to_be_bytes().to_vec(), 1u64.to_be_bytes().to_vec()]
-    );
+    assert_eq!(nearest(), vec![row_key(2), row_key(1)]);
     assert_eq!(snapshot(&store, &KeyEncoder::table_prefix(table_id)), rows);
     assert_eq!(
         snapshot(&store, &KeyEncoder::sequence_key(table_id)),
@@ -386,4 +380,14 @@ fn legacy_index_recovery_readonly_open_is_unchanged_or_errors() {
     let before = snapshot(&store, b"");
     assert!(PersistentCatalog::load(readonly.clone()).is_err());
     assert_eq!(snapshot(&store, b""), before);
+}
+
+/// Storage key of the row whose integer primary key is `id`: rows of a table
+/// with a single integer primary key sit under that key's order-preserving
+/// handle, and an SQL HNSW index refers to rows by storage key.
+fn row_key(id: i64) -> Vec<u8> {
+    alopex_sql::catalog::int_pk_handle(&alopex_sql::storage::SqlValue::BigInt(id))
+        .expect("integer key")
+        .to_be_bytes()
+        .to_vec()
 }

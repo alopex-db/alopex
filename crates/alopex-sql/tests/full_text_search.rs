@@ -227,9 +227,12 @@ fn fts_search_disambiguates_a_row_id_primary_key() {
     .unwrap()
     .unwrap();
 
+    // `f.row_id` is FTS_SEARCH's own BIGINT row id, `f.pk_row_id` the table's
+    // INTEGER column. Rows of a table keyed by one integer primary key are
+    // stored under that key, so the row id carries the key's value.
     assert_eq!(
         result.rows,
-        vec![vec![SqlValue::BigInt(1), SqlValue::Integer(42)]]
+        vec![vec![SqlValue::BigInt(42), SqlValue::Integer(42)]]
     );
 }
 

@@ -298,6 +298,163 @@ impl ColumnMetadata {
     }
 }
 
+/// Table property naming how row keys are derived.
+///
+/// Absent means the legacy layout: a per-table sequence allocates each
+/// RowID and the primary key lives only in its implicit unique index.
+pub const ROW_KEY_LAYOUT_PROPERTY: &str = "alopex.row_key_layout";
+
+/// Row keys are the single INTEGER/BIGINT primary key, order-preserving
+/// (TiDB `PKIsHandle`, SQLite `INTEGER PRIMARY KEY`).
+pub const ROW_KEY_LAYOUT_INT_PK: &str = "int_pk";
+
+/// An existing table being moved, a batch at a time, from sequence RowIDs to
+/// primary-key row keys. New and changed rows already go to their primary-key
+/// key; reads keep using the primary-key index until every row has moved.
+pub const ROW_KEY_LAYOUT_INT_PK_MIGRATING: &str = "int_pk_migrating";
+
+/// Highest sequence RowID handed out before the migration started. Only rows
+/// at or below it can still sit under a legacy key.
+pub const ROW_KEY_LEGACY_MAX_PROPERTY: &str = "alopex.row_key_legacy_max";
+
+/// Next legacy RowID the migration examines.
+pub const ROW_KEY_MIGRATION_CURSOR_PROPERTY: &str = "alopex.row_key_migration_cursor";
+
+const HANDLE_SIGN_BIT: u64 = 1 << 63;
+
+impl TableMetadata {
+    /// Column index of the primary key used as the row handle, when every
+    /// row of the table is stored under its primary key.
+    pub fn int_pk_handle_column(&self) -> Option<usize> {
+        if self.row_key_layout() != Some(ROW_KEY_LAYOUT_INT_PK) {
+            return None;
+        }
+        self.single_int_pk_column()
+    }
+
+    /// Column index of the primary key that places new and changed rows:
+    /// the handle column on primary-keyed tables and on tables still moving
+    /// their older rows there.
+    pub fn int_pk_placement_column(&self) -> Option<usize> {
+        match self.row_key_layout() {
+            Some(ROW_KEY_LAYOUT_INT_PK | ROW_KEY_LAYOUT_INT_PK_MIGRATING) => {
+                self.single_int_pk_column()
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether older rows of this table are still being moved to their
+    /// primary-key row keys.
+    pub fn row_key_migration_pending(&self) -> bool {
+        self.row_key_layout() == Some(ROW_KEY_LAYOUT_INT_PK_MIGRATING)
+            && self.single_int_pk_column().is_some()
+    }
+
+    /// Highest RowID that may still hold a row under its legacy key.
+    pub fn row_key_legacy_max(&self) -> u64 {
+        self.u64_property(ROW_KEY_LEGACY_MAX_PROPERTY)
+    }
+
+    /// Next legacy RowID the migration examines.
+    pub fn row_key_migration_cursor(&self) -> u64 {
+        self.u64_property(ROW_KEY_MIGRATION_CURSOR_PROPERTY)
+    }
+
+    /// Whether this legacy table can move its rows to primary-key row keys.
+    pub fn needs_row_key_migration(&self) -> bool {
+        self.row_key_layout().is_none()
+            && self.table_type == TableType::Managed
+            && self.supports_int_pk_handle()
+    }
+
+    /// Row handle where `row` belongs on tables that place rows by primary
+    /// key (including tables still migrating).
+    pub fn row_placement_handle(&self, row: &[crate::storage::SqlValue]) -> Option<u64> {
+        self.int_pk_placement_column()
+            .and_then(|index| row.get(index))
+            .and_then(int_pk_handle)
+    }
+
+    fn row_key_layout(&self) -> Option<&str> {
+        self.properties
+            .get(ROW_KEY_LAYOUT_PROPERTY)
+            .map(String::as_str)
+    }
+
+    fn u64_property(&self, name: &str) -> u64 {
+        self.properties
+            .get(name)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    }
+
+    fn single_int_pk_column(&self) -> Option<usize> {
+        let [name] = self.primary_key.as_deref()? else {
+            return None;
+        };
+        let index = self.get_column_index(name)?;
+        matches!(
+            self.columns[index].data_type,
+            ResolvedType::Integer | ResolvedType::BigInt
+        )
+        .then_some(index)
+    }
+
+    /// Whether a new table with this definition can key rows by its primary key.
+    pub fn supports_int_pk_handle(&self) -> bool {
+        if self.storage_options.storage_type != super::StorageType::Row {
+            return false;
+        }
+        let Some([name]) = self.primary_key.as_deref() else {
+            return false;
+        };
+        self.get_column(name).is_some_and(|column| {
+            matches!(
+                column.data_type,
+                ResolvedType::Integer | ResolvedType::BigInt
+            )
+        })
+    }
+}
+
+/// Order-preserving u64 handle for an integer key (sign bit flipped, as
+/// TiDB's `EncodeIntToCmpUint`).
+pub fn int_pk_handle(value: &crate::storage::SqlValue) -> Option<u64> {
+    let value = match value {
+        crate::storage::SqlValue::Integer(value) => i64::from(*value),
+        crate::storage::SqlValue::BigInt(value) => *value,
+        _ => return None,
+    };
+    Some((value as u64) ^ HANDLE_SIGN_BIT)
+}
+
+/// Converts between the 8-byte big-endian row id that the direct HNSW API
+/// and `FTS_SEARCH` show for a row of a primary-keyed table (the key's value)
+/// and the row's storage key (its handle). The two differ only in the sign
+/// bit, so the same function goes both ways. Other lengths are not row ids.
+pub fn flip_row_key_sign(key: &[u8]) -> Option<Vec<u8>> {
+    let bytes = <[u8; 8]>::try_from(key).ok()?;
+    Some(
+        (u64::from_be_bytes(bytes) ^ HANDLE_SIGN_BIT)
+            .to_be_bytes()
+            .to_vec(),
+    )
+}
+
+/// Whether the SQL HNSW index `index_name` refers to rows stored under their
+/// integer primary key, so that its keys pass through [`flip_row_key_sign`]
+/// at the direct HNSW API. Indexes not created by SQL are never flipped.
+pub fn hnsw_index_rows_keyed_by_pk<C: super::Catalog + ?Sized>(
+    catalog: &C,
+    index_name: &str,
+) -> bool {
+    catalog
+        .get_index(index_name)
+        .and_then(|index| catalog.get_table(&index.table))
+        .is_some_and(|table| table.int_pk_placement_column().is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

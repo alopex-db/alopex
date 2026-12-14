@@ -96,7 +96,7 @@ pub use executor::{
     ColumnInfo, CommitMetadata, ConstraintViolation, EvaluationError, ExecutionResult,
     ExecutionStep, ExecutionStepError, ExecutionStepErrorKind, ExecutionStepKind,
     ExecutionStepOutcome, ExecutionStepResult, Executor, ExecutorError, QueryResult, Row,
-    SharedExecutionReport, SharedExecutionRequest,
+    RowKeyMigrationProgress, SharedExecutionReport, SharedExecutionRequest,
 };
 
 // Async facade types

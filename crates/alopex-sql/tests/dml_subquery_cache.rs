@@ -19,12 +19,14 @@ struct CountingStore {
     inner: MemoryKV,
     scans: Arc<Mutex<HashMap<u32, usize>>>,
     gets: Arc<Mutex<HashMap<u32, usize>>>,
+    rows_read: Arc<Mutex<HashMap<u32, usize>>>,
 }
 
 struct CountingTransaction<'a> {
     inner: MemoryTransaction<'a>,
     scans: Arc<Mutex<HashMap<u32, usize>>>,
     gets: Arc<Mutex<HashMap<u32, usize>>>,
+    rows_read: Arc<Mutex<HashMap<u32, usize>>>,
 }
 
 impl CountingTransaction<'_> {
@@ -36,6 +38,20 @@ impl CountingTransaction<'_> {
             let table = u32::from_be_bytes(key[1..5].try_into().unwrap());
             *self.scans.lock().unwrap().entry(table).or_default() += 1;
         }
+    }
+
+    /// Count the table rows a scan actually yields, so bounded reads can be
+    /// told apart from full ones whatever key a scan starts at.
+    fn counted<'b>(
+        rows_read: Arc<Mutex<HashMap<u32, usize>>>,
+        rows: Box<dyn Iterator<Item = (Key, Value)> + 'b>,
+    ) -> Box<dyn Iterator<Item = (Key, Value)> + 'b> {
+        Box::new(rows.inspect(move |(key, _)| {
+            if key.len() >= 5 && key[0] == 1 {
+                let table = u32::from_be_bytes(key[1..5].try_into().unwrap());
+                *rows_read.lock().unwrap().entry(table).or_default() += 1;
+            }
+        }))
     }
 }
 
@@ -50,6 +66,7 @@ impl KVStore for CountingStore {
             inner: self.inner.begin(mode)?,
             scans: self.scans.clone(),
             gets: self.gets.clone(),
+            rows_read: self.rows_read.clone(),
         })
     }
 }
@@ -91,7 +108,9 @@ impl<'a> KVTransaction<'a> for CountingTransaction<'a> {
         prefix: &[u8],
     ) -> CoreResult<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
         self.observe(prefix);
-        self.inner.scan_prefix(prefix)
+        let rows_read = self.rows_read.clone();
+        let rows = self.inner.scan_prefix(prefix)?;
+        Ok(Self::counted(rows_read, rows))
     }
     fn scan_range(
         &mut self,
@@ -99,14 +118,18 @@ impl<'a> KVTransaction<'a> for CountingTransaction<'a> {
         end: &[u8],
     ) -> CoreResult<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
         self.observe(start);
-        self.inner.scan_range(start, end)
+        let rows_read = self.rows_read.clone();
+        let rows = self.inner.scan_range(start, end)?;
+        Ok(Self::counted(rows_read, rows))
     }
     fn scan_from(
         &mut self,
         start: &[u8],
     ) -> CoreResult<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
         self.observe(start);
-        self.inner.scan_from(start)
+        let rows_read = self.rows_read.clone();
+        let rows = self.inner.scan_from(start)?;
+        Ok(Self::counted(rows_read, rows))
     }
     fn commit_self(self) -> CoreResult<()> {
         self.inner.commit_self()
@@ -146,6 +169,7 @@ impl Fixture {
         }
         fixture.store.scans.lock().unwrap().clear();
         fixture.store.gets.lock().unwrap().clear();
+        fixture.store.rows_read.lock().unwrap().clear();
         fixture
     }
     fn plan(&self, sql: &str) -> LogicalPlan {
@@ -330,8 +354,15 @@ fn ordinary_select_with_subquery_keeps_bounded_ordered_limit_reads() {
         .get_table("hw")
         .unwrap()
         .table_id;
-    assert_eq!(fixture.store.gets.lock().unwrap().get(&table_id), Some(&1));
+    // `hw` rows sit under their integer primary key, so the ordered range is
+    // read straight from the rows: no per-row lookup through an index, no
+    // table scan, and only the rows the LIMIT needs.
+    assert_eq!(fixture.store.gets.lock().unwrap().get(&table_id), None);
     assert_eq!(fixture.scans("hw"), 0);
+    assert_eq!(
+        fixture.store.rows_read.lock().unwrap().get(&table_id),
+        Some(&1)
+    );
 }
 
 #[test]

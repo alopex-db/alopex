@@ -350,12 +350,20 @@ fn insert_rows<'txn, S: KVStore + 'txn, C: Catalog + ?Sized, T: SqlTxn<'txn, S>>
 
     let mut staged: Vec<(u64, Vec<SqlValue>)> = Vec::with_capacity(insert_rows.len());
 
+    if table.row_key_migration_pending() {
+        let handles: Vec<u64> = insert_rows
+            .iter()
+            .filter_map(|row| table.row_placement_handle(row))
+            .collect();
+        super::row_key_migration::clear_handle_slots(txn, catalog, table, &handles)?;
+    }
+
     // Insert into table using a single handle; stage for index population.
     {
         let mut table_storage = txn.table_storage(table);
         for row in insert_rows {
             let row_id = table_storage
-                .next_row_id()
+                .allocate_row_id(&row)
                 .map_err(|e| map_storage_error(table, e))?;
             table_storage
                 .insert(row_id, &row)
@@ -582,7 +590,7 @@ fn predicate_matches(filter: &Option<TypedExpr>, row: &[SqlValue]) -> Result<boo
     }
 }
 
-fn populate_fts_indexes<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
+pub(super) fn populate_fts_indexes<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     txn: &mut T,
     indexes: &[IndexMetadata],
     rows: &[(u64, Vec<SqlValue>)],
@@ -705,7 +713,7 @@ pub(crate) fn evaluate_default<C: Catalog + ?Sized>(
     normalize_assignment_value(evaluate(&typed, ctx)?, &column.data_type)
 }
 
-fn map_storage_error(table: &TableMetadata, err: StorageError) -> ExecutorError {
+pub(super) fn map_storage_error(table: &TableMetadata, err: StorageError) -> ExecutorError {
     match err {
         StorageError::NullConstraintViolation { column } => {
             ConstraintViolation::NotNull { column }.into()
@@ -768,7 +776,43 @@ fn should_skip_unique_index_for_null(index: &IndexMetadata, row: &[SqlValue]) ->
             .any(|&idx| row.get(idx).is_none_or(SqlValue::is_null))
 }
 
-fn populate_indexes<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
+/// Write already-validated rows at fixed RowIDs and add their index entries.
+pub(super) fn apply_inserts<'txn, S, C, T>(
+    txn: &mut T,
+    catalog: &C,
+    table: &TableMetadata,
+    rows: &[(u64, Vec<SqlValue>)],
+) -> Result<()>
+where
+    S: KVStore + 'txn,
+    C: Catalog + ?Sized,
+    T: SqlTxn<'txn, S>,
+{
+    {
+        let mut table_storage = txn.table_storage(table);
+        for (row_id, row) in rows {
+            table_storage
+                .insert(*row_id, row)
+                .map_err(|e| map_storage_error(table, e))?;
+        }
+    }
+    let indexes: Vec<IndexMetadata> = catalog
+        .get_indexes_for_table(&table.name)
+        .into_iter()
+        .cloned()
+        .collect();
+    let (hnsw_indexes, indexes): (Vec<_>, Vec<_>) = indexes
+        .into_iter()
+        .partition(|idx| matches!(idx.method, Some(IndexMethod::Hnsw)));
+    let (fts_indexes, btree_indexes): (Vec<_>, Vec<_>) = indexes
+        .into_iter()
+        .partition(|idx| matches!(idx.method, Some(IndexMethod::Fts)));
+    populate_indexes(txn, &btree_indexes, rows)?;
+    populate_fts_indexes(txn, &fts_indexes, rows)?;
+    populate_hnsw_indexes(txn, table, &hnsw_indexes, rows)
+}
+
+pub(super) fn populate_indexes<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     txn: &mut T,
     indexes: &[IndexMetadata],
     rows: &[(u64, Vec<SqlValue>)],
@@ -868,7 +912,10 @@ mod tests {
         // Verify storage
         {
             let mut table_storage = txn.table_storage(&stored_table);
-            let row = table_storage.get(1).unwrap().expect("row stored");
+            let row = table_storage
+                .get(crate::catalog::int_pk_handle(&SqlValue::Integer(1)).unwrap())
+                .unwrap()
+                .expect("row stored");
             assert_eq!(
                 row,
                 vec![SqlValue::Integer(1), SqlValue::Text("alice".into())]

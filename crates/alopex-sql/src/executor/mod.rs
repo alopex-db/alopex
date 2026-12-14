@@ -366,6 +366,17 @@ pub(crate) fn result_rows(result: &ExecutionResult) -> u64 {
     }
 }
 
+/// Result of one [`Executor::migrate_row_keys`] batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowKeyMigrationProgress {
+    /// Table the batch worked on.
+    pub table: String,
+    /// Rows moved to their primary-key row key in this batch.
+    pub rows_moved: u64,
+    /// Whether the table now stores every row under its primary key.
+    pub finished: bool,
+}
+
 /// SQL statement executor.
 ///
 /// The Executor takes a [`LogicalPlan`] and executes it against the storage layer.
@@ -497,6 +508,64 @@ impl<S: KVStore, C: Catalog> Executor<S, C> {
     pub fn list_sequences(&self) -> Result<Vec<SequenceInfo>> {
         let mut transaction = self.bridge.begin_read().map_err(ExecutorError::from)?;
         ddl::sequence::list(&mut transaction)
+    }
+
+    /// Move one batch of an existing table's rows to primary-key row keys.
+    ///
+    /// Tables created before that layout (row storage, one INTEGER/BIGINT
+    /// primary key) keep sequence RowIDs. Each call moves up to `max_rows`
+    /// rows of one such table in its own write transaction, keeping every
+    /// index in step; the table switches to the primary-key layout once none
+    /// is left. Reads stay correct throughout. Returns `None` when no table
+    /// is left to move.
+    ///
+    /// The first batch of a table raises the catalog format version, so an
+    /// older build refuses the database rather than misreading moved rows.
+    pub fn migrate_row_keys(&self, max_rows: usize) -> Result<Option<RowKeyMigrationProgress>> {
+        let mut catalog = self.catalog.write().expect("catalog lock poisoned");
+        let mut names = Vec::new();
+        catalog.visit_table_names(&mut |name| names.push(name.to_string()));
+        names.sort();
+        let pending = names
+            .iter()
+            .filter_map(|name| catalog.get_table(name))
+            .find(|table| table.row_key_migration_pending())
+            .or_else(|| {
+                names
+                    .iter()
+                    .filter_map(|name| catalog.get_table(name))
+                    .find(|table| table.needs_row_key_migration())
+            })
+            .cloned();
+        let Some(table) = pending else {
+            return Ok(None);
+        };
+        let step = self.run_in_write_txn(|txn| {
+            let table = if table.needs_row_key_migration() {
+                dml::row_key_migration::begin(txn, &table)?
+            } else {
+                table.clone()
+            };
+            let step = dml::row_key_migration::step(txn, &*catalog, &table, max_rows)?;
+            ddl::persistence::persist_table(txn.inner_mut(), &step.table)?;
+            Ok(step)
+        })?;
+        let progress = RowKeyMigrationProgress {
+            table: step.table.name.clone(),
+            rows_moved: step.rows_moved,
+            finished: step.finished,
+        };
+        let indexes: Vec<crate::catalog::IndexMetadata> = catalog
+            .get_indexes_for_table(&step.table.name)
+            .into_iter()
+            .cloned()
+            .collect();
+        catalog.drop_table(&step.table.name)?;
+        catalog.create_table(step.table)?;
+        for index in indexes {
+            catalog.create_index(index)?;
+        }
+        Ok(Some(progress))
     }
 
     /// Execute a logical plan and return the result.
@@ -1573,6 +1642,7 @@ impl<S: KVStore> Executor<S, PersistentCatalog<S>> {
         }
 
         table.storage_options = ddl::create_table::parse_storage_options(&with_options)?;
+        ddl::create_table::assign_row_key_layout(&mut table);
 
         let unique_indexes = ddl::create_table::constraint_indexes(catalog, &table)?;
         let mut index_names = std::collections::HashSet::new();

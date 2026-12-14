@@ -225,6 +225,25 @@ impl Error {
 pub use hnsw_cache::{HnswCacheIndexStats, HnswCacheStats};
 mod hnsw_cache;
 
+/// Row-id keys handed to the direct HNSW API for `index_name`, in storage form.
+pub(crate) fn hnsw_storage_keys<'k>(
+    db: &Database,
+    index_name: &str,
+    keys: impl Iterator<Item = &'k [u8]>,
+) -> Option<Vec<Vec<u8>>> {
+    db.hnsw_index_keyed_by_pk(index_name).then(|| {
+        keys.map(|key| alopex_sql::catalog::flip_row_key_sign(key).unwrap_or_else(|| key.to_vec()))
+            .collect()
+    })
+}
+
+/// Rows examined per row-key migration batch run during maintenance.
+const ROW_KEY_MIGRATION_BATCH_ROWS: usize = 1024;
+
+/// Time a flush, converge or close spends on row-key migration batches before
+/// leaving the rest for the next call (at least one batch runs).
+const ROW_KEY_MIGRATION_TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// The main database object.
 pub struct Database {
     /// The underlying key-value store.
@@ -987,13 +1006,22 @@ impl Database {
     /// reopening it restores every committed row. The `X.alopex.d` working
     /// directory is deliberately kept while the handle is alive, which is the
     /// documented two-file steady state during operation.
+    ///
+    /// Before converging, existing tables keep moving to primary-key row keys
+    /// (see [`Database::migrate_row_keys`]), a bounded batch per call, so the
+    /// compaction that follows folds the moved rows into place.
     pub fn flush(&self) -> Result<()> {
+        self.migrate_row_keys_during_maintenance();
         self.store.flush().map_err(Error::Core)?;
         self.store.converge().map_err(Error::Core)
     }
 
     /// Converges the database into its single `.alopex` file without closing it.
+    ///
+    /// Like [`Database::flush`], first moves a bounded batch of existing rows to
+    /// primary-key row keys.
     pub fn converge(&self) -> Result<()> {
+        self.migrate_row_keys_during_maintenance();
         self.store.converge().map_err(Error::Core)
     }
 
@@ -1002,7 +1030,74 @@ impl Database {
     /// Idempotent, and the error-visible counterpart to dropping the handle: the
     /// `Drop` path also converges, but cannot report a failure.
     pub fn close(&self) -> Result<()> {
+        self.migrate_row_keys_during_maintenance();
         self.store.close().map_err(Error::Core)
+    }
+
+    /// Moves up to `max_rows` rows of one existing table to primary-key row keys.
+    ///
+    /// Tables created by releases before #920 with one INTEGER/BIGINT primary key
+    /// store rows under a sequence RowID and find them through the primary-key
+    /// index. Each call moves one batch, in its own transaction, keeping every
+    /// secondary, FTS and HNSW index in step; once a table has no row left under
+    /// a legacy key it switches to primary-key point and range reads. Reads are
+    /// correct before, during and after the move. [`Database::flush`],
+    /// [`Database::converge`] and [`Database::close`] call this with a bounded
+    /// budget, so the move happens without being asked for.
+    ///
+    /// Starting the move on a table raises the catalog format version; releases
+    /// that predate it refuse to open the file instead of misreading it. When
+    /// the last table finishes, a full compaction drops the old keys' tombstones.
+    ///
+    /// Returns `None` when no table is left to move.
+    pub fn migrate_row_keys(
+        &self,
+        max_rows: usize,
+    ) -> Result<Option<alopex_sql::RowKeyMigrationProgress>> {
+        let executor: alopex_sql::Executor<_, _> =
+            alopex_sql::Executor::new(self.store.clone(), self.sql_catalog.clone());
+        let progress = executor
+            .migrate_row_keys(max_rows)
+            .map_err(|error| Error::Sql(alopex_sql::SqlError::from(error)))?;
+        if let Some(step) = &progress {
+            self.invalidate_table_info_cache();
+            if step.finished && !self.row_key_migration_remaining() {
+                // The move left a tombstone for every old row key and index entry;
+                // size-triggered compaction may not reach them for a long time.
+                self.store.compact_all().map_err(Error::Core)?;
+            }
+        }
+        Ok(progress)
+    }
+
+    fn row_key_migration_remaining(&self) -> bool {
+        use alopex_sql::catalog::Catalog;
+        let catalog = self.sql_catalog.read().expect("catalog lock poisoned");
+        let mut remaining = false;
+        catalog.visit_table_names(&mut |name| {
+            remaining |= catalog.get_table(name).is_some_and(|table| {
+                table.row_key_migration_pending() || table.needs_row_key_migration()
+            });
+        });
+        remaining
+    }
+
+    /// One bounded slice of [`Database::migrate_row_keys`] work. A failed batch
+    /// (for example a conflict with a concurrent writer) leaves the data as it
+    /// was and is retried at the next maintenance call, so it never fails the
+    /// caller's flush or close.
+    fn migrate_row_keys_during_maintenance(&self) {
+        let started = std::time::Instant::now();
+        while started.elapsed() < ROW_KEY_MIGRATION_TIME_BUDGET {
+            match self.migrate_row_keys(ROW_KEY_MIGRATION_BATCH_ROWS) {
+                Ok(Some(_)) => {}
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::debug!(%error, "row key migration batch deferred");
+                    return;
+                }
+            }
+        }
     }
 
     /// Returns the single `.alopex` file this database converges into, if any.
@@ -1335,7 +1430,7 @@ impl Database {
                     total_time.as_secs_f64() * 1000.0
                 );
             }
-            return Ok(result);
+            return Ok(self.sql_visible_hnsw_keys(name, result));
         }
 
         let load_start = if profile {
@@ -1381,7 +1476,34 @@ impl Database {
                 total_time.as_secs_f64() * 1000.0
             );
         }
-        Ok(result)
+        Ok(self.sql_visible_hnsw_keys(name, result))
+    }
+
+    /// Keys of an HNSW index built by SQL `CREATE INDEX ... USING HNSW` are the
+    /// rows' storage keys. On a table whose rows sit under their integer
+    /// primary key, the storage key is the order-preserving handle
+    /// (`pk ^ 1 << 63`); the direct HNSW API reports and accepts the primary
+    /// key value instead, as `FTS_SEARCH` does for `row_id`, so callers keep
+    /// seeing an 8-byte big-endian row id. Indexes managed only through
+    /// `upsert_to_hnsw` keep their own keys untouched.
+    pub(crate) fn hnsw_index_keyed_by_pk(&self, name: &str) -> bool {
+        let catalog = self.sql_catalog.read().expect("catalog lock poisoned");
+        alopex_sql::catalog::hnsw_index_rows_keyed_by_pk(&*catalog, name)
+    }
+
+    fn sql_visible_hnsw_keys(
+        &self,
+        name: &str,
+        mut result: (Vec<HnswSearchResult>, HnswSearchStats),
+    ) -> (Vec<HnswSearchResult>, HnswSearchStats) {
+        if self.hnsw_index_keyed_by_pk(name) {
+            for hit in &mut result.0 {
+                if let Some(flipped) = alopex_sql::catalog::flip_row_key_sign(&hit.key) {
+                    hit.key = flipped;
+                }
+            }
+        }
+        result
     }
 
     /// Creates a chunked large value writer for opaque blobs (beta).
@@ -1529,6 +1651,10 @@ impl VectorKeyIndex {
 }
 
 impl<'a> Transaction<'a> {
+    fn db_ref(&self) -> &Database {
+        self.db
+    }
+
     pub(crate) fn catalog_overlay(&self) -> &alopex_sql::catalog::CatalogOverlay {
         &self.overlay
     }
@@ -1603,6 +1729,8 @@ impl<'a> Transaction<'a> {
         metadata: &[u8],
     ) -> Result<()> {
         self.ensure_write_txn()?;
+        let stored = hnsw_storage_keys(self.db_ref(), index_name, std::iter::once(key));
+        let key = stored.as_ref().map_or(key, |keys| keys[0].as_slice());
         let (index, state) = self.hnsw_entry_mut(index_name)?;
         index
             .upsert_staged(key, vector, metadata, state)
@@ -1639,6 +1767,12 @@ impl<'a> Transaction<'a> {
                     .unwrap_or_default()
             })
             .collect();
+        let stored = hnsw_storage_keys(
+            self.db_ref(),
+            index_name,
+            keys.iter().map(|key| key.as_slice()),
+        );
+        let keys = stored.as_deref().unwrap_or(keys);
         let entries: Vec<_> = keys
             .iter()
             .zip(vectors)
@@ -1655,6 +1789,8 @@ impl<'a> Transaction<'a> {
     /// HNSW からキーをステージング削除する。
     pub fn delete_from_hnsw(&mut self, index_name: &str, key: &[u8]) -> Result<bool> {
         self.ensure_write_txn()?;
+        let stored = hnsw_storage_keys(self.db_ref(), index_name, std::iter::once(key));
+        let key = stored.as_ref().map_or(key, |keys| keys[0].as_slice());
         let (index, state) = self.hnsw_entry_mut(index_name)?;
         index.delete_staged(key, state).map_err(Error::Core)
     }
@@ -2163,6 +2299,10 @@ impl<'a> Transaction<'a> {
 }
 
 impl OwnedEmbeddedTransaction {
+    fn db_ref(&self) -> &Database {
+        &self.db
+    }
+
     /// Stage a vector and its metadata in an owned transaction.
     pub fn upsert_vector(
         &mut self,
@@ -2336,6 +2476,8 @@ impl OwnedEmbeddedTransaction {
         metadata: &[u8],
     ) -> Result<()> {
         self.ensure_owned_write_transaction()?;
+        let stored = hnsw_storage_keys(self.db_ref(), index_name, std::iter::once(key));
+        let key = stored.as_ref().map_or(key, |keys| keys[0].as_slice());
         let (index, state) = self.hnsw_entry_mut(index_name)?;
         index
             .upsert_staged(key, vector, metadata, state)
@@ -2372,6 +2514,12 @@ impl OwnedEmbeddedTransaction {
                     .unwrap_or_default()
             })
             .collect();
+        let stored = hnsw_storage_keys(
+            self.db_ref(),
+            index_name,
+            keys.iter().map(|key| key.as_slice()),
+        );
+        let keys = stored.as_deref().unwrap_or(keys);
         let entries: Vec<_> = keys
             .iter()
             .zip(vectors)
@@ -2388,6 +2536,8 @@ impl OwnedEmbeddedTransaction {
     /// Stage an HNSW deletion in this owned transaction.
     pub fn delete_from_hnsw(&mut self, index_name: &str, key: &[u8]) -> Result<bool> {
         self.ensure_owned_write_transaction()?;
+        let stored = hnsw_storage_keys(self.db_ref(), index_name, std::iter::once(key));
+        let key = stored.as_ref().map_or(key, |keys| keys[0].as_slice());
         let (index, state) = self.hnsw_entry_mut(index_name)?;
         index.delete_staged(key, state).map_err(Error::Core)
     }

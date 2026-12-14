@@ -28,6 +28,14 @@ pub fn persist_table<'txn, T: KVTransaction<'txn>>(
         table_key(&table.catalog_name, &table.namespace_name, &table.name),
         value,
     )?;
+    if table.int_pk_placement_column().is_some() {
+        crate::catalog::persistent::require_row_key_layout_version(txn).map_err(|err| {
+            ExecutorError::InvalidOperation {
+                operation: "CatalogPersistence".into(),
+                reason: err.to_string(),
+            }
+        })?;
+    }
     Ok(())
 }
 

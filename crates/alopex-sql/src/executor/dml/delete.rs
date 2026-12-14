@@ -260,7 +260,7 @@ where
     delete_rows(txn, table, deletes)
 }
 
-fn remove_fts_indexes<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
+pub(super) fn remove_fts_indexes<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     txn: &mut T,
     indexes: &[IndexMetadata],
     deletes: &[(u64, Vec<SqlValue>)],
@@ -358,7 +358,7 @@ fn should_skip_unique_index_for_null(index: &IndexMetadata, row: &[SqlValue]) ->
             .any(|&idx| row.get(idx).is_none_or(SqlValue::is_null))
 }
 
-fn remove_indexes_batch<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
+pub(super) fn remove_indexes_batch<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     txn: &mut T,
     indexes: &[IndexMetadata],
     deletes: &[(u64, Vec<SqlValue>)],
@@ -391,7 +391,7 @@ fn remove_hnsw_indexes<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     Ok(())
 }
 
-fn delete_rows<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
+pub(super) fn delete_rows<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     txn: &mut T,
     table: &TableMetadata,
     deletes: &[(u64, Vec<SqlValue>)],
@@ -515,8 +515,18 @@ mod tests {
 
         {
             let mut table_storage = txn.table_storage(&stored_table);
-            assert!(table_storage.get(1).unwrap().is_none());
-            assert!(table_storage.get(2).unwrap().is_some());
+            assert!(
+                table_storage
+                    .get(crate::catalog::int_pk_handle(&SqlValue::Integer(1)).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                table_storage
+                    .get(crate::catalog::int_pk_handle(&SqlValue::Integer(2)).unwrap())
+                    .unwrap()
+                    .is_some()
+            );
         }
         txn.commit().unwrap();
     }

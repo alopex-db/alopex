@@ -827,25 +827,32 @@ fn bulk_load_row<'txn, S: KVStore + 'txn, C: Catalog + ?Sized>(
         .partition(|idx| matches!(idx.method, Some(IndexMethod::Fts)));
 
     let mut staged: Vec<(u64, Vec<SqlValue>)> = Vec::new();
-    {
+    while let Some(batch) = reader.next_batch(1024)? {
+        if table.row_key_migration_pending() {
+            let handles: Vec<u64> = batch
+                .iter()
+                .filter_map(|row| table.row_placement_handle(row))
+                .collect();
+            crate::executor::dml::row_key_migration::clear_handle_slots(
+                txn, catalog, table, &handles,
+            )?;
+        }
         let mut storage = txn.table_storage(table);
-        while let Some(batch) = reader.next_batch(1024)? {
-            for row in batch {
-                if row.len() != table.column_count() {
-                    return Err(ExecutorError::BulkLoad(format!(
-                        "row has {} columns, expected {}",
-                        row.len(),
-                        table.column_count()
-                    )));
-                }
-                let row_id = storage
-                    .next_row_id()
-                    .map_err(|e| map_storage_error(table, e))?;
-                storage
-                    .insert(row_id, &row)
-                    .map_err(|e| map_storage_error(table, e))?;
-                staged.push((row_id, row));
+        for row in batch {
+            if row.len() != table.column_count() {
+                return Err(ExecutorError::BulkLoad(format!(
+                    "row has {} columns, expected {}",
+                    row.len(),
+                    table.column_count()
+                )));
             }
+            let row_id = storage
+                .allocate_row_id(&row)
+                .map_err(|e| map_storage_error(table, e))?;
+            storage
+                .insert(row_id, &row)
+                .map_err(|e| map_storage_error(table, e))?;
+            staged.push((row_id, row));
         }
     }
 

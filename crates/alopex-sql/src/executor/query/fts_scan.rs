@@ -50,6 +50,7 @@ struct FtsRowFields<'a> {
     column: usize,
     primary_key_indices: &'a [usize],
     needed: &'a FtsNeededColumns,
+    keyed_by_pk: bool,
 }
 
 impl FtsNeededColumns {
@@ -406,6 +407,7 @@ where
                             query: &self.query,
                             column: self.column,
                             primary_key_indices: &self.primary_key_indices,
+                            keyed_by_pk: self.table.int_pk_placement_column().is_some(),
                             needed: &self.needed,
                         },
                         row_id,
@@ -465,6 +467,7 @@ where
                                 query: &self.query,
                                 column: self.column,
                                 primary_key_indices: &self.primary_key_indices,
+                                keyed_by_pk: self.table.int_pk_placement_column().is_some(),
                                 needed: &self.needed,
                             },
                             row_id,
@@ -534,6 +537,7 @@ where
                             query: &self.query,
                             column: self.column,
                             primary_key_indices: &self.primary_key_indices,
+                            keyed_by_pk: self.table.int_pk_placement_column().is_some(),
                             needed: &self.needed,
                         },
                         row_id,
@@ -619,12 +623,14 @@ where
                     };
                     if self.posting_only || posting_rank.is_some() {
                         let value_count = 4 + self.primary_key_indices.len();
+                        let keyed_by_pk = self.table.int_pk_placement_column().is_some();
                         let push =
                             |budget: &mut CheckedMemoryBudget, row_buffer: &mut VecDeque<Row>| {
                                 push_posting_row(
                                     budget,
                                     row_buffer,
                                     row_id,
+                                    keyed_by_pk,
                                     posting_rank,
                                     value_count,
                                 )
@@ -716,6 +722,7 @@ where
                                 query: &self.query,
                                 column: self.column,
                                 primary_key_indices: &self.primary_key_indices,
+                                keyed_by_pk: self.table.int_pk_placement_column().is_some(),
                                 needed: &self.needed,
                             },
                             row_id,
@@ -778,11 +785,7 @@ where
             };
             let score = document_score(budget, fields.config, document, fields.query)?;
             let Some(score) = score else { return Ok(None) };
-            let signed_row_id =
-                i64::try_from(row_id).map_err(|_| ExecutorError::InvalidOperation {
-                    operation: "FTS_SEARCH".into(),
-                    reason: "row id exceeds BIGINT".into(),
-                })?;
+            let signed_row_id = visible_row_id(row_id, fields.keyed_by_pk)?;
             let headline_val = if fields.needed.headline {
                 let text = admitted_headline(budget, fields.config, document, fields.query)?;
                 SqlValue::Text(text)
@@ -885,6 +888,21 @@ fn posting_set_is_exact(query: &fts::Query) -> bool {
     }
 }
 
+/// SQL-visible `row_id`: the primary key itself on tables keyed by it
+/// (as SQLite's rowid for `INTEGER PRIMARY KEY`), otherwise the RowID.
+/// While a table migrates, rows not yet moved decode to values below every
+/// primary key; the mapping stays order-preserving, so posting order is
+/// still ascending `row_id`.
+fn visible_row_id(row_id: u64, keyed_by_pk: bool) -> Result<i64> {
+    if keyed_by_pk {
+        return Ok((row_id ^ (1 << 63)) as i64);
+    }
+    i64::try_from(row_id).map_err(|_| ExecutorError::InvalidOperation {
+        operation: "FTS_SEARCH".into(),
+        reason: "row id exceeds BIGINT".into(),
+    })
+}
+
 /// Buffer a match answered from the posting index alone: its RowID, with every other output
 /// column NULL because nothing downstream reads them. Charges the row and any queue growth
 /// the same way a scored row is charged.
@@ -892,13 +910,11 @@ fn push_posting_row(
     budget: &mut CheckedMemoryBudget,
     buffer: &mut VecDeque<Row>,
     row_id: u64,
+    keyed_by_pk: bool,
     rank: Option<f64>,
     value_count: usize,
 ) -> Result<()> {
-    let signed_row_id = i64::try_from(row_id).map_err(|_| ExecutorError::InvalidOperation {
-        operation: "FTS_SEARCH".into(),
-        reason: "row id exceeds BIGINT".into(),
-    })?;
+    let signed_row_id = visible_row_id(row_id, keyed_by_pk)?;
     let payload = (value_count * size_of::<SqlValue>()) as u64;
     budget.try_reserve(payload)?;
     let old_cap = buffer.capacity();

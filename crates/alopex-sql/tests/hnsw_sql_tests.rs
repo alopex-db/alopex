@@ -74,8 +74,8 @@ fn create_insert_and_search_hnsw_index() {
     let (results, _) = index.search(&[0.8, 0.0], 2, Some(8)).unwrap();
     txn.commit_self().unwrap();
     assert_eq!(results.len(), 2);
-    assert_eq!(results[0].key, 2u64.to_be_bytes().to_vec());
-    assert_eq!(results[1].key, 3u64.to_be_bytes().to_vec());
+    assert_eq!(results[0].key, row_key(2));
+    assert_eq!(results[1].key, row_key(3));
 }
 
 #[cfg_attr(not(feature = "lane_ci"), ignore)]
@@ -171,7 +171,7 @@ fn dml_changes_are_reflected_in_hnsw_index() {
     let index = HnswIndex::load("idx_items_embedding", &mut txn).unwrap();
     let (results, _) = index.search(&[0.0, 0.0], 2, Some(10)).unwrap();
     txn.commit_self().unwrap();
-    assert_eq!(results[0].key, 2u64.to_be_bytes().to_vec());
+    assert_eq!(results[0].key, row_key(2));
 
     // DELETE で結果から消える
     run_sql(&mut executor, &catalog, "DELETE FROM items WHERE id = 2;");
@@ -180,11 +180,7 @@ fn dml_changes_are_reflected_in_hnsw_index() {
     let index = HnswIndex::load("idx_items_embedding", &mut txn2).unwrap();
     let (results, _) = index.search(&[1.0, 0.0], 5, Some(10)).unwrap();
     txn2.commit_self().unwrap();
-    assert!(
-        results
-            .iter()
-            .all(|res| res.key != 2u64.to_be_bytes().to_vec())
-    );
+    assert!(results.iter().all(|res| res.key != row_key(2)));
 }
 
 #[cfg_attr(not(feature = "lane_ci"), ignore)]
@@ -436,7 +432,7 @@ fn null_vectors_are_skipped_by_distance_and_hnsw() {
     let (hits, _) = index.search(&[0.0, 0.0], 2, Some(10)).unwrap();
     assert_eq!(
         hits.into_iter().map(|hit| hit.key).collect::<Vec<_>>(),
-        vec![1u64.to_be_bytes().to_vec(), 3u64.to_be_bytes().to_vec()]
+        vec![row_key(1), row_key(3)]
     );
     txn.commit_self().unwrap();
 
@@ -456,11 +452,7 @@ fn null_vectors_are_skipped_by_distance_and_hnsw() {
             .into_iter()
             .map(|hit| hit.key)
             .collect::<Vec<_>>(),
-        vec![
-            1u64.to_be_bytes().to_vec(),
-            2u64.to_be_bytes().to_vec(),
-            3u64.to_be_bytes().to_vec()
-        ],
+        vec![row_key(1), row_key(2), row_key(3)],
     );
     txn.commit_self().unwrap();
     let knn_sql =
@@ -477,7 +469,7 @@ fn null_vectors_are_skipped_by_distance_and_hnsw() {
     let (hits, _) = index.search(&[0.0, 0.0], 3, Some(10)).unwrap();
     assert_eq!(
         hits.into_iter().map(|hit| hit.key).collect::<Vec<_>>(),
-        vec![1u64.to_be_bytes().to_vec(), 3u64.to_be_bytes().to_vec()]
+        vec![row_key(1), row_key(3)]
     );
     txn.commit_self().unwrap();
     let results = run_sql(&mut executor, &catalog, knn_sql);
@@ -520,11 +512,7 @@ fn null_vectors_are_skipped_by_distance_and_hnsw() {
             .into_iter()
             .map(|hit| hit.key)
             .collect::<Vec<_>>(),
-        vec![
-            1u64.to_be_bytes().to_vec(),
-            2u64.to_be_bytes().to_vec(),
-            3u64.to_be_bytes().to_vec()
-        ],
+        vec![row_key(1), row_key(2), row_key(3)],
     );
     txn.commit_self().unwrap();
     assert_query_ids(&mut executor, &catalog, knn_sql, &[1, 2, 3, 4]);
@@ -667,4 +655,14 @@ fn dimension_mismatch_on_insert_returns_error_and_no_index_write() {
     let (results, _) = index.search(&[1.0, 0.0], 1, Some(5)).unwrap();
     txn.commit_self().unwrap();
     assert!(results.is_empty());
+}
+
+/// Storage key of the row whose integer primary key is `id`: rows of a table
+/// with a single integer primary key sit under that key's order-preserving
+/// handle, and an SQL HNSW index refers to rows by storage key.
+fn row_key(id: i64) -> Vec<u8> {
+    alopex_sql::catalog::int_pk_handle(&alopex_sql::storage::SqlValue::BigInt(id))
+        .expect("integer key")
+        .to_be_bytes()
+        .to_vec()
 }

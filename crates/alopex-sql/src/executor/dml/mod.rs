@@ -7,6 +7,7 @@ mod constraints;
 mod delete;
 mod insert;
 mod merge;
+pub(crate) mod row_key_migration;
 pub(crate) mod statement_spool;
 mod update;
 
@@ -58,6 +59,19 @@ where
     let Some(value) = primary_key_equality_value(table, predicate)? else {
         return Ok(None);
     };
+    if table.int_pk_handle_column().is_some() {
+        // Rows are keyed by the primary key: one point read, no index probe.
+        let Some(row_id) = crate::catalog::int_pk_handle(&value) else {
+            return Ok(Some(Vec::new()));
+        };
+        let values = txn.table_storage(table).get(row_id)?;
+        return Ok(Some(
+            values
+                .map(|values| Row::new(row_id, values))
+                .into_iter()
+                .collect(),
+        ));
+    }
     let Some(index) = catalog
         .get_index(&crate::executor::ddl::create_pk_index_name(&table.name))
         .filter(|index| index.unique && index.column_indices.len() == 1)
@@ -169,6 +183,25 @@ where
     C: Catalog + ?Sized,
     T: SqlTxn<'txn, S>,
 {
+    if table.int_pk_handle_column().is_some() {
+        let Some(handle) = crate::catalog::int_pk_handle(start) else {
+            return Ok(None);
+        };
+        let first = if start_inclusive {
+            handle
+        } else if let Some(next) = handle.checked_add(1) {
+            next
+        } else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut storage = txn.table_storage(table);
+        let rows = storage
+            .range_scan(first, u64::MAX)?
+            .take(max_rows)
+            .map(|row| row.map(|(row_id, values)| Row::new(row_id, values)))
+            .collect::<std::result::Result<Vec<_>, crate::storage::StorageError>>()?;
+        return Ok(Some(rows));
+    }
     let Some(index) = catalog
         .get_index(&crate::executor::ddl::create_pk_index_name(&table.name))
         .filter(|index| index.unique && index.column_indices.len() == 1)

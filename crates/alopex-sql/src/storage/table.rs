@@ -181,6 +181,20 @@ impl<'a, 'txn, T: KVTransaction<'txn>> TableStorage<'a, 'txn, T> {
         Ok(next)
     }
 
+    /// RowID for a new row: its primary-key handle when the table places rows
+    /// by primary key (also while older rows are still migrating), otherwise
+    /// the next value of the table's sequence.
+    pub fn allocate_row_id(&mut self, row: &[SqlValue]) -> Result<u64> {
+        let Some(column) = self.table_meta.int_pk_placement_column() else {
+            return self.next_row_id();
+        };
+        row.get(column)
+            .and_then(crate::catalog::int_pk_handle)
+            .ok_or_else(|| StorageError::NullConstraintViolation {
+                column: self.table_meta.columns[column].name.clone(),
+            })
+    }
+
     pub(crate) fn validate_row(&self, row: &[SqlValue]) -> Result<()> {
         validate_row(&self.table_meta, row)
     }

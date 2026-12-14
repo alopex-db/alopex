@@ -136,21 +136,46 @@ pub async fn stats(
     }
 }
 
+/// Whether keys of `index` are row ids of a primary-keyed SQL table, which
+/// the API shows as the key value rather than the stored handle (see
+/// `alopex_sql::catalog::flip_row_key_sign`).
+fn keyed_by_pk(state: &ServerState, index: &str) -> bool {
+    let catalog = state.catalog.read().expect("catalog lock poisoned");
+    alopex_sql::catalog::hnsw_index_rows_keyed_by_pk(&*catalog, index)
+}
+
+fn stored_key(state: &ServerState, index: &str, key: &[u8]) -> Vec<u8> {
+    if keyed_by_pk(state, index) {
+        if let Some(flipped) = alopex_sql::catalog::flip_row_key_sign(key) {
+            return flipped;
+        }
+    }
+    key.to_vec()
+}
+
 fn search_impl(state: Arc<ServerState>, request: HnswSearchRequest) -> Result<HnswSearchResponse> {
     let mut txn = state.store.begin(TxnMode::ReadOnly)?;
     let index = HnswIndex::load(&request.index, &mut txn).map_err(map_core_error)?;
-    let (results, _) = index
+    let (mut results, _) = index
         .search(&request.query, request.k, None)
         .map_err(map_core_error)?;
     txn.commit_self()?;
+    if keyed_by_pk(&state, &request.index) {
+        for hit in &mut results {
+            if let Some(flipped) = alopex_sql::catalog::flip_row_key_sign(&hit.key) {
+                hit.key = flipped;
+            }
+        }
+    }
     Ok(HnswSearchResponse { results })
 }
 
 fn upsert_impl(state: Arc<ServerState>, request: HnswUpsertRequest) -> Result<HnswStatusResponse> {
     let mut txn = state.store.begin(TxnMode::ReadWrite)?;
     let mut index = HnswIndex::load(&request.index, &mut txn).map_err(map_core_error)?;
+    let key = stored_key(&state, &request.index, &request.key);
     index
-        .upsert(&request.key, &request.vector, &[])
+        .upsert(&key, &request.vector, &[])
         .map_err(map_core_error)?;
     index.save(&mut txn).map_err(map_core_error)?;
     txn.commit_self()?;
@@ -160,7 +185,8 @@ fn upsert_impl(state: Arc<ServerState>, request: HnswUpsertRequest) -> Result<Hn
 fn delete_impl(state: Arc<ServerState>, request: HnswDeleteRequest) -> Result<HnswStatusResponse> {
     let mut txn = state.store.begin(TxnMode::ReadWrite)?;
     let mut index = HnswIndex::load(&request.index, &mut txn).map_err(map_core_error)?;
-    index.delete(&request.key).map_err(map_core_error)?;
+    let key = stored_key(&state, &request.index, &request.key);
+    index.delete(&key).map_err(map_core_error)?;
     index.save(&mut txn).map_err(map_core_error)?;
     txn.commit_self()?;
     Ok(HnswStatusResponse { success: true })
