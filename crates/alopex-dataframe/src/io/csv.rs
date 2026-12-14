@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Seek};
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use arrow_csv::reader::{Format, ReaderBuilder};
 use arrow_csv::WriterBuilder;
@@ -39,6 +40,15 @@ pub fn read_csv_with_options(
     path: impl AsRef<Path>,
     options: &CsvReadOptions,
 ) -> Result<DataFrame> {
+    read_csv_with_schema_overrides(path, options, &HashMap::new())
+}
+
+/// Read a local CSV, applying named type overrides before parsing the data rows.
+pub fn read_csv_with_schema_overrides(
+    path: impl AsRef<Path>,
+    options: &CsvReadOptions,
+    overrides: &HashMap<String, DataType>,
+) -> Result<DataFrame> {
     validate_csv_read_options(options)?;
 
     let path = path.as_ref();
@@ -69,7 +79,14 @@ pub fn read_csv_with_options(
     let (schema, _) = format
         .infer_schema(&mut reader, Some(options.infer_schema_length))
         .map_err(|source| DataFrameError::Arrow { source })?;
-    let schema: SchemaRef = Arc::new(schema);
+    let mut fields = schema.fields().to_vec();
+    for (name, dtype) in overrides {
+        let index = schema
+            .index_of(name)
+            .map_err(|_| DataFrameError::column_not_found(name.clone()))?;
+        fields[index] = Arc::new(fields[index].as_ref().clone().with_data_type(dtype.clone()));
+    }
+    let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
 
     reader
         .rewind()
@@ -94,6 +111,14 @@ pub fn read_csv_with_options(
         batches.push(batch);
     }
 
+    if batches.is_empty() {
+        let empty = RecordBatch::new_empty(schema);
+        batches.push(if options.predicate.is_some() {
+            empty
+        } else {
+            project_batch(empty, projection_indices.as_deref())?
+        });
+    }
     let mut df = DataFrame::from_batches(batches)?;
 
     if let Some(predicate) = options.predicate.clone() {
