@@ -367,6 +367,11 @@ fn fmt_expr(expr: &Expr) -> String {
                         capture_group,
                     } => format!("str.extract({pattern:?}, {capture_group})"),
                 },
+                ExprFunction::Shift(n) => format!("shift({n})"),
+                ExprFunction::RollingMean {
+                    window,
+                    min_samples,
+                } => format!("rolling_mean({window}, {min_samples})"),
                 ExprFunction::Datetime(function) => match function {
                     DatetimeFunction::Year => "dt.year".to_string(),
                     DatetimeFunction::Month => "dt.month".to_string(),

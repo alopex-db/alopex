@@ -20,11 +20,17 @@ fn predicate_pushdown(plan: LogicalPlan) -> LogicalPlan {
         LogicalPlan::Filter { input, predicate } => {
             let input = predicate_pushdown(*input);
 
+            if predicate.needs_row_context() {
+                return LogicalPlan::Filter {
+                    input: Box::new(input),
+                    predicate,
+                };
+            }
             match input {
                 LogicalPlan::Filter {
                     input: inner,
                     predicate: inner_predicate,
-                } => {
+                } if !inner_predicate.needs_row_context() => {
                     let combined = and_expr(inner_predicate, predicate);
                     predicate_pushdown(LogicalPlan::Filter {
                         input: inner,
@@ -198,6 +204,9 @@ fn can_push_filter_through_projection(
     exprs: &[Expr],
     kind: &ProjectionKind,
 ) -> bool {
+    if exprs.iter().any(Expr::needs_row_context) {
+        return false;
+    }
     let referenced = referenced_columns(predicate);
 
     match kind {

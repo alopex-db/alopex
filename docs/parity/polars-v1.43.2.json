@@ -771,6 +771,22 @@
       "issue": 722,
       "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
       "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
+    },
+    {
+      "api": "Expr.shift",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
+      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
+    },
+    {
+      "api": "Expr.rolling_mean",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
+      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
     }
   ],
   "entries": [
@@ -3113,11 +3129,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.rolling_mean",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
+      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -3267,11 +3284,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.shift",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
+      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
     },
     {
       "surface": "Expr",

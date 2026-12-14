@@ -59,6 +59,7 @@ pub fn scan_dataframe(df: &DataFrame) -> Vec<RecordBatch> {
 
 /// Filter record batches using the provided boolean predicate expression.
 pub fn filter_batches(batches: Vec<RecordBatch>, predicate: &Expr) -> Result<Vec<RecordBatch>> {
+    let batches = row_context_batches(batches, std::slice::from_ref(predicate))?;
     let mut out = Vec::with_capacity(batches.len());
     for batch in batches {
         let pred = ExprEval::evaluate(predicate, &batch)?;
@@ -93,6 +94,7 @@ pub fn project_batches(
     exprs: &[Expr],
     kind: ProjectionKind,
 ) -> Result<Vec<RecordBatch>> {
+    let batches = row_context_batches(batches, exprs)?;
     if matches!(kind, ProjectionKind::Select) && super::reduction::is_reduction_projection(exprs) {
         return Ok(vec![super::reduction::reduce_projection(&batches, exprs)?]);
     }
@@ -104,6 +106,15 @@ pub fn project_batches(
         }
     }
     Ok(out)
+}
+
+fn row_context_batches(batches: Vec<RecordBatch>, exprs: &[Expr]) -> Result<Vec<RecordBatch>> {
+    if batches.len() > 1 && exprs.iter().any(Expr::needs_row_context) {
+        let whole = arrow::compute::concat_batches(&batches[0].schema(), &batches)
+            .map_err(|source| DataFrameError::Arrow { source })?;
+        return Ok(vec![whole]);
+    }
+    Ok(batches)
 }
 
 fn project_one_batch(batch: &RecordBatch, exprs: &[Expr]) -> Result<RecordBatch> {

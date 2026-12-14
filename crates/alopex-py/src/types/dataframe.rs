@@ -880,6 +880,37 @@ impl PyExpr {
         })
     }
 
+    #[pyo3(signature = (n=1, *, fill_value=None))]
+    fn shift(&self, n: i64, fill_value: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        reject_non_default(fill_value.is_some(), "shift fill_value")?;
+        Ok(Self {
+            inner: self.clone_inner()?.shift(n),
+            control: self.control.clone(),
+        })
+    }
+
+    #[pyo3(signature = (window_size, weights=None, *, min_samples=None, center=false))]
+    fn rolling_mean(
+        &self,
+        window_size: usize,
+        weights: Option<&Bound<'_, PyAny>>,
+        min_samples: Option<usize>,
+        center: bool,
+    ) -> PyResult<Self> {
+        reject_non_default(
+            weights.is_some() || center,
+            "weighted or centered rolling_mean",
+        )?;
+        let inner = self
+            .clone_inner()?
+            .rolling_mean(window_size, min_samples.unwrap_or(window_size))
+            .map_err(dataframe_err)?;
+        Ok(Self {
+            inner,
+            control: self.control.clone(),
+        })
+    }
+
     fn count(&self) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.count(),

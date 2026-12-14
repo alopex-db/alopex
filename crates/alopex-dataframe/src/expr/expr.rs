@@ -40,6 +40,10 @@ pub enum Expr {
 /// Supported namespace expression functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprFunction {
+    /// Shift rows across the complete input, padding with nulls.
+    Shift(i64),
+    /// Trailing integer mean with a minimum number of non-null observations.
+    RollingMean { window: usize, min_samples: usize },
     /// String namespace function.
     String(StringFunction),
     /// Datetime namespace function.
@@ -234,6 +238,48 @@ impl From<&str> for Scalar {
 }
 
 impl Expr {
+    pub(crate) fn needs_row_context(&self) -> bool {
+        match self {
+            Self::Function {
+                function: ExprFunction::Shift(_) | ExprFunction::RollingMean { .. },
+                ..
+            } => true,
+            Self::Function { input, .. }
+            | Self::Alias { expr: input, .. }
+            | Self::UnaryOp { expr: input, .. }
+            | Self::Agg { expr: input, .. } => input.needs_row_context(),
+            Self::BinaryOp { left, right, .. } => {
+                left.needs_row_context() || right.needs_row_context()
+            }
+            Self::ConcatStr { inputs, .. } => inputs.iter().any(Self::needs_row_context),
+            Self::Column(_) | Self::Literal(_) | Self::Wildcard => false,
+        }
+    }
+
+    /// Shift a column by a signed row offset.
+    pub fn shift(self, n: i64) -> Self {
+        Self::Function {
+            input: Box::new(self),
+            function: ExprFunction::Shift(n),
+        }
+    }
+
+    /// Build a trailing rolling mean for integer inputs.
+    pub fn rolling_mean(self, window: usize, min_samples: usize) -> Result<Self> {
+        if window == 0 || min_samples > window {
+            return Err(DataFrameError::invalid_operation(
+                "rolling mean requires a positive window and min_samples <= window_size",
+            ));
+        }
+        Ok(Self::Function {
+            input: Box::new(self),
+            function: ExprFunction::RollingMean {
+                window,
+                min_samples,
+            },
+        })
+    }
+
     /// Name and value used by select and with_columns for named expressions.
     pub(crate) fn projection_binding(&self) -> Option<(&str, &Expr)> {
         match self {
@@ -246,7 +292,8 @@ impl Expr {
             Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
             Self::Function {
                 input,
-                function: ExprFunction::String(_),
+                function:
+                    ExprFunction::String(_) | ExprFunction::Shift(_) | ExprFunction::RollingMean { .. },
                 ..
             } => Some((input.root_name()?, self)),
             _ => None,
