@@ -5,9 +5,9 @@ pytestmark = [pytest.mark.requires_polars, pytest.mark.polars_reference]
 
 @pytest.mark.parametrize("values,target,strict", [
     ([1, None, -2], "Float64", True),
-    (["1", "bad", None, "-2"], "Int64", False),
+    (["1", "bad", None, "-2", " 1 ", "\t3"], "Int64", False),
     ([1.5, -2.5, None], "Int64", True),
-    (["2.5", None, "bad"], "Float64", False),
+    (["2.5", None, "bad", " 1.5"], "Float64", False),
 ])
 def test_numeric_cast_preserves_values_name_dtype(values, target, strict):
     import alopex as ap
