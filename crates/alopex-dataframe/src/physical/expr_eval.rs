@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use alopex_core::dataframe as core_df;
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, ListArray, NullArray,
-    StringArray, StringBuilder, TimestampMicrosecondArray, UInt64Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray,
+    ListArray, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray, UInt64Array,
 };
 use arrow::datatypes::{DataType, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -194,15 +194,7 @@ impl<'a> BatchExprEvaluator<'a> {
             .collect::<Result<Vec<_>>>()?;
         let strings = arrays
             .iter()
-            .map(|array| {
-                array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
-                    DataFrameError::type_mismatch(
-                        None::<String>,
-                        DataType::Utf8.to_string(),
-                        array.data_type().to_string(),
-                    )
-                })
-            })
+            .map(StringColumn::try_from)
             .collect::<Result<Vec<_>>>()?;
 
         let mut builder = StringBuilder::new();
@@ -214,7 +206,9 @@ impl<'a> BatchExprEvaluator<'a> {
             let mut propagate_null = false;
 
             for input in &strings {
-                let value = if input.is_null(row) {
+                let value = if let Some(value) = input.get(row) {
+                    value
+                } else {
                     match null_behavior {
                         ConcatStrNullBehavior::Propagate => {
                             propagate_null = true;
@@ -223,8 +217,6 @@ impl<'a> BatchExprEvaluator<'a> {
                         ConcatStrNullBehavior::Ignore => continue,
                         ConcatStrNullBehavior::Replace(value) => value.as_str(),
                     }
-                } else {
-                    input.value(row)
                 };
                 if included > 0 {
                     output.push_str(separator);
@@ -236,10 +228,48 @@ impl<'a> BatchExprEvaluator<'a> {
             if propagate_null || included == 0 {
                 builder.append_null();
             } else {
+                if builder.values_slice().len().saturating_add(output.len()) > i32::MAX as usize {
+                    return Err(DataFrameError::invalid_operation(
+                        "concat_str output exceeds the Utf8 offset limit for a single batch",
+                    ));
+                }
                 builder.append_value(&output);
             }
         }
         Ok(Arc::new(builder.finish()))
+    }
+}
+
+/// Borrow either Arrow string offset width without copying the input buffers.
+pub(super) enum StringColumn<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+}
+
+impl<'a> TryFrom<&'a ArrayRef> for StringColumn<'a> {
+    type Error = DataFrameError;
+
+    fn try_from(array: &'a ArrayRef) -> Result<Self> {
+        if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
+            Ok(Self::Utf8(values))
+        } else if let Some(values) = array.as_any().downcast_ref::<LargeStringArray>() {
+            Ok(Self::LargeUtf8(values))
+        } else {
+            Err(DataFrameError::type_mismatch(
+                None::<String>,
+                "Utf8 or LargeUtf8",
+                array.data_type().to_string(),
+            ))
+        }
+    }
+}
+
+impl<'a> StringColumn<'a> {
+    pub(super) fn get(&self, row: usize) -> Option<&'a str> {
+        match self {
+            Self::Utf8(values) => values.is_valid(row).then(|| values.value(row)),
+            Self::LargeUtf8(values) => values.is_valid(row).then(|| values.value(row)),
+        }
     }
 }
 
