@@ -3,6 +3,14 @@
 Python から AlopexDB を操作するためのバインディングです。  
 Database/Transaction の基本機能に加え、ベクトル検索（numpy）と Unity Catalog 互換の Catalog API（polars）を提供します。
 
+
+`DataFrame.schema` returns an ordered snapshot of column names and logical
+types. `DataFrame.dtypes` follows the same order, and `Series.dtype` returns
+the type of that column. For example, `DataFrame({"id": [1, None]}).schema["id"]`
+compares equal to `alopex.Int64`. Both Arrow string offset widths map to
+`alopex.String`. List element types and datetime resolution and time zone
+are preserved in the metadata.
+
 ## インストール
 
 ```bash
