@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow::datatypes::{Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 
 use crate::ops::{FillNull, JoinKeys, JoinType, SortOptions};
@@ -111,13 +111,37 @@ impl DataFrame {
     }
 
     /// Resolve untyped null columns in appended frames against the first input.
-    /// Typed columns and field names must still satisfy the strict concat contract.
+    /// Utf8 and LargeUtf8 represent one logical string type; widen offsets when needed.
+    /// Other typed columns and field names must still satisfy the strict concat contract.
     pub fn concat_with_null_columns(mut inputs: Vec<Self>) -> Result<Self> {
         let Some(first) = inputs.first() else {
             return Self::concat(inputs);
         };
-        let target = first.schema();
-        for frame in inputs.iter_mut().skip(1) {
+        let first_schema = first.schema();
+        let target_fields = first_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(idx, field)| {
+                let widen = field.data_type() == &DataType::Utf8
+                    && inputs.iter().skip(1).any(|input| {
+                        input.schema.fields().get(idx).is_some_and(|other| {
+                            field.name() == other.name()
+                                && other.data_type() == &DataType::LargeUtf8
+                        })
+                    });
+                if widen {
+                    Arc::new(field.as_ref().clone().with_data_type(DataType::LargeUtf8))
+                } else {
+                    field.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        let target = Arc::new(Schema::new_with_metadata(
+            target_fields,
+            first_schema.metadata().clone(),
+        ));
+        for frame in &mut inputs {
             if frame.schema == target || frame.width() != target.fields().len() {
                 continue;
             }
@@ -129,8 +153,11 @@ impl DataFrame {
                 .all(|(src, dst)| {
                     src == dst
                         || (src.name() == dst.name()
-                            && src.data_type() == &arrow::datatypes::DataType::Null
-                            && dst.is_nullable())
+                            && ((src.data_type() == &DataType::Null && dst.is_nullable())
+                                || (src.data_type() == &DataType::Utf8
+                                    && dst.data_type() == &DataType::LargeUtf8
+                                    && src.as_ref().clone().with_data_type(DataType::LargeUtf8)
+                                        == **dst)))
                 });
             if !compatible {
                 continue;
@@ -142,12 +169,15 @@ impl DataFrame {
                     .zip(target.fields())
                     .map(|(array, field)| {
                         if array.data_type() == field.data_type() {
-                            array.clone()
+                            Ok(array.clone())
+                        } else if array.data_type() == &DataType::Null {
+                            Ok(arrow::array::new_null_array(field.data_type(), array.len()))
                         } else {
-                            arrow::array::new_null_array(field.data_type(), array.len())
+                            arrow::compute::cast(array, field.data_type())
+                                .map_err(|source| DataFrameError::Arrow { source })
                         }
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>>>()?;
                 *batch = RecordBatch::try_new(target.clone(), columns)
                     .map_err(|source| DataFrameError::Arrow { source })?;
             }
