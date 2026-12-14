@@ -105,6 +105,14 @@ pub enum DatetimeFunction {
 /// Supported `list.*` functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListFunction {
+    /// Join non-null string elements.
+    JoinNonNull { separator: String },
+    /// Checked UInt32 list lengths.
+    LenU32,
+    /// Test membership of a null item.
+    ContainsNull { nulls_equal: bool },
+    /// Select a string element by signed index.
+    Get { index: i64, null_on_oob: bool },
     /// Join string list elements.
     Join {
         separator: String,
@@ -244,7 +252,7 @@ impl Expr {
             Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
             Self::Function {
                 input,
-                function: ExprFunction::String(_),
+                function: ExprFunction::String(_) | ExprFunction::List(_),
                 ..
             } => Some((input.root_name()?, self)),
             _ => None,
@@ -636,6 +644,33 @@ impl ListExpr {
             input: Box::new(self.input),
             function: ExprFunction::List(function),
         }
+    }
+
+    /// Join string elements, optionally ignoring missing elements.
+    pub fn join_nullable(self, separator: String, ignore_nulls: bool) -> Expr {
+        if ignore_nulls {
+            self.function(ListFunction::JoinNonNull { separator })
+        } else {
+            self.join(separator, None::<String>)
+        }
+    }
+
+    /// Return UInt32 lengths including null elements.
+    pub fn len_u32(self) -> Expr {
+        self.function(ListFunction::LenU32)
+    }
+
+    /// Match a string or null item.
+    pub fn contains_nullable(self, item: Option<String>, nulls_equal: bool) -> Expr {
+        match item {
+            Some(value) => self.contains(value),
+            None => self.function(ListFunction::ContainsNull { nulls_equal }),
+        }
+    }
+
+    /// Select by signed index and choose the out-of-bounds behavior.
+    pub fn get(self, index: i64, null_on_oob: bool) -> Expr {
+        self.function(ListFunction::Get { index, null_on_oob })
     }
 
     /// Join string list elements with a separator.
