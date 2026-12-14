@@ -62,12 +62,19 @@ pub enum StringFunction {
         pattern: String,
         replacement: String,
     },
+    /// Replace the first regex match in each value.
+    ReplaceFirst {
+        pattern: String,
+        replacement: String,
+    },
     /// Strip whitespace or the provided characters.
     StripChars { chars: Option<String> },
     /// Split by a literal separator.
     Split { separator: String },
     /// Count Unicode scalar values.
     LenChars,
+    /// Count Unicode scalars using checked UInt32 offsets.
+    LenCharsU32,
     /// Extract a regex capture group.
     Extract {
         pattern: String,
@@ -120,6 +127,8 @@ pub enum Operator {
     Mul,
     /// Division.
     Div,
+    /// Floating-point division of numeric operands.
+    TrueDiv,
     /// Equality.
     Eq,
     /// Inequality.
@@ -223,6 +232,42 @@ impl From<&str> for Scalar {
 }
 
 impl Expr {
+    /// Name and value used by select and with_columns for named expressions.
+    pub(crate) fn projection_binding(&self) -> Option<(&str, &Expr)> {
+        match self {
+            Self::Column(name) => Some((name, self)),
+            Self::Alias { name, expr } => Some((name, expr)),
+            Self::Agg { expr, .. } => Some((expr.root_name()?, self)),
+            Self::BinaryOp { left, .. } | Self::UnaryOp { expr: left, .. } => {
+                Some((left.root_name()?, self))
+            }
+            Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
+            Self::Function {
+                input,
+                function: ExprFunction::String(_),
+                ..
+            } => Some((input.root_name()?, self)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn select_name(&self) -> String {
+        self.projection_binding()
+            .map_or_else(|| format!("{self:?}"), |(name, _)| name.to_owned())
+    }
+
+    fn root_name(&self) -> Option<&str> {
+        match self {
+            Self::Column(name) | Self::Alias { name, .. } => Some(name),
+            Self::Literal(_) => Some("literal"),
+            Self::BinaryOp { left, .. } => left.root_name(),
+            Self::UnaryOp { expr, .. } | Self::Agg { expr, .. } => expr.root_name(),
+            Self::Function { input, .. } => input.root_name(),
+            Self::ConcatStr { inputs, .. } => inputs.first()?.root_name(),
+            Self::Wildcard => None,
+        }
+    }
+
     /// Construct a `concat_str` expression from two or more UTF-8 expressions.
     ///
     /// Input arity is validated while the expression is built. Input type validation is performed
@@ -288,6 +333,15 @@ impl Expr {
         Expr::BinaryOp {
             left: Box::new(self),
             op: Operator::Div,
+            right: Box::new(rhs),
+        }
+    }
+
+    /// Build a floating-point division expression.
+    pub fn true_div(self, rhs: Expr) -> Expr {
+        Expr::BinaryOp {
+            left: Box::new(self),
+            op: Operator::TrueDiv,
             right: Box::new(rhs),
         }
     }
@@ -476,6 +530,14 @@ impl StringExpr {
         })
     }
 
+    /// Replace the first match in each value.
+    pub fn replace_first(self, pattern: String, replacement: String) -> Expr {
+        self.function(StringFunction::ReplaceFirst {
+            pattern,
+            replacement,
+        })
+    }
+
     /// Strip whitespace from both ends.
     pub fn strip_chars(self, chars: Option<impl Into<String>>) -> Expr {
         self.function(StringFunction::StripChars {
@@ -493,6 +555,11 @@ impl StringExpr {
     /// Count Unicode scalar values.
     pub fn len_chars(self) -> Expr {
         self.function(StringFunction::LenChars)
+    }
+
+    /// Count Unicode scalars and return UInt32.
+    pub fn len_chars_u32(self) -> Expr {
+        self.function(StringFunction::LenCharsU32)
     }
 
     /// Extract a regex capture group.
