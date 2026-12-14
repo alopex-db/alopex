@@ -28,20 +28,66 @@ pub fn join_batches(
     keys: &JoinKeys,
     how: &JoinType,
 ) -> Result<Vec<RecordBatch>> {
+    join_with_layout(left_batches, right_batches, keys, how, JoinLayout::Native)
+}
+
+enum JoinLayout {
+    Native,
+    SharedKeys { nulls_equal: bool },
+}
+
+/// Join on shared key names using the eager Python API's default key projection.
+pub fn join_shared_keys(
+    left: Vec<RecordBatch>,
+    right: Vec<RecordBatch>,
+    keys: Vec<String>,
+    how: JoinType,
+    nulls_equal: bool,
+) -> Result<Vec<RecordBatch>> {
+    join_with_layout(
+        left,
+        right,
+        &JoinKeys::On(keys),
+        &how,
+        JoinLayout::SharedKeys { nulls_equal },
+    )
+}
+
+fn join_with_layout(
+    left_batches: Vec<RecordBatch>,
+    right_batches: Vec<RecordBatch>,
+    keys: &JoinKeys,
+    how: &JoinType,
+    layout: JoinLayout,
+) -> Result<Vec<RecordBatch>> {
     let left_batch = concat_batches(&left_batches)?;
     let right_batch = concat_batches(&right_batches)?;
     let left_schema = left_batch.schema();
     let right_schema = right_batch.schema();
 
     let resolved = resolve_join_keys(left_schema.as_ref(), right_schema.as_ref(), keys)?;
-    let output = build_output_spec(left_schema.as_ref(), right_schema.as_ref(), &resolved, how)?;
+    let output = build_output_spec(
+        left_schema.as_ref(),
+        right_schema.as_ref(),
+        &resolved,
+        how,
+        &layout,
+    )?;
 
     let left_rows = left_batch.num_rows();
     let right_rows = right_batch.num_rows();
 
     let mut right_map = HashMap::<JoinKey, Vec<usize>>::new();
     for row in 0..right_rows {
-        let key = build_join_key(&right_batch, &resolved.right_indices, row)?;
+        let key = build_join_key(&right_batch, &resolved.right_indices, row, &layout)?;
+        if matches!(layout, JoinLayout::SharedKeys { nulls_equal: false })
+            && key
+                .0
+                .iter()
+                .any(|value| matches!(value, KeyValue::Null { .. }))
+        {
+            continue;
+        }
         right_map.entry(key).or_default().push(row);
     }
 
@@ -50,7 +96,7 @@ pub fn join_batches(
     let mut matched_right = vec![false; right_rows];
 
     for row in 0..left_rows {
-        let key = build_join_key(&left_batch, &resolved.left_indices, row)?;
+        let key = build_join_key(&left_batch, &resolved.left_indices, row, &layout)?;
         match right_map.get(&key) {
             Some(matches) => match how {
                 JoinType::Semi => {
@@ -205,6 +251,7 @@ fn build_output_spec(
     right: &Schema,
     keys: &ResolvedJoinKeys,
     how: &JoinType,
+    layout: &JoinLayout,
 ) -> Result<OutputSpec> {
     let mut fields = Vec::new();
     let mut columns = Vec::new();
@@ -212,6 +259,12 @@ fn build_output_spec(
 
     let left_nullable = matches!(how, JoinType::Right | JoinType::Full);
     for (idx, f) in left.fields().iter().enumerate() {
+        if matches!(layout, JoinLayout::SharedKeys { .. })
+            && matches!(how, JoinType::Right)
+            && keys.left_indices.contains(&idx)
+        {
+            continue;
+        }
         let field = Field::new(
             f.name(),
             f.data_type().clone(),
@@ -228,13 +281,17 @@ fn build_output_spec(
 
     let right_nullable = matches!(how, JoinType::Left | JoinType::Full);
     for (idx, f) in right.fields().iter().enumerate() {
-        if keys.on_same_names && keys.right_key_indices.contains(&idx) {
+        if keys.on_same_names
+            && keys.right_key_indices.contains(&idx)
+            && !(matches!(layout, JoinLayout::SharedKeys { .. })
+                && matches!(how, JoinType::Right | JoinType::Full))
+        {
             continue;
         }
 
         let mut name = f.name().to_string();
         if seen.contains(&name) {
-            if keys.right_key_indices.contains(&idx) {
+            if matches!(layout, JoinLayout::Native) && keys.right_key_indices.contains(&idx) {
                 return Err(DataFrameError::schema_mismatch(format!(
                     "duplicate column name '{name}'",
                 )));
@@ -278,11 +335,40 @@ fn build_indices(indices: &[Option<usize>]) -> Result<arrow::array::UInt32Array>
     Ok(builder.finish())
 }
 
-fn build_join_key(batch: &RecordBatch, indices: &[usize], row: usize) -> Result<JoinKey> {
+fn build_join_key(
+    batch: &RecordBatch,
+    indices: &[usize],
+    row: usize,
+    layout: &JoinLayout,
+) -> Result<JoinKey> {
     let mut values = Vec::with_capacity(indices.len());
     for idx in indices {
         let array = batch.column(*idx).as_ref();
-        values.push(key_value_from_array(array, row)?);
+        let value = key_value_from_array(array, row)?;
+        // Polars groups signed zeroes and NaN payloads as equal join keys.
+        values.push(match (layout, value) {
+            (JoinLayout::SharedKeys { .. }, KeyValue::Float32(bits)) => {
+                let n = f32::from_bits(bits);
+                KeyValue::Float32(if n == 0.0 {
+                    0
+                } else if n.is_nan() {
+                    f32::NAN.to_bits()
+                } else {
+                    bits
+                })
+            }
+            (JoinLayout::SharedKeys { .. }, KeyValue::Float64(bits)) => {
+                let n = f64::from_bits(bits);
+                KeyValue::Float64(if n == 0.0 {
+                    0
+                } else if n.is_nan() {
+                    f64::NAN.to_bits()
+                } else {
+                    bits
+                })
+            }
+            (_, value) => value,
+        });
     }
     Ok(JoinKey(values))
 }
