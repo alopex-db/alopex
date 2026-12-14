@@ -61,19 +61,28 @@ fn csv_stream_terminal_states_are_repeatable_and_release_all_budget_ownership() 
 
 #[cfg_attr(not(feature = "lane_ci"), ignore)]
 #[test]
-fn unsupported_materialized_source_and_deferred_concat_schema_mismatch_fail_before_stream_output() {
-    let values: ArrayRef = Arc::new(Int64Array::from(vec![1_i64]));
-    let in_memory = DataFrame::new(vec![Series::from_arrow("a", vec![values]).unwrap()]).unwrap();
-    let unsupported = match in_memory.lazy().collect_streaming(options()) {
-        Ok(_) => panic!("in-memory dataframe scans must not return a streaming source"),
-        Err(error) => error,
-    };
+fn in_memory_scan_slices_rows_and_releases_retained_input() {
+    let values: ArrayRef = Arc::new(Int64Array::from(vec![1_i64, 2, 3]));
+    let df = DataFrame::new(vec![Series::from_arrow("a", vec![values]).unwrap()]).unwrap();
+    let plan = df.lazy();
+    let mut stream = plan.collect_streaming(options()).unwrap();
+    assert!(stream.budget().usage().reserved_bytes > 0);
+    for _ in 0..3 {
+        assert_eq!(stream.next_batch().unwrap().unwrap().height(), 1);
+    }
+    assert!(stream.next_batch().unwrap().is_none());
+    assert_eq!(stream.budget().usage().reserved_bytes, 0);
+    let mut tiny = options();
+    tiny.memory_limit_bytes = 1;
     assert!(matches!(
-        unsupported,
-        DataFrameError::StreamingUnsupported { ref subject, ref reason }
-            if subject == "dataframe_scan" && reason == "legacy_materialized_source"
+        plan.collect_streaming(tiny),
+        Err(DataFrameError::ResourceLimitExceeded { .. })
     ));
+}
 
+#[cfg_attr(not(feature = "lane_ci"), ignore)]
+#[test]
+fn deferred_concat_schema_mismatch_fails_before_output() {
     let directory = tempfile::tempdir().unwrap();
     let numeric = directory.path().join("numeric.csv");
     let text = directory.path().join("text.csv");

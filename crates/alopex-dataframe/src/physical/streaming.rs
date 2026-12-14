@@ -343,10 +343,58 @@ fn open_scan_source(source: ScanSource, context: BatchOpenContext) -> Result<Box
             let factory = crate::io::ParquetBatchSourceFactory::from_scan(path, None, projection);
             factory.open(context)
         }
-        ScanSource::DataFrame(_) => Err(DataFrameError::streaming_unsupported(
-            "dataframe_scan",
-            "legacy_materialized_source",
-        )),
+        ScanSource::DataFrame(df) => {
+            let schema = df.schema();
+            let batches = df.into_batches();
+            let bytes = batches
+                .iter()
+                .map(record_batch_memory_size)
+                .fold(0, u64::saturating_add);
+            let retained = context.budget.reserve(ResourceScope::Source, bytes)?;
+            Ok(Box::new(FrameBatchSource {
+                schema,
+                batches: batches.into_iter().peekable(),
+                offset: 0,
+                context,
+                _retained: retained,
+            }))
+        }
+    }
+}
+
+/// Arrow slices share the eager input buffers. Charge those buffers through termination.
+struct FrameBatchSource {
+    schema: SchemaRef,
+    batches: std::iter::Peekable<std::vec::IntoIter<RecordBatch>>,
+    offset: usize,
+    context: BatchOpenContext,
+    _retained: ResourceReservation,
+}
+
+impl BatchSource for FrameBatchSource {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn next_batch(&mut self) -> Result<Option<StreamBatch>> {
+        while let Some(batch) = self.batches.peek() {
+            let remaining = batch.num_rows() - self.offset;
+            if remaining == 0 {
+                self.batches.next();
+                self.offset = 0;
+                continue;
+            }
+            let rows = remaining.min(self.context.options.batch_rows.get());
+            // A retained output slice can keep its full parent buffers alive.
+            let reservation = self
+                .context
+                .budget
+                .reserve_batch(ResourceScope::Output, record_batch_memory_size(batch))?;
+            let slice = batch.slice(self.offset, rows);
+            self.offset += rows;
+            return Ok(Some(StreamBatch::new(slice, reservation)));
+        }
+        Ok(None)
     }
 }
 
@@ -355,6 +403,7 @@ fn preflight_streaming_schema(
     context: &BatchOpenContext,
 ) -> Result<SchemaRef> {
     let source_schema = match &plan.source {
+        StreamingSource::Scan(ScanSource::DataFrame(df)) => df.schema(),
         StreamingSource::Scan(source) => {
             let mut source = open_scan_source(source.clone(), context.clone())?;
             let schema = source.schema();

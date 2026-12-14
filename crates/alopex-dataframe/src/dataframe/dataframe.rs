@@ -177,6 +177,10 @@ impl DataFrame {
         self.batches.clone()
     }
 
+    pub(crate) fn into_batches(self) -> Vec<RecordBatch> {
+        self.batches
+    }
+
     /// Convert this eager `DataFrame` to a `LazyFrame` for query planning/execution.
     pub fn lazy(&self) -> crate::LazyFrame {
         crate::LazyFrame::from_dataframe(self.clone())
