@@ -1552,11 +1552,24 @@ fn dataframe_from_py(
     columns: &Bound<'_, PyDict>,
     schema: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<DataFrame> {
-    let mut series = Vec::with_capacity(columns.len());
+    let mut series: Vec<Series> = Vec::with_capacity(columns.len());
     for (name, values) in columns.iter() {
         let name = name.extract::<String>()?;
         let kind = schema_kind(schema, &name)?.unwrap_or_else(|| infer_kind(&values));
-        series.push(series_from_py(&name, &values, kind)?);
+        let column = series_from_py(&name, &values, kind)?;
+        if let Some(first) = series.first() {
+            if first.len() != column.len() {
+                return Err(error::with_code(
+                    error::ShapeError::new_err(format!(
+                        "column '{name}' has length {}, expected {}",
+                        column.len(),
+                        first.len()
+                    )),
+                    error::GENERIC_ERROR_CODE,
+                ));
+            }
+        }
+        series.push(column);
     }
     DataFrame::new(series).map_err(dataframe_err)
 }
@@ -1927,6 +1940,10 @@ fn downcast_array<'a, T: 'static>(array: &'a ArrayRef, expected: &str) -> PyResu
 
 fn dataframe_err(err: alopex_dataframe::DataFrameError) -> PyErr {
     match err {
+        alopex_dataframe::DataFrameError::ColumnNotFound { .. } => error::with_code(
+            error::ColumnNotFoundError::new_err(err.to_string()),
+            error::GENERIC_ERROR_CODE,
+        ),
         alopex_dataframe::DataFrameError::InvalidOperation { .. } => {
             error::invalid_operation_err(err)
         }

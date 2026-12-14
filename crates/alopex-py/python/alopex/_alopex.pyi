@@ -35,6 +35,12 @@ class AlopexError(Exception):
     code: str
 
 
+class ShapeError(AlopexError): ...
+
+
+class ColumnNotFoundError(AlopexError): ...
+
+
 class InvalidOperationError(AlopexError): ...
 
 
