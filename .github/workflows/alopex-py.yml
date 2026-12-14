@@ -502,7 +502,7 @@ jobs:
         run: |
           python scripts/reference_tests/polars_public_inventory.py \
             docs/parity/polars-v1.43.2.json
-          pytest crates/alopex-py/tests/test_polars_1432_reference.py
+          pytest crates/alopex-py/tests/test_polars_1432_reference.py crates/alopex-py/tests/test_polars_mixed_numeric.py
       - name: Run exact Polars reference differential
         if: matrix.polars == '1.43.2'
         env:
