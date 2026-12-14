@@ -1,7 +1,7 @@
 """Logical data types exposed by the Python DataFrame bindings."""
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Type, Union
 
 
 class _DataTypeClass(type):
@@ -56,13 +56,21 @@ class String(DataType):
 class List(DataType):
     """List column with a logical element type."""
 
-    inner: DataType
+    inner: Union[DataType, Type[DataType]]
 
     def __init__(self, inner):
-        inner = inner() if isinstance(inner, _DataTypeClass) else inner
-        if not isinstance(inner, DataType):
+        if not (isinstance(inner, DataType) or
+                isinstance(inner, type) and issubclass(inner, DataType)):
             raise TypeError("List requires a logical element type")
         object.__setattr__(self, "inner", inner)
+
+    def __eq__(self, other):
+        if isinstance(other, type):
+            return issubclass(other, List)
+        return isinstance(other, List) and self.inner == other.inner
+
+    def __hash__(self):
+        return hash((type(self), self.inner))
 
     def __repr__(self):
         return f"List({self.inner!r})"
@@ -78,6 +86,15 @@ class Datetime(DataType):
     def __post_init__(self):
         if self.time_unit not in ("ms", "us", "ns"):
             raise ValueError("Datetime resolution must be ms, us or ns")
+
+    def __eq__(self, other):
+        if isinstance(other, type):
+            return issubclass(other, Datetime)
+        return (isinstance(other, Datetime) and self.time_unit == other.time_unit
+                and self.time_zone == other.time_zone)
+
+    def __hash__(self):
+        return hash((type(self), self.time_unit, self.time_zone))
 
     def __repr__(self):
         return f"Datetime(time_unit={self.time_unit!r}, time_zone={self.time_zone!r})"
