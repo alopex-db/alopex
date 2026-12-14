@@ -205,42 +205,76 @@ impl<'a> BatchExprEvaluator<'a> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let mut builder = StringBuilder::new();
-        // Arrow copies each appended value, so retain capacity only for this batch.
-        let mut output = String::new();
-        for row in 0..self.batch.num_rows() {
-            output.clear();
-            let mut included = 0usize;
-            let mut propagate_null = false;
-
-            for input in &strings {
-                let value = if input.is_null(row) {
-                    match null_behavior {
-                        ConcatStrNullBehavior::Propagate => {
-                            propagate_null = true;
-                            break;
-                        }
-                        ConcatStrNullBehavior::Ignore => continue,
-                        ConcatStrNullBehavior::Replace(value) => value.as_str(),
-                    }
+        let rows = self.batch.num_rows();
+        // Match the retained Arrow capacities to this batch. The default builder
+        // reserves 1,024 offsets, and geometric value growth can exceed the
+        // preflight reservation even for a few rows with a long separator.
+        let bytes = if strings.iter().all(|array| array.null_count() == 0) {
+            let separators = rows
+                .saturating_mul(strings.len() - 1)
+                .saturating_mul(separator.len());
+            strings.iter().fold(separators, |total, array| {
+                let offsets = array.value_offsets();
+                total.saturating_add((offsets[rows] - offsets[0]) as usize)
+            })
+        } else {
+            (0..rows).fold(0usize, |total, row| {
+                let mut bytes = 0usize;
+                if concat_row_parts(&strings, row, separator, null_behavior, |part| {
+                    bytes = bytes.saturating_add(part.len());
+                }) {
+                    total.saturating_add(bytes)
                 } else {
-                    input.value(row)
-                };
-                if included > 0 {
-                    output.push_str(separator);
+                    total
                 }
-                output.push_str(value);
-                included += 1;
-            }
-
-            if propagate_null || included == 0 {
-                builder.append_null();
-            } else {
+            })
+        };
+        if bytes > i32::MAX as usize {
+            return Err(DataFrameError::invalid_operation(
+                "concat_str result exceeds UTF-8 offset limit",
+            ));
+        }
+        let mut builder = StringBuilder::with_capacity(rows, bytes);
+        let mut output = String::new();
+        for row in 0..rows {
+            output.clear();
+            if concat_row_parts(&strings, row, separator, null_behavior, |part| {
+                output.push_str(part)
+            }) {
                 builder.append_value(&output);
+            } else {
+                builder.append_null();
             }
         }
         Ok(Arc::new(builder.finish()))
     }
+}
+
+fn concat_row_parts(
+    inputs: &[&StringArray],
+    row: usize,
+    separator: &str,
+    null_behavior: &ConcatStrNullBehavior,
+    mut append: impl FnMut(&str),
+) -> bool {
+    let mut included = false;
+    for input in inputs {
+        let value = if input.is_null(row) {
+            match null_behavior {
+                ConcatStrNullBehavior::Propagate => return false,
+                ConcatStrNullBehavior::Ignore => continue,
+                ConcatStrNullBehavior::Replace(value) => value.as_str(),
+            }
+        } else {
+            input.value(row)
+        };
+        if included {
+            append(separator);
+        }
+        append(value);
+        included = true;
+    }
+    included
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

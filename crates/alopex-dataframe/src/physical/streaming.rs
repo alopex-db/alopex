@@ -422,36 +422,31 @@ fn infer_projection_schema(
                 match expression {
                     E::Wildcard => fields.extend(schema.fields().iter().cloned()),
                     E::Column(name) => fields.push(schema_field(schema, name)?),
-                    E::Alias { expr, name } => fields.push(Arc::new(Field::new(
-                        name,
-                        infer_expression_dtype(expr, schema)?,
-                        true,
-                    ))),
-                    expression => fields.push(Arc::new(Field::new(
-                        format!("{expression:?}"),
-                        infer_expression_dtype(expression, schema)?,
-                        true,
-                    ))),
+                    expression => {
+                        fields.push(Arc::new(Field::new(
+                            expression.select_name(),
+                            infer_expression_dtype(expression, schema)?,
+                            true,
+                        )));
+                    }
                 }
             }
+            operators::unique_projection_names(fields.iter().map(|field| field.name().as_str()))?;
             Ok(Arc::new(Schema::new(fields)))
         }
         ProjectionKind::WithColumns => {
+            operators::unique_assignment_names(expressions)?;
             let mut fields = schema
                 .fields()
                 .iter()
                 .map(|field| field.as_ref().clone())
                 .collect::<Vec<_>>();
             for expression in expressions {
-                let (name, expression) = match expression {
-                    E::Alias { expr, name } => (name, expr.as_ref()),
-                    E::Column(name) => (name, expression),
-                    _ => {
-                        return Err(DataFrameError::invalid_operation(
-                            "with_columns requires alias for non-column expressions",
-                        ))
-                    }
-                };
+                let (name, expression) = expression.projection_binding().ok_or_else(|| {
+                    DataFrameError::invalid_operation(
+                        "with_columns requires alias for non-column expressions",
+                    )
+                })?;
                 let field = Field::new(name, infer_expression_dtype(expression, schema)?, true);
                 if let Some(index) = fields.iter().position(|existing| existing.name() == name) {
                     fields[index] = field;
