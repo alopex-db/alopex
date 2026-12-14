@@ -333,6 +333,7 @@ fn fmt_expr(expr: &Expr) -> String {
                 AggFunc::Mean => "mean",
                 AggFunc::Count => "count",
                 AggFunc::NullCount => "null_count",
+                AggFunc::NUnique => "n_unique",
                 AggFunc::Min => "min",
                 AggFunc::Max => "max",
             };

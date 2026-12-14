@@ -21,6 +21,18 @@ enum KeyValue {
     Utf8(String),
 }
 
+/// Count distinct values across chunks using the same equality as unique rows.
+pub(crate) fn distinct_count(chunks: &[arrow::array::ArrayRef]) -> Result<u32> {
+    let mut seen = HashSet::new();
+    for chunk in chunks {
+        for row in 0..chunk.len() {
+            seen.insert(key_value_from_array(chunk.as_ref(), row)?);
+        }
+    }
+    u32::try_from(seen.len())
+        .map_err(|_| DataFrameError::invalid_operation("distinct count exceeds UInt32"))
+}
+
 pub fn unique_batches(
     input: Vec<RecordBatch>,
     subset: Option<&[String]>,
@@ -182,22 +194,36 @@ fn key_value_from_array(array: &dyn Array, row: usize) -> Result<KeyValue> {
                 .ok_or_else(|| DataFrameError::invalid_operation("bad UInt64Array downcast"))?
                 .value(row) as u128,
         )),
-        Float32 => Ok(KeyValue::Float32(
-            array
+        Float32 => {
+            let value = array
                 .as_any()
                 .downcast_ref::<arrow::array::Float32Array>()
                 .ok_or_else(|| DataFrameError::invalid_operation("bad Float32Array downcast"))?
-                .value(row)
-                .to_bits(),
-        )),
-        Float64 => Ok(KeyValue::Float64(
-            array
+                .value(row);
+            let canonical = if value == 0.0 {
+                0.0
+            } else if value.is_nan() {
+                f32::NAN
+            } else {
+                value
+            };
+            Ok(KeyValue::Float32(canonical.to_bits()))
+        }
+        Float64 => {
+            let value = array
                 .as_any()
                 .downcast_ref::<arrow::array::Float64Array>()
                 .ok_or_else(|| DataFrameError::invalid_operation("bad Float64Array downcast"))?
-                .value(row)
-                .to_bits(),
-        )),
+                .value(row);
+            let canonical = if value == 0.0 {
+                0.0
+            } else if value.is_nan() {
+                f64::NAN
+            } else {
+                value
+            };
+            Ok(KeyValue::Float64(canonical.to_bits()))
+        }
         Utf8 => Ok(KeyValue::Utf8(
             array
                 .as_any()

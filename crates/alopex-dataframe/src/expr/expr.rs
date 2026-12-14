@@ -163,6 +163,8 @@ pub enum AggFunc {
     Mean,
     /// Count of non-null values.
     Count,
+    /// Number of distinct values, including null.
+    NUnique,
     /// Count of null values.
     NullCount,
     /// Minimum of non-null values.
@@ -448,6 +450,14 @@ impl Expr {
     pub fn count(self) -> Expr {
         Expr::Agg {
             func: AggFunc::Count,
+            expr: Box::new(self),
+        }
+    }
+
+    /// Count distinct values including a single null category.
+    pub fn n_unique(self) -> Expr {
+        Expr::Agg {
+            func: AggFunc::NUnique,
             expr: Box::new(self),
         }
     }
