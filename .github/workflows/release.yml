@@ -65,18 +65,12 @@ jobs:
           test "$(git rev-parse "${RELEASE_TAG_NAME}^{commit}")" = "${RELEASE_TARGET_SHA}"
           test "$(git rev-parse HEAD)" = "${RELEASE_TARGET_SHA}"
           # The immutable tag, not branch membership, selects the release candidate.
-          approved=false
-          for attempt in $(seq 1 30); do
-            if gh run list --workflow ci.yml --commit "${RELEASE_TARGET_SHA}" \
-              --json status,conclusion,headSha --limit 20 \
-              --jq 'any(.[]; .status == "completed" and .conclusion == "success")' \
-              | grep -qx true; then
-              approved=true
-              break
-            fi
-            sleep 10
-          done
-          test "${approved}" = true
+          ci_run_id="$(gh run list --workflow ci.yml --commit "${RELEASE_TARGET_SHA}" \
+            --json databaseId,status,conclusion,event --limit 20 \
+            --jq '.[] | select(.status == "completed" and .conclusion == "success" and (.event == "push" or .event == "workflow_dispatch")) | .databaseId' | head -1)"
+          [[ "${ci_run_id}" =~ ^[1-9][0-9]*$ ]]
+          gh run view "${ci_run_id}" --json event,headSha,status,conclusion,jobs \
+            | python3 scripts/ci/check_qualification.py "${RELEASE_TARGET_SHA}"
       - name: Verify SQL type capability contract
         if: ${{ steps.identity.outputs.kind == 'rc' }}
         shell: bash
@@ -518,9 +512,11 @@ jobs:
           gh release download "${RELEASE_TAG_NAME}" --repo "${GITHUB_REPOSITORY}" \
             --dir "${candidate_dir}" --clobber
           ci_run_id="$(gh run list --workflow ci.yml --commit "${RELEASE_TARGET_SHA}" \
-            --json databaseId,status,conclusion --limit 20 \
-            --jq '.[] | select(.status == "completed" and .conclusion == "success") | .databaseId' | head -1)"
+            --json databaseId,status,conclusion,event --limit 20 \
+            --jq '.[] | select(.status == "completed" and .conclusion == "success" and (.event == "push" or .event == "workflow_dispatch")) | .databaseId' | head -1)"
           [[ "${ci_run_id}" =~ ^[1-9][0-9]*$ ]]
+          gh run view "${ci_run_id}" --json event,headSha,status,conclusion,jobs \
+            | python3 scripts/ci/check_qualification.py "${RELEASE_TARGET_SHA}"
           verification="${RUNNER_TEMP}/candidate-verification.json"
           python - "${verification}" "${RELEASE_TARGET_SHA}" "${ci_run_id}" <<'PY'
           import json

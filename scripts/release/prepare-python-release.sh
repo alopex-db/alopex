@@ -21,9 +21,12 @@ core_release="$(gh release view "${core_tag}" --json tagName,isDraft,isPrereleas
 jq -e --arg tag "${core_tag}" \
   'select(.tagName == $tag and .isDraft == false and .isPrerelease == false)' \
   <<< "${core_release}" >/dev/null
-gh run list --workflow ci.yml --commit "${candidate_sha}" \
-  --json status,conclusion --limit 20 \
-  --jq 'any(.[]; .status == "completed" and .conclusion == "success")' | grep -qx true
+ci_run_id="$(gh run list --workflow ci.yml --commit "${candidate_sha}" \
+  --json databaseId,status,conclusion,event --limit 20 \
+  --jq '.[] | select(.status == "completed" and .conclusion == "success" and (.event == "push" or .event == "workflow_dispatch")) | .databaseId' | head -1)"
+[[ "${ci_run_id}" =~ ^[1-9][0-9]*$ ]]
+gh run view "${ci_run_id}" --json event,headSha,status,conclusion,jobs \
+  | python3 "$(dirname "${BASH_SOURCE[0]}")/../ci/check_qualification.py" "${candidate_sha}"
 [[ "${CORE_RUN_ID}" =~ ^[1-9][0-9]*$ ]]
 git ls-remote --exit-code --tags origin "refs/tags/${python_tag}" >/dev/null 2>&1 && {
   echo "Python release tag already exists: ${python_tag}" >&2

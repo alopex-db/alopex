@@ -165,6 +165,8 @@ class CandidateManifestTests(unittest.TestCase):
             "    for file in remote.iterdir(): shutil.copy2(file, dest / file.name)\n"
             "elif args[:2] == ['run', 'list']:\n"
             "    print(os.environ['MOCK_CI_RUN'])\n"
+            "elif args[:2] == ['run', 'view']:\n"
+            "    print(os.environ['MOCK_QUALIFICATION'])\n"
             "elif args[:2] == ['release', 'upload']:\n"
             "    source = pathlib.Path(args[3])\n"
             "    shutil.copy2(source, remote / source.name)\n"
@@ -174,6 +176,10 @@ class CandidateManifestTests(unittest.TestCase):
             encoding="utf-8",
         )
         gh.chmod(0o755)
+        from scripts.ci.test_verification_stages import NAMES
+        qualification = {"event": "push", "headSha": "a" * 40, "status": "completed",
+                         "conclusion": "success", "jobs": [
+                             {"name": name, "conclusion": "success"} for name in NAMES]}
         env = os.environ | {
             "PATH": f"{mock_bin}:{os.environ['PATH']}",
             "RUNNER_TEMP": str(self.root),
@@ -183,6 +189,7 @@ class CandidateManifestTests(unittest.TestCase):
             "MOCK_REMOTE": str(remote),
             "MOCK_UPLOADS": str(uploads),
             "MOCK_CI_RUN": "42",
+            "MOCK_QUALIFICATION": json.dumps(qualification),
         }
 
         def run() -> subprocess.CompletedProcess[str]:

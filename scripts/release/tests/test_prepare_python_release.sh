@@ -26,7 +26,7 @@ assert_success() {
 run_prepare() {
     (cd "${TEMP_ROOT}/repo" && \
         PATH="${TEMP_ROOT}/bin:${PATH}" GH_TOKEN=test CORE_RUN_ID="$1" \
-        GITHUB_OUTPUT="${TEMP_ROOT}/output" \
+        QUALIFICATION_FIXTURE="${TEMP_ROOT}/qualification.json" GITHUB_OUTPUT="${TEMP_ROOT}/output" \
         bash "${PREPARE}")
 }
 
@@ -55,13 +55,25 @@ set -euo pipefail
 if [[ "$1 $2 $3" == "release view v0.8.5" ]]; then
   printf '{"tagName":"v0.8.5","isDraft":false,"isPrerelease":false}\n'
 elif [[ "$1 $2 $3" == "run list --workflow" ]]; then
-  printf 'true\n'
+  printf '1234\n'
+elif [[ "$1 $2" == "run view" ]]; then
+  cat "${QUALIFICATION_FIXTURE}"
 else
   exit 1
 fi
 EOF
 chmod +x "${TEMP_ROOT}/bin/gh"
 
+cat >"${TEMP_ROOT}/qualification.json" <<EOF
+{"event":"push","headSha":"${CANDIDATE_SHA}","status":"completed","conclusion":"success","jobs":[
+{"name":"CI Success","conclusion":"success"},{"name":"Rustfmt","conclusion":"success"},
+{"name":"SQL transaction model","conclusion":"success"},{"name":"Clippy","conclusion":"success"},
+{"name":"Clippy (beta)","conclusion":"success"},{"name":"Code Coverage","conclusion":"success"},
+{"name":"Security Audit","conclusion":"success"},{"name":"Test Suite (macos-latest, stable)","conclusion":"success"},
+{"name":"Test Suite (ubuntu-latest, beta)","conclusion":"success"},{"name":"Build (ubuntu-latest)","conclusion":"success"},
+{"name":"Build (macos-latest)","conclusion":"success"},{"name":"Build (windows-latest)","conclusion":"success"},
+{"name":"v0.8 Implementation Surface Contract (ubuntu-latest)","conclusion":"success"}]}
+EOF
 assert_success run_prepare 1001
 [[ "$(git -C "${TEMP_ROOT}/repo" cat-file -t refs/tags/alopex-py-v0.8.5)" == tag ]]
 [[ "$(git -C "${TEMP_ROOT}/repo" rev-parse 'alopex-py-v0.8.5^{commit}')" == "${CANDIDATE_SHA}" ]]
