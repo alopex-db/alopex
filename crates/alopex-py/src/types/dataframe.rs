@@ -77,7 +77,10 @@ impl PySeries {
         strict: bool,
         nan_to_null: bool,
     ) -> PyResult<Self> {
-        reject_non_default(!strict, "strict=False")?;
+        reject_non_default(
+            !strict && dtype.is_some(),
+            "strict=False with an explicit dtype",
+        )?;
         reject_non_default(nan_to_null, "nan_to_null=True")?;
         let (name, values) = match name {
             Some(arg) => match arg.extract::<String>() {
@@ -123,6 +126,7 @@ impl PySeries {
         };
         let kind = match dtype {
             Some(dtype) => column_kind(dtype, name)?,
+            None if !strict => nonstrict_numeric_kind(&values)?,
             None => infer_kind(&values),
         };
         Ok(Self {
