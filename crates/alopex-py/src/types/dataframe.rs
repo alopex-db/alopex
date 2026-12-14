@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -376,7 +377,7 @@ impl PyLazyFrame {
 #[pymethods]
 impl PyLazyFrame {
     #[staticmethod]
-    fn scan_csv(path: &str) -> PyResult<Self> {
+    fn scan_csv(path: PathBuf) -> PyResult<Self> {
         LazyFrame::scan_csv(path)
             .map(|inner| {
                 Self::with_control(inner, Arc::new(DatabaseControl::new(ThreadMode::Multi)))
@@ -385,7 +386,7 @@ impl PyLazyFrame {
     }
 
     #[staticmethod]
-    fn scan_parquet(path: &str) -> PyResult<Self> {
+    fn scan_parquet(path: PathBuf) -> PyResult<Self> {
         LazyFrame::scan_parquet(path)
             .map(|inner| {
                 Self::with_control(inner, Arc::new(DatabaseControl::new(ThreadMode::Multi)))
@@ -538,6 +539,18 @@ impl PyLazyFrame {
             .map(|stream| PyDataFrameStream::with_control(stream, self.control.clone()))
             .map_err(dataframe_err)
     }
+}
+
+/// Lazily scan a single local CSV path using the default reader options.
+#[pyfunction(name = "scan_csv")]
+pub(crate) fn py_scan_csv(source: PathBuf) -> PyResult<PyLazyFrame> {
+    PyLazyFrame::scan_csv(source)
+}
+
+/// Lazily scan a single local Parquet path using the default reader options.
+#[pyfunction(name = "scan_parquet")]
+pub(crate) fn py_scan_parquet(source: PathBuf) -> PyResult<PyLazyFrame> {
+    PyLazyFrame::scan_parquet(source)
 }
 
 /// Construct a column-reference expression for lazy DataFrame plans.
