@@ -120,6 +120,8 @@ pub enum Operator {
     Mul,
     /// Division.
     Div,
+    /// Floating-point division of numeric operands.
+    TrueDiv,
     /// Equality.
     Eq,
     /// Inequality.
@@ -228,7 +230,9 @@ impl Expr {
         match self {
             Self::Column(name) => Some((name, self)),
             Self::Alias { name, expr } => Some((name, expr)),
-            Self::BinaryOp { left, .. } => Some((left.root_name()?, self)),
+            Self::BinaryOp { left, .. } | Self::UnaryOp { expr: left, .. } => {
+                Some((left.root_name()?, self))
+            }
             Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
             _ => None,
         }
@@ -316,6 +320,15 @@ impl Expr {
         Expr::BinaryOp {
             left: Box::new(self),
             op: Operator::Div,
+            right: Box::new(rhs),
+        }
+    }
+
+    /// Build a floating-point division expression.
+    pub fn true_div(self, rhs: Expr) -> Expr {
+        Expr::BinaryOp {
+            left: Box::new(self),
+            op: Operator::TrueDiv,
             right: Box::new(rhs),
         }
     }

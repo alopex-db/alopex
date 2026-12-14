@@ -315,6 +315,7 @@ fn fmt_expr(expr: &Expr) -> String {
                 Operator::Sub => "-",
                 Operator::Mul => "*",
                 Operator::Div => "/",
+                Operator::TrueDiv => "true_div",
                 Operator::Eq => "==",
                 Operator::Neq => "!=",
                 Operator::Gt => ">",

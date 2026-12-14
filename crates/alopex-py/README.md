@@ -398,3 +398,7 @@ print(lazy_frame.collect())
 plan for a single local file using the default reader options. Pass a string
 or a path-like object and call `collect()` or `collect_batches()` to read the
 data. Both functions use the same readers as the static methods on `LazyFrame`.
+
+Lazy expressions accept Python arithmetic and comparison operators for matching
+numeric inputs, reflected scalar arithmetic, and `&`, `|`, and `~` on Boolean
+predicates. True division produces floating-point values from integer inputs.

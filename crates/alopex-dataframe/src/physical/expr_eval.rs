@@ -449,6 +449,21 @@ fn eval_binary(op: &crate::expr::Operator, lhs: &ArrayRef, rhs: &ArrayRef) -> Re
             .map_err(|source| DataFrameError::Arrow { source }),
         Operator::Mul => arrow::compute::kernels::numeric::mul(&l, &r)
             .map_err(|source| DataFrameError::Arrow { source }),
+        Operator::TrueDiv => {
+            if !lhs.data_type().is_numeric() || !rhs.data_type().is_numeric() {
+                return Err(DataFrameError::type_mismatch(
+                    None::<String>,
+                    "numeric operands",
+                    format!("{} and {}", lhs.data_type(), rhs.data_type()),
+                ));
+            }
+            let left = arrow::compute::cast(lhs, &DataType::Float64)
+                .map_err(|source| DataFrameError::Arrow { source })?;
+            let right = arrow::compute::cast(rhs, &DataType::Float64)
+                .map_err(|source| DataFrameError::Arrow { source })?;
+            arrow::compute::kernels::numeric::div(&left, &right)
+                .map_err(|source| DataFrameError::Arrow { source })
+        }
         Operator::Div => arrow::compute::kernels::numeric::div(&l, &r)
             .map_err(|source| DataFrameError::Arrow { source }),
         Operator::Eq => Ok(Arc::new(
