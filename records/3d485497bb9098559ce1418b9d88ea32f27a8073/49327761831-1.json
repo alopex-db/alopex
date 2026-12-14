@@ -1,0 +1,10 @@
+{
+  "commit": "3d485497bb9098559ce1418b9d88ea32f27a8073",
+  "measured_at": "2026-12-14T16:04:39.870227+00:00",
+  "metrics": {
+    "read_overhead_pct": 0.7094422253918738,
+    "scan_overhead_ms": 0.0005740000062814946,
+    "write_overhead_pct": 1.2699717811518014
+  },
+  "schema_version": 1
+}
