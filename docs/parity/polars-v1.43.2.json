@@ -136,6 +136,22 @@
       ]
     },
     {
+      "surface": "function",
+      "api": "scan_csv",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_module_scan_default_local_path",
+      "issue": 722,
+      "notes": "Default single local path implemented. Full source types, reader options and candidate qualification are pending."
+    },
+    {
+      "surface": "function",
+      "api": "scan_parquet",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_module_scan_default_local_path",
+      "issue": 722,
+      "notes": "Default single local path implemented. Full source types, reader options and candidate qualification are pending."
+    },
+    {
       "surface": "LazyFrame",
       "api": "LazyFrame.scan_csv",
       "status": "alopex-extension",
@@ -7753,8 +7769,9 @@
       "surface": "function",
       "api": "scan_csv",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_module_scan_default_local_path",
+      "issue": 722,
+      "notes": "Default single local path implemented. Full source types, reader options and candidate qualification are pending."
     },
     {
       "surface": "function",
@@ -7795,8 +7812,9 @@
       "surface": "function",
       "api": "scan_parquet",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_module_scan_default_local_path",
+      "issue": 722,
+      "notes": "Default single local path implemented. Full source types, reader options and candidate qualification are pending."
     },
     {
       "surface": "function",
