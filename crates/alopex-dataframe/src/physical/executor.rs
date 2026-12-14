@@ -200,9 +200,13 @@ fn execute_plan(plan: &PhysicalPlan) -> Result<Vec<RecordBatch>> {
             let batches = execute_plan(input)?;
             operators::null_count_batches(batches)
         }
-        PhysicalPlan::ExplodeExec { input, column } => {
+        PhysicalPlan::ExplodeExec {
+            input,
+            column,
+            options,
+        } => {
             let batches = execute_plan(input)?;
-            operators::explode_batches(batches, column)
+            operators::explode_batches(batches, column, *options)
         }
         PhysicalPlan::ImplodeExec { input } => {
             let batches = execute_plan(input)?;

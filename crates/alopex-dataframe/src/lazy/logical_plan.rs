@@ -95,6 +95,7 @@ pub enum LogicalPlan {
     Explode {
         input: Box<LogicalPlan>,
         column: String,
+        options: crate::ExplodeOptions,
     },
     /// Implode columns into one row of list columns.
     Implode { input: Box<LogicalPlan> },
@@ -262,8 +263,15 @@ impl LogicalPlan {
                 out.push_str(&format!("{pad}null_count\n"));
                 input.fmt_into(out, indent + 1);
             }
-            LogicalPlan::Explode { input, column } => {
-                out.push_str(&format!("{pad}explode column={column}\n"));
+            LogicalPlan::Explode {
+                input,
+                column,
+                options,
+            } => {
+                out.push_str(&format!(
+                    "{pad}explode column={column} empty_as_null={} keep_nulls={}\n",
+                    options.empty_as_null, options.keep_nulls
+                ));
                 input.fmt_into(out, indent + 1);
             }
             LogicalPlan::Implode { input } => {

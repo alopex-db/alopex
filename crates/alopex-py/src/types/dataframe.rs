@@ -222,13 +222,20 @@ impl PyDataFrame {
     ) -> PyResult<Self> {
         self.ensure_access()?;
         reject_non_default(!more_columns.is_empty(), "multiple explode columns")?;
-        reject_non_default(empty_as_null.is_some(), "empty_as_null")?;
-        reject_non_default(!keep_nulls, "keep_nulls=False")?;
         let column = columns.extract::<String>().map_err(|_| {
             PyNotImplementedError::new_err("explode currently supports one column name")
         })?;
         self.inner
-            .explode(&column)
+            .clone()
+            .lazy()
+            .explode_with_options(
+                column,
+                alopex_dataframe::ExplodeOptions {
+                    empty_as_null: empty_as_null.unwrap_or(true),
+                    keep_nulls,
+                },
+            )
+            .collect()
             .map(|frame| Self::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
     }

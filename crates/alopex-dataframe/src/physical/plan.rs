@@ -293,6 +293,7 @@ pub enum PhysicalPlan {
     ExplodeExec {
         input: Box<PhysicalPlan>,
         column: String,
+        options: crate::ExplodeOptions,
     },
     /// Implode columns into one row of list columns.
     ImplodeExec { input: Box<PhysicalPlan> },
@@ -389,7 +390,12 @@ pub fn compile(logical: &LogicalPlan) -> Result<PhysicalPlan> {
         LogicalPlan::NullCount { input } => PhysicalPlan::NullCountExec {
             input: Box::new(compile(input)?),
         },
-        LogicalPlan::Explode { input, column } => PhysicalPlan::ExplodeExec {
+        LogicalPlan::Explode {
+            input,
+            column,
+            options,
+        } => PhysicalPlan::ExplodeExec {
+            options: *options,
             input: Box::new(compile(input)?),
             column: column.clone(),
         },

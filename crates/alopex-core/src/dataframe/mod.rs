@@ -241,8 +241,34 @@ pub fn list_contains<T: PartialEq>(values: &[Option<Vec<Option<T>>>], needle: &T
         .collect()
 }
 
+/// Row retention for empty lists and null lists when exploding a column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExplodeOptions {
+    /// Produce a single null element for an empty list.
+    pub empty_as_null: bool,
+    /// Produce a single null element for a null list.
+    pub keep_nulls: bool,
+}
+
+impl Default for ExplodeOptions {
+    fn default() -> Self {
+        Self {
+            empty_as_null: true,
+            keep_nulls: true,
+        }
+    }
+}
+
 /// Explode one list column into values and source row indexes.
 pub fn explode_list<T: Clone>(values: &[Option<Vec<Option<T>>>]) -> ExplodedColumn<T> {
+    explode_list_with_options(values, ExplodeOptions::default())
+}
+
+/// Explode lists according to the requested row retention rules.
+pub fn explode_list_with_options<T: Clone>(
+    values: &[Option<Vec<Option<T>>>],
+    options: ExplodeOptions,
+) -> ExplodedColumn<T> {
     let mut exploded = Vec::new();
     let mut source_rows = Vec::new();
     for (row_idx, list) in values.iter().enumerate() {
@@ -253,6 +279,8 @@ pub fn explode_list<T: Clone>(values: &[Option<Vec<Option<T>>>]) -> ExplodedColu
                     source_rows.push(row_idx);
                 }
             }
+            Some(_) if !options.empty_as_null => {}
+            None if !options.keep_nulls => {}
             Some(_) | None => {
                 exploded.push(None);
                 source_rows.push(row_idx);
