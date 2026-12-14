@@ -11,7 +11,7 @@ use alopex_dataframe::{
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray,
     ListArray, ListBuilder, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray,
-    UInt64Array,
+    UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{DataType, TimeUnit};
 use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
@@ -28,6 +28,7 @@ enum ColumnKind {
     Null,
     Float64,
     Int32,
+    UInt32,
     UInt64,
     Int64,
     TimestampMicros,
@@ -145,13 +146,21 @@ fn fill_scalar(
         (DataType::Null, t) => t.clone(),
         (t, u) if t == u => source,
         (
-            DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float64,
+            DataType::Int32
+            | DataType::Int64
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float64,
             DataType::Float64,
         ) => DataType::Float64,
         (DataType::Int32, DataType::Int64) => DataType::Int64,
         (DataType::Boolean, DataType::Int32 | DataType::Int64) => literal.data_type().clone(),
         (
-            DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float64,
+            DataType::Int32
+            | DataType::Int64
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float64,
             DataType::Boolean | DataType::Int32 | DataType::Int64,
         ) => source,
         _ => {
@@ -257,7 +266,7 @@ impl PySeries {
     }
 
     fn sum(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        use arrow::datatypes::{Float64Type, Int32Type, Int64Type, UInt64Type};
+        use arrow::datatypes::{Float64Type, Int32Type, Int64Type, UInt32Type, UInt64Type};
         use pyo3::IntoPyObjectExt;
         self.control.ensure_open()?;
         let chunks = self.inner.to_arrow();
@@ -265,6 +274,7 @@ impl PySeries {
             DataType::Null => Ok(py.None()),
             DataType::Int64 => sum_chunks::<Int64Type>(&chunks)?.into_py_any(py),
             DataType::Int32 => sum_chunks::<Int32Type>(&chunks)?.into_py_any(py),
+            DataType::UInt32 => sum_chunks::<UInt32Type>(&chunks)?.into_py_any(py),
             DataType::UInt64 => sum_chunks::<UInt64Type>(&chunks)?.into_py_any(py),
             DataType::Float64 => sum_chunks::<Float64Type>(&chunks)?.into_py_any(py),
             DataType::Boolean => {
@@ -289,6 +299,7 @@ impl PySeries {
             DataType::Float64
             | DataType::Int32
             | DataType::Int64
+            | DataType::UInt32
             | DataType::UInt64
             | DataType::Boolean => {}
             _ => {
@@ -659,6 +670,18 @@ pub struct PyExprStringNamespace(PyExpr);
 
 #[pymethods]
 impl PyExprStringNamespace {
+    fn replace(&self, pattern: String, value: String) -> PyResult<PyExpr> {
+        self.expression(|expr| expr.str().replace_first(pattern, value))
+    }
+
+    fn split(&self, by: String) -> PyResult<PyExpr> {
+        self.expression(|expr| expr.str().split(by))
+    }
+
+    fn len_chars(&self) -> PyResult<PyExpr> {
+        self.expression(|expr| expr.str().len_chars_u32())
+    }
+
     fn to_lowercase(&self) -> PyResult<PyExpr> {
         self.expression(|expr| expr.str().to_lowercase())
     }
@@ -1760,6 +1783,7 @@ fn logical_dtype<'py>(
         DataType::Boolean => "Boolean",
         DataType::Int32 => "Int32",
         DataType::Int64 => "Int64",
+        DataType::UInt32 => "UInt32",
         DataType::UInt64 => "UInt64",
         DataType::Float64 => "Float64",
         DataType::Utf8 | DataType::LargeUtf8 => "String",
@@ -1817,6 +1841,7 @@ fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
         "null" => Ok(ColumnKind::Null),
         "float64" => Ok(ColumnKind::Float64),
         "int32" => Ok(ColumnKind::Int32),
+        "uint32" => Ok(ColumnKind::UInt32),
         "uint64" => Ok(ColumnKind::UInt64),
         other => Err(PyValueError::new_err(format!(
             "unsupported DataFrame schema for column '{name}': {other}"
@@ -1864,6 +1889,7 @@ fn series_from_py(name: &str, values: &Bound<'_, PyAny>, kind: ColumnKind) -> Py
             Arc::new(NullArray::new(len))
         }
         ColumnKind::Int32 => Arc::new(Int32Array::from(values.extract::<Vec<Option<i32>>>()?)),
+        ColumnKind::UInt32 => Arc::new(UInt32Array::from(values.extract::<Vec<Option<u32>>>()?)),
         ColumnKind::UInt64 => Arc::new(UInt64Array::from(values.extract::<Vec<Option<u64>>>()?)),
         ColumnKind::Float64 => Arc::new(Float64Array::from(values.extract::<Vec<Option<f64>>>()?)),
         ColumnKind::ListUtf8 => list_utf8_from_py(values)?,
@@ -1972,6 +1998,10 @@ fn array_to_py_list(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
         DataType::Boolean => bool_array_to_py(py, array),
         DataType::Int32 => int32_array_to_py(py, array),
         DataType::Int64 => int64_array_to_py(py, array),
+        DataType::UInt32 => {
+            let values = downcast_array::<UInt32Array>(array, "UInt32Array")?;
+            Ok(PyList::new(py, values.iter())?.unbind())
+        }
         DataType::UInt64 => uint64_array_to_py(py, array),
         DataType::Timestamp(TimeUnit::Microsecond, _) => timestamp_array_to_py(py, array),
         DataType::List(field) if field.data_type() == &DataType::Utf8 => {

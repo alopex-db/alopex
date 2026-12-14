@@ -4,7 +4,8 @@ use std::sync::Arc;
 use alopex_core::dataframe as core_df;
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray,
-    ListArray, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray, UInt64Array,
+    ListArray, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray, UInt32Array,
+    UInt64Array,
 };
 use arrow::datatypes::{DataType, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -542,6 +543,20 @@ fn eval_string_function(input: &ArrayRef, function: &StringFunction) -> Result<A
             pattern,
             replacement,
         ))?)),
+        StringFunction::ReplaceFirst {
+            pattern,
+            replacement,
+        } => Ok(utf8_from_core(core_to_df_result(
+            core_df::str_replace_first(&values, pattern, replacement),
+        )?)),
+        StringFunction::LenCharsU32 => {
+            let lengths = core_df::str_len_chars(&values)
+                .into_iter()
+                .map(|n| n.map(u32::try_from).transpose())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| DataFrameError::invalid_operation("string length exceeds UInt32"))?;
+            Ok(Arc::new(UInt32Array::from(lengths)))
+        }
         StringFunction::StripChars { chars } => Ok(utf8_from_core(core_df::str_strip_chars(
             &values,
             chars.as_deref(),

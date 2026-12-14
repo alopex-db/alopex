@@ -656,6 +656,33 @@
       "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
       "issue": 722,
       "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.replace",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
+      "issue": 722,
+      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.split",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
+      "issue": 722,
+      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.len_chars",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
+      "issue": 722,
+      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
     }
   ],
   "entries": [
@@ -4145,9 +4172,11 @@
     {
       "surface": "Expr.str",
       "api": "Expr.str.len_chars",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
+      "issue": 722,
+      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr.str",
@@ -4173,9 +4202,11 @@
     {
       "surface": "Expr.str",
       "api": "Expr.str.replace",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
+      "issue": 722,
+      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr.str",
@@ -4208,9 +4239,11 @@
     {
       "surface": "Expr.str",
       "api": "Expr.str.split",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
+      "issue": 722,
+      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr.str",
