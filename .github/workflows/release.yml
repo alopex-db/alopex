@@ -289,11 +289,24 @@ jobs:
             --asset-dir artifacts --tag "$RELEASE_TAG_NAME" --tag-sha "$RELEASE_TARGET_SHA" \
             --output "${envelope}"
 
+      - name: Generate categorized release notes
+        id: git-cliff
+        # Release notes are prose only; a failure falls back to GitHub's generated notes.
+        continue-on-error: true
+        uses: orhun/git-cliff-action@v4
+        with:
+          version: v2.14.2
+          config: .github/cliff.toml
+          args: --unreleased --tag ${{ env.RELEASE_TAG_NAME }} --strip header
+        env:
+          OUTPUT: ${{ runner.temp }}/release-notes.md
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG_NAME }}
-          generate_release_notes: true
+          body_path: ${{ steps.git-cliff.outcome == 'success' && steps.git-cliff.outputs.changelog || '' }}
+          generate_release_notes: ${{ steps.git-cliff.outcome != 'success' }}
           prerelease: true
           overwrite_files: false
         env:
@@ -711,11 +724,24 @@ jobs:
             --stable-tag "${RELEASE_TAG_NAME}" --stable-sha "${RELEASE_TARGET_SHA}" \
             --rc-tag "${RC_TAG}"
           mv "${manifest}" "${candidate_dir}/${manifest_name}"
+      - name: Generate categorized release notes
+        id: git-cliff
+        # Release notes are prose only; a failure falls back to GitHub's generated notes.
+        continue-on-error: true
+        uses: orhun/git-cliff-action@v4
+        with:
+          version: v2.14.2
+          config: .github/cliff.toml
+          args: --latest --strip header
+        env:
+          OUTPUT: ${{ runner.temp }}/release-notes.md
+
       - name: Create stable GitHub Release from qualified bytes
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG_NAME }}
-          generate_release_notes: true
+          body_path: ${{ steps.git-cliff.outcome == 'success' && steps.git-cliff.outputs.changelog || '' }}
+          generate_release_notes: ${{ steps.git-cliff.outcome != 'success' }}
           make_latest: "true"
           overwrite_files: false
         env:
