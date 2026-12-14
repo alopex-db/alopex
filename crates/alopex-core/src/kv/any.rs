@@ -1243,8 +1243,13 @@ mod tests {
             let middle = damaged.len() / 2;
             damaged[middle] ^= 1;
             std::fs::write(&file, &damaged).unwrap();
+            // The table was fully checksummed by the visits above, so an early-stopping visit
+            // no longer re-reads the whole file; any visit that reaches the damaged block is
+            // still rejected by that block's own CRC.
             assert!(matches!(
-                tx.visit_entries_admitted(range, false, &budget, &mut first),
+                tx.visit_entries_admitted(range, true, &budget, &mut |_, _| Ok(
+                    VisitFlow::Continue(())
+                )),
                 Err(VisitError::Storage(crate::error::Error::ChecksumMismatch))
             ));
             assert_eq!(budget.live.get(), 0);

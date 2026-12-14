@@ -213,3 +213,75 @@ fn range_scans_and_cursors_open_each_table_once() {
     // scan or cursor (the old path opened 4 tables x 2 readers x 3 rounds = 24 times).
     assert_eq!(store.test_sstable_open_count(), 4);
 }
+
+/// Admitted visits (full-text posting and row lookups) used to re-read and re-checksum every
+/// overlapping table on every call. Each table is now fully checksummed once per process; later
+/// visits keep the structural checks, per-block CRCs and memory admission, and see the same rows.
+#[test]
+fn admitted_visits_checksum_each_table_once_and_still_reject_corruption() {
+    use crate::kv::{ReadAdmission, VisitFlow, VisitSelection};
+    struct Free;
+    impl ReadAdmission for Free {
+        fn reserve(&self, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn release(&self, _: usize) {}
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_at(dir.path());
+    for round in 0..3u32 {
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        for i in 0..50u32 {
+            tx.put(key(i), vec![round as u8]).unwrap();
+        }
+        tx.commit_self().unwrap();
+        store.flush().unwrap();
+    }
+    let visit = |store: &LsmKV| {
+        let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+        let mut rows = Vec::new();
+        tx.visit_entries_admitted(
+            VisitSelection::Range(&key(10), &key(20)),
+            true,
+            &Free,
+            &mut |k, v| {
+                rows.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+                Ok(VisitFlow::Continue(()))
+            },
+        )
+        .unwrap();
+        rows
+    };
+    let passes = || sstable::FILE_CRC_PASSES.with(std::cell::Cell::get);
+    sstable::FILE_CRC_PASSES.with(|c| c.set(0));
+    store.sstable_readers.verified.lock().unwrap().clear();
+    let first = visit(&store);
+    assert_eq!(passes(), 3, "first visit checks each of the 3 tables");
+    for _ in 0..5 {
+        assert_eq!(visit(&store), first);
+    }
+    assert_eq!(passes(), 3, "later visits do not re-read whole files");
+    assert_eq!(first.len(), 10);
+    assert!(first
+        .iter()
+        .all(|(_, v)| v.as_deref() == Some([2u8].as_slice())));
+
+    // Corrupt a data block of the newest table: the per-block CRC still rejects the read.
+    let newest = store.levels.read().unwrap()[0].last().unwrap().id;
+    let path = store.sst_dir.join(format!("{newest}.sst"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[HEADER_PROBE] ^= 0xFF;
+    std::fs::write(&path, bytes).unwrap();
+    let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+    assert!(tx
+        .visit_entries_admitted(
+            VisitSelection::Range(&key(10), &key(20)),
+            true,
+            &Free,
+            &mut |_, _| Ok(VisitFlow::Continue(())),
+        )
+        .is_err());
+}
+
+/// A byte inside the first data block (just past the fixed-size file header).
+const HEADER_PROBE: usize = 40;

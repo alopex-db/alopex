@@ -205,6 +205,9 @@ fn record_test_sstable_open() {
 #[derive(Default)]
 struct SSTableReaderCache {
     readers: Mutex<HashMap<u64, Arc<Mutex<SSTableReader>>>>,
+    /// Table ids whose whole-file CRC passed in this process. Tables are immutable and ids only
+    /// grow, so this survives reader-cache eviction (one u64 per table).
+    verified: Mutex<HashSet<u64>>,
 }
 
 impl SSTableReaderCache {
@@ -243,7 +246,22 @@ impl SSTableReaderCache {
         if cache.len() >= SSTABLE_READER_CACHE_LIMIT {
             cache.clear();
         }
+        self.mark_verified(file_id);
         Ok(Arc::clone(cache.entry(file_id).or_insert(opened)))
+    }
+
+    fn is_verified(&self, file_id: u64) -> bool {
+        self.verified
+            .lock()
+            .expect("lsm sstable verified set poisoned")
+            .contains(&file_id)
+    }
+
+    fn mark_verified(&self, file_id: u64) {
+        self.verified
+            .lock()
+            .expect("lsm sstable verified set poisoned")
+            .insert(file_id);
     }
 }
 
@@ -1284,6 +1302,11 @@ impl LsmKV {
             .lock()
             .expect("lsm sstable reader cache poisoned")
             .clear();
+        self.sstable_readers
+            .verified
+            .lock()
+            .expect("lsm sstable verified set poisoned")
+            .clear();
     }
 
     /// Return the current thread's test-only SSTable file-open count.
@@ -1500,7 +1523,14 @@ impl LsmKV {
             let mut path = std::path::PathBuf::with_capacity(capacity);
             path.push(&self.sst_dir);
             path.push(std::str::from_utf8(&name[..used]).expect("ASCII table name"));
-            readers.push(sstable::AdmittedSSTableReader::open(&path, admit).map_err(err)?);
+            let verified = self.sstable_readers.is_verified(meta.id);
+            readers.push(
+                sstable::AdmittedSSTableReader::open_checked(&path, !verified, admit)
+                    .map_err(err)?,
+            );
+            if !verified {
+                self.sstable_readers.mark_verified(meta.id);
+            }
         }
         let mut lower: Option<(Vec<u8>, Lease<'_>)> = None;
         loop {

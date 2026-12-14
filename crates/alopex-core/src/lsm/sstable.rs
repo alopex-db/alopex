@@ -828,6 +828,15 @@ impl SSTableWriter {
 }
 
 fn validated_file(path: &Path) -> Result<(File, SSTableHeader, SSTableFooter, CompressionType)> {
+    checked_file(path, true)
+}
+
+/// Structural checks always run. The whole-file CRC pass is skipped only when the caller already
+/// verified this immutable file earlier in the process; block CRCs are still checked on every read.
+fn checked_file(
+    path: &Path,
+    verify_file_crc: bool,
+) -> Result<(File, SSTableHeader, SSTableFooter, CompressionType)> {
     let mut file = OpenOptions::new().read(true).open(path)?;
     let file_len = file.metadata()?.len();
     if file_len < (HEADER_SIZE + FOOTER_SIZE) as u64 {
@@ -886,6 +895,20 @@ fn validated_file(path: &Path) -> Result<(File, SSTableHeader, SSTableFooter, Co
     }
 
     // Validate file CRC.
+    if verify_file_crc {
+        verify_file_crc32(&mut file, data_end, footer.file_crc32)?;
+    }
+
+    // Decode compression from header flags/reserved.
+    let compression_flag = (header.flags & FLAG_COMPRESSION_MASK) >> 1;
+    let zstd_level = ((header.reserved >> 8) & 0x00FF) as i32;
+    let compression = compression_from_flag(compression_flag, zstd_level)?;
+    Ok((file, header, footer, compression))
+}
+
+fn verify_file_crc32(file: &mut File, data_end: u64, expected: u32) -> Result<()> {
+    #[cfg(test)]
+    FILE_CRC_PASSES.with(|c| c.set(c.get() + 1));
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = crc32fast::Hasher::new();
     let mut remaining = data_end;
@@ -896,17 +919,14 @@ fn validated_file(path: &Path) -> Result<(File, SSTableHeader, SSTableFooter, Co
         hasher.update(&buf[..chunk]);
         remaining -= chunk as u64;
     }
-    let computed = hasher.finalize();
-    if computed != footer.file_crc32 {
+    if hasher.finalize() != expected {
         return Err(Error::ChecksumMismatch);
     }
-
-    // Decode compression from header flags/reserved.
-    let compression_flag = (header.flags & FLAG_COMPRESSION_MASK) >> 1;
-    let zstd_level = ((header.reserved >> 8) & 0x00FF) as i32;
-    let compression = compression_from_flag(compression_flag, zstd_level)?;
-    Ok((file, header, footer, compression))
+    Ok(())
 }
+
+#[cfg(test)]
+std::thread_local! { pub(crate) static FILE_CRC_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
 #[cfg(test)]
 std::thread_local! { pub(crate) static ADMITTED_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -952,7 +972,17 @@ fn index_record<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<(u64, u32, &'a [
 impl<L> AdmittedSSTableReader<L> {
     /// Validate the file and retain an admitted serialized index. Bloom bits stay on disk.
     pub fn open(path: &Path, admit: impl Fn(usize) -> Result<L>) -> Result<Self> {
-        let (mut file, _, footer, compression) = validated_file(path)?;
+        Self::open_checked(path, true, admit)
+    }
+
+    /// Like [`Self::open`], but skips the whole-file CRC pass when `verify_file_crc` is false.
+    /// Callers pass false only for an immutable table this process has already fully verified.
+    pub(crate) fn open_checked(
+        path: &Path,
+        verify_file_crc: bool,
+        admit: impl Fn(usize) -> Result<L>,
+    ) -> Result<Self> {
+        let (mut file, _, footer, compression) = checked_file(path, verify_file_crc)?;
         let compression = compression_to_v2(compression);
         if !compression.is_available() {
             return Err(Error::InvalidFormat("SSTable codec unavailable".into()));
