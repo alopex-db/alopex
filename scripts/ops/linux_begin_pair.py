@@ -8,13 +8,17 @@ machine details stay in the private evidence archive.
 """
 
 import argparse
+import copy
 import hashlib
 import json
+import math
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+import time
 
 OPS = Path(__file__).resolve().parent
 REPO = OPS.parents[1]
@@ -141,22 +145,60 @@ def execute_admitted_cell(
     return execute_cell(profile, budget, config)
 
 
-def execute_admitted_matrix(pair, manifests, private, profile_for_cell, budget):
-    """Run after same-job environment qualification, under its bounded Budget.
+def selected_inputs(pair, manifests, candidate, candidate_manifest_sha256):
+    require(candidate != BASELINE, "candidate equals before source")
+    selections = {
+        "before": (BASELINE, BASELINE_MANIFEST),
+        "candidate": (candidate, candidate_manifest_sha256),
+    }
+    for arm, (source, manifest_sha256) in selections.items():
+        require(
+            pair["subjects"][arm] == identity(manifests[arm], source, manifest_sha256),
+            "prepared pair differs from selected product",
+        )
 
-    The caller owns the live admission decision, matrix deadline and outer
-    archive collection. Cell profiles must retain that job's security policy.
-    Keep the original execution exception and all completed rows on failure.
+
+def cell_profile(qualified, cell, assets, deadline):
+    # The outer job reserves cleanup time when choosing the matrix deadline.
+    require(
+        math.isfinite(deadline)
+        and time.monotonic() + qualified["limits"]["run_seconds"] <= deadline,
+        "insufficient matrix time for next cell",
+    )
+    profile = copy.deepcopy(qualified)
+    profile.update(run_id=cell["id"], assets=str(assets))
+    return profile
+
+
+def execute_admitted_matrix(
+    pair, manifests, private, *, candidate, candidate_manifest_sha256, budget, deadline
+):
+    """After live S04 admission, recheck this job's #804 proof and selected builds.
+
+    This function grants no S04 admission. The measurement workflow owns the
+    live checks, overall deadline, cleanup reserve and outer archive collection.
     """
+    from s04_same_job_capture import accepted_inputs
+
     rows = []
     cells = plan()
     require(len(pair["cells"]) == len(cells), "incomplete prepared matrix")
+    require(os.environ.get("RUNNER_TEMP"), "selected runner is required")
+    qualified, *_ = accepted_inputs(
+        Path(os.environ["RUNNER_TEMP"]) / "alopex-804-qualification"
+    )
+    require(
+        budget.config == qualified["storage"], "budget differs from qualified storage"
+    )
+    selected_inputs(pair, manifests, candidate, candidate_manifest_sha256)
     private.mkdir(mode=0o700, parents=True, exist_ok=False)
     for ordinal, cell in enumerate(cells):
         budget.before("accept")
         with tempfile.TemporaryDirectory(dir=private) as temporary:
             destination = Path(temporary) / "input"
-            profile = profile_for_cell(cell, destination / "assets.json")
+            profile = cell_profile(
+                qualified, cell, destination / "assets.json", deadline
+            )
             result = execute_admitted_cell(
                 pair, ordinal, manifests[cell["subject"]], destination, profile, budget
             )

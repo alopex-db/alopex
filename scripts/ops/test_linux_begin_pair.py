@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import tempfile
+import time
 import unittest
 
 import linux_begin_pair as pair
@@ -35,7 +36,48 @@ class LinuxBeginPairTests(unittest.TestCase):
 
     def test_incomplete_matrix_stops_before_runtime(self):
         with self.assertRaisesRegex(ValueError, "incomplete prepared matrix"):
-            pair.execute_admitted_matrix({"cells": []}, {}, None, None, None)
+            pair.execute_admitted_matrix(
+                {"cells": []},
+                {},
+                None,
+                candidate=None,
+                candidate_manifest_sha256=None,
+                budget=None,
+                deadline=0,
+            )
+
+    def test_cell_cannot_change_the_qualified_environment(self):
+        original = {
+            "run_id": "qualified",
+            "assets": "qualified-assets",
+            "docker_context": "selected",
+            "limits": {"run_seconds": 20},
+            "security": {"profile": "selected-policy"},
+            "storage": {"roots": ["owned"]},
+            "cpu": {"client": [1], "server": [2]},
+        }
+        cell = pair.plan()[0]
+        profile = pair.cell_profile(
+            original, cell, Path("new-assets"), time.monotonic() + 60
+        )
+        self.assertEqual(
+            profile, {**original, "run_id": cell["id"], "assets": "new-assets"}
+        )
+        profile["storage"]["roots"].append("outside")
+        self.assertEqual(original["storage"]["roots"], ["owned"])
+
+    def test_cell_deadline_includes_full_run(self):
+        for deadline in (time.monotonic() + 5, float("inf"), float("nan")):
+            with (
+                self.subTest(deadline=deadline),
+                self.assertRaisesRegex(ValueError, "insufficient matrix time"),
+            ):
+                pair.cell_profile(
+                    {"limits": {"run_seconds": 20}},
+                    pair.plan()[0],
+                    Path("unused"),
+                    deadline,
+                )
 
     def test_operator_hashes_match_frozen_linux_timers(self):
         self.assertEqual(len(pair.operators()), 2)
