@@ -744,7 +744,8 @@ impl LsmKV {
 
         #[cfg(not(target_arch = "wasm32"))]
         overflow::check_container_access(container_path.as_deref(), overflow.is_some())?;
-        Self::restore_from_container(&data_dir, container_path.as_deref(), &config, &metrics)?;
+        let restored =
+            Self::restore_from_container(&data_dir, container_path.as_deref(), &config, &metrics)?;
 
         crate::storage::publication::create_dir_all(&data_dir)?;
         let wal_path = data_dir.join(container::SIDECAR_WAL_FILE);
@@ -886,7 +887,12 @@ impl LsmKV {
         };
         let wal_used_bytes = wal_writer.used_bytes();
         let next_sstable_id = next_sstable_id_from_dir(&sst_dir)?;
-        let (levels, opened_readers) = load_sstable_levels(&sst_dir, config.compaction.max_levels)?;
+        let prechecked = restored.clone().unwrap_or_default();
+        let (levels, opened_readers) =
+            load_sstable_levels(&sst_dir, config.compaction.max_levels, &prechecked)?;
+        // A store rebuilt from the container whose WAL replayed nothing holds exactly what the
+        // container holds, so closing it must not rewrite the container.
+        let container_current = restored.is_some() && recovered.min_timestamp().is_none();
         let sstable_readers = SSTableReaderCache::default();
         for (file_id, reader) in opened_readers {
             // Loading already validated each file; keep the reader so the first lookup after
@@ -913,7 +919,7 @@ impl LsmKV {
             #[cfg(not(target_arch = "wasm32"))]
             overflow: overflow_state,
             dirty: AtomicBool::new(false),
-            container_current: AtomicBool::new(false),
+            container_current: AtomicBool::new(container_current),
             closed: AtomicBool::new(false),
             data_dir,
             sst_dir,
@@ -947,18 +953,18 @@ impl LsmKV {
         container_path: Option<&Path>,
         config: &LsmKVConfig,
         metrics: &LsmMetrics,
-    ) -> Result<()> {
+    ) -> Result<Option<std::collections::HashSet<u64>>> {
         let Some(container_path) = container_path else {
-            return Ok(());
+            return Ok(None);
         };
         if container::sidecar_is_live(data_dir) {
             // Two-file steady state while running: the sidecar is authoritative.
-            return Ok(());
+            return Ok(None);
         }
         if container::is_legacy_marker(container_path) {
             // Either no container at all, or the v0.8.6 zero-byte marker. Both mean
             // "there is nothing to restore"; fall through to the normal open path.
-            return Ok(());
+            return Ok(None);
         }
         if data_dir.exists() {
             // A sidecar without a WAL is the debris of an interrupted prune. The
@@ -975,7 +981,7 @@ impl LsmKV {
             bytes_read = outcome.bytes_read,
             "Rehydrated a sidecar working directory from a single .alopex container"
         );
-        Ok(())
+        Ok(Some(outcome.restored_file_ids))
     }
 
     /// WASM has no container writer, so nothing ever converges there.
@@ -985,8 +991,8 @@ impl LsmKV {
         _container_path: Option<&Path>,
         _config: &LsmKVConfig,
         _metrics: &LsmMetrics,
-    ) -> Result<()> {
-        Ok(())
+    ) -> Result<Option<std::collections::HashSet<u64>>> {
+        Ok(None)
     }
 
     /// The `.alopex` container this store converges into, if any.
@@ -2218,95 +2224,18 @@ impl LsmKV {
         false
     }
 
-    fn scan_prefix_visible(
-        &self,
-        prefix: &[u8],
-        read_timestamp: u64,
-    ) -> BTreeMap<Key, crate::lsm::memtable::MemTableEntry> {
-        let active = self
-            .active_memtable
-            .read()
-            .expect("lsm active_memtable lock poisoned");
-        // MemTable returns sorted, unique visible user keys. Bulk construction
-        // avoids searching the growing tree again for every active entry.
-        let mut out: BTreeMap<Key, crate::lsm::memtable::MemTableEntry> = active
-            .scan_prefix(prefix, read_timestamp)
-            .into_iter()
-            .collect();
-
-        let imm = self
-            .immutable_memtables
-            .read()
-            .expect("lsm immutable_memtables lock poisoned");
-        for t in imm.iter().rev() {
-            for (k, e) in t.scan_prefix(prefix, read_timestamp) {
-                match out.get(&k) {
-                    None => {
-                        out.insert(k, e);
-                    }
-                    Some(cur) => {
-                        let better = (e.timestamp > cur.timestamp)
-                            || (e.timestamp == cur.timestamp && e.sequence > cur.sequence);
-                        if better {
-                            out.insert(k, e);
-                        }
-                    }
-                }
-            }
-        }
-
-        // SSTable もマージ（L0→Ln、同一キーは新しい timestamp/sequence を採用）。
+    fn scan_prefix_visible(&self, prefix: &[u8], read_timestamp: u64) -> Vec<VisibleEntry> {
         let prefix_end = lexical_prefix_end(prefix);
-        let levels = self.levels.read().expect("lsm levels lock poisoned");
-        for level in levels.iter() {
-            for meta in level.iter() {
-                if meta.key_range.last_key.as_slice() < prefix
-                    || prefix_end
-                        .as_ref()
-                        .is_some_and(|end| meta.key_range.first_key.as_slice() >= end.as_slice())
-                {
-                    continue;
-                }
-                let Ok(reader) = self.sstable_reader(meta.id) else {
-                    continue;
-                };
-                let Ok(mut reader) = reader.lock() else {
-                    continue;
-                };
-                let Ok(entries) = reader.scan_prefix_with_buffer_pool(
-                    &self.buffer_pool,
-                    &self.metrics,
-                    meta.id,
-                    prefix,
-                    read_timestamp,
-                ) else {
-                    continue;
-                };
-                for e in entries {
-                    let k = e.key.clone();
-                    let candidate = crate::lsm::memtable::MemTableEntry {
-                        value: e.value,
-                        timestamp: e.timestamp,
-                        sequence: e.sequence,
-                    };
-                    match out.get(&k) {
-                        None => {
-                            out.insert(k, candidate);
-                        }
-                        Some(cur) => {
-                            let better = (candidate.timestamp > cur.timestamp)
-                                || (candidate.timestamp == cur.timestamp
-                                    && candidate.sequence > cur.sequence);
-                            if better {
-                                out.insert(k, candidate);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        out
+        let end = prefix_end.as_deref().unwrap_or(&[]);
+        self.collect_visible_runs(
+            end,
+            prefix,
+            |t| t.scan_prefix(prefix, read_timestamp),
+            |t| t.scan_prefix(prefix, read_timestamp),
+            |reader, pool, metrics, id| {
+                reader.scan_prefix_with_buffer_pool(pool, metrics, id, prefix, read_timestamp)
+            },
+        )
     }
 
     fn scan_range_visible(
@@ -2314,36 +2243,53 @@ impl LsmKV {
         start: &[u8],
         end: &[u8],
         read_timestamp: u64,
-    ) -> BTreeMap<Key, crate::lsm::memtable::MemTableEntry> {
-        let active = self
-            .active_memtable
-            .read()
-            .expect("lsm active_memtable lock poisoned");
-        // Preserve the same versions and merge priority while constructing the
-        // already ordered active range without repeated per-key tree searches.
-        let mut out: BTreeMap<Key, crate::lsm::memtable::MemTableEntry> = active
-            .scan_range(start, end, read_timestamp)
-            .into_iter()
-            .collect();
+    ) -> Vec<VisibleEntry> {
+        self.collect_visible_runs(
+            end,
+            start,
+            |t| t.scan_range(start, end, read_timestamp),
+            |t| t.scan_range(start, end, read_timestamp),
+            |reader, pool, metrics, id| {
+                reader.scan_range_with_buffer_pool(pool, metrics, id, start, end, read_timestamp)
+            },
+        )
+    }
 
-        let imm = self
-            .immutable_memtables
-            .read()
-            .expect("lsm immutable_memtables lock poisoned");
-        for t in imm.iter().rev() {
-            for (k, e) in t.scan_range(start, end, read_timestamp) {
-                match out.get(&k) {
-                    None => {
-                        out.insert(k, e);
-                    }
-                    Some(cur) => {
-                        let better = (e.timestamp > cur.timestamp)
-                            || (e.timestamp == cur.timestamp && e.sequence > cur.sequence);
-                        if better {
-                            out.insert(k, e);
-                        }
-                    }
-                }
+    /// Gather each source's sorted visible run (active, immutables, then every SSTable whose
+    /// key range meets `[start, end)`) and merge them into one ascending, key-unique list.
+    ///
+    /// Every source already returns ascending, key-unique entries, so the runs are merged
+    /// with [`merge_visible_runs`] instead of inserting every key into a `BTreeMap`: the old
+    /// merge paid a tree search, an allocation and a key clone per entry per source, which
+    /// dominated full-table scans.
+    fn collect_visible_runs(
+        &self,
+        end: &[u8],
+        start: &[u8],
+        active_scan: impl Fn(&MemTable) -> Vec<VisibleEntry>,
+        immutable_scan: impl Fn(&ImmutableMemTable) -> Vec<VisibleEntry>,
+        sstable_scan: impl Fn(
+            &mut SSTableReader,
+            &BufferPool,
+            &LsmMetrics,
+            u64,
+        ) -> Result<Vec<crate::lsm::sstable::SSTableEntry>>,
+    ) -> Vec<VisibleEntry> {
+        let mut runs: Vec<Vec<VisibleEntry>> = Vec::new();
+        {
+            let active = self
+                .active_memtable
+                .read()
+                .expect("lsm active_memtable lock poisoned");
+            runs.push(active_scan(&active));
+        }
+        {
+            let imm = self
+                .immutable_memtables
+                .read()
+                .expect("lsm immutable_memtables lock poisoned");
+            for t in imm.iter().rev() {
+                runs.push(immutable_scan(t));
             }
         }
 
@@ -2364,44 +2310,91 @@ impl LsmKV {
                 let Ok(mut reader) = reader.lock() else {
                     continue;
                 };
-                let Ok(entries) = reader.scan_range_with_buffer_pool(
-                    &self.buffer_pool,
-                    &self.metrics,
-                    meta.id,
-                    start,
-                    end,
-                    read_timestamp,
-                ) else {
+                let Ok(entries) =
+                    sstable_scan(&mut reader, &self.buffer_pool, &self.metrics, meta.id)
+                else {
                     continue;
                 };
-                for e in entries {
-                    let k = e.key.clone();
-                    let candidate = crate::lsm::memtable::MemTableEntry {
-                        value: e.value,
-                        timestamp: e.timestamp,
-                        sequence: e.sequence,
-                    };
-                    match out.get(&k) {
-                        None => {
-                            out.insert(k, candidate);
-                        }
-                        Some(cur) => {
-                            let better = (candidate.timestamp > cur.timestamp)
-                                || (candidate.timestamp == cur.timestamp
-                                    && candidate.sequence > cur.sequence);
-                            if better {
-                                out.insert(k, candidate);
-                            }
-                        }
-                    }
-                }
+                runs.push(
+                    entries
+                        .into_iter()
+                        .map(|e| {
+                            (
+                                e.key,
+                                crate::lsm::memtable::MemTableEntry {
+                                    value: e.value,
+                                    timestamp: e.timestamp,
+                                    sequence: e.sequence,
+                                },
+                            )
+                        })
+                        .collect(),
+                );
             }
         }
-
-        out
+        merge_visible_runs(runs)
     }
 }
 
+/// Overlay a transaction's pending writes on a snapshot scan, dropping tombstones.
+///
+/// Both inputs are ascending and key-unique; a pending write replaces the snapshot's
+/// version of the same key, and a pending delete hides it.
+fn overlay_visible(
+    base: Vec<VisibleEntry>,
+    overlay: Vec<(Key, Option<Value>)>,
+) -> Vec<(Key, Value)> {
+    if overlay.is_empty() {
+        return base
+            .into_iter()
+            .filter_map(|(k, e)| e.value.map(|v| (k, v)))
+            .collect();
+    }
+    let mut out = Vec::with_capacity(base.len() + overlay.len());
+    let mut base = base.into_iter().peekable();
+    for (key, pending) in overlay {
+        while let Some((k, e)) = base.next_if(|(k, _)| k < &key) {
+            if let Some(v) = e.value {
+                out.push((k, v));
+            }
+        }
+        let _ = base.next_if(|(k, _)| k == &key);
+        if let Some(v) = pending {
+            out.push((key, v));
+        }
+    }
+    out.extend(base.filter_map(|(k, e)| e.value.map(|v| (k, v))));
+    out
+}
+
+/// One visible version of a user key, as the snapshot scans return it.
+type VisibleEntry = (Key, crate::lsm::memtable::MemTableEntry);
+
+/// Merge ascending per-source runs into one ascending list holding, for each key, the
+/// version with the greatest `(timestamp, sequence)`.
+///
+/// The runs are concatenated and sorted with the standard library's stable, run-adaptive
+/// merge sort, which detects the already sorted runs and merges them in `O(n log k)`
+/// comparisons; ties on a key are ordered newest first and `dedup_by` keeps that one.
+/// This is the same winner the previous `BTreeMap` merge picked.
+fn merge_visible_runs(mut runs: Vec<Vec<VisibleEntry>>) -> Vec<VisibleEntry> {
+    runs.retain(|run| !run.is_empty());
+    if runs.len() == 1 {
+        return runs.pop().unwrap_or_default();
+    }
+    let total = runs.iter().map(Vec::len).sum();
+    let mut all = Vec::with_capacity(total);
+    for run in runs {
+        all.extend(run);
+    }
+    all.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.timestamp.cmp(&a.1.timestamp))
+            .then_with(|| b.1.sequence.cmp(&a.1.sequence))
+    });
+    all.dedup_by(|later, earlier| later.0 == earlier.0);
+    all
+}
 /// Best-effort convergence when a handle is released without an explicit close.
 ///
 /// The issue this fixes (#178) reproduces through `open` → commit → normal exit,
@@ -2496,7 +2489,14 @@ fn table_may_beat(
 /// SSTable levels found on disk, plus the readers opened (and validated) while finding them.
 type LoadedLevels = (Vec<Vec<SSTableMeta>>, Vec<(u64, SSTableReader)>);
 
-fn load_sstable_levels(dir: &Path, max_levels: usize) -> Result<LoadedLevels> {
+/// `prechecked` names tables whose exact bytes were just verified against the container's
+/// section checksum while being restored; re-checksumming each whole file would read every
+/// byte of the database a second time on open. Block CRCs are still checked on every read.
+fn load_sstable_levels(
+    dir: &Path,
+    max_levels: usize,
+    prechecked: &std::collections::HashSet<u64>,
+) -> Result<LoadedLevels> {
     let mut levels = vec![Vec::new(); max_levels];
     let mut readers = Vec::new();
     if max_levels == 0 || !dir.exists() {
@@ -2515,7 +2515,7 @@ fn load_sstable_levels(dir: &Path, max_levels: usize) -> Result<LoadedLevels> {
         let Ok(file_id) = stem.parse::<u64>() else {
             continue;
         };
-        let reader = match SSTableReader::open(&path) {
+        let reader = match SSTableReader::open_checked(&path, !prechecked.contains(&file_id)) {
             Ok(reader) => reader,
             Err(err) => {
                 warn!(error = %err, path = ?path, "Skipping unreadable SSTable");
@@ -2614,6 +2614,14 @@ impl<'a> LsmTransaction<'a> {
         }
     }
 
+    /// Whether reads must be remembered for commit-time conflict validation.
+    ///
+    /// Only read-write transactions validate their read set; a read-only one commits
+    /// without looking at it, so recording reads there is pure overhead.
+    fn tracks_reads(&self) -> bool {
+        self.mode != TxnMode::ReadOnly
+    }
+
     fn capture_journal_before(&mut self, key: &Key) -> Result<()> {
         if !self.journal_before.contains_key(key) {
             // Unlike the legacy infallible get path, a journal must not turn a
@@ -2692,7 +2700,7 @@ impl<'a> LsmTransaction<'a> {
             (None, None) => return Ok(None),
         };
         // Physical candidates newer than the snapshot consume work, not the read set.
-        if observed {
+        if observed && self.tracks_reads() {
             self.read_set.insert(key.clone());
         }
         state.last_key = Some(key.clone());
@@ -2836,7 +2844,9 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
             return Ok(v.clone());
         }
 
-        self.read_set.insert(key.clone());
+        if self.tracks_reads() {
+            self.read_set.insert(key.clone());
+        }
         let entry = self.store.get_visible_at(key, self.start_ts);
         Ok(entry.and_then(|e| e.value))
     }
@@ -2877,34 +2887,19 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         &mut self,
         prefix: &[u8],
     ) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
-        let mut map: BTreeMap<Key, Option<Value>> = self
-            .store
-            .scan_prefix_visible(prefix, self.start_ts)
-            .into_iter()
-            .map(|(k, e)| (k, e.value))
-            .collect();
-
-        // スナップショットで観測したキーは read_set に入れる（read-write conflict 検出の最低限）。
-        self.read_set.extend(map.keys().cloned());
-
-        let overlays: Vec<(Key, Option<Value>)> = self
+        let base = self.store.scan_prefix_visible(prefix, self.start_ts);
+        let overlay: Vec<(Key, Option<Value>)> = self
             .write_iter_prefix(prefix)
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        for (k, v) in overlays {
-            self.read_set.insert(k.clone());
-            match v {
-                Some(val) => {
-                    map.insert(k, Some(val));
-                }
-                None => {
-                    map.remove(&k);
-                }
-            }
+        // Observed keys feed read-write conflict detection at commit. A read-only
+        // transaction never validates its reads (`commit_self` returns early), so it
+        // skips hashing and cloning every scanned key.
+        if self.tracks_reads() {
+            self.read_set.extend(base.iter().map(|(k, _)| k.clone()));
+            self.read_set.extend(overlay.iter().map(|(k, _)| k.clone()));
         }
-
-        let iter = map.into_iter().filter_map(|(k, v)| v.map(|vv| (k, vv)));
-        Ok(Box::new(iter))
+        Ok(Box::new(overlay_visible(base, overlay).into_iter()))
     }
 
     fn scan_range(
@@ -2912,35 +2907,20 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         start: &[u8],
         end: &[u8],
     ) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
-        let mut map: BTreeMap<Key, Option<Value>> = self
-            .store
-            .scan_range_visible(start, end, self.start_ts)
-            .into_iter()
-            .map(|(k, e)| (k, e.value))
-            .collect();
-
-        // スナップショットで観測したキーは read_set に入れる（read-write conflict 検出の最低限）。
-        self.read_set.extend(map.keys().cloned());
-
-        let overlays: Vec<(Key, Option<Value>)> = self
+        let base = self.store.scan_range_visible(start, end, self.start_ts);
+        let overlay: Vec<(Key, Option<Value>)> = self
             .write_set
             .range(start.to_vec()..end.to_vec())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        for (k, v) in overlays {
-            self.read_set.insert(k.clone());
-            match v {
-                Some(val) => {
-                    map.insert(k, Some(val));
-                }
-                None => {
-                    map.remove(&k);
-                }
-            }
+        // Observed keys feed read-write conflict detection at commit. A read-only
+        // transaction never validates its reads (`commit_self` returns early), so it
+        // skips hashing and cloning every scanned key.
+        if self.tracks_reads() {
+            self.read_set.extend(base.iter().map(|(k, _)| k.clone()));
+            self.read_set.extend(overlay.iter().map(|(k, _)| k.clone()));
         }
-
-        let iter = map.into_iter().filter_map(|(k, v)| v.map(|vv| (k, vv)));
-        Ok(Box::new(iter))
+        Ok(Box::new(overlay_visible(base, overlay).into_iter()))
     }
 
     fn scan_range_cursor(

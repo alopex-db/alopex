@@ -404,6 +404,8 @@ pub(crate) struct RehydrateOutcome {
     pub tables_restored: usize,
     /// Bytes copied out of the container.
     pub bytes_read: u64,
+    /// File ids whose restored bytes were verified against their section checksum.
+    pub restored_file_ids: std::collections::HashSet<u64>,
 }
 
 /// Rebuild a sidecar working directory from a self-contained container.
@@ -452,6 +454,7 @@ pub(crate) fn rehydrate(
                 converged_lsn,
                 tables_restored: 0,
                 bytes_read: 0,
+                restored_file_ids: Default::default(),
             });
         }
         None => {
@@ -472,9 +475,9 @@ pub(crate) fn rehydrate(
     crate::storage::publication::create_dir_all(&sst_dir)?;
 
     let mut bytes_read = 0u64;
+    let mut restored_file_ids = std::collections::HashSet::with_capacity(manifest.tables.len());
     for table in &manifest.tables {
-        // Verify the stored bytes before trusting them.
-        reader.validate_section(table.section_id)?;
+        // `read_section` verifies the section checksum before returning the bytes.
         let bytes = reader.read_section(table.section_id)?;
         if bytes.len() as u64 != table.size_bytes {
             return Err(Error::InvalidFormat(format!(
@@ -497,6 +500,7 @@ pub(crate) fn rehydrate(
         file.sync_all()?;
         drop(file);
         crate::storage::publication::replace_file(&tmp, &target)?;
+        restored_file_ids.insert(table.file_id);
     }
     sync_dir(&sst_dir)?;
 
@@ -505,6 +509,7 @@ pub(crate) fn rehydrate(
         converged_lsn: manifest.converged_lsn,
         tables_restored: manifest.tables.len(),
         bytes_read,
+        restored_file_ids,
     })
 }
 

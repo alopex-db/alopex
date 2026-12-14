@@ -1652,34 +1652,45 @@ impl SSTableReader {
         end: &[u8],
         read_timestamp: u64,
     ) -> Result<Vec<SSTableEntry>> {
-        let mut out = Vec::new();
-        let mut last_user_key: Option<Vec<u8>> = None;
-
-        for block_idx in 0..self.index.len() {
-            let meta = &self.index[block_idx];
-            if !end.is_empty() && meta.first_key.as_slice() >= end {
+        let mut out: Vec<SSTableEntry> = Vec::new();
+        // Blocks are sorted by key: skip every block that ends before `start` by binary search
+        // instead of walking the index from block 0.
+        let first = self
+            .index
+            .partition_point(|meta| meta.last_key.as_slice() < start);
+        for block_idx in first..self.index.len() {
+            if !end.is_empty() && self.index[block_idx].first_key.as_slice() >= end {
                 break;
             }
-            if meta.last_key.as_slice() < start {
-                continue;
-            }
             let block = self.read_block_cached(buffer_pool, metrics, file_id, block_idx)?;
-            let entries = self.decode_block_entries(block.as_slice())?;
-            for e in entries {
-                if e.key.as_slice() < start {
-                    continue;
+            let (entry_count, payload) = self.decompress_block_entries(block.as_slice())?;
+            // Borrow each entry and own only the selected ones; the whole block is still
+            // validated (count and truncation) as every other read path does.
+            let mut past_end = false;
+            visit_entries(&payload, entry_count, |key, value, timestamp, sequence| {
+                if past_end || key < start {
+                    return;
                 }
-                if !end.is_empty() && e.key.as_slice() >= end {
-                    return Ok(out);
+                if !end.is_empty() && key >= end {
+                    past_end = true;
+                    return;
                 }
-                if last_user_key.as_deref() == Some(e.key.as_slice()) {
-                    continue;
+                if timestamp > read_timestamp {
+                    return;
                 }
-                if e.timestamp > read_timestamp {
-                    continue;
+                // Versions of one key are stored newest first: keep the first visible one.
+                if out.last().is_some_and(|last| last.key.as_slice() == key) {
+                    return;
                 }
-                last_user_key = Some(e.key.clone());
-                out.push(e);
+                out.push(SSTableEntry {
+                    key: key.to_vec(),
+                    value: value.map(<[u8]>::to_vec),
+                    timestamp,
+                    sequence,
+                });
+            })?;
+            if past_end {
+                break;
             }
         }
         Ok(out)

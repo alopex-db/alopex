@@ -235,6 +235,7 @@ fn version_ties_preserve_sequence_tombstone_and_source_priority() {
         store.scan_prefix_visible(b"p:", 3),
         store.scan_range_visible(b"p:", b"q:", 3),
     ] {
+        let map: BTreeMap<Key, MemTableEntry> = map.into_iter().collect();
         assert_eq!(map.len(), 4);
         assert_eq!(map[b"p:a".as_slice()].value, Some(vec![2]));
         assert_eq!(map[b"p:b".as_slice()].value, Some(vec![3]));
@@ -272,6 +273,9 @@ proptest! {
         let prefix = store.scan_prefix_visible(b"p:", read_timestamp);
         let range = store.scan_range_visible(b"p:", b"q:", read_timestamp);
         prop_assert_eq!(&prefix, &range);
+        // Runs merge into one strictly ascending, deduplicated list.
+        prop_assert!(prefix.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        let prefix: BTreeMap<Key, MemTableEntry> = prefix.into_iter().collect();
         prop_assert_eq!(prefix, model);
     }
 }
