@@ -234,6 +234,10 @@ impl Expr {
             Self::Column(name) => Some((name, self)),
             Self::Alias { name, expr } => Some((name, expr)),
             Self::BinaryOp { left, .. } => Some((left.root_name()?, self)),
+            Self::Function {
+                input,
+                function: ExprFunction::Cast { .. },
+            } => Some((input.root_name()?, self)),
             Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
             _ => None,
         }
