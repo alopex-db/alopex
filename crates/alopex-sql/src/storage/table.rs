@@ -8,6 +8,21 @@ use crate::catalog::TableMetadata;
 use super::error::{Result, StorageError};
 use super::{KeyEncoder, RowCodec, SqlValue};
 
+/// Read one row by RowID without building a [`TableStorage`].
+///
+/// Per-row read loops (index matches, late materialization) use this so that each lookup does
+/// not clone the whole table metadata, which only the write-side validation needs.
+pub(crate) fn read_row<'txn, T: KVTransaction<'txn>>(
+    txn: &mut T,
+    table_id: u32,
+    row_id: u64,
+) -> Result<Option<Vec<SqlValue>>> {
+    match txn.get(&KeyEncoder::row_key(table_id, row_id))? {
+        Some(value) => Ok(Some(RowCodec::decode(&value)?)),
+        None => Ok(None),
+    }
+}
+
 /// TableStorage provides CRUD and scan operations over a table backed by a KV store.
 ///
 /// The two lifetime parameters serve distinct purposes:
@@ -55,14 +70,7 @@ impl<'a, 'txn, T: KVTransaction<'txn>> TableStorage<'a, 'txn, T> {
 
     /// Get a row by RowID.
     pub fn get(&mut self, row_id: u64) -> Result<Option<Vec<SqlValue>>> {
-        let key = self.row_key(row_id);
-        match self.txn.get(&key)? {
-            Some(value) => {
-                let row = RowCodec::decode(&value)?;
-                Ok(Some(row))
-            }
-            None => Ok(None),
-        }
+        read_row(self.txn, self.table_id, row_id)
     }
 
     /// Update an existing row by RowID.

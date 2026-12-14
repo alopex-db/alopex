@@ -593,8 +593,11 @@ where
                                 }
                             }
                         } else {
-                            let mut storage = (**txn_ref).table_storage(&self.table);
-                            match storage.get(row_id) {
+                            match crate::storage::table::read_row(
+                                (**txn_ref).inner_mut(),
+                                self.table.table_id,
+                                row_id,
+                            ) {
                                 Ok(row) => row,
                                 Err(err) => {
                                     if !self.row_buffer.is_empty() {
@@ -978,7 +981,8 @@ where
                 self.budget.release(size_of::<u64>() as u64)?;
                 continue;
             }
-            let row = txn.table_storage(&self.table).get(row_id)?;
+            let row =
+                crate::storage::table::read_row(txn.inner_mut(), self.table.table_id, row_id)?;
             if let Some(mut values) = row {
                 let mut result = evaluate_candidate(&self.predicate, &values, &mut self.budget);
                 if matches!(result, Err(ExecutorError::ResourceExhausted { .. }))
@@ -1092,12 +1096,14 @@ where
     }
 
     fn next_filtered(&mut self) -> Result<Option<Row>> {
-        if self.exhausted {
+        if self.exhausted && self.row_buffer.is_empty() {
             return Ok(None);
         }
         let predicate = self.predicate.as_ref();
         let mut txn = self.txn.borrow_mut();
-        if fts_bridge::admits_rows(txn.mode(), &self.budget, &self.table) {
+        if self.row_buffer.is_empty()
+            && fts_bridge::admits_rows(txn.mode(), &self.budget, &self.table)
+        {
             while !self.exhausted {
                 let Some((row_id, mut values, bytes)) = fts_bridge::read_projected_row(
                     &mut **txn,
@@ -1137,25 +1143,41 @@ where
             self.exhausted = true;
             return Ok(None);
         }
-        let mut storage = txn.table_storage(&self.table);
-        for entry in storage.range_scan(self.next_row_id, u64::MAX)? {
-            let (row_id, mut values) = entry?;
-            if predicate.map_or(Ok(true), |p| {
-                evaluate_candidate(p, &values, &mut self.budget)
-            })? {
-                match row_id.checked_add(1) {
-                    Some(next) => self.next_row_id = next,
-                    None => self.exhausted = true,
+        drop(txn);
+        // Unadmitted rows come from batched reads so each row is read once; re-reading from
+        // the current RowID to the table end for every returned row made the scan quadratic.
+        loop {
+            while self.row_buffer.is_empty() {
+                if !self.fill(false)? {
+                    return Ok(None);
                 }
-                prune_row_values(&mut values, self.needed_columns.as_deref());
-                return Ok(Some(Row::new(row_id, values)));
+            }
+            let Some(mut row) = self.row_buffer.pop_front() else {
+                continue;
+            };
+            self.budget.release(row_accounted_bytes(&row)?)?;
+            let matched = match self.predicate.as_ref() {
+                Some(p) => evaluate_candidate(p, &row.values, &mut self.budget)?,
+                None => true,
+            };
+            if matched {
+                prune_row_values(&mut row.values, self.needed_columns.as_deref());
+                return Ok(Some(row));
             }
         }
-        self.exhausted = true;
-        Ok(None)
     }
 
     fn refill(&mut self) -> Result<bool> {
+        self.fill(true)
+    }
+
+    /// Buffer the next batch of rows, reading a bounded RowID window at a time.
+    ///
+    /// The window starts at the batch size and doubles while it yields too few rows, so dense
+    /// tables cost one bounded read per batch and sparse RowIDs stay amortized linear. Reading
+    /// `[next_row_id, end of table)` per batch instead materialized the whole remaining table
+    /// every time, which made a full scan quadratic in the table size.
+    fn fill(&mut self, prune: bool) -> Result<bool> {
         if self.exhausted {
             return Ok(false);
         }
@@ -1163,34 +1185,54 @@ where
         let mut storage = (**txn_ref).table_storage(&self.table);
         let mut hit_eof = true;
         let max_batch = self.batch_cap.max(1);
-        for entry in storage.range_scan(self.next_row_id, u64::MAX)? {
-            let (row_id, mut values) = entry?;
-            prune_row_values(&mut values, self.needed_columns.as_deref());
-            let row = Row::new(row_id, values);
-            let bytes = row_accounted_bytes(&row)?;
-            if !self.budget.fits(bytes)? {
-                if self.row_buffer.is_empty() {
-                    self.budget.try_reserve(bytes)?;
+        let mut window = max_batch as u64;
+        'windows: loop {
+            let start = self.next_row_id;
+            let end = match start.checked_add(window - 1) {
+                Some(end) if end < u64::MAX => end,
+                _ => u64::MAX,
+            };
+            for entry in storage.range_scan(start, end)? {
+                let (row_id, mut values) = entry?;
+                if prune {
+                    prune_row_values(&mut values, self.needed_columns.as_deref());
                 }
-                self.next_row_id = row_id;
-                self.batch_cap = self.row_buffer.len().max(1);
+                let row = Row::new(row_id, values);
+                let bytes = row_accounted_bytes(&row)?;
+                if !self.budget.fits(bytes)? {
+                    if self.row_buffer.is_empty() {
+                        self.budget.try_reserve(bytes)?;
+                    }
+                    self.next_row_id = row_id;
+                    self.batch_cap = self.row_buffer.len().max(1);
+                    hit_eof = false;
+                    break 'windows;
+                }
+                self.budget.try_reserve(bytes)?;
+                self.row_buffer.push_back(row);
+                match row_id.checked_add(1) {
+                    Some(next) => self.next_row_id = next,
+                    None => {
+                        self.exhausted = true;
+                        hit_eof = true;
+                        break 'windows;
+                    }
+                }
+                if self.row_buffer.len() >= max_batch {
+                    hit_eof = false;
+                    break 'windows;
+                }
+            }
+            if end == u64::MAX {
+                break;
+            }
+            // The window is exhausted; continue after it with a wider one.
+            self.next_row_id = self.next_row_id.max(end + 1);
+            if !self.row_buffer.is_empty() {
                 hit_eof = false;
                 break;
             }
-            self.budget.try_reserve(bytes)?;
-            self.row_buffer.push_back(row);
-            match row_id.checked_add(1) {
-                Some(next) => self.next_row_id = next,
-                None => {
-                    self.exhausted = true;
-                    hit_eof = true;
-                    break;
-                }
-            }
-            if self.row_buffer.len() >= max_batch {
-                hit_eof = false;
-                break;
-            }
+            window = window.saturating_mul(2);
         }
         if hit_eof {
             self.exhausted = true;
@@ -1443,9 +1485,11 @@ where
                     .map(|(_, values, _)| values)
                 }
                 LateMaterializeSource::Table { table, .. }
-                | LateMaterializeSource::Fts { table, .. } => {
-                    (**txn).table_storage(table).get(physical_id)?
-                }
+                | LateMaterializeSource::Fts { table, .. } => crate::storage::table::read_row(
+                    (**txn).inner_mut(),
+                    table.table_id,
+                    physical_id,
+                )?,
             }
         };
         let mut full_row = fetched.ok_or_else(|| ExecutorError::InvalidOperation {
