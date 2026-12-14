@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -20,8 +21,11 @@ class BootstrapTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256((root / relative).read_bytes()).hexdigest(),
                              expected)
         workflow = (root / ".github/workflows/stress-tests.yml").read_text()
-        self.assertIn(hashlib.sha256(Path(bootstrap.__file__).read_bytes()).hexdigest(),
-                      workflow)
+        expected = hashlib.sha256(Path(bootstrap.__file__).read_bytes()).hexdigest()
+        pins = re.findall(r'assert hashlib\.sha256\(body\)\.hexdigest\(\) == "([^"]+)"', workflow)
+        self.assertEqual(pins, [expected])
+        ci = (root / ".github/workflows/ci.yml").read_text()
+        self.assertIn("python3 -B -m unittest discover -s scripts/ci -p test_stress_monitored_checkout.py", ci)
 
     def test_checkout_is_owned_by_docker_aware_storage_guard(self):
         helper = Path("/private/release_storage.py")

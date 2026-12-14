@@ -100,3 +100,28 @@ The remaining #431 acceptance is integration of both producer and receiver,
 CI, and authenticated/unauthenticated checks of the actual public pair and
 failure route. Local contract checks do not prove live delivery. Historical
 Markdown-only reports are not rewritten automatically.
+
+## Legacy public projections
+
+A recovery run uses the original `release-verification-RUN-ATTEMPT` artifact;
+private diagnostics in that artifact are not public evidence. The pinned
+v0.8.17 legacy adapter validates both report hashes and the producing run,
+retains the original outcome, and renders the current allowlisted public pair.
+Tool environment values are `unknown`; debug text is omitted.
+
+Recovery retains the public files on a separate content-bound source ref:
+`report/verify-release-failure-vVERSION-RUN-ATTEMPT-public-DIGEST`.
+The old report refs are not overwritten. The digest binds the existing public
+paths and bytes, without adding fields to the report schema or dispatch event.
+The docs receiver selects exactly one projection for that event, rejects an
+ambiguous selection or changed digest, and applies its normal public-data and
+source-run checks. Failure pairs are stored beneath
+`publication-failure-projections/DIGEST/`; original pairs keep the existing
+canonical/snapshot collision rules. Scheduled recovery skips superseded source
+refs for the same event so private legacy reports are not promoted again.
+
+`publication_failure.py confirm --projection` checks those published bytes.
+Only after confirmation may `cleanup --projection --source-ref-inventory FILE`
+remove the projection and old owners. The inventory pins old ref SHAs; cleanup
+checks all owners first and uses an atomic leased deletion. A changed owner,
+failed receiver or byte mismatch stops cleanup and preserves the source refs.

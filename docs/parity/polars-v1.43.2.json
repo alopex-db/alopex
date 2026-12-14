@@ -76,6 +76,14 @@
     },
     {
       "surface": "DataFrame",
+      "api": "DataFrame.join",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_dataframe_eager_join.py#test_eager_join_against_polars",
+      "issue": 722,
+      "notes": "Six keyed join strategies and nullable composite keys have value and column-order coverage. Additional options and performance remain unqualified."
+    },
+    {
+      "surface": "DataFrame",
       "api": "DataFrame.to_dict",
       "status": "implemented-compatible",
       "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
@@ -134,6 +142,22 @@
         "streaming",
         "multi-chunk"
       ]
+    },
+    {
+      "surface": "function",
+      "api": "scan_csv",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_module_scan_default_local_path",
+      "issue": 722,
+      "notes": "Default single local path implemented. Full source types, reader options and candidate qualification are pending."
+    },
+    {
+      "surface": "function",
+      "api": "scan_parquet",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_module_scan_default_local_path",
+      "issue": 722,
+      "notes": "Default single local path implemented. Full source types, reader options and candidate qualification are pending."
     },
     {
       "surface": "LazyFrame",
@@ -282,6 +306,30 @@
         "value",
         "error"
       ]
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.select",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.filter",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.with_columns",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
     },
     {
       "surface": "DataFrame",
@@ -768,8 +816,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.filter",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
     },
     {
       "surface": "DataFrame",
@@ -954,8 +1003,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.join",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_dataframe_eager_join.py#test_eager_join_against_polars",
+      "issue": 722,
+      "notes": "Six keyed join strategies and nullable composite keys have value and column-order coverage. Additional options and performance remain unqualified."
     },
     {
       "surface": "DataFrame",
@@ -1226,8 +1276,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.select",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
     },
     {
       "surface": "DataFrame",
@@ -1516,8 +1567,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.with_columns",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
     },
     {
       "surface": "DataFrame",
@@ -7789,8 +7841,9 @@
       "surface": "function",
       "api": "scan_csv",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_module_scan_default_local_path",
+      "issue": 722,
+      "notes": "Default single local path implemented. Full source types, reader options and candidate qualification are pending."
     },
     {
       "surface": "function",
@@ -7831,8 +7884,9 @@
       "surface": "function",
       "api": "scan_parquet",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_module_scan_default_local_path",
+      "issue": 722,
+      "notes": "Default single local path implemented. Full source types, reader options and candidate qualification are pending."
     },
     {
       "surface": "function",

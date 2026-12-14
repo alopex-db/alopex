@@ -1,0 +1,76 @@
+[
+  {
+    "ref": "refs/heads/report/verify-release-failure-v0.8.17-48946449191-1",
+    "sha": "292a803bbd2553029319a9d4e2088fb78f6f0779",
+    "files": [
+      {
+        "path": "reports/release-verification/v0.8.17/run-48946449191-1-publication-failure.json",
+        "sha256": "fb431fb9600d4764715481790ef37b17a08c092c70acdc33d466a4e143d914bf",
+        "bytes": 601
+      },
+      {
+        "path": "reports/release-verification/v0.8.17/run-48946449191-1-publication-failure.md",
+        "sha256": "89dc8a34504524b670cbeb9e0db342bd7e0cf5be4dfe789a7ce87db566abc077",
+        "bytes": 649
+      },
+      {
+        "path": "reports/release-verification/v0.8.17/run-48946449191-1.json",
+        "sha256": "125175b5dd1064950d1d4c53cdcf869eed082df56a3d93fb171a20f1938c6ebb",
+        "bytes": 2428
+      },
+      {
+        "path": "reports/release-verification/v0.8.17/run-48946449191-1.md",
+        "sha256": "d68281147fdeb44adced51c6ea8accfd88a702a7e211b75429c2477df4ecc3ee",
+        "bytes": 2177
+      }
+    ]
+  },
+  {
+    "ref": "refs/heads/report/verify-release-failure-v0.8.17-48951009361-1",
+    "sha": "c97e3c73ee8bf043add3d6c1455b7c25f5bc6ace",
+    "files": [
+      {
+        "path": "reports/release-verification/v0.8.17/run-48951009361-1-publication-failure.json",
+        "sha256": "982d0bebeaec69c3eeaff057f58d642ab08059ac52423340e8ede906fda5dd83",
+        "bytes": 363
+      },
+      {
+        "path": "reports/release-verification/v0.8.17/run-48951009361-1-publication-failure.md",
+        "sha256": "4216bcada068bd32a5509323efd9f19e0a9e18beefb876c2fdc451510a2255ee",
+        "bytes": 430
+      }
+    ]
+  },
+  {
+    "ref": "refs/heads/report/verify-release-v0.8.17-48946449191-1",
+    "sha": "b60f42d76672034a416b9fc968525a02c6c5fd69",
+    "files": [
+      {
+        "path": "reports/release-verification/v0.8.17/run-48946449191-1.json",
+        "sha256": "125175b5dd1064950d1d4c53cdcf869eed082df56a3d93fb171a20f1938c6ebb",
+        "bytes": 2428
+      },
+      {
+        "path": "reports/release-verification/v0.8.17/run-48946449191-1.md",
+        "sha256": "d68281147fdeb44adced51c6ea8accfd88a702a7e211b75429c2477df4ecc3ee",
+        "bytes": 2177
+      }
+    ]
+  },
+  {
+    "ref": "refs/heads/report/verify-release-v0.8.17-48951009361-1",
+    "sha": "066e5a7ad8c892900afcd8d5ace281b71c604b65",
+    "files": [
+      {
+        "path": "reports/release-verification/v0.8.17/run-48951009361-1.json",
+        "sha256": "9bd9674d557ac5e503ce7b6d82ffc13d8b9393ce9a7fba4f25dc883f0a7c4790",
+        "bytes": 9598
+      },
+      {
+        "path": "reports/release-verification/v0.8.17/run-48951009361-1.md",
+        "sha256": "57063dc5647b446e4542009dc84162f44a521b61a18792a9ff9140a3413a35fe",
+        "bytes": 7998
+      }
+    ]
+  }
+]

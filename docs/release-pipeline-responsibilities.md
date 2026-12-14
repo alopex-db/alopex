@@ -92,6 +92,7 @@ original run/attempt and verifier identity.
 | `compatibility.yml:historical-parser` | Extended Verification | historical parser matrix result |
 | `compatibility.yml:historical-contract` | Extended Verification | historical API matrix result |
 | `compatibility.yml:current-windows-full` | Extended Verification | Windows full-workspace result |
+| `compatibility.yml:japanese-distribution` | Extended Verification | Manual offline verification of the v0.8.17 release wheel and Japanese dictionary bundle on Linux and Windows, including indexed search after reopening and rebuilding the database |
 | `compatibility.yml:windows-overflow-public` | Extended Verification | manually selected Windows public overflow, fault/exit recovery and published old-reader receipts; source identity and cleanup |
 | `compatibility.yml:windows-overflow-pilot` | Extended Verification | bounded 30-minute Windows overflow pilot attestation preceding full `windows-overflow-public` acceptance, verifying storage capacity, timing extrapolation, and clean teardown |
 | `compatibility.yml:native` | Development CI | exact-SHA native compatibility result |

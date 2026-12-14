@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT / 'scripts/compatibility'))
 from storage import check
 
 
-def guarded(command, output, name, baseline, initial_used):
+def guarded(command, output, name, baseline, initial_used, *, allocated_limit=40_000_000_000):
     started = time.monotonic()
     sampled_rss = 0
     failure = None
@@ -28,7 +28,7 @@ def guarded(command, output, name, baseline, initial_used):
             while child.poll() is None:
                 usage = shutil.disk_usage(ROOT)
                 growth = max(0, usage.used - initial_used)
-                if baseline + growth >= 40_000_000_000 or growth > 2_000_000_000 or usage.free < 16 * 1024**3:
+                if (allocated_limit is not None and baseline + growth >= allocated_limit) or growth > 2_000_000_000 or usage.free < 16 * 1024**3:
                     raise RuntimeError('host storage limit reached')
                 if time.monotonic() - started > 90:
                     raise RuntimeError('90-second process limit reached')

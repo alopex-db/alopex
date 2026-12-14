@@ -1,0 +1,20 @@
+{
+  "48946449191": {
+    "suite": "availability",
+    "verifier_commit": "62e890258a775a33f1e7d1fb823a6ac621938a88",
+    "product_commit": "62e890258a775a33f1e7d1fb823a6ac621938a88",
+    "sha256": {
+      "json": "125175b5dd1064950d1d4c53cdcf869eed082df56a3d93fb171a20f1938c6ebb",
+      "md": "d68281147fdeb44adced51c6ea8accfd88a702a7e211b75429c2477df4ecc3ee"
+    }
+  },
+  "48951009361": {
+    "suite": "scenarios",
+    "verifier_commit": "97e2e2d1c37d3a84a017f15d934bea6f4a39d22c",
+    "product_commit": "62e890258a775a33f1e7d1fb823a6ac621938a88",
+    "sha256": {
+      "json": "9bd9674d557ac5e503ce7b6d82ffc13d8b9393ce9a7fba4f25dc883f0a7c4790",
+      "md": "57063dc5647b446e4542009dc84162f44a521b61a18792a9ff9140a3413a35fe"
+    }
+  }
+}
