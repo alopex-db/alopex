@@ -620,6 +620,14 @@
       "evidence": "crates/alopex-py/tests/test_dataframe_shape_reference.py",
       "issue": 722,
       "notes": "Candidate package qualification is pending."
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.sort",
+      "status": "known-divergence",
+      "evidence": "crates/alopex-py/tests/test_polars_frame_sort.py#test_named_column_sort_matches_polars",
+      "notes": "Supports a single named primitive key with scalar descending and nulls_last options and stable ties. Expression and multi-key sorts are pending.",
+      "issue": 722
     }
   ],
   "entries": [
@@ -1332,9 +1340,11 @@
     {
       "surface": "DataFrame",
       "api": "DataFrame.sort",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "evidence": "crates/alopex-py/tests/test_polars_frame_sort.py#test_named_column_sort_matches_polars",
+      "notes": "Supports a single named primitive key with scalar descending and nulls_last options and stable ties. Expression and multi-key sorts are pending.",
+      "issue": 722,
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b"
     },
     {
       "surface": "DataFrame",

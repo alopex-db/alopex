@@ -154,6 +154,33 @@ impl PyDataFrame {
         Ok((self.inner.height(), self.inner.width()))
     }
 
+    /// Stable eager sorting by a named column; NULL placement is independent of direction.
+    #[pyo3(signature = (by, *, descending=false, nulls_last=false, maintain_order=false))]
+    fn sort(
+        &self,
+        by: String,
+        descending: bool,
+        nulls_last: bool,
+        maintain_order: bool,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        self.inner.schema().index_of(&by).map_err(|_| {
+            dataframe_err(alopex_dataframe::DataFrameError::column_not_found(
+                by.clone(),
+            ))
+        })?;
+        let options = alopex_dataframe::SortOptions {
+            by: vec![by],
+            descending: vec![descending],
+            nulls_last,
+            stable: maintain_order,
+        };
+        alopex_dataframe::ops::sort::sort_polars_batches(self.inner.to_arrow(), &options)
+            .and_then(DataFrame::from_batches)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
     /// Return whether the frame contains no rows, irrespective of its schema width.
     fn is_empty(&self) -> PyResult<bool> {
         self.ensure_access()?;
