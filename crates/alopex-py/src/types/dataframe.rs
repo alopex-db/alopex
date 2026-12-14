@@ -738,6 +738,27 @@ impl PyExpr {
         self.variadic_binary(others, Expr::or_)
     }
 
+    fn sum(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.sum(),
+            control: self.control.clone(),
+        })
+    }
+
+    fn mean(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.mean(),
+            control: self.control.clone(),
+        })
+    }
+
+    fn count(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.count(),
+            control: self.control.clone(),
+        })
+    }
+
     fn not_(&self) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.not_(),

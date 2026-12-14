@@ -715,6 +715,30 @@
       "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
       "issue": 722,
       "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
+    },
+    {
+      "api": "Expr.sum",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
+    },
+    {
+      "api": "Expr.mean",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
+    },
+    {
+      "api": "Expr.count",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
     }
   ],
   "entries": [
@@ -2089,11 +2113,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.count",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
     },
     {
       "surface": "Expr",
@@ -2715,11 +2740,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.mean",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
     },
     {
       "surface": "Expr",
@@ -3321,11 +3347,12 @@
       ]
     },
     {
-      "surface": "Expr",
       "api": "Expr.sum",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
     },
     {
       "surface": "Expr",

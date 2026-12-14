@@ -4,6 +4,7 @@ mod executor;
 mod expr_eval;
 mod operators;
 mod plan;
+pub(crate) mod reduction;
 mod streaming;
 
 /// Physical plan executor.

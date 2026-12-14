@@ -93,6 +93,9 @@ pub fn project_batches(
     exprs: &[Expr],
     kind: ProjectionKind,
 ) -> Result<Vec<RecordBatch>> {
+    if matches!(kind, ProjectionKind::Select) && super::reduction::is_reduction_projection(exprs) {
+        return Ok(vec![super::reduction::reduce_projection(&batches, exprs)?]);
+    }
     let mut out = Vec::with_capacity(batches.len());
     for batch in batches {
         match kind {
