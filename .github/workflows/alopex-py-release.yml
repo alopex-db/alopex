@@ -1239,9 +1239,9 @@ jobs:
       contents: read
     env:
       EXPECTED_SOURCE: ${{ inputs.source_ref }}
-      CARGO_TARGET_DIR: ${{ runner.temp }}/issue686-target
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.issue686/target
       CARGO_PROFILE_RELEASE_DEBUG: '0'
-      DEBUG_DIR: ${{ runner.temp }}/issue686-debug
+      DEBUG_DIR: ${{ github.workspace }}/.issue686/debug
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1266,7 +1266,7 @@ jobs:
           python -c 'from scripts.release.qualify_intel_candidate import require_native_intel; require_native_intel()'
           [[ -z "$(git status --porcelain --untracked-files=no)" ]]
           [[ "${ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD:-0}" == 0 ]]
-          mkdir "$DEBUG_DIR"
+          mkdir -p "$DEBUG_DIR"
           python scripts/compatibility/storage.py --log "$DEBUG_DIR/storage.jsonl" --additional-bytes 10000000000
       - uses: dtolnay/rust-toolchain@1.96.0
         with:
@@ -1311,9 +1311,9 @@ jobs:
         if: ${{ always() }}
         run: |
           set -euo pipefail
-          rm -rf "$RUNNER_TEMP/issue686-target" "$RUNNER_TEMP/issue686-parser" \
+          rm -rf "$CARGO_TARGET_DIR" "$RUNNER_TEMP/issue686-parser" \
             "$RUNNER_TEMP/issue686-native" "$RUNNER_TEMP/issue686-wheels" "$DEBUG_DIR"
-          test ! -e "$RUNNER_TEMP/issue686-target"
+          test ! -e "$CARGO_TARGET_DIR"
       - uses: actions/upload-artifact@v4
         with:
           name: intel-candidate-assets-${{ github.sha }}

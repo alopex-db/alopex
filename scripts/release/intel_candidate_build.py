@@ -150,6 +150,8 @@ def validate_candidate_workflow(text):
             or '    runs-on: macos-15-intel\n' not in job
             or re.search(r'^      (?:actions|packages|id-token|contents): write', job, re.M)):
         raise ValueError('candidate_boundary_changed')
+    if '${{ runner.' in job.split('    steps:', 1)[0]:
+        raise ValueError('unsupported_job_env_context')
     for name, other in jobs.items():
         if name == 'intel-candidate':
             continue

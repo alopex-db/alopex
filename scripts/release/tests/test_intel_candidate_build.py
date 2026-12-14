@@ -148,3 +148,9 @@ class IntelCandidateBuildTests(unittest.TestCase):
                     os.environ.pop('GITHUB_ENV', None)
                 else:
                     os.environ['GITHUB_ENV'] = env_before
+
+    def test_unsupported_job_env_context_detected(self):
+        workflow = self.workflow.replace('CARGO_TARGET_DIR: ${{ github.workspace }}/.issue686/target',
+                                         'CARGO_TARGET_DIR: ${{ runner.temp }}/issue686-target')
+        with self.assertRaisesRegex(ValueError, 'unsupported_job_env_context'):
+            build.validate_candidate_workflow(workflow)
