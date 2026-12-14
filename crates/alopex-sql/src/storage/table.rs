@@ -125,6 +125,21 @@ impl<'a, 'txn, T: KVTransaction<'txn>> TableStorage<'a, 'txn, T> {
         Ok(TableScanIterator::new(inner, table_id))
     }
 
+    /// [`Self::range_scan`] that materializes only the columns `selected` marks; the
+    /// rest read as NULL in their ordinal slots. `None` decodes every column.
+    pub fn range_scan_projected(
+        &mut self,
+        start_row_id: u64,
+        end_row_id: u64,
+        selected: Option<&[bool]>,
+    ) -> Result<TableScanIterator<'_>> {
+        let mut iter = self.range_scan(start_row_id, end_row_id)?;
+        iter.selected = selected
+            .filter(|mask| mask.iter().any(|keep| !keep))
+            .map(<[bool]>::to_vec);
+        Ok(iter)
+    }
+
     /// Open an owned snapshot cursor for a half-open RowID range. Unsupported backends return
     /// `None` so streaming callers can retain the borrowed compatibility path.
     pub fn range_scan_cursor(
@@ -198,6 +213,7 @@ pub(crate) fn validate_row(table: &TableMetadata, row: &[SqlValue]) -> Result<()
 pub struct TableScanIterator<'a> {
     inner: Box<dyn Iterator<Item = (Key, Value)> + 'a>,
     table_id: u32,
+    selected: Option<Vec<bool>>,
 }
 
 /// Owned counterpart to [`TableScanIterator`] for cursors that outlive a transaction borrow.
@@ -223,7 +239,11 @@ impl TableScanCursor<'_> {
 impl<'a> TableScanIterator<'a> {
     /// Create a new table scan iterator from a KV iterator and table ID.
     pub fn new(inner: Box<dyn Iterator<Item = (Key, Value)> + 'a>, table_id: u32) -> Self {
-        Self { inner, table_id }
+        Self {
+            inner,
+            table_id,
+            selected: None,
+        }
     }
 }
 
@@ -236,7 +256,10 @@ impl<'a> Iterator for TableScanIterator<'a> {
             if table_id != self.table_id {
                 return Err(StorageError::InvalidKeyFormat);
             }
-            let row = RowCodec::decode(&value)?;
+            let row = match &self.selected {
+                Some(mask) => RowCodec::decode_projected(&value, mask)?,
+                None => RowCodec::decode(&value)?,
+            };
             Ok((row_id, row))
         })
     }

@@ -101,6 +101,107 @@ enum IndexPredicate {
 const MAX_BTREE_INDEX_CANDIDATES: usize = 1024;
 const MAX_BTREE_INDEX_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Index candidates for `predicate`, one per column, in conjunct order.
+///
+/// A conjunction of comparisons on the same column (`id >= a AND id < b`) is
+/// narrowed to one range; an equality wins over ranges. The caller keeps the full
+/// predicate as a residual filter, so a narrowed candidate only has to be a
+/// superset of the matching rows.
+fn index_predicates(
+    predicate: &crate::planner::typed_expr::TypedExpr,
+    table: &crate::catalog::TableMetadata,
+) -> Vec<(usize, IndexPredicate)> {
+    fn conjuncts<'a>(
+        expr: &'a crate::planner::typed_expr::TypedExpr,
+        out: &mut Vec<&'a crate::planner::typed_expr::TypedExpr>,
+    ) {
+        if let TypedExprKind::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+        } = &expr.kind
+        {
+            conjuncts(left, out);
+            conjuncts(right, out);
+        } else {
+            out.push(expr);
+        }
+    }
+    // Tighter of two lower (or upper) bounds; `None` when they cannot be ordered.
+    fn tighter(a: (SqlValue, bool), b: (SqlValue, bool), lower: bool) -> Option<(SqlValue, bool)> {
+        match a.0.partial_cmp(&b.0)? {
+            std::cmp::Ordering::Equal => Some((a.0, a.1 && b.1)),
+            std::cmp::Ordering::Greater => Some(if lower { a } else { b }),
+            std::cmp::Ordering::Less => Some(if lower { b } else { a }),
+        }
+    }
+    let mut parts = Vec::new();
+    conjuncts(predicate, &mut parts);
+    let mut out: Vec<(usize, IndexPredicate)> = Vec::new();
+    for part in parts {
+        let Some((column, next)) = index_predicate(part, table) else {
+            continue;
+        };
+        let Some(slot) = out.iter_mut().find(|(c, _)| *c == column) else {
+            out.push((column, next));
+            continue;
+        };
+        let merged = match (
+            std::mem::replace(&mut slot.1, IndexPredicate::Equality(SqlValue::Null)),
+            next,
+        ) {
+            (eq @ IndexPredicate::Equality(_), _) | (_, eq @ IndexPredicate::Equality(_)) => {
+                Some(eq)
+            }
+            (
+                IndexPredicate::Range {
+                    start: s1,
+                    end: e1,
+                    start_inclusive: si1,
+                    end_inclusive: ei1,
+                },
+                IndexPredicate::Range {
+                    start: s2,
+                    end: e2,
+                    start_inclusive: si2,
+                    end_inclusive: ei2,
+                },
+            ) => {
+                let start = match (s1, s2) {
+                    (Some(a), Some(b)) => tighter((a, si1), (b, si2), true).map(Some),
+                    (Some(a), None) => Some(Some((a, si1))),
+                    (None, Some(b)) => Some(Some((b, si2))),
+                    (None, None) => Some(None),
+                };
+                let end = match (e1, e2) {
+                    (Some(a), Some(b)) => tighter((a, ei1), (b, ei2), false).map(Some),
+                    (Some(a), None) => Some(Some((a, ei1))),
+                    (None, Some(b)) => Some(Some((b, ei2))),
+                    (None, None) => Some(None),
+                };
+                match (start, end) {
+                    (Some(start), Some(end)) => Some(IndexPredicate::Range {
+                        start_inclusive: start.as_ref().is_some_and(|s| s.1),
+                        start: start.map(|s| s.0),
+                        end_inclusive: end.as_ref().is_some_and(|e| e.1),
+                        end: end.map(|e| e.0),
+                    }),
+                    _ => None,
+                }
+            }
+        };
+        match merged {
+            Some(merged) => slot.1 = merged,
+            // Bounds that cannot be ordered: drop the column rather than guess.
+            None => {
+                let column = slot.0;
+                out.retain(|(c, _)| *c != column);
+            }
+        }
+    }
+    out
+}
+
 fn index_predicate(
     predicate: &crate::planner::typed_expr::TypedExpr,
     table: &crate::catalog::TableMetadata,
@@ -321,8 +422,9 @@ fn selected_btree_index_name<C: Catalog + ?Sized>(
     if table_meta.storage_options.storage_type != StorageType::Row {
         return None;
     }
-    let (column, _) = index_predicate(predicate, table_meta)?;
-    matching_btree_index(catalog, table, column)
+    index_predicates(predicate, table_meta)
+        .into_iter()
+        .find_map(|(column, _)| matching_btree_index(catalog, table, column))
         .map(|index| BtreeChoice::new(table, &index.name, predicate, memory))
 }
 
@@ -1504,6 +1606,83 @@ fn analyze_linear_prune<C: Catalog + ?Sized>(
     }
 }
 
+/// Prune hint for the input of a global or grouped aggregate.
+///
+/// An aggregate reads only the columns its group keys and aggregate arguments name, so a
+/// row-table scan under it (optionally under WHERE filters) materializes just those plus the
+/// filter columns. `COUNT(*)` needs none, which lets the scan skip decoding row values.
+/// Anything other than `Filter* -> Scan` keeps the unpruned path.
+fn analyze_aggregate_input_prune<C: Catalog + ?Sized>(
+    input: &LogicalPlan,
+    group_keys: &[TypedExpr],
+    aggregates: &[crate::planner::AggregateExpr],
+    catalog: &C,
+) -> Option<LeafPruneHint> {
+    let mut cols = BTreeSet::new();
+    for key in group_keys {
+        if subquery::contains_subquery(key) {
+            return None;
+        }
+        collect_typed_expr_cols(key, &mut cols);
+    }
+    for agg in aggregates {
+        let exprs = agg
+            .arg
+            .iter()
+            .chain(agg.extra_args.iter())
+            .chain(agg.filter.iter())
+            .chain(agg.order_by.iter().map(|sort| &sort.expr));
+        for expr in exprs {
+            if subquery::contains_subquery(expr) {
+                return None;
+            }
+            collect_typed_expr_cols(expr, &mut cols);
+        }
+    }
+    let mut curr = input;
+    loop {
+        match curr {
+            LogicalPlan::Filter { input, predicate } => {
+                if subquery::contains_subquery(predicate) {
+                    return None;
+                }
+                collect_typed_expr_cols(predicate, &mut cols);
+                curr = input;
+            }
+            // The aggregate ignores the scan's projection and evaluates its expressions over
+            // the full-width table row, so column ordinals here are table ordinals.
+            LogicalPlan::Scan { table, .. } => {
+                if table == LITERAL_TABLE {
+                    return None;
+                }
+                let table_meta = catalog.get_table(table)?;
+                if table_meta.storage_options.storage_type != StorageType::Row {
+                    return None;
+                }
+                let hint = finalize_prune_hint(
+                    table_meta.columns.len(),
+                    false,
+                    false,
+                    None,
+                    &cols,
+                    &BTreeSet::new(),
+                )?;
+                return (!hint.deferred_mask.iter().any(|&d| d)).then_some(hint);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn is_plain_count_star(agg: &crate::planner::AggregateExpr) -> bool {
+    agg.function == crate::planner::AggregateFunction::Count
+        && agg.arg.is_none()
+        && agg.extra_args.is_empty()
+        && !agg.distinct
+        && agg.filter.is_none()
+        && agg.order_by.is_empty()
+}
+
 fn finalize_prune_hint(
     leaf_width: usize,
     is_fts: bool,
@@ -1937,8 +2116,11 @@ where
                 } = input.as_ref()
                 && let Some(table_meta) = catalog.get_table(table)
                 && table_meta.storage_options.storage_type == StorageType::Row
-                && let Some((column, index_predicate)) = index_predicate(&predicate, table_meta)
-                && let Some(index) = matching_btree_index(catalog, table, column)
+                && let Some((index, index_predicate)) = index_predicates(&predicate, table_meta)
+                    .into_iter()
+                    .find_map(|(column, p)| {
+                        matching_btree_index(catalog, table, column).map(|index| (index, p))
+                    })
             {
                 let schema = table_meta.columns.clone();
                 let outcome = {
@@ -2441,6 +2623,7 @@ where
                 )?;
                 let needed = prune_hint.map(|hint| FtsNeededColumns {
                     document: hint.early_mask.get(1).copied().unwrap_or(true),
+                    rank: hint.early_mask.get(2).copied().unwrap_or(true),
                     headline: hint.early_mask.get(3).copied().unwrap_or(true),
                     primary_keys: hint.early_mask.iter().skip(4).copied().collect(),
                 });
@@ -2498,8 +2681,57 @@ where
             projection,
             grouping_sets,
         } => {
-            let (input_iter, _projection, input_schema, _, _) =
-                build_pipeline_node(txn, catalog, *input, memory, outer, context, None)?;
+            // `SELECT COUNT(*) FROM t` (any number of plain COUNT(*) columns, no WHERE or
+            // GROUP BY) is answered from a key-only walk of the table's rows.
+            if outer.is_none()
+                && grouping_sets.is_none()
+                && group_keys.is_empty()
+                && having.is_none()
+                && !aggregates.is_empty()
+                && aggregates.iter().all(is_plain_count_star)
+                && let LogicalPlan::Scan { table, .. } = input.as_ref()
+                && table != LITERAL_TABLE
+                && let Some(table_meta) = catalog.get_table(table)
+                && table_meta.storage_options.storage_type == StorageType::Row
+            {
+                let mut budget = crate::executor::memory::CheckedMemoryBudget::new(memory.cloned())
+                    .with_stage("source");
+                let counted = {
+                    let mut txn_ref = txn.borrow_mut();
+                    crate::executor::fts_bridge::count_table_rows(
+                        &mut **txn_ref,
+                        table_meta.table_id,
+                        &mut budget,
+                    )?
+                };
+                if let Some(rows) = counted {
+                    diagnostic_choice("aggregate_count_star_keys");
+                    let schema = aggregate::build_aggregate_schema(&group_keys, &aggregates);
+                    let value = SqlValue::BigInt(i64::try_from(rows).unwrap_or(i64::MAX));
+                    let row = Row::new(0, vec![value; aggregates.len()]);
+                    return Ok((
+                        Box::new(iterator::VecIterator::new(vec![row], schema.clone())),
+                        projection,
+                        schema,
+                        PhysicalOrdering::None,
+                        None,
+                    ));
+                }
+            }
+            let input_prune = if outer.is_none() {
+                analyze_aggregate_input_prune(&input, &group_keys, &aggregates, catalog)
+            } else {
+                None
+            };
+            let (input_iter, _projection, input_schema, _, _) = build_pipeline_node(
+                txn,
+                catalog,
+                *input,
+                memory,
+                outer,
+                context,
+                input_prune.as_ref(),
+            )?;
             let input_iter: Box<dyn RowIterator + 'a> = match outer {
                 Some(outer_row) => {
                     let rows = widen_rows_with_outer(input_iter, outer_row)?;

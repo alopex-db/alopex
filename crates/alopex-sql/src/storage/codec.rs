@@ -318,6 +318,49 @@ impl RowCodec {
         Ok(values)
     }
 
+    /// Decode a row keeping every ordinal slot but materializing only the columns
+    /// `selected` marks; the others read as NULL.
+    ///
+    /// Unselected fields are still walked and validated, so a damaged row fails the same
+    /// way a full decode does, but their strings, blobs and vectors are never allocated.
+    /// A row the projected walker cannot step over (JSON) falls back to [`Self::decode`].
+    pub fn decode_projected(bytes: &[u8], selected: &[bool]) -> Result<Vec<SqlValue>> {
+        match Self::decode_projected_inner(bytes, selected) {
+            Ok(values) => {
+                #[cfg(test)]
+                MATERIALIZATIONS.with(|n| n.set(n.get() + 1));
+                Ok(values)
+            }
+            Err(_) => Self::decode(bytes),
+        }
+    }
+
+    fn decode_projected_inner(bytes: &[u8], selected: &[bool]) -> PlanResult<Vec<SqlValue>> {
+        let mut input = bytes;
+        let count = u16::from_le_bytes(take(&mut input, 2)?.try_into().unwrap()) as usize;
+        let bitmap = take(&mut input, count.div_ceil(8))?;
+        let mut values = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut value = SqlValue::Null;
+            if bitmap[i / 8] & (1 << (i % 8)) == 0 {
+                if selected.get(i).copied().unwrap_or(false) {
+                    let tag = take(&mut input, 1)?[0];
+                    let mut cursor = 0;
+                    value = decode_value(tag, input, &mut cursor)
+                        .map_err(AdmittedDecodeError::Storage)?;
+                    input = &input[cursor..];
+                } else {
+                    Capacity(0).value(&mut input, 0)?;
+                }
+            }
+            values.push(value);
+        }
+        if !input.is_empty() {
+            return Err(AdmittedDecodeError::Corrupt("trailing row bytes"));
+        }
+        Ok(values)
+    }
+
     /// Decode with schema validation.
     pub fn decode_with_schema(bytes: &[u8], schema: &[ResolvedType]) -> Result<Vec<SqlValue>> {
         let values = Self::decode(bytes)?;
