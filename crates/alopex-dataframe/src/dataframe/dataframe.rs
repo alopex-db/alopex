@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow::datatypes::{Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 
 use crate::ops::{FillNull, JoinKeys, JoinType, SortOptions};
@@ -140,14 +140,35 @@ impl DataFrame {
         }
         let mut columns = Vec::with_capacity(fields.len());
         for field in fields {
+            let mut dtype = field.data_type();
+            if dtype == &DataType::Utf8
+                && inputs.iter().any(|frame| {
+                    frame
+                        .schema
+                        .field_with_name(field.name())
+                        .is_ok_and(|other| other.data_type() == &DataType::LargeUtf8)
+                })
+            {
+                dtype = &DataType::LargeUtf8;
+            }
             let mut chunks = Vec::new();
             for frame in &inputs {
                 if let Ok(index) = frame.schema.index_of(field.name()) {
-                    if frame.schema.field(index).data_type() != field.data_type() {
+                    let source = frame.schema.field(index).data_type();
+                    if source == &DataType::Utf8 && dtype == &DataType::LargeUtf8 {
+                        for batch in &frame.batches {
+                            chunks.push(
+                                arrow::compute::cast(batch.column(index), dtype)
+                                    .map_err(|source| DataFrameError::Arrow { source })?,
+                            );
+                        }
+                        continue;
+                    }
+                    if source != dtype {
                         return Err(DataFrameError::type_mismatch(
                             Some(field.name().clone()),
-                            field.data_type().to_string(),
-                            frame.schema.field(index).data_type().to_string(),
+                            dtype.to_string(),
+                            source.to_string(),
                         ));
                     }
                     chunks.extend(
@@ -157,10 +178,7 @@ impl DataFrame {
                             .map(|batch| batch.column(index).clone()),
                     );
                 } else {
-                    chunks.push(arrow::array::new_null_array(
-                        field.data_type(),
-                        frame.height(),
-                    ));
+                    chunks.push(arrow::array::new_null_array(dtype, frame.height()));
                 }
             }
             columns.push(Series::from_arrow(field.name(), chunks)?);

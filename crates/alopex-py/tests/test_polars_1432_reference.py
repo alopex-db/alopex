@@ -361,3 +361,22 @@ def test_dataframe_explicit_boolean_schema(values):
     expected = pl.DataFrame({"flag": values}, schema={"flag": pl.Boolean})
     actual = DataFrame({"flag": values}, schema={"flag": "bool"})
     assert actual.to_dict(as_series=False) == expected.to_dict(as_series=False)
+
+
+def test_diagonal_concat_string_offset_widths(tmp_path):
+    import alopex as ap
+    import polars as pl
+
+    left = {"k": ["字", None, ""], "a": [1, 2, 3]}
+    right = {"k": ["é", None], "b": [False, True]}
+    path = tmp_path / "wide.parquet"
+    pl.DataFrame(right).write_parquet(path)
+    narrow = ap.DataFrame(left)
+    wide = ap.LazyFrame.scan_parquet(str(path)).collect()
+    inputs = (narrow, wide)
+    refs = (pl.DataFrame(left), pl.read_parquet(path))
+    for order in ((0, 1), (1, 0)):
+        result = ap.concat([inputs[i] for i in order], how="diagonal")
+        reference = pl.concat([refs[i] for i in order], how="diagonal")
+        assert result.to_dict(as_series=False) == reference.to_dict(as_series=False)
+        assert list(result.to_dict(as_series=False)) == reference.columns
