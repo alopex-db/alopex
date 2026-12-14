@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, 'integration/**', 'release/**']
   pull_request:
+  workflow_dispatch:
 
 # Supersede PRs and unprotected development branch pushes. Preserve other
 # push runs (protected/integration/release branches and tags), scheduled
@@ -43,7 +44,7 @@ jobs:
       - name: Verify change scope classifier
         run: |
           bash scripts/ci/test_classify_change_scope.sh
-          python3 -m unittest scripts.ci.test_check_parser_wire_contract scripts.ci.test_pinned_tool_download scripts.ci.test_candidate_macos_runner_contract
+          python3 -m unittest scripts.ci.test_check_parser_wire_contract scripts.ci.test_pinned_tool_download scripts.ci.test_candidate_macos_runner_contract scripts.ci.test_verification_stages
       - name: Verify parser source contract guard
         run: python3 scripts/ci/test_parser_source_contract.py
       - name: Verify evidence certificate rotation contracts
@@ -77,10 +78,14 @@ jobs:
           base_sha="${PUSH_BEFORE_SHA}"
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
             base_sha="${PR_BASE_SHA}"
-          elif [[ "${base_sha}" == "0000000000000000000000000000000000000000" ]]; then
+          elif [[ "${EVENT_NAME}" == 'workflow_dispatch' || "${base_sha}" == "0000000000000000000000000000000000000000" ]]; then
             base_sha="$(git merge-base "origin/${DEFAULT_BRANCH}" "${GITHUB_SHA}")"
           fi
           bash scripts/ci/classify-change-scope.sh "${base_sha}" "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          # Explicit qualification also covers candidates with process-only last changes.
+          if [[ "${EVENT_NAME}" == 'workflow_dispatch' ]]; then
+            printf 'production=true\nsecurity=true\n' >> "${GITHUB_OUTPUT}"
+          fi
           [[ "${base_sha}" =~ ^[0-9a-f]{40}$ ]]
           python3 scripts/ci/check_parser_wire_contract.py "${base_sha}" "${GITHUB_SHA}"
 
@@ -173,12 +178,12 @@ jobs:
       - name: Build Nim SQL parser library
         shell: bash
         run: bash scripts/build-nim-parser.sh --backend host
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: bash scripts/ci/run-verification.sh clippy
 
   clippy-beta:
     name: Clippy (beta)
     needs: [scope]
-    if: needs.scope.outputs.production == 'true'
+    if: needs.scope.outputs.production == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     env:
       ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
@@ -194,12 +199,12 @@ jobs:
       - name: Build Nim SQL parser library
         shell: bash
         run: bash scripts/build-nim-parser.sh --backend host
-      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: bash scripts/ci/run-verification.sh clippy
 
   test:
     name: Test Suite (${{ matrix.os }}, ${{ matrix.rust }})
     needs: [scope]
-    if: needs.scope.outputs.production == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted')
+    if: needs.scope.outputs.production == 'true' && github.event_name != 'pull_request'
     # Opt in only for trusted candidate pushes; PRs retain hosted runners.
     runs-on: ${{ matrix.os == 'macos-latest' && github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted' && 'alopex-v0816-macos' || matrix.os }}
     env:
@@ -318,11 +323,12 @@ jobs:
           # LD_LIBRARY_PATH に追加して実行時解決する（Linux のみ有効）。
           LD_LIBRARY_PATH: ${{ github.workspace }}/${{ env.NIM_SQL_PARSER_DIR }}:${{ env.LD_LIBRARY_PATH }}
         run: |
+          verification_bash="$(command -v bash)"
           python scripts/ci/run_with_metrics.py \
             --owner "compatibility-${RUNNER_OS}-${{ matrix.rust }}" \
             --output "artifacts/build-metrics/compatibility-${RUNNER_OS}-${{ matrix.rust }}.json" \
             --target-dir "${GITHUB_WORKSPACE}/target" \
-            -- cargo test --workspace --features lane_ci --timings
+            -- "${verification_bash}" scripts/ci/run-verification.sh workspace
 
       - name: Install nextest for isolated alopex-py tests
         if: runner.os == 'Linux'
@@ -333,7 +339,7 @@ jobs:
         shell: bash
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/${{ env.NIM_SQL_PARSER_DIR }}:${{ env.LD_LIBRARY_PATH }}
-        run: cargo nextest run -p alopex-py --features lane_ci --no-fail-fast
+        run: bash scripts/ci/run-verification.sh isolated-python
 
       - name: Upload compatibility build metrics
         if: always()
@@ -349,7 +355,7 @@ jobs:
   coverage:
     name: Code Coverage
     needs: [scope]
-    if: needs.scope.outputs.production == 'true'
+    if: needs.scope.outputs.production == 'true' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     env:
       ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
@@ -434,9 +440,7 @@ jobs:
           # rpath だけでは実行時に Nim 共有ライブラリを解決できないため、
           # Nim ライブラリのディレクトリを LD_LIBRARY_PATH に追加して解決する。
           LD_LIBRARY_PATH: ${{ github.workspace }}/${{ env.NIM_SQL_PARSER_DIR }}:${{ env.LD_LIBRARY_PATH }}
-        run: >
-          cargo llvm-cov --workspace --features lane_ci --lcov --output-path lcov.info --
-          --skip e2e_
+        run: bash scripts/ci/run-verification.sh coverage
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4
@@ -582,7 +586,7 @@ jobs:
   v08-release-gate:
     name: v0.8 Implementation Surface Contract (${{ matrix.os }})
     needs: [scope]
-    if: needs.scope.outputs.production == 'true'
+    if: needs.scope.outputs.production == 'true' && github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -712,7 +716,7 @@ jobs:
           ALOPEX_CURRENT_RUST_SUITE: ${{ matrix.rust_suite }}
           LD_LIBRARY_PATH: ${{ github.workspace }}/${{ env.NIM_SQL_PARSER_DIR }}:${{ env.LD_LIBRARY_PATH }}
           ALOPEX_NIM_CONTROLLED_FAILURE_OUTCOME: ${{ steps.nim_parser_controlled_failure.outcome }}
-        run: bash crates/alopex-tools/v08/verify-v08-surfaces.sh
+        run: bash scripts/ci/run-verification.sh surface
       - name: Run SQL transaction failure conformance
         shell: bash
         env:
@@ -735,59 +739,9 @@ jobs:
     runs-on: ubuntu-latest
     if: ${{ !cancelled() }}
     steps:
+      - uses: actions/checkout@v4
       - name: Check all jobs passed
-        run: |
-          if [[ "${{ needs.scope.result }}" != "success" ]]; then
-            echo "change scope classification failed"
-            exit 1
-          fi
-          expected_hnsw=skipped
-          if [[ "${{ needs.scope.outputs.hnsw_contract }}" == "true" ]]; then
-            expected_hnsw=success
-          fi
-          if [[ "${{ needs['hnsw-contract'].result }}" != "${expected_hnsw}" ]]; then
-            echo "HNSW harness contract did not match change scope"
-            exit 1
-          fi
-          if [[ "${{ needs.scope.outputs.production }}" == "false" ]]; then
-            expected_security=skipped
-            if [[ "${{ needs.scope.outputs.security }}" == "true" ]]; then
-              expected_security=success
-            fi
-            if [[ "${{ needs.fmt.result }}" != "skipped" ]] || \
-               [[ "${{ needs.formal.result }}" != "skipped" ]] || \
-               [[ "${{ needs.clippy.result }}" != "skipped" ]] || \
-               [[ "${{ needs.clippy-beta.result }}" != "skipped" ]] || \
-               [[ "${{ needs.test.result }}" != "skipped" ]] || \
-               [[ "${{ needs.coverage.result }}" != "skipped" ]] || \
-               [[ "${{ needs['security-audit'].result }}" != "${expected_security}" ]] || \
-               [[ "${{ needs.build.result }}" != "skipped" ]] || \
-               [[ "${{ needs['v08-release-gate'].result }}" != "skipped" ]]; then
-              echo "non-product change ran an unexpected CI job or missed Security Audit"
-              exit 1
-            fi
-            echo "Scoped non-product verification passed"
-            exit 0
-          fi
-          if [[ "${{ needs.fmt.result }}" != "success" ]] || \
-             [[ "${{ needs.formal.result }}" != "success" ]] || \
-             [[ "${{ needs.clippy.result }}" != "success" ]] || \
-             [[ "${{ needs.clippy-beta.result }}" != "success" ]] || \
-             [[ "${{ needs.test.result }}" != "success" ]] || \
-             [[ "${{ needs.coverage.result }}" != "success" ]] || \
-             [[ "${{ needs['security-audit'].result }}" != "success" ]] || \
-             [[ "${{ needs.build.result }}" != "success" ]] || \
-             [[ "${{ needs['v08-release-gate'].result }}" != "success" ]]; then
-            echo "One or more jobs failed"
-            echo "fmt: ${{ needs.fmt.result }}"
-            echo "formal: ${{ needs.formal.result }}"
-            echo "clippy: ${{ needs.clippy.result }}"
-            echo "clippy-beta: ${{ needs.clippy-beta.result }}"
-            echo "test: ${{ needs.test.result }}"
-            echo "coverage: ${{ needs.coverage.result }}"
-            echo "security-audit: ${{ needs['security-audit'].result }}"
-            echo "build: ${{ needs.build.result }}"
-            echo "v08-release-gate: ${{ needs['v08-release-gate'].result }}"
-            exit 1
-          fi
-          echo "All CI jobs passed!"
+        env:
+          CI_EVENT: ${{ github.event_name }}
+          CI_NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci/check_verification_stage.py

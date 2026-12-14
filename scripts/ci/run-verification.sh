@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Shared local/official commands. Provisioning belongs to the caller.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+profile="${1:?verification profile required}"
+shift
+case "${profile}" in
+  contracts)
+    bash scripts/ci/test_classify_change_scope.sh
+    python3 -B -m unittest scripts.ci.test_check_parser_wire_contract scripts.ci.test_pinned_tool_download scripts.ci.test_candidate_macos_runner_contract scripts.ci.test_verification_stages
+    python3 -B -m unittest discover -s scripts/release/tests -p 'test_*.py'
+    ;;
+  clippy) exec cargo clippy --all-targets --all-features -- -D warnings ;;
+  workspace) exec cargo test --workspace --features lane_ci --timings ;;
+  isolated-python) exec cargo nextest run -p alopex-py --features lane_ci --no-fail-fast ;;
+  coverage) exec cargo llvm-cov --workspace --features lane_ci --lcov --output-path lcov.info -- --skip e2e_ ;;
+  surface) exec bash crates/alopex-tools/v08/verify-v08-surfaces.sh ;;
+  focused)
+    [[ $# -ge 1 ]] || { echo 'focused requires a package' >&2; exit 2; }
+    exec cargo test -p "$@" --features lane_ci
+    ;;
+  *) echo 'unknown verification profile' >&2; exit 2 ;;
+esac

@@ -482,8 +482,10 @@ class CiWorkflowContractTests(unittest.TestCase):
         )
         self.assertNotIn("rustsec/audit-check@", audit_job)
         join = workflow.split("  ci-success:", maxsplit=1)[1]
-        self.assertIn("expected_security=success", join)
-        self.assertIn("needs['security-audit'].result }}\" != \"${expected_security}", join)
+        self.assertIn("scripts/ci/check_verification_stage.py", join)
+        from scripts.ci.check_verification_stage import expected_results
+        self.assertEqual(expected_results("pull_request", "false", "true", "false")["security-audit"], "success")
+        self.assertEqual(expected_results("pull_request", "false", "false", "false")["security-audit"], "skipped")
 
     def test_ci_tools_preserve_versions_and_verify_public_asset_bytes(self) -> None:
         workflow = self.workflow("ci.yml")
@@ -550,7 +552,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn("uses: dtolnay/rust-toolchain@1.90.0", clippy_job)
         self.assertNotIn("uses: dtolnay/rust-toolchain@stable", clippy_job)
         self.assertIn(
-            "cargo clippy --all-targets --all-features -- -D warnings",
+            "bash scripts/ci/run-verification.sh clippy",
             clippy_job,
         )
 
@@ -609,7 +611,11 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn("name: Change scope", ci)
         self.assertIn("needs: [scope]", ci)
         self.assertIn("needs.scope.outputs.production == 'true'", ci)
-        self.assertIn("Scoped non-product verification passed", ci)
+        self.assertIn("scripts/ci/check_verification_stage.py", ci)
+        from scripts.ci.check_verification_stage import expected_results
+        scoped = expected_results("pull_request", "false", "false", "false")
+        self.assertEqual(scoped["scope"], "success")
+        self.assertTrue(all(value == "skipped" for name, value in scoped.items() if name != "scope"))
         self.assertIn("paths-ignore:", compatibility)
         self.assertIn("python -m unittest discover -s scripts/release/tests", process)
         self.assertNotIn("cargo test", process)
@@ -639,8 +645,11 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn("-p 'test_phase_rss.py'", job)
         self.assertIn('>"${private_log}" 2>&1', job)
         self.assertNotIn("upload-artifact", job)
-        self.assertIn("needs['hnsw-contract'].result", join)
-        self.assertIn("expected_hnsw=success", join)
+        self.assertIn("CI_NEEDS: ${{ toJSON(needs) }}", join)
+        self.assertIn("scripts/ci/check_verification_stage.py", join)
+        from scripts.ci.check_verification_stage import expected_results
+        self.assertEqual(expected_results("pull_request", "false", "true", "true")["hnsw-contract"], "success")
+        self.assertEqual(expected_results("pull_request", "false", "true", "false")["hnsw-contract"], "skipped")
 
     def test_workflows_do_not_clone_an_unpinned_chirps_checkout(self) -> None:
         for workflow_path in WORKFLOW_DIR.glob("*.yml"):

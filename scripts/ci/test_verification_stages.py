@@ -1,0 +1,157 @@
+"""Stage decisions and real local entrypoint regressions."""
+import copy
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from scripts.ci.check_verification_stage import expected_results, validate, HEAVY
+from scripts.ci.check_qualification import qualified
+
+ROOT = Path(__file__).resolve().parents[2]
+# Literal provider-facing evidence, independent from the implementation's set.
+NAMES = ('CI Success', 'Rustfmt', 'SQL transaction model', 'Clippy', 'Clippy (beta)',
+         'Code Coverage', 'Security Audit', 'Test Suite (macos-latest, stable)',
+         'Test Suite (ubuntu-latest, beta)', 'Build (ubuntu-latest)',
+         'Build (macos-latest)', 'Build (windows-latest)',
+         'v0.8 Implementation Surface Contract (ubuntu-latest)')
+SHA = 'a' * 40
+
+
+class StageTests(unittest.TestCase):
+    def needs(self, event, product='true', security='true', hnsw='false'):
+        result = {name: {'result': value} for name, value in expected_results(event, product, security, hnsw).items()}
+        result['scope']['outputs'] = {'production': product, 'security': security, 'hnsw_contract': hnsw}
+        return result
+
+    def test_literal_stage_owners(self):
+        pr = expected_results('pull_request', 'true', 'true', 'false')
+        self.assertEqual({name for name, value in pr.items() if value == 'skipped'},
+                         {'hnsw-contract', 'clippy-beta', 'test', 'coverage', 'v08-release-gate'})
+        self.assertEqual(set(expected_results('push', 'true', 'true', 'true').values()), {'success'})
+        with self.assertRaises(ValueError):
+            expected_results('workflow_dispatch', 'false', 'true', 'false')
+
+    def test_every_dependency_failure_skip_and_omission_is_rejected(self):
+        for event, product in (('push', 'true'), ('push', 'false'), ('workflow_dispatch', 'true'), ('pull_request', 'true'), ('pull_request', 'false')):
+            for security in ('true', 'false'):
+                for hnsw in ('true', 'false'):
+                    needs = self.needs(event, product, security, hnsw)
+                    self.assertTrue(validate(needs, event))
+                    for name in needs:
+                        for state in ('failure', 'cancelled', 'skipped', 'success'):
+                            if state == needs[name]['result']:
+                                continue
+                            changed = copy.deepcopy(needs)
+                            changed[name]['result'] = state
+                            self.assertFalse(validate(changed, event), (event, name, state))
+                        changed = copy.deepcopy(needs)
+                        del changed[name]
+                        self.assertFalse(validate(changed, event))
+
+    def test_full_evidence_rejects_pr_wrong_sha_missing_or_failed_jobs(self):
+        run = {'event': 'push', 'headSha': SHA, 'status': 'completed', 'conclusion': 'success',
+               'jobs': [{'name': name, 'conclusion': 'success'} for name in NAMES]}
+        self.assertTrue(qualified(run, SHA))
+        self.assertTrue(qualified(dict(run, event='workflow_dispatch'), SHA))
+        for key, value in (('event', 'pull_request'), ('headSha', 'b' * 40), ('status', 'in_progress'), ('conclusion', 'failure')):
+            self.assertFalse(qualified(dict(run, **{key: value}), SHA))
+        for i in range(len(NAMES)):
+            partial = copy.deepcopy(run)
+            partial['jobs'].pop(i)
+            self.assertFalse(qualified(partial, SHA))
+            for state in ('skipped', 'failure', 'cancelled', None):
+                partial = copy.deepcopy(run)
+                partial['jobs'][i]['conclusion'] = state
+                self.assertFalse(qualified(partial, SHA))
+
+    def test_workflow_and_shared_command_contract(self):
+        source = (ROOT / '.github/workflows/ci.yml').read_text()
+        jobs = dict(re.findall(r'\n  ([a-z][a-z0-9-]*):\n(.*?)(?=\n  [a-z][a-z0-9-]*:\n|\Z)', source, re.S))
+        for name in HEAVY:
+            self.assertIn("if: needs.scope.outputs.production == 'true' && github.event_name != 'pull_request'", jobs[name])
+        self.assertIn("printf 'production=true\\nsecurity=true\\n'", jobs['scope'])
+        self.assertIn("EVENT_NAME}\" == 'workflow_dispatch'", jobs['scope'])
+        self.assertIn('CI_NEEDS: ${{ toJSON(needs) }}', jobs['ci-success'])
+        self.assertIn('scripts/ci/check_verification_stage.py', jobs['ci-success'])
+        shared = (ROOT / 'scripts/ci/run-verification.sh').read_text()
+        for literal in ('cargo test --workspace --features lane_ci --timings',
+                        'cargo llvm-cov --workspace --features lane_ci --lcov --output-path lcov.info -- --skip e2e_',
+                        'cargo clippy --all-targets --all-features -- -D warnings',
+                        'cargo nextest run -p alopex-py --features lane_ci --no-fail-fast'):
+            self.assertIn(literal, shared)
+        for name, profile in (('test', 'workspace'), ('coverage', 'coverage'), ('v08-release-gate', 'surface')):
+            self.assertIn('run-verification.sh ' + profile, jobs[name])
+        for relative in ('.github/workflows/release.yml', 'scripts/release/prepare-python-release.sh'):
+            consumer = (ROOT / relative).read_text()
+            self.assertIn('.event == \"push\" or .event == \"workflow_dispatch\"', consumer)
+            self.assertIn('check_qualification.py', consumer)
+            self.assertIn('--json event,headSha,status,conclusion,jobs', consumer)
+
+    def test_real_aggregate_entrypoint(self):
+        command = [sys.executable, str(ROOT / 'scripts/ci/check_verification_stage.py')]
+        for value, code in ((self.needs('push'), 0), ({}, 1), (self.needs('pull_request'), 1)):
+            result = subprocess.run(command, env={**os.environ, 'CI_NEEDS': json.dumps(value), 'CI_EVENT': 'push'}, capture_output=True)
+            self.assertEqual(result.returncode, code)
+
+
+class DriverTests(unittest.TestCase):
+    def test_real_git_execution_receipt_failure_source_change_and_busy_lock(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / 'repo'
+            (root / 'scripts/ci').mkdir(parents=True)
+            (root / 'scripts/verify-development.py').write_bytes((ROOT / 'scripts/verify-development.py').read_bytes())
+            shared = root / 'scripts/ci/run-verification.sh'
+            shared.write_text('#!/bin/sh\nexit 0\n')
+            subprocess.run(['git', 'init', '-q', str(root)], check=True)
+            subprocess.run(['git', '-C', str(root), 'add', '.'], check=True)
+            subprocess.run(['git', '-C', str(root), '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'fixture'], check=True)
+            receipt = Path(temp) / 'receipt.json'
+            target = Path(temp) / 'shared-target'
+            cmd = [sys.executable, str(root / 'scripts/verify-development.py'), 'contracts', '--receipt', str(receipt), '--target-dir', str(target)]
+            result = subprocess.run(cmd, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            record = json.loads(receipt.read_text())
+            self.assertEqual(record['command'], ['bash', 'scripts/ci/run-verification.sh', 'contracts'])
+            first = record['source']['source_digest']
+            shared.write_text('#!/bin/sh\n# changed input\nexit 0\n')
+            self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertNotEqual(json.loads(receipt.read_text())['source']['source_digest'], first)
+            for body in ('#!/bin/sh\nexit 7\n', '#!/bin/sh\nprintf changed > new-source\n'):
+                shared.write_text(body)
+                self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 2)
+                self.assertFalse(receipt.exists())
+            shared.write_text('#!/bin/sh\nexit 0\n')
+            (target / '.alopex-verification-lock').mkdir()
+            self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 2)
+            self.assertFalse(receipt.exists())
+            self.assertTrue((target / '.alopex-verification-lock').exists())
+
+    def test_native_receipts_use_prepared_runtime_and_rebuild_parser(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("verify_development", ROOT / "scripts/verify-development.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertEqual(module.command("workspace", []),
+                         ["bash", "scripts/run-lane-ci.sh", "--python-command", "python3",
+                          "scripts/ci/run-local-verification.py", "workspace"])
+        runner = (ROOT / "scripts/run-lane-ci.sh").read_text()
+        self.assertIn('parser_needs_build="${ALOPEX_VERIFY_REBUILD_PARSER:-0}"', runner)
+        driver = (ROOT / "scripts/verify-development.py").read_text()
+        self.assertIn("env['ALOPEX_VERIFY_REBUILD_PARSER'] = '1'", driver)
+        self.assertIn("env.setdefault('RUSTFLAGS', '-D warnings')", driver)
+        surface = (ROOT / "scripts/ci/prepare-local-surface.sh").read_text()
+        self.assertLess(surface.index('bash scripts/test-nim-parser.sh --backend'),
+                        surface.index('if bash scripts/test-nim-parser.sh'))
+        self.assertIn('--controlled-failure', surface)
+
+    def test_unknown_shared_profile(self):
+        result = subprocess.run(['bash', str(ROOT / 'scripts/ci/run-verification.sh'), 'unknown'], capture_output=True)
+        self.assertEqual(result.returncode, 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -36,7 +36,7 @@ fi
 
 python_mode=0
 case "${1:-}" in
-    --python-test | --python-test-no-numpy) python_mode=1 ;;
+    --python-test | --python-test-no-numpy | --python-command) python_mode=1 ;;
 esac
 
 case "$(uname -s)" in
@@ -91,7 +91,7 @@ case "$(uname -s)" in
 esac
 
 cd "${project_root}"
-parser_needs_build=0
+parser_needs_build="${ALOPEX_VERIFY_REBUILD_PARSER:-0}"
 if [[ ! -f "${parser_shared}" || ! -f "${parser_static}" || ! -f "${parser_dir}/CONTRACT_VERSION" || ! -f "${parser_dir}/SHA256SUMS" ]]; then
     parser_needs_build=1
 elif [[ -d "${parser_dir}/src" && -f "${parser_dir}/nim_sql_parser.nimble" && -f "${parser_dir}/PARSER_CONTRACT_VERSION" ]] &&
@@ -114,11 +114,17 @@ case "${1:-}" in
         shift 2
         exec cargo test -p "${package}" --lib "${filter}" -- --exact "$@"
         ;;
-    --python-test | --python-test-no-numpy)
+    --python-test | --python-test-no-numpy | --python-command)
+        python_command=0
+        [[ "$1" != --python-command ]] || python_command=1
         shift
         if [[ ! -x "${venv_dir}/bin/maturin" ]] ||
             ! "${venv_python}" -c 'import pytest' >/dev/null 2>&1; then
             "${venv_python}" -m pip install 'maturin>=1.4,<2.0' 'pytest>=7'
+        fi
+        if [[ "${python_command}" == 1 ]]; then
+            [[ $# -gt 0 ]] || { echo 'Python command required' >&2; exit 2; }
+            exec "$@"
         fi
         "${venv_dir}/bin/maturin" develop -m "${project_root}/crates/alopex-py/Cargo.toml"
         exec "${venv_python}" -m pytest "$@"

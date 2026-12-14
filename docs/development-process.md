@@ -137,12 +137,12 @@ local tool paths and environment details.
 ## Initial hosted work reduction
 
 For a product PR, core CI previously expanded into fourteen jobs: scope,
-HNSW contract when selected, fmt, formal, two clippy jobs, two compatibility test
+fmt, formal, two clippy jobs, two compatibility test
 jobs, coverage, security, three build jobs, one surface gate, and the aggregate
 (the HNSW job adds one when selected). The new PR policy removes five expensive
 job instances: beta clippy, two full workspace compatibility jobs, instrumented
-coverage, and the full current-surface gate. All five remain on composition
-pushes with the same commands/matrices. Stable lint, formal, security and three
+coverage, and the full current-surface gate. All five remain on product composition
+pushes and explicit full-qualification dispatches with the same commands/matrices. Stable lint, formal, security and three
 native build/smoke jobs remain official PR checks. Count is a static workflow
 expansion, not a measured speedup or a concurrency-slot claim.
 
@@ -152,7 +152,7 @@ not claim to eliminate those or platform-specific testing. The next reduction
 must map their claims and local equivalents before moving work; required
 pre-release coverage cannot be removed. Aggregate locally ready changes into a
 coherent reviewed candidate before requesting full qualification; intermediate
-candidate pushes still trigger full work and must follow the shared admission
+product candidate pushes still trigger full work and must follow the shared admission
 queue. Avoid redundant merge/push cycles, not just redundant individual jobs.
 
 ### Explicit full qualification for a process-only candidate
@@ -163,6 +163,6 @@ workflow merge into a heavy qualification. Keep automatic full verification on
 product composition pushes. Add `workflow_dispatch` to the existing CI workflow
 for an explicitly selected full candidate, including a candidate whose last diff
 is process-only. This reuses the existing CI surface and creates no new workflow.
-The qualification consumer must inspect the actual required jobs for push or
+The qualification consumer inspects the actual required jobs for push or
 manual full runs; event or green aggregate alone is insufficient. PR success
 cannot qualify publication. Test both events and refuse partial manual evidence.
