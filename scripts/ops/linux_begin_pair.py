@@ -31,7 +31,7 @@ from native_begin_matrix import execute_cell, plan, prepare_cell
 from native_begin_supervisor import extension_digest, require
 
 BASELINE = "b5ad28540edcd8aacb91ff0d2d3dae8f4fd873bf"
-BASELINE_MANIFEST = "b5ceb545eae974a8929b6b9bbf8c8652d30dba68786eaf1b071d48ce3677a413"
+BASELINE_MANIFEST = "bac11edf712aeb7960c28b081b50b088223deb9f5a34ca1053945cd1d9a66b4e"
 OPERATORS = {
     "measurement_controller": (
         "native_begin_supervisor.py",
