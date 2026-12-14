@@ -38,7 +38,7 @@ def _commit(repo: Path, message: str) -> str:
 
 
 def _run_selector(
-    repo: Path, base: str, head: str, stable_tags: list[str]
+    repo: Path, base: str, head: str, stable_tags: list[str], lock: Path | None = None
 ) -> tuple[str, bytes]:
     stable_file = repo / ".stable-tags.tmp"
     output_file = repo / ".selected-deny.tmp"
@@ -57,6 +57,7 @@ def _run_selector(
             str(stable_file),
             "--output",
             str(output_file),
+            *(["--staged-lock", str(lock)] if lock is not None else []),
         ],
         capture_output=True,
         text=True,
@@ -72,6 +73,22 @@ class SelectTrustedDenyConfigTests(unittest.TestCase):
         _git(root, "config", "user.email", "audit@example.invalid")
         (root / "deny.toml").write_text("# base policy\nskip = []\n", encoding="utf-8")
         return _commit(root, "base main")
+
+    def test_width_retirement_only_removes_the_reviewed_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._init_repo(repo)
+            entry = (b'    { crate = "unicode-width@0.1.14", reason = "TUI test-stack '
+                     b'convergence is tracked by #196; remove this exact exception after migration." },\n')
+            policy = b'[bans]\nskip = [\n' + entry + b'    { crate = "other@1.0.0" },\n]\n'
+            (repo / "deny.toml").write_bytes(policy)
+            base = _commit(repo, "trusted width policy")
+            lock = repo / "Cargo.lock"
+            for version, expected in (("0.1.14", policy), ("0.2.2", policy.replace(entry, b""))):
+                with self.subTest(version=version):
+                    lock.write_text(f'[[package]]\nname="unicode-width"\nversion="{version}"\n')
+                    _, selected = _run_selector(repo, base, base, [], lock)
+                    self.assertEqual(selected, expected)
 
     def test_normal_pr_tampering_deny_toml_is_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
