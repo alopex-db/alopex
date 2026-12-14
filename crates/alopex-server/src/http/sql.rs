@@ -5090,6 +5090,23 @@ mod tests {
         .unwrap();
         let body = std::str::from_utf8(&bytes).unwrap();
         assert!(body.contains("query API requires SELECT"), "{body}");
+        // A terminal error closes the response before the producer finishes rollback
+        // and logs the rejected statement. Observe that audit entry before issuing ALTER.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                state.audit.flush().unwrap();
+                let log = std::fs::read_to_string(&path).unwrap();
+                if log.lines().any(|line| {
+                    let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                    entry["details"]["sql"] == "DROP SEQUENCE ids"
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("rejected streaming DDL should reach the audit log");
         // The stream only accepts reads: the rejected DROP must leave ids available.
         let session_id = state.session_manager.create_session().await.unwrap();
         state
