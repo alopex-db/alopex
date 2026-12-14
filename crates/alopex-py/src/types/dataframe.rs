@@ -11,7 +11,7 @@ use alopex_dataframe::{
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray,
     ListArray, ListBuilder, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray,
-    UInt64Array,
+    TimestampMillisecondArray, TimestampNanosecondArray, UInt64Array,
 };
 use arrow::datatypes::{DataType, TimeUnit};
 use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
@@ -22,7 +22,7 @@ use crate::embedded::stream::NativeStreamError;
 use crate::embedded::thread_mode::{DatabaseControl, ThreadMode};
 use crate::error;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ColumnKind {
     Boolean,
     Utf8,
@@ -31,7 +31,7 @@ enum ColumnKind {
     Int32,
     UInt64,
     Int64,
-    TimestampMicros,
+    Timestamp(TimeUnit, Option<Arc<str>>),
     ListUtf8,
 }
 
@@ -272,8 +272,15 @@ impl PyDataFrame {
     ) -> PyResult<Self> {
         self.ensure_access()?;
         let mut expressions = Vec::new();
-        let mut mask: Option<BooleanArray> = None;
+        let mut masks = Vec::new();
         for predicate in predicates.iter() {
+            if predicate.is_instance_of::<PyBool>() {
+                if !predicate.extract::<bool>()? {
+                    let empty = self.inner.head(0).map_err(dataframe_err)?;
+                    return Ok(Self::with_control(empty, self.control.clone()));
+                }
+                continue;
+            }
             let mask_values = (predicate.is_instance_of::<PyList>()
                 || predicate.is_instance_of::<PyTuple>())
             .then(|| predicate.extract::<Vec<bool>>().ok())
@@ -283,23 +290,44 @@ impl PyDataFrame {
                     expressions.push(lit(values[0]));
                     continue;
                 }
-                if values.len() != self.inner.height() {
-                    return Err(PyValueError::new_err(
-                        "filter mask length must match frame height",
-                    ));
-                }
-                let values = BooleanArray::from(values);
-                mask = Some(match mask {
-                    Some(previous) => arrow::compute::and(&previous, &values)
-                        .map_err(|e| error::to_py_err(e.to_string()))?,
-                    None => values,
-                });
+                masks.push(BooleanArray::from(values));
             } else {
                 append_expression_args(&predicate, &mut expressions)?;
             }
         }
+        let mut mask: Option<BooleanArray> = None;
+        for values in masks {
+            if values.len() != self.inner.height() {
+                return Err(PyValueError::new_err(
+                    "filter mask length must match frame height",
+                ));
+            }
+            mask = Some(match mask {
+                Some(previous) => arrow::compute::and(&previous, &values)
+                    .map_err(|e| error::to_py_err(e.to_string()))?,
+                None => values,
+            });
+        }
+        let mut predicate = filter_expression(expressions, constraints)?;
         let mut frame = self.inner.clone();
-        if let Some(mask) = mask {
+        if let Some(mut mask) = mask {
+            if let Some(expr) = predicate.take() {
+                // Position masks and expressions both refer to the original input rows.
+                let evaluated = frame.select(vec![expr]).map_err(dataframe_err)?;
+                let column = evaluated.columns().into_iter().next().ok_or_else(|| {
+                    PyValueError::new_err("filter expression must produce one boolean column")
+                })?;
+                let chunks = column.to_arrow();
+                let mut values = Vec::with_capacity(column.len());
+                for chunk in chunks {
+                    values.extend(downcast_array::<BooleanArray>(&chunk, "BooleanArray")?.iter());
+                }
+                if values.len() == 1 {
+                    values.resize(mask.len(), values[0]);
+                }
+                mask = arrow::compute::and(&mask, &BooleanArray::from(values))
+                    .map_err(|e| error::to_py_err(e.to_string()))?;
+            }
             let mut offset = 0;
             let batches = frame
                 .to_arrow()
@@ -314,7 +342,7 @@ impl PyDataFrame {
                 .collect::<PyResult<Vec<_>>>()?;
             frame = DataFrame::from_batches(batches).map_err(dataframe_err)?;
         }
-        if let Some(predicate) = filter_expression(expressions, constraints)? {
+        if let Some(predicate) = predicate {
             frame = frame.filter(predicate).map_err(dataframe_err)?;
         }
         Ok(Self::with_control(frame, self.control.clone()))
@@ -606,13 +634,24 @@ impl PyLazyFrame {
         constraints: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         self.control.ensure_open()?;
-        let predicate =
-            filter_expression(expressions_from_args(predicates, None)?, constraints)?
-                .ok_or_else(|| PyTypeError::new_err("filter requires at least one predicate"))?;
-        Ok(Self::with_control(
-            self.inner.clone().filter(predicate),
-            self.control.clone(),
-        ))
+        let mut expressions = Vec::new();
+        for predicate in predicates.iter() {
+            if predicate.is_instance_of::<PyBool>() {
+                if !predicate.extract::<bool>()? {
+                    return Ok(Self::with_control(
+                        self.inner.clone().head(0),
+                        self.control.clone(),
+                    ));
+                }
+            } else {
+                append_expression_args(&predicate, &mut expressions)?;
+            }
+        }
+        let plan = match filter_expression(expressions, constraints)? {
+            Some(predicate) => self.inner.clone().filter(predicate),
+            None => self.inner.clone(),
+        };
+        Ok(Self::with_control(plan, self.control.clone()))
     }
 
     #[pyo3(signature = (*exprs, **named_exprs))]
@@ -1562,7 +1601,10 @@ fn dataframe_from_py(
     let mut series = Vec::with_capacity(columns.len());
     for (name, values) in columns.iter() {
         let name = name.extract::<String>()?;
-        let kind = schema_kind(schema, &name)?.unwrap_or_else(|| infer_kind(&values));
+        let kind = match schema_kind(schema, &name)? {
+            Some(kind) => kind,
+            None => infer_kind(&values)?,
+        };
         series.push(series_from_py(&name, &values, kind)?);
     }
     DataFrame::new(series).map_err(dataframe_err)
@@ -1586,14 +1628,7 @@ fn logical_dtype<'py>(
                 .call1((logical_dtype(types, field.data_type())?,));
         }
         DataType::Timestamp(unit, zone) => {
-            let unit = match unit {
-                TimeUnit::Second => {
-                    return Err(PyNotImplementedError::new_err("second-resolution Datetime"))
-                }
-                TimeUnit::Millisecond => "ms",
-                TimeUnit::Microsecond => "us",
-                TimeUnit::Nanosecond => "ns",
-            };
+            let unit = timestamp_unit(unit)?;
             return types.getattr("Datetime")?.call1((unit, zone.as_deref()));
         }
         other => {
@@ -1615,9 +1650,20 @@ fn schema_kind(schema: Option<&Bound<'_, PyDict>>, name: &str) -> PyResult<Optio
     let value = if let Ok(name) = value.extract::<String>() {
         name
     } else {
-        value
-            .py()
-            .import("alopex.datatypes")?
+        let types = value.py().import("alopex.datatypes")?;
+        if value.is_instance(&types.getattr("Datetime")?)? {
+            let unit = match value.getattr("time_unit")?.extract::<String>()?.as_str() {
+                "ms" => TimeUnit::Millisecond,
+                "ns" => TimeUnit::Nanosecond,
+                _ => TimeUnit::Microsecond,
+            };
+            let zone = value
+                .getattr("time_zone")?
+                .extract::<Option<String>>()?
+                .map(Arc::from);
+            return Ok(Some(ColumnKind::Timestamp(unit, zone)));
+        }
+        types
             .getattr("_constructor_kind")?
             .call1((value,))?
             .extract::<String>()?
@@ -1626,7 +1672,9 @@ fn schema_kind(schema: Option<&Bound<'_, PyDict>>, name: &str) -> PyResult<Optio
         "bool" | "boolean" => Ok(Some(ColumnKind::Boolean)),
         "utf8" | "str" | "string" => Ok(Some(ColumnKind::Utf8)),
         "int64" | "int" => Ok(Some(ColumnKind::Int64)),
-        "timestamp_micros" | "datetime" => Ok(Some(ColumnKind::TimestampMicros)),
+        "timestamp_micros" | "datetime" => {
+            Ok(Some(ColumnKind::Timestamp(TimeUnit::Microsecond, None)))
+        }
         "list_utf8" | "list[str]" | "list" => Ok(Some(ColumnKind::ListUtf8)),
         "null" => Ok(Some(ColumnKind::Null)),
         "float64" => Ok(Some(ColumnKind::Float64)),
@@ -1638,29 +1686,42 @@ fn schema_kind(schema: Option<&Bound<'_, PyDict>>, name: &str) -> PyResult<Optio
     }
 }
 
-fn infer_kind(values: &Bound<'_, PyAny>) -> ColumnKind {
+fn infer_kind(values: &Bound<'_, PyAny>) -> PyResult<ColumnKind> {
     let Ok(iter) = values.try_iter() else {
-        return ColumnKind::Utf8;
+        return Ok(ColumnKind::Utf8);
     };
     for item in iter.flatten() {
         if item.is_none() {
             continue;
         }
         if item.cast::<PyList>().is_ok() || item.cast::<PyTuple>().is_ok() {
-            return ColumnKind::ListUtf8;
+            return Ok(ColumnKind::ListUtf8);
         }
         if item.is_instance_of::<PyBool>() {
-            return ColumnKind::Boolean;
+            return Ok(ColumnKind::Boolean);
         }
         if item.extract::<i64>().is_ok() {
-            return ColumnKind::Int64;
+            return Ok(ColumnKind::Int64);
         }
         if item.is_instance_of::<pyo3::types::PyFloat>() {
-            return ColumnKind::Float64;
+            return Ok(ColumnKind::Float64);
         }
-        return ColumnKind::Utf8;
+        if item.is_instance(&item.py().import("datetime")?.getattr("datetime")?)? {
+            let tz = item.getattr("tzinfo")?;
+            let zone = if item.call_method0("utcoffset")?.is_none() {
+                None
+            } else {
+                Some(Arc::from(
+                    tz.getattr("key")
+                        .and_then(|name| name.extract::<String>())
+                        .unwrap_or_else(|_| "UTC".into()),
+                ))
+            };
+            return Ok(ColumnKind::Timestamp(TimeUnit::Microsecond, zone));
+        }
+        return Ok(ColumnKind::Utf8);
     }
-    ColumnKind::Null
+    Ok(ColumnKind::Null)
 }
 
 fn series_from_py(name: &str, values: &Bound<'_, PyAny>, kind: ColumnKind) -> PyResult<Series> {
@@ -1673,8 +1734,25 @@ fn series_from_py(name: &str, values: &Bound<'_, PyAny>, kind: ColumnKind) -> Py
         }
         ColumnKind::Utf8 => Arc::new(StringArray::from(py_utf8_values(values)?)),
         ColumnKind::Int64 => Arc::new(Int64Array::from(py_i64_values(values)?)),
-        ColumnKind::TimestampMicros => {
-            Arc::new(TimestampMicrosecondArray::from(py_i64_values(values)?))
+        ColumnKind::Timestamp(unit, zone) => {
+            let ticks = values
+                .py()
+                .import("alopex._temporal")?
+                .getattr("timestamp_ticks")?
+                .call1((values, timestamp_unit(&unit)?))?
+                .extract::<Vec<Option<i64>>>()?;
+            match unit {
+                TimeUnit::Millisecond => {
+                    Arc::new(TimestampMillisecondArray::from(ticks).with_timezone_opt(zone))
+                }
+                TimeUnit::Microsecond => {
+                    Arc::new(TimestampMicrosecondArray::from(ticks).with_timezone_opt(zone))
+                }
+                TimeUnit::Nanosecond => {
+                    Arc::new(TimestampNanosecondArray::from(ticks).with_timezone_opt(zone))
+                }
+                TimeUnit::Second => unreachable!(),
+            }
         }
         ColumnKind::Null => {
             let mut len = 0;
@@ -1796,7 +1874,7 @@ fn array_to_py_list(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
         DataType::Int32 => int32_array_to_py(py, array),
         DataType::Int64 => int64_array_to_py(py, array),
         DataType::UInt64 => uint64_array_to_py(py, array),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => timestamp_array_to_py(py, array),
+        DataType::Timestamp(unit, zone) => timestamp_array_to_py(py, array, unit, zone.as_deref()),
         DataType::List(field) if field.data_type() == &DataType::Utf8 => {
             list_utf8_array_to_py(py, array)
         }
@@ -1884,17 +1962,30 @@ fn uint64_array_to_py(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> 
     Ok(values.unbind())
 }
 
-fn timestamp_array_to_py(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
-    let array = downcast_array::<TimestampMicrosecondArray>(array, "TimestampMicrosecondArray")?;
-    let values = PyList::empty(py);
-    for idx in 0..array.len() {
-        if array.is_null(idx) {
-            values.append(py.None())?;
-        } else {
-            values.append(array.value(idx))?;
-        }
+fn timestamp_unit(unit: &TimeUnit) -> PyResult<&'static str> {
+    match unit {
+        TimeUnit::Millisecond => Ok("ms"),
+        TimeUnit::Microsecond => Ok("us"),
+        TimeUnit::Nanosecond => Ok("ns"),
+        TimeUnit::Second => Err(PyNotImplementedError::new_err("second-resolution Datetime")),
     }
-    Ok(values.unbind())
+}
+
+fn timestamp_array_to_py(
+    py: Python<'_>,
+    array: &ArrayRef,
+    unit: &TimeUnit,
+    zone: Option<&str>,
+) -> PyResult<Py<PyList>> {
+    let ticks = arrow::compute::cast(array, &DataType::Int64)
+        .map_err(|err| error::to_py_err(err.to_string()))?;
+    let values = downcast_array::<Int64Array>(&ticks, "Int64Array")?;
+    py.import("alopex._temporal")?
+        .getattr("timestamp_values")?
+        .call1((PyList::new(py, values.iter())?, timestamp_unit(unit)?, zone))?
+        .cast_into::<PyList>()
+        .map(|list| list.unbind())
+        .map_err(Into::into)
 }
 
 fn list_utf8_array_to_py(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
