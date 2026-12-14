@@ -123,7 +123,7 @@ fn build_key(batch: &RecordBatch, indices: &[usize], row: usize) -> Result<RowKe
 }
 
 fn key_value_from_array(array: &dyn Array, row: usize) -> Result<KeyValue> {
-    if array.is_null(row) {
+    if array.data_type() == &DataType::Null || array.is_null(row) {
         return Ok(KeyValue::Null {
             dtype: array.data_type().clone(),
         });
