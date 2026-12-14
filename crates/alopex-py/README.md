@@ -226,6 +226,8 @@ early close、cancel、failure は `transaction.status["stream_effect"]` と str
 
 ### Python DataFrame streaming / expressions
 
+`LazyFrame.collect(engine="streaming")` はストリーミング対応の計画をバッチで実行し、結果を1つの DataFrame にまとめます。空の結果も出力スキーマを保持します。実行中のバッチと保持中の結果は64 MiBの共通予算を使用し、予算を超えるとエラーを返します。
+
 `LazyFrame.collect_batches()` は Phase 3 と同じ source、row order、schema、NULL、resource
 contract で有限 `DataFrame` batch を返します。`concat`、`concat_str`、`select`、`filter`、
 `with_columns` は同じ expression semantics を使用します。
