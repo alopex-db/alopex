@@ -197,7 +197,7 @@ impl<'a> BatchExprEvaluator<'a> {
             .map(StringColumn::try_from)
             .collect::<Result<Vec<_>>>()?;
 
-        let mut builder = StringBuilder::new();
+        let mut builder = StringBuilder::with_capacity(self.batch.num_rows(), 0);
         // Arrow copies each appended value, so retain capacity only for this batch.
         let mut output = String::new();
         for row in 0..self.batch.num_rows() {
