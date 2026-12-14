@@ -122,6 +122,9 @@ def test_polars_1432_supported_public_signatures():
         (alopex.DataFrame.explode, pl.DataFrame.explode),
         (alopex.DataFrame.to_dict, pl.DataFrame.to_dict),
         (alopex.DataFrame.lazy, pl.DataFrame.lazy),
+        (alopex.DataFrame.select, pl.DataFrame.select),
+        (alopex.DataFrame.filter, pl.DataFrame.filter),
+        (alopex.DataFrame.with_columns, pl.DataFrame.with_columns),
         (alopex.LazyFrame.select, pl.LazyFrame.select),
         (alopex.LazyFrame.filter, pl.LazyFrame.filter),
         (alopex.LazyFrame.with_columns, pl.LazyFrame.with_columns),
@@ -331,6 +334,32 @@ def test_polars_1432_expr_scalar_variadic_and_module_default_values():
     )
 
 
+@pytest.mark.parametrize("operation", [
+    lambda p, f: f.select(["b", "a"]),
+    lambda p, f: f.select(p.col("a"), renamed=p.col("b")),
+    lambda p, f: f.select(),
+    lambda p, f: f.with_columns(p.col("a").add(1).alias("a"), doubled=p.col("a").mul(2)),
+    lambda p, f: f.with_columns(),
+    lambda p, f: f.filter(p.col("a").gt(1), b="y"),
+    lambda p, f: f.filter(p.col("a").gt(8)),
+    lambda p, f: f.filter([True, False, True], [True, True, False]),
+    lambda p, f: f.filter([True, False, True], p.col("a").gt(1)),
+    lambda p, f: f.filter(),
+])
+def test_eager_projections_and_filters_match_polars(operation):
+    import alopex as ap
+    import polars as pl
+
+    values = {"a": [1, None, 3], "b": ["x", None, "y"]}
+    actual = ap.DataFrame(values)
+    result = operation(ap, actual)
+    reference = operation(pl, pl.DataFrame(values))
+    assert type(result) is ap.DataFrame
+    assert list(result.to_dict(as_series=False)) == reference.columns
+    assert result.to_dict(as_series=False) == reference.to_dict(as_series=False)
+    assert actual.to_dict(as_series=False) == values
+
+
 def test_polars_1432_unsupported_options_are_explicitly_rejected():
     frame = DataFrame({"a": [1, 2]})
 
@@ -447,3 +476,121 @@ def test_polars_1432_csv_parquet_and_streaming_contracts(tmp_path):
             alopex_rows = sum(batch.height for batch in batches)
         polars_rows = sum(batch.height for batch in polars_lazy.collect_batches())
         assert alopex_rows == polars_rows == expected.height
+
+@pytest.mark.parametrize("values", [[True, False, None], [None, False, True], [1, True]])
+def test_dataframe_infers_boolean_before_integer(values):
+    import polars as pl
+
+    expected = pl.DataFrame({"flag": values})["flag"].to_list()
+    for factory in (DataFrame, DataFrame.from_columns):
+        actual = factory({"flag": values}).to_dict()["flag"].to_list()
+        assert actual == expected
+        assert list(map(type, actual)) == list(map(type, expected))
+
+
+def test_dataframe_strict_boolean_rejects_following_integer():
+    import polars as pl
+
+    for factory in (DataFrame, DataFrame.from_columns, pl.DataFrame):
+        with pytest.raises(TypeError):
+            factory({"flag": [True, 1]})
+
+
+@pytest.mark.parametrize("values", [[], [None], [False, None]])
+def test_dataframe_explicit_boolean_schema(values):
+    import polars as pl
+
+    expected = pl.DataFrame({"flag": values}, schema={"flag": pl.Boolean})
+    actual = DataFrame({"flag": values}, schema={"flag": "bool"})
+    assert actual.to_dict(as_series=False) == expected.to_dict(as_series=False)
+
+
+
+def test_direct_series_construction():
+    import alopex as ap
+    import polars as pl
+
+    assert _signature_shape(ap.Series) == _signature_shape(pl.Series)
+    for build in (
+        lambda p: p.Series(),
+        lambda p: p.Series([None, 1, 3]),
+        lambda p: p.Series("named", [1, None, 3]),
+        lambda p: p.Series(values=iter([1, 2, None])),
+        lambda p: p.Series("text", ["α", None, ""]),
+        lambda p: p.Series("lists", [["x"], [], None]),
+        lambda p: p.Series("float", [None, 1.5]),
+        lambda p: p.Series("empty", dtype=p.Int32),
+        lambda p: p.Series(p.Series("src", [1, None])),
+        lambda p: p.Series("renamed", p.Series("src", [1, None])),
+    ):
+        result, expected = build(ap), build(pl)
+        assert (result.name, str(result.dtype), result.to_list()) == (
+            expected.name, str(expected.dtype), expected.to_list()
+        )
+    for package in (ap, pl):
+        with pytest.raises(TypeError):
+            package.Series("x", {"not": "a column"})
+
+
+@pytest.mark.parametrize("frame_derived", [False, True])
+def test_series_int64_scalar_operations(frame_derived):
+    import math
+    import operator
+
+    import alopex as ap
+    import polars as pl
+
+    def column(package, values):
+        if frame_derived:
+            return package.DataFrame({"x": values}, schema={"x": package.Int64}).to_dict()["x"]
+        return package.Series("x", values, dtype=package.Int64)
+
+    for values in ([], [None, None], [-3, 0, None, 5], [2**63 - 1, -(2**63)]):
+        subject, reference = column(ap, values), column(pl, values)
+        for operation in (operator.add, operator.sub, operator.mul, operator.truediv, operator.gt):
+            for rhs in (0, 2, -1, 3, -5):
+                result, expected = operation(subject, rhs), operation(reference, rhs)
+                assert (result.name, str(result.dtype)) == (expected.name, str(expected.dtype))
+                actual_values, expected_values = result.to_list(), expected.to_list()
+                assert len(actual_values) == len(expected_values)
+                for actual, expected in zip(actual_values, expected_values):
+                    if isinstance(expected, float) and math.isnan(expected):
+                        assert math.isnan(actual)
+                    else:
+                        assert actual == expected
+        assert subject.to_list() == values
+        for series in (subject, reference):
+            with pytest.raises(TypeError):
+                operator.gt(series, "invalid")
+
+
+@pytest.mark.parametrize("frame_derived", [False, True])
+def test_series_reductions_and_scalar_fill(frame_derived):
+    import alopex as ap
+    import polars as pl
+
+    def build(package, dtype, values):
+        typ = getattr(package, dtype)
+        if frame_derived:
+            return package.DataFrame({"x": values}, schema={"x": typ}).to_dict()["x"]
+        return package.Series("x", values, dtype=typ)
+
+    for dtype, values, fill in (
+        ("Int64", [], 0), ("Int64", [None, None], 0), ("Int64", [1, None, 3], 0),
+        ("Int64", [2**63 - 1, None, 2**63 - 1], -1),
+        ("Int32", [2**31 - 1, None, 2**31 - 1], 2**40),
+        ("UInt64", [2**64 - 1, None, 2**64 - 1], 7),
+        ("Float64", [0.5, None, -2.0], 0), ("Null", [None, None], 1),
+        ("Int32", [None, 1], 0.5),
+    ):
+        left, right = build(ap, dtype, values), build(pl, dtype, values)
+        assert left.sum() == right.sum() and type(left.sum()) is type(right.sum())
+        assert left.mean() == right.mean()
+        a, b = left.fill_null(fill), right.fill_null(fill)
+        assert (a.name, str(a.dtype), a.to_list()) == (b.name, str(b.dtype), b.to_list())
+        assert left.to_list() == values
+    for pkg in (ap, pl):
+        series = build(pkg, "Int64", [None, 2])
+        for kwargs in ({}, {"value": 0, "strategy": "zero"}, {"value": 0, "limit": 2}):
+            with pytest.raises(ValueError):
+                series.fill_null(**kwargs)

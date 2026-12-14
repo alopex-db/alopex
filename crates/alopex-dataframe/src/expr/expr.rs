@@ -62,12 +62,19 @@ pub enum StringFunction {
         pattern: String,
         replacement: String,
     },
+    /// Replace the first regex match in each value.
+    ReplaceFirst {
+        pattern: String,
+        replacement: String,
+    },
     /// Strip whitespace or the provided characters.
     StripChars { chars: Option<String> },
     /// Split by a literal separator.
     Split { separator: String },
     /// Count Unicode scalar values.
     LenChars,
+    /// Count Unicode scalars using checked UInt32 offsets.
+    LenCharsU32,
     /// Extract a regex capture group.
     Extract {
         pattern: String,
@@ -234,6 +241,11 @@ impl Expr {
                 Some((left.root_name()?, self))
             }
             Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
+            Self::Function {
+                input,
+                function: ExprFunction::String(_),
+                ..
+            } => Some((input.root_name()?, self)),
             _ => None,
         }
     }
@@ -517,6 +529,14 @@ impl StringExpr {
         })
     }
 
+    /// Replace the first match in each value.
+    pub fn replace_first(self, pattern: String, replacement: String) -> Expr {
+        self.function(StringFunction::ReplaceFirst {
+            pattern,
+            replacement,
+        })
+    }
+
     /// Strip whitespace from both ends.
     pub fn strip_chars(self, chars: Option<impl Into<String>>) -> Expr {
         self.function(StringFunction::StripChars {
@@ -534,6 +554,11 @@ impl StringExpr {
     /// Count Unicode scalar values.
     pub fn len_chars(self) -> Expr {
         self.function(StringFunction::LenChars)
+    }
+
+    /// Count Unicode scalars and return UInt32.
+    pub fn len_chars_u32(self) -> Expr {
+        self.function(StringFunction::LenCharsU32)
     }
 
     /// Extract a regex capture group.

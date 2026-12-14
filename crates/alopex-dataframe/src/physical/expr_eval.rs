@@ -4,7 +4,8 @@ use std::sync::Arc;
 use alopex_core::dataframe as core_df;
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray,
-    ListArray, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray, UInt64Array,
+    ListArray, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray, UInt32Array,
+    UInt64Array,
 };
 use arrow::datatypes::{DataType, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -557,6 +558,20 @@ fn eval_string_function(input: &ArrayRef, function: &StringFunction) -> Result<A
             pattern,
             replacement,
         ))?)),
+        StringFunction::ReplaceFirst {
+            pattern,
+            replacement,
+        } => Ok(utf8_from_core(core_to_df_result(
+            core_df::str_replace_first(&values, pattern, replacement),
+        )?)),
+        StringFunction::LenCharsU32 => {
+            let lengths = core_df::str_len_chars(&values)
+                .into_iter()
+                .map(|n| n.map(u32::try_from).transpose())
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| DataFrameError::invalid_operation("string length exceeds UInt32"))?;
+            Ok(Arc::new(UInt32Array::from(lengths)))
+        }
         StringFunction::StripChars { chars } => Ok(utf8_from_core(core_df::str_strip_chars(
             &values,
             chars.as_deref(),
@@ -627,24 +642,9 @@ fn eval_list_function(input: &ArrayRef, function: &ListFunction) -> Result<Array
 }
 
 fn utf8_to_core(input: &ArrayRef) -> Result<Vec<Option<String>>> {
-    let array = input
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| {
-            DataFrameError::type_mismatch(
-                None::<String>,
-                DataType::Utf8.to_string(),
-                input.data_type().to_string(),
-            )
-        })?;
-    Ok((0..array.len())
-        .map(|idx| {
-            if array.is_null(idx) {
-                None
-            } else {
-                Some(array.value(idx).to_string())
-            }
-        })
+    let column = StringColumn::try_from(input)?;
+    Ok((0..input.len())
+        .map(|row| column.get(row).map(str::to_owned))
         .collect())
 }
 
