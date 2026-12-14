@@ -69,12 +69,18 @@ fn integer_extreme<T: ArrowNumericType>(chunks: &[ArrayRef], func: AggFunc) -> A
 where
     T::Native: Ord,
 {
-    let values = chunks
-        .iter()
-        .flat_map(|chunk| chunk.as_primitive::<T>().iter().flatten());
-    Arc::new(PrimitiveArray::<T>::from_iter([ordered_extreme(
-        values, func,
-    )]))
+    let value = if func == AggFunc::Min {
+        chunks
+            .iter()
+            .filter_map(|chunk| arrow::compute::min(chunk.as_primitive::<T>()))
+            .min()
+    } else {
+        chunks
+            .iter()
+            .filter_map(|chunk| arrow::compute::max(chunk.as_primitive::<T>()))
+            .max()
+    };
+    Arc::new(PrimitiveArray::<T>::from_iter([value]))
 }
 
 fn string_extreme<O: OffsetSizeTrait>(chunks: &[ArrayRef], func: AggFunc) -> ArrayRef {
