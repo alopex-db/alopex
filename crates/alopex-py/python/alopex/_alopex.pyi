@@ -1,4 +1,5 @@
 from builtins import str as _str
+from os import PathLike
 from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple, Union, TypedDict, overload
 
 from .datatypes import DataType, Schema
@@ -255,6 +256,8 @@ def concat(
     parallel: bool = True,
     strict: Optional[bool] = None,
 ) -> DataFrame: ...
+def scan_csv(source: Union[str, PathLike[str]]) -> "LazyFrame": ...
+def scan_parquet(source: Union[str, PathLike[str]]) -> "LazyFrame": ...
 def concat_str(
     exprs: Any,
     *more_exprs: Any,
@@ -505,10 +508,10 @@ class DataFrameStream(Iterator[DataFrame]):
 
 class LazyFrame:
     @staticmethod
-    def scan_csv(path: str) -> "LazyFrame": ...
+    def scan_csv(path: Union[str, PathLike[str]]) -> "LazyFrame": ...
 
     @staticmethod
-    def scan_parquet(path: str) -> "LazyFrame": ...
+    def scan_parquet(path: Union[str, PathLike[str]]) -> "LazyFrame": ...
 
     @staticmethod
     def from_dataframe(dataframe: DataFrame) -> "LazyFrame": ...

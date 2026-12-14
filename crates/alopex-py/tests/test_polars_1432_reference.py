@@ -170,6 +170,22 @@ def test_polars_1432_dataframe_properties_series_and_constructor_defaults():
     )
 
 
+@pytest.mark.parametrize("format", ["csv", "parquet"])
+@pytest.mark.parametrize("as_string", [False, True])
+def test_module_scan_default_local_path(tmp_path, format, as_string):
+    import alopex as ap
+    import polars as pl
+
+    path = tmp_path / f"入力.{format}"
+    expected = pl.DataFrame({"id": [1, 2, 3], "label": ["三", None, "a"]})
+    getattr(expected, f"write_{format}")(path)
+    source = str(path) if as_string else path
+    actual = getattr(ap, f"scan_{format}")(source=source)
+    reference = getattr(pl, f"scan_{format}")(source=source)
+    assert isinstance(actual, ap.LazyFrame)
+    assert actual.collect().to_dict(as_series=False) == reference.collect().to_dict(as_series=False)
+
+
 def test_polars_1432_expr_scalar_variadic_and_module_default_values():
     import polars as pl
 
