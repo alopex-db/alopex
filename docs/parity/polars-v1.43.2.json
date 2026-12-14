@@ -643,7 +643,7 @@
       "status": "not-yet-implemented",
       "issue": 722,
       "evidence": "crates/alopex-py/tests/test_polars_scalar_projection.py#test_typed_literals_match_polars",
-      "notes": "Scalar expression projection covers explicit Int64 and Float64 literal targets. Additional expression inputs, integer width inference and performance qualification remain open."
+      "notes": "Scalar expression projection covers explicit Int64 and Float64 literal targets. Untyped integer literals and their +, - and * combinations materialize as Int32 or Int64 by exact value (crates/alopex-py/tests/test_polars_dynamic_integer_literal.py). Literals outside Int64 (Polars UInt64/Int128), integer-float operands, aggregations of literals, additional expression inputs and performance qualification remain open."
     }
   ],
   "entries": [
@@ -7918,7 +7918,7 @@
       "status": "not-yet-implemented",
       "issue": 722,
       "evidence": "crates/alopex-py/tests/test_polars_scalar_projection.py#test_typed_literals_match_polars",
-      "notes": "Scalar expression projection covers explicit Int64 and Float64 literal targets. Additional expression inputs, integer width inference and performance qualification remain open."
+      "notes": "Scalar expression projection covers explicit Int64 and Float64 literal targets. Untyped integer literals and their +, - and * combinations materialize as Int32 or Int64 by exact value (crates/alopex-py/tests/test_polars_dynamic_integer_literal.py). Literals outside Int64 (Polars UInt64/Int128), integer-float operands, aggregations of literals, additional expression inputs and performance qualification remain open."
     },
     {
       "surface": "LazyFrame",

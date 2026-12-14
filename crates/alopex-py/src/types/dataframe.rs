@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use alopex_dataframe::expr::Scalar;
+use alopex_dataframe::expr::{ExprFunction, Operator, Scalar};
 use alopex_dataframe::{
     col, concat as dataframe_concat, concat_str as dataframe_concat_str, lit,
     ConcatStrNullBehavior, DataFrame, DataFrameStream, Expr, LazyFrame, Series, StreamOptions,
@@ -236,7 +236,7 @@ impl PyDataFrame {
         named_exprs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         self.ensure_access()?;
-        let expressions = expressions_from_args(exprs, named_exprs)?;
+        let expressions = projection_expressions_from_args(exprs, named_exprs)?;
         if expressions.is_empty() {
             return Ok(Self::with_control(DataFrame::empty(), self.control.clone()));
         }
@@ -254,7 +254,7 @@ impl PyDataFrame {
     ) -> PyResult<Self> {
         self.ensure_access()?;
         self.inner
-            .with_columns(expressions_from_args(exprs, named_exprs)?)
+            .with_columns(projection_expressions_from_args(exprs, named_exprs)?)
             .map(|frame| Self::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
     }
@@ -611,7 +611,7 @@ impl PyLazyFrame {
         named_exprs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         self.control.ensure_open()?;
-        let exprs = expressions_from_args(exprs, named_exprs)?;
+        let exprs = projection_expressions_from_args(exprs, named_exprs)?;
         Ok(Self::with_control(
             self.inner.clone().select(exprs),
             self.control.clone(),
@@ -641,7 +641,7 @@ impl PyLazyFrame {
         named_exprs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         self.control.ensure_open()?;
-        let exprs = expressions_from_args(exprs, named_exprs)?;
+        let exprs = projection_expressions_from_args(exprs, named_exprs)?;
         Ok(Self::with_control(
             self.inner.clone().with_columns(exprs),
             self.control.clone(),
@@ -764,7 +764,7 @@ pub(crate) fn py_select(
     use arrow::datatypes::Schema;
     use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
-    let expressions = expressions_from_args(exprs, named_exprs)?;
+    let expressions = projection_expressions_from_args(exprs, named_exprs)?;
     if expressions.is_empty() {
         return Ok(PyDataFrame::new(DataFrame::empty()));
     }
@@ -917,6 +917,58 @@ fn expressions_from_args(
         }
     }
     Ok(expressions)
+}
+
+/// Projection outputs with Polars' materialized type for untyped Python integer literals.
+fn projection_expressions_from_args(
+    args: &Bound<'_, PyTuple>,
+    named: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Vec<Expr>> {
+    Ok(expressions_from_args(args, named)?
+        .into_iter()
+        .map(materialize_dynamic_integer)
+        .collect())
+}
+
+/// Polars keeps an untyped integer literal, and +, - and * over only such literals, dynamic
+/// until projection. The exact value then materializes as Int32 when it fits and as Int64
+/// otherwise. Python `lit(value)` without a dtype is the only binding that produces a bare
+/// Int64 literal; `lit(value, dtype=...)` wraps it in a cast, which keeps its explicit type.
+/// Expressions that reference columns keep the column-driven result type.
+fn materialize_dynamic_integer(expression: Expr) -> Expr {
+    fn fold(expression: &Expr) -> Option<i64> {
+        match expression {
+            Expr::Literal(Scalar::Int64(value)) => Some(*value),
+            Expr::Alias { expr, .. } => fold(expr),
+            Expr::BinaryOp { left, op, right } => {
+                let (left, right) = (fold(left)?, fold(right)?);
+                match op {
+                    Operator::Add => left.checked_add(right),
+                    Operator::Sub => left.checked_sub(right),
+                    Operator::Mul => left.checked_mul(right),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    if fold(&expression).is_none_or(|value| i32::try_from(value).is_err()) {
+        return expression;
+    }
+    let int32 = |expr: Expr| Expr::Function {
+        input: Box::new(expr),
+        function: ExprFunction::Cast {
+            dtype: DataType::Int32,
+            strict: true,
+        },
+    };
+    match expression {
+        Expr::Alias { expr, name } => Expr::Alias {
+            expr: Box::new(int32(*expr)),
+            name,
+        },
+        expression => int32(expression),
+    }
 }
 
 fn py_scalar(value: &Bound<'_, PyAny>) -> PyResult<Scalar> {
