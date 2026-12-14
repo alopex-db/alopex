@@ -620,6 +620,14 @@
       "evidence": "crates/alopex-py/tests/test_dataframe_shape_reference.py",
       "issue": 722,
       "notes": "Candidate package qualification is pending."
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.pivot",
+      "status": "known-divergence",
+      "evidence": "crates/alopex-py/tests/test_polars_pivot_sum.py#test_pivot_sum_matches_polars",
+      "notes": "Supports sum with one named Int64 index, one String header, and one Int64 values column. Other dtypes, aggregations, selectors and multiple keys are pending.",
+      "issue": 722
     }
   ],
   "entries": [
@@ -1160,9 +1168,11 @@
     {
       "surface": "DataFrame",
       "api": "DataFrame.pivot",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "evidence": "crates/alopex-py/tests/test_polars_pivot_sum.py#test_pivot_sum_matches_polars",
+      "notes": "Supports sum with one named Int64 index, one String header, and one Int64 values column. Other dtypes, aggregations, selectors and multiple keys are pending.",
+      "issue": 722,
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b"
     },
     {
       "surface": "DataFrame",
