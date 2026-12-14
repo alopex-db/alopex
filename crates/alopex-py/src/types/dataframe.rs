@@ -181,6 +181,15 @@ impl PyDataFrame {
         }
     }
 
+    /// Return a named column as a Series sharing this frame's access policy.
+    fn __getitem__(&self, name: &str) -> PyResult<PySeries> {
+        self.ensure_access()?;
+        Ok(PySeries {
+            inner: self.inner.column(name).map_err(dataframe_err)?,
+            control: self.control.clone(),
+        })
+    }
+
     fn str(&self, column: &str) -> PyResult<PyStringNamespace> {
         self.ensure_access()?;
         Ok(PyStringNamespace {
@@ -724,6 +733,29 @@ pub(crate) fn py_select(
     use arrow::datatypes::Schema;
     use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 
+    // A standalone materialized Series already determines the result height.
+    let named_count = named_exprs.map_or(0, |names| names.len());
+    if exprs.len() + named_count == 1 {
+        let (arg, name) = if exprs.len() == 1 {
+            (exprs.get_item(0)?, None)
+        } else {
+            let (key, value) = named_exprs
+                .and_then(|names| names.iter().next())
+                .ok_or_else(|| PyTypeError::new_err("expected a named expression"))?;
+            (value, Some(key.extract::<String>()?))
+        };
+        if let Ok(series) = arg.extract::<PyRef<'_, PySeries>>() {
+            series.control.ensure_open()?;
+            let column = match name {
+                Some(name) => {
+                    Series::from_arrow(&name, series.inner.to_arrow()).map_err(dataframe_err)?
+                }
+                None => series.inner.clone(),
+            };
+            let frame = DataFrame::new(vec![column]).map_err(dataframe_err)?;
+            return Ok(PyDataFrame::with_control(frame, series.control.clone()));
+        }
+    }
     let expressions = expressions_from_args(exprs, named_exprs)?;
     if expressions.is_empty() {
         return Ok(PyDataFrame::new(DataFrame::empty()));
