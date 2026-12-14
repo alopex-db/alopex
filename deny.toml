@@ -79,7 +79,6 @@ skip = [
     { crate = "termios@0.2.2", reason = "Existing transitive duplicate tracked by #196; remove this exact exception when dependency owners converge." },
     { crate = "thiserror@1.0.69", reason = "Existing transitive duplicate tracked by #196; remove this exact exception when dependency owners converge." },
     { crate = "thiserror-impl@1.0.69", reason = "Existing transitive duplicate tracked by #196; remove this exact exception when dependency owners converge." },
-    { crate = "unicode-width@0.1.14", reason = "TUI test-stack convergence is tracked by #196; remove this exact exception after migration." },
     { crate = "vtparse@0.6.2", reason = "Existing transitive duplicate tracked by #196; remove this exact exception when dependency owners converge." },
     { crate = "windows-sys@0.48.0", reason = "Platform dependency convergence is tracked by #196; remove this exact exception when upstreams align." },
     { crate = "windows-sys@0.59.0", reason = "Platform dependency convergence is tracked by #196; remove this exact exception when upstreams align." },
