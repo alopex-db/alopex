@@ -232,8 +232,8 @@ fn version_ties_preserve_sequence_tombstone_and_source_priority() {
         .unwrap()
         .push_back(Arc::new(immutable.freeze()));
     for map in [
-        store.scan_prefix_visible(b"p:", 3),
-        store.scan_range_visible(b"p:", b"q:", 3),
+        store.scan_prefix_visible(b"p:", 3).unwrap(),
+        store.scan_range_visible(b"p:", b"q:", 3).unwrap(),
     ] {
         let map: BTreeMap<Key, MemTableEntry> = map.into_iter().collect();
         assert_eq!(map.len(), 4);
@@ -270,8 +270,8 @@ proptest! {
             }
         }
         store.immutable_memtables.write().unwrap().push_back(Arc::new(immutable.freeze()));
-        let prefix = store.scan_prefix_visible(b"p:", read_timestamp);
-        let range = store.scan_range_visible(b"p:", b"q:", read_timestamp);
+        let prefix = store.scan_prefix_visible(b"p:", read_timestamp).unwrap();
+        let range = store.scan_range_visible(b"p:", b"q:", read_timestamp).unwrap();
         prop_assert_eq!(&prefix, &range);
         // Runs merge into one strictly ascending, deduplicated list.
         prop_assert!(prefix.windows(2).all(|pair| pair[0].0 < pair[1].0));

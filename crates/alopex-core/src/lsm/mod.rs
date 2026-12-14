@@ -1321,7 +1321,7 @@ impl LsmKV {
     /// Converge and mark the store closed. Idempotent; errors are visible.
     ///
     /// The sidecar is intentionally *not* pruned here (裁定 D8): live cursors and
-    /// `get_visible_at` reopen `sst/<id>.sst` on demand, so deleting the working
+    /// `owned_visible_at` reopen `sst/<id>.sst` on demand, so deleting the working
     /// directory behind a usable handle would break reads. Pruning happens on drop.
     ///
     /// For the same reason the data-directory lock is **not** released here
@@ -1886,82 +1886,7 @@ impl LsmKV {
         active.visit_visible(&imm, selection, ts, include_value, visitor)
     }
 
-    fn get_visible_at(
-        &self,
-        key: &[u8],
-        read_timestamp: u64,
-    ) -> Option<crate::lsm::memtable::MemTableEntry> {
-        if let Some(e) = self
-            .active_memtable
-            .read()
-            .expect("lsm active_memtable lock poisoned")
-            .get(key, read_timestamp)
-        {
-            return Some(e);
-        }
-        let imm = self
-            .immutable_memtables
-            .read()
-            .expect("lsm immutable_memtables lock poisoned");
-        for t in imm.iter().rev() {
-            if let Some(e) = t.get(key, read_timestamp) {
-                return Some(e);
-            }
-        }
-
-        // SSTable を探索（L0 → L1..Ln）。各レベル内は新しい表から見る。
-        let levels = self.levels.read().expect("lsm levels lock poisoned");
-        let mut best: Option<crate::lsm::memtable::MemTableEntry> = None;
-        for level in levels.iter() {
-            for meta in level.iter().rev() {
-                // Skip tables that provably cannot hold the key before paying for
-                // an open, which validates the whole file.
-                if !meta.key_range.contains(key) {
-                    continue;
-                }
-                let Ok(reader) = self.sstable_reader(meta.id) else {
-                    continue;
-                };
-                let Ok(mut reader) = reader.lock() else {
-                    continue;
-                };
-                if !table_may_beat(&reader, read_timestamp, best.as_ref()) {
-                    continue;
-                }
-                let Ok(found) = reader.get_with_buffer_pool(
-                    &self.buffer_pool,
-                    &self.metrics,
-                    meta.id,
-                    key,
-                    read_timestamp,
-                ) else {
-                    continue;
-                };
-                let Some(found) = found else {
-                    continue;
-                };
-                let candidate = crate::lsm::memtable::MemTableEntry {
-                    value: found.value,
-                    timestamp: found.timestamp,
-                    sequence: found.sequence,
-                };
-                let better = match &best {
-                    None => true,
-                    Some(cur) => {
-                        (candidate.timestamp > cur.timestamp)
-                            || (candidate.timestamp == cur.timestamp
-                                && candidate.sequence > cur.sequence)
-                    }
-                };
-                if better {
-                    best = Some(candidate);
-                }
-            }
-        }
-        best
-    }
-
-    /// Return a visible entry for an owned cursor, surfacing persisted-source errors instead of
+    /// Return the visible entry for `key`, surfacing persisted-source errors instead of
     /// silently skipping a damaged SSTable.
     pub(crate) fn owned_visible_at(
         &self,
@@ -2129,12 +2054,12 @@ impl LsmKV {
         let _snapshot_writer = self.owned_snapshot_gate.acquire_writer();
         let _commit_guard = self.commit_lock.lock().expect("lsm commit_lock poisoned");
         for key in read_set {
-            if self.has_version_after(key, start_ts) {
+            if self.has_version_after(key, start_ts)? {
                 return Err(Error::TxnConflict);
             }
         }
         for key in write_set.keys() {
-            if self.has_version_after(key, start_ts) {
+            if self.has_version_after(key, start_ts)? {
                 return Err(Error::TxnConflict);
             }
         }
@@ -2254,14 +2179,14 @@ impl LsmKV {
     /// not newer than `after_ts` cannot change the answer, so it is not probed at all. Tables
     /// flushed before the transaction began are skipped this way, which keeps commit validation of
     /// a large read set from touching disk.
-    fn has_version_after(&self, key: &[u8], after_ts: u64) -> bool {
+    fn has_version_after(&self, key: &[u8], after_ts: u64) -> Result<bool> {
         if let Some(e) = self
             .active_memtable
             .read()
             .expect("lsm active_memtable lock poisoned")
             .get(key, u64::MAX)
         {
-            return e.timestamp > after_ts;
+            return Ok(e.timestamp > after_ts);
         }
         {
             let imm = self
@@ -2270,7 +2195,7 @@ impl LsmKV {
                 .expect("lsm immutable_memtables lock poisoned");
             for t in imm.iter().rev() {
                 if let Some(e) = t.get(key, u64::MAX) {
-                    return e.timestamp > after_ts;
+                    return Ok(e.timestamp > after_ts);
                 }
             }
         }
@@ -2280,35 +2205,32 @@ impl LsmKV {
                 if !meta.key_range.contains(key) {
                     continue;
                 }
-                let Ok(reader) = self.sstable_reader(meta.id) else {
-                    continue;
-                };
-                let Ok(mut reader) = reader.lock() else {
-                    continue;
-                };
+                let reader = self.sstable_reader(meta.id)?;
+                let mut reader = reader.lock().expect("lsm sstable reader lock poisoned");
                 if reader.entry_count() > 0
                     && reader.min_timestamp() <= reader.max_timestamp()
                     && reader.max_timestamp() <= after_ts
                 {
                     continue;
                 }
-                if let Ok(Some(found)) = reader.get_with_buffer_pool(
+                // An unreadable table must fail the commit: skipping it could miss a conflict.
+                if let Some(found) = reader.get_with_buffer_pool(
                     &self.buffer_pool,
                     &self.metrics,
                     meta.id,
                     key,
                     u64::MAX,
-                ) {
+                )? {
                     if found.timestamp > after_ts {
-                        return true;
+                        return Ok(true);
                     }
                 }
             }
         }
-        false
+        Ok(false)
     }
 
-    fn scan_prefix_visible(&self, prefix: &[u8], read_timestamp: u64) -> Vec<VisibleEntry> {
+    fn scan_prefix_visible(&self, prefix: &[u8], read_timestamp: u64) -> Result<Vec<VisibleEntry>> {
         let prefix_end = lexical_prefix_end(prefix);
         let end = prefix_end.as_deref().unwrap_or(&[]);
         self.collect_visible_runs(
@@ -2327,7 +2249,7 @@ impl LsmKV {
         start: &[u8],
         end: &[u8],
         read_timestamp: u64,
-    ) -> Vec<VisibleEntry> {
+    ) -> Result<Vec<VisibleEntry>> {
         self.collect_visible_runs(
             end,
             start,
@@ -2358,7 +2280,7 @@ impl LsmKV {
             &LsmMetrics,
             u64,
         ) -> Result<Vec<crate::lsm::sstable::SSTableEntry>>,
-    ) -> Vec<VisibleEntry> {
+    ) -> Result<Vec<VisibleEntry>> {
         let mut runs: Vec<Vec<VisibleEntry>> = Vec::new();
         {
             let active = self
@@ -2388,17 +2310,10 @@ impl LsmKV {
                 }
                 // Reuse the validated reader: opening one re-reads and re-checksums the whole
                 // file, which made every range scan cost the size of every live SSTable.
-                let Ok(reader) = self.sstable_reader(meta.id) else {
-                    continue;
-                };
-                let Ok(mut reader) = reader.lock() else {
-                    continue;
-                };
-                let Ok(entries) =
-                    sstable_scan(&mut reader, &self.buffer_pool, &self.metrics, meta.id)
-                else {
-                    continue;
-                };
+                // An unreadable table is an error: skipping it would return partial results.
+                let reader = self.sstable_reader(meta.id)?;
+                let mut reader = reader.lock().expect("lsm sstable reader lock poisoned");
+                let entries = sstable_scan(&mut reader, &self.buffer_pool, &self.metrics, meta.id)?;
                 runs.push(
                     entries
                         .into_iter()
@@ -2416,7 +2331,7 @@ impl LsmKV {
                 );
             }
         }
-        merge_visible_runs(runs)
+        Ok(merge_visible_runs(runs))
     }
 }
 
@@ -2964,7 +2879,8 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         if self.tracks_reads() {
             self.read_set.insert(key.clone());
         }
-        let entry = self.store.get_visible_at(key, self.start_ts);
+        // A damaged or unreadable SSTable is an error, not a missing key.
+        let entry = self.store.owned_visible_at(key, self.start_ts)?;
         Ok(entry.and_then(|e| e.value))
     }
 
@@ -3004,7 +2920,7 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         &mut self,
         prefix: &[u8],
     ) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
-        let base = self.store.scan_prefix_visible(prefix, self.start_ts);
+        let base = self.store.scan_prefix_visible(prefix, self.start_ts)?;
         let overlay: Vec<(Key, Option<Value>)> = self
             .write_iter_prefix(prefix)
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -3024,7 +2940,7 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         start: &[u8],
         end: &[u8],
     ) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
-        let base = self.store.scan_range_visible(start, end, self.start_ts);
+        let base = self.store.scan_range_visible(start, end, self.start_ts)?;
         let overlay: Vec<(Key, Option<Value>)> = self
             .write_set
             .range(start.to_vec()..end.to_vec())

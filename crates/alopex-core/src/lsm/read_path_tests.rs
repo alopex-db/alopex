@@ -467,3 +467,41 @@ fn admitted_visits_reuse_open_readers_and_pooled_blocks() {
         .iter()
         .all(|(_, v)| v.as_deref() == Some([2u8].as_slice())));
 }
+
+/// A damaged SSTable used to be skipped silently by point gets, range and prefix scans and commit
+/// conflict checks, so a read could return a partial or stale answer instead of an error. Every
+/// one of those paths now reports the damage.
+#[test]
+fn damaged_table_is_an_error_for_gets_scans_and_conflict_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_at(dir.path());
+    let write_round = |round: u8| {
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        for i in 0..50u32 {
+            tx.put(key(i), vec![round]).unwrap();
+        }
+        tx.commit_self().unwrap();
+        store.flush().unwrap();
+    };
+    write_round(0);
+    write_round(1);
+    // This transaction starts before the newest table is written, so its commit must read that
+    // table to look for a conflicting newer version of the key it wrote.
+    let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+    writer.put(key(3), vec![9]).unwrap();
+    write_round(2);
+
+    let newest = store.levels.read().unwrap()[0].last().unwrap().id;
+    let path = store.sst_dir.join(format!("{newest}.sst"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[HEADER_PROBE] ^= 0xFF;
+    std::fs::write(&path, bytes).unwrap();
+    store.sstable_readers.verified.lock().unwrap().clear();
+    store.buffer_pool.clear();
+
+    let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+    assert!(tx.get(&key(3)).is_err(), "point get");
+    assert!(tx.scan_range(&key(0), &key(20)).is_err(), "range scan");
+    assert!(tx.scan_prefix(b"k:").is_err(), "prefix scan");
+    assert!(writer.commit_self().is_err(), "commit conflict check");
+}
