@@ -10,26 +10,19 @@ The production rule is:
 
 ## Pre-dispatch local execution gate
 
-Before dispatching a CI workflow, the change owner must run every test that the
-workflow will execute locally and record a green result against the candidate
-commit.  Each local run must use the same command, input, pinned dependencies,
-and runner profile as CI; a neighbouring test, a broader suite, or a different
-machine profile is not substitute evidence.
+The [development verification process](development-process.md) defines stage
+ownership and executable local profiles. Development owns preparation, failure
+reproduction, regressions, affected consumers and review before remote admission.
+Use the shared commands locally, expand coverage according to changed boundaries,
+and record source, effective runtime and results. A missing tool or failed check
+is incomplete preparation, not a reason to debug through repeated CI pushes.
 
-The change owner must complete those local rows in order on every local
-execution environment designated for the task, including macOS when it is
-designated.  The Issue matrix must show the environment for each row before CI
-dispatch.  A macOS result is an additional required preflight and never a
-substitute for a native runner's performance evidence.  A green local result
-recorded after dispatch does not qualify that CI run; the change owner must
-mark that run non-acceptance evidence, complete the missing local row, and
-dispatch a new final gate.
-
-The Issue owning the change must identify the exact local commands, commit,
-runner profile, and result before dispatch.  A CI-only external service or
-privilege is the only exception, and the owner must record why no equivalent
-local execution is possible before dispatching.  A failed or incomplete local
-run blocks dispatch until the same target is reproduced, corrected, and green.
+PR CI retains fast contracts, stable lint and native build/smoke evidence. Full
+workspace compatibility, beta clippy, instrumented coverage and the current
+surface gate run on the composed candidate before release qualification. Their
+commands and coverage remain intact. Release consumers accept successful full
+composition job evidence, never lightweight PR success. Native ABI, OS-specific
+behavior, provider permissions and release acceptance remain separate claims.
 
 Owner result JSON is the machine-facing evidence. GitHub Job Summary and uploaded Cargo timing HTML are human-facing views; neither is an input to a later build.
 
@@ -37,13 +30,13 @@ Owner result JSON is the machine-facing evidence. GitHub Job Summary and uploade
 
 | Owner | Responsibility | Does not own |
 |---|---|---|
-| `test` matrix | macOS stable and Linux beta compatibility | stable Linux current suite, Windows current suite |
+| `test` matrix (composition) | macOS stable and Linux beta compatibility | stable Linux current suite, Windows current suite |
 | `build` matrix | cross-platform release compilation, including Windows | workspace test behavior |
-| `v08-release-gate` | stable Linux full workspace and Python surfaces | v0.6/v0.7 historical contracts, Windows workspace |
+| `v08-release-gate` (composition) | stable Linux full workspace and Python surfaces | v0.6/v0.7 historical contracts, Windows workspace |
 | `compatibility: historical-parser` | one exact parser build/test and verified artifact | Cargo package tests |
 | `compatibility: historical-contract` | independent v0.6 and v0.7 scheduled/manual contracts | PR critical path, nested version gates |
 | `compatibility: current-windows-full` | scheduled/manual full Windows workspace compatibility | PR critical path |
-| `coverage` | coverage-instrumented build and tests | reuse as an uninstrumented correctness artifact |
+| `coverage` (composition) | coverage-instrumented build and tests | reuse as an uninstrumented correctness artifact |
 | `security-audit` | blocking duplicate-version policy followed by RustSec advisory audit | compilation or test execution |
 | `trusted-security-audit` | independently verify main PR dependency data using base-controlled workflow and policy | executing PR scripts or replacing the PR CI audit |
 | `release.yml` | package, sign, publish, and public delivery verdict | repeating implementation tests |

@@ -34,10 +34,10 @@ serializes the shared target per host and writes a private receipt only on a
 successful unchanged-source run. A focused profile remains available during
 iteration; the implementer must expand to affected consumers before review.
 
-Move repeated beta clippy, full workspace compatibility tests and coverage from
+Move repeated beta clippy, full workspace compatibility tests, coverage and full
+current-surface verification from
 per-PR execution to main/integration/release composition pushes. PRs retain
-stable clippy, formatting, formal checks, builds, security and the existing
-source-bound functional release-surface gate. Preserve the complete moved
+stable clippy, formatting, formal checks, builds, security and native smoke checks. Preserve the complete moved
 commands at candidate stage and the final aggregate's failure behavior. No
 protected check name, ruleset, assertion, release gate or publication requirement
 is removed. CI still owns independent official evidence at its actual boundary.
@@ -86,3 +86,83 @@ full moved checks and the existing qualification workflow before publication.
 Rollback reverts the local entrypoints, stage conditions and aggregate together;
 it restores the previous expensive PR behavior, never discards official evidence
 or cancels active runs. No tags/releases/public infrastructure/security changes.
+
+## Daily development entrypoints
+
+The development owner selects checks from the behavior and affected consumers,
+not from a fixed promise that a small test is always enough. For a Rust change:
+reproduce with `focused`, verify affected packages/shared helpers, then run the
+host's full `surface` or `workspace` profile where the impact crosses packages.
+Run coverage for branch/boundary gaps, fault replay for failure behavior, and
+beta clippy when changing compatibility-sensitive code. Missing target platforms
+remain explicit candidate checks; a successful local native run cannot replace
+their ABI/loader evidence.
+
+```sh
+# Fast workflow/script contract change; no native compilation.
+python3 scripts/verify-development.py contracts --receipt "$PRIVATE_LOG_DIR/contracts.json"
+# Local affected package, then affected consumers.
+python3 scripts/verify-development.py focused --receipt "$PRIVATE_LOG_DIR/core.json" -- alopex-core
+# Same full suite and flags as the official compatibility job.
+python3 scripts/verify-development.py workspace --receipt "$PRIVATE_LOG_DIR/workspace.json"
+python3 scripts/verify-development.py clippy --receipt "$PRIVATE_LOG_DIR/msrv.json"
+python3 scripts/verify-development.py clippy --toolchain beta --receipt "$PRIVATE_LOG_DIR/beta.json"
+python3 scripts/verify-development.py coverage --receipt "$PRIVATE_LOG_DIR/coverage.json"
+python3 scripts/verify-development.py surface --receipt "$PRIVATE_LOG_DIR/surfaces.json"
+```
+
+`PRIVATE_LOG_DIR` is an operator-selected private directory outside the source
+checkout. The driver uses the existing shared Cargo target, two build jobs and
+no incremental/debug outputs, and locks participating local profile runs. Other
+build entrypoints still require host-owner coordination; this is not a global
+scheduler. Provision the selected Rust toolchain and `cargo-llvm-cov`/`nextest`
+when the selected profile requires them. Parser/Python preparation reuses
+`run-lane-ci.sh`; the receipt-producing driver defaults to the native host backend; Docker remains
+an explicit fallback where it can produce compatible native outputs. Local surface
+execution runs the real controlled parser failure and validates/stages its native
+bytes before invoking the unchanged surface verifier. It never creates a fake
+failure proof. Contracts run without native preparation.
+
+Receipts include the actual command, source-content digest (including dirty and
+untracked source), observed tool versions and the effective prepared profile environment. Receipt-producing
+Rust profiles rebuild the native parser for the selected source rather than
+trusting mtimes, and record digests of the actual generated libraries/sidecars.
+Prepared runtime is checked again after execution. They do not
+cache a passing result or authorize an official check to be skipped. A new run
+removes its previous receipt first; failed commands, source mutation or a busy
+lock produce no passing receipt. Investigate a leftover lock against the owning
+process before removal. The log and receipt are private because they can contain
+local tool paths and environment details.
+
+## Initial hosted work reduction
+
+For a product PR, core CI previously expanded into fourteen jobs: scope,
+HNSW contract when selected, fmt, formal, two clippy jobs, two compatibility test
+jobs, coverage, security, three build jobs, one surface gate, and the aggregate
+(the HNSW job adds one when selected). The new PR policy removes five expensive
+job instances: beta clippy, two full workspace compatibility jobs, instrumented
+coverage, and the full current-surface gate. All five remain on composition
+pushes with the same commands/matrices. Stable lint, formal, security and three
+native build/smoke jobs remain official PR checks. Count is a static workflow
+expansion, not a measured speedup or a concurrency-slot claim.
+
+Other matching workflows (Python bindings, CLI E2E, historical compatibility,
+parser hosts, trusted audit) still contribute their own jobs. This change does
+not claim to eliminate those or platform-specific testing. The next reduction
+must map their claims and local equivalents before moving work; required
+pre-release coverage cannot be removed. Aggregate locally ready changes into a
+coherent reviewed candidate before requesting full qualification; intermediate
+candidate pushes still trigger full work and must follow the shared admission
+queue. Avoid redundant merge/push cycles, not just redundant individual jobs.
+
+### Explicit full qualification for a process-only candidate
+
+UC-DEV-LOCAL-VERIFICATION amendment fixed before implementation: non-product
+pushes must keep their short lane, rather than turning every documentation or
+workflow merge into a heavy qualification. Keep automatic full verification on
+product composition pushes. Add `workflow_dispatch` to the existing CI workflow
+for an explicitly selected full candidate, including a candidate whose last diff
+is process-only. This reuses the existing CI surface and creates no new workflow.
+The qualification consumer must inspect the actual required jobs for push or
+manual full runs; event or green aggregate alone is insufficient. PR success
+cannot qualify publication. Test both events and refuse partial manual evidence.
