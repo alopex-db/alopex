@@ -7,6 +7,10 @@
 
 pub mod buffer_pool;
 pub mod checkpoint;
+#[cfg(not(target_arch = "wasm32"))]
+mod compact;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod compaction_tests;
 pub mod container;
 pub mod free_space;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -22,6 +26,7 @@ mod publication_tests;
 mod read_path_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod scan_tests;
+mod snapshot;
 pub mod sstable;
 pub mod wal;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -49,6 +54,7 @@ pub use crate::lsm::container::{ConvergePolicy, ConvergeResult};
 pub use crate::lsm::lock::{is_lock_file, LOCK_FILE_NAME};
 use crate::lsm::memtable::{ImmutableMemTable, MemTable, MemTableConfig, MemTableEntry};
 use crate::lsm::metrics::{LsmMetrics, LsmMetricsSnapshot};
+pub(crate) use crate::lsm::snapshot::SnapshotPin;
 use crate::lsm::sstable::{
     SSTableConfig, SSTableCursor, SSTableEntry, SSTableReader, SSTableWriter,
 };
@@ -314,6 +320,20 @@ impl SSTableReaderCache {
         drop(cache);
         self.mark_verified(file_id);
         Ok(opened)
+    }
+
+    /// Drop a retired table's reader and verification mark.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn forget(&self, file_id: u64) {
+        self.readers
+            .lock()
+            .expect("lsm sstable reader cache poisoned")
+            .map
+            .remove(&file_id);
+        self.verified
+            .lock()
+            .expect("lsm sstable verified set poisoned")
+            .remove(&file_id);
     }
 
     /// The cached reader for a table, without opening one.
@@ -618,6 +638,8 @@ pub struct LsmKV {
     pub txn_manager: LsmTxnManager,
     /// コミットの直列化ロック（OCC の検証ウィンドウを閉じる）。
     pub commit_lock: Mutex<()>,
+    /// Read timestamps still in use; their minimum bounds what compaction may discard.
+    snapshots: Arc<snapshot::SnapshotRegistry>,
     /// Source-layout stability gate for owned incremental cursors.
     owned_snapshot_gate: Arc<OwnedLsmSnapshotGate>,
     /// 次に割り当てる SSTable ID。
@@ -649,6 +671,12 @@ pub struct LsmKV {
 }
 
 impl LsmKV {
+    /// Allocate a read timestamp and keep it pinned (so compaction preserves every version it
+    /// can see) until the returned guard drops.
+    pub(crate) fn pin_snapshot(&self) -> snapshot::SnapshotPin {
+        self.snapshots.pin(&self.ts_oracle)
+    }
+
     /// Allocate a transaction id for an owned local session without borrowing this store.
     pub(crate) fn allocate_owned_transaction_id(&self) -> TxnId {
         TxnId(self.txn_manager.next_txn_id.fetch_add(1, Ordering::Relaxed))
@@ -755,9 +783,12 @@ impl LsmKV {
         let rehydrated = restored.is_some();
         let Restored {
             prechecked,
+            table_levels,
             #[cfg(unix)]
                 embedded: mut embedded_tables,
         } = restored.unwrap_or_default();
+        #[cfg(unix)]
+        let mut table_levels = table_levels;
         #[cfg(unix)]
         let mut prechecked = prechecked;
         // A sidecar that reads tables in place from its container keeps a table list where
@@ -773,7 +804,9 @@ impl LsmKV {
                     "sidecar reads tables from a container but none is configured".into(),
                 )
             })?;
-            embedded_tables = container::attach_embedded(container, &data_dir)?;
+            let (attached, levels) = container::attach_embedded(container, &data_dir)?;
+            embedded_tables = attached;
+            table_levels = levels;
             prechecked.extend(embedded_tables.keys().copied());
         }
         #[cfg(all(not(unix), not(target_arch = "wasm32")))]
@@ -786,6 +819,24 @@ impl LsmKV {
             container::SIDECAR_SST_DIR
         });
         crate::storage::publication::create_dir_all(&sst_dir)?;
+        // A crash may have interrupted a compaction after it was recorded: its inputs must not
+        // come back, or a key whose tombstone the compaction dropped would reappear.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let retired = compact::recover_compaction(&data_dir, &sst_dir)?;
+            #[cfg(unix)]
+            if retired.iter().any(|id| embedded_tables.contains_key(id)) {
+                embedded_tables.retain(|id, _| !retired.contains(id));
+                if container::has_embedded_fence(&data_dir) {
+                    let mut ids: Vec<u64> = embedded_tables.keys().copied().collect();
+                    ids.sort_unstable();
+                    container::write_embedded_fence(&data_dir, &ids)?;
+                }
+            }
+            if !retired.is_empty() {
+                compact::finish_recovered_compaction(&data_dir)?;
+            }
+        }
         let checkpoint_path = data_dir.join(container::SIDECAR_CHECKPOINT_FILE);
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -936,6 +987,7 @@ impl LsmKV {
             &sst_dir,
             config.compaction.max_levels,
             &prechecked,
+            &table_levels,
             embedded_locations,
         )?;
         // A store rebuilt from the container whose WAL replayed nothing holds exactly what the
@@ -959,6 +1011,7 @@ impl LsmKV {
             ts_oracle: TimestampOracle::new(next_ts),
             txn_manager: LsmTxnManager::default(),
             commit_lock: Mutex::new(()),
+            snapshots: Arc::default(),
             owned_snapshot_gate: Arc::new(OwnedLsmSnapshotGate::default()),
             next_sstable_id: AtomicU64::new(next_sstable_id),
             wal_used_bytes: AtomicU64::new(wal_used_bytes),
@@ -1033,6 +1086,7 @@ impl LsmKV {
         );
         Ok(Some(Restored {
             prechecked: outcome.restored_file_ids,
+            table_levels: outcome.table_levels,
             #[cfg(unix)]
             embedded: outcome.embedded,
         }))
@@ -1149,10 +1203,17 @@ impl LsmKV {
     }
 
     /// 明示的にチェックポイントを作成する。
+    ///
+    /// An explicit checkpoint (the server runs one periodically) also compacts, so a process
+    /// that runs for a long time without converging keeps its read path short. The checkpoint
+    /// the commit path takes when the WAL fills does not, so commits never wait on compaction.
     pub fn checkpoint(&self) -> Result<CheckpointResult> {
         let _snapshot_writer = self.owned_snapshot_gate.acquire_writer();
         let _guard = self.commit_lock.lock().expect("lsm commit_lock poisoned");
-        self.checkpoint_locked()
+        let result = self.checkpoint_locked()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.compact_locked()?;
+        Ok(result)
     }
 
     /// Caller owns snapshot writer gate and commit lock, but no WAL lock.
@@ -1229,6 +1290,9 @@ impl LsmKV {
         let Some(container_path) = self.container_path.as_ref() else {
             self.flush_inner()?;
             self.persist_immutable_memtables()?;
+            if self.dirty.load(Ordering::Relaxed) {
+                self.compact_locked()?;
+            }
             self.dirty.store(false, Ordering::Relaxed);
             return Ok(ConvergeResult::skipped(self.ts_oracle.current_timestamp()));
         };
@@ -1241,6 +1305,8 @@ impl LsmKV {
         // 1. Every MemTable becomes an SSTable. This is what "stable" means here.
         self.flush_inner()?;
         self.persist_immutable_memtables()?;
+        // The container is about to be rewritten anyway; write it compacted.
+        self.compact_locked()?;
 
         let converged_lsn = self.ts_oracle.current_timestamp();
         let created_at = SystemTime::now()
@@ -1374,8 +1440,15 @@ impl LsmKV {
 
     /// コンパクションを実行する（手動）。
     ///
-    /// 現段階ではメタデータ更新までの配線は未実装のため、no-op とする。
+    /// Flushes the MemTables, then runs leveled compaction until no level is over its
+    /// target. The compacted tables reach the `.alopex` container at the next converge.
     pub fn compact(&self) -> Result<()> {
+        let _snapshot_writer = self.owned_snapshot_gate.acquire_writer();
+        let _guard = self.commit_lock.lock().expect("lsm commit_lock poisoned");
+        self.flush_inner()?;
+        self.persist_immutable_memtables()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.compact_locked()?;
         Ok(())
     }
 
@@ -2493,6 +2566,8 @@ type LoadedLevels = (Vec<Vec<SSTableMeta>>, Vec<(u64, SSTableReader)>);
 struct Restored {
     /// Tables whose exact bytes were just checked against the container's section checksums.
     prechecked: std::collections::HashSet<u64>,
+    /// Level each container table held when the container was written.
+    table_levels: std::collections::HashMap<u64, u32>,
     /// Tables left in the container and read from it in place.
     #[cfg(unix)]
     embedded: container::EmbeddedTables,
@@ -2505,6 +2580,7 @@ fn load_sstable_levels(
     dir: &Path,
     max_levels: usize,
     prechecked: &std::collections::HashSet<u64>,
+    table_levels: &std::collections::HashMap<u64, u32>,
     embedded: Vec<(u64, sstable::TableLocation)>,
 ) -> Result<LoadedLevels> {
     let mut levels = vec![Vec::new(); max_levels];
@@ -2531,8 +2607,7 @@ fn load_sstable_levels(
         readers.push((file_id, reader));
     }
     if !dir.exists() {
-        levels[0].sort_by_key(|meta| meta.id);
-        return Ok((levels, readers));
+        return Ok((place_loaded_levels(levels, table_levels), readers));
     }
 
     for entry in fs::read_dir(dir)? {
@@ -2570,11 +2645,47 @@ fn load_sstable_levels(
         levels[0].push(meta);
         readers.push((file_id, reader));
     }
+    Ok((place_loaded_levels(levels, table_levels), readers))
+}
+
+/// Move loaded tables (all collected in L0) to the level their container recorded.
+///
+/// Tables the container does not know (flushed or compacted into the sidecar since) stay in
+/// L0, which only costs read amplification. Levels below L0 must hold disjoint key ranges; a
+/// level that does not (a container written by a version that never compacted) is folded
+/// back into L0 so the planner can rebuild it.
+fn place_loaded_levels(
+    mut levels: Vec<Vec<SSTableMeta>>,
+    table_levels: &std::collections::HashMap<u64, u32>,
+) -> Vec<Vec<SSTableMeta>> {
+    let max_levels = levels.len();
+    if max_levels > 1 && !table_levels.is_empty() {
+        let loaded = std::mem::take(&mut levels[0]);
+        for mut meta in loaded {
+            let level = table_levels
+                .get(&meta.id)
+                .map_or(0, |level| (*level as usize).min(max_levels - 1));
+            meta.level = level;
+            levels[level].push(meta);
+        }
+        for level in 1..max_levels {
+            levels[level].sort_by(|a, b| a.key_range.first_key.cmp(&b.key_range.first_key));
+            let disjoint = levels[level]
+                .windows(2)
+                .all(|pair| pair[0].key_range.last_key < pair[1].key_range.first_key);
+            if !disjoint {
+                let folded = std::mem::take(&mut levels[level]);
+                levels[0].extend(folded.into_iter().map(|mut meta| {
+                    meta.level = 0;
+                    meta
+                }));
+            }
+        }
+    }
     // `read_dir` order is unspecified; keep L0 in flush order (file ids only grow) so lookups
     // that walk it newest-first see the newest table first after a reopen too.
     levels[0].sort_by_key(|meta| meta.id);
-
-    Ok((levels, readers))
+    levels
 }
 
 fn apply_wal_replay(mem: &mut MemTable, entries: &[crate::lsm::wal::WalEntry]) -> u64 {
@@ -2617,6 +2728,8 @@ fn apply_wal_replay(mem: &mut MemTable, entries: &[crate::lsm::wal::WalEntry]) -
 pub struct LsmTransaction<'a> {
     /// 開始タイムスタンプ。
     start_ts: u64,
+    /// Keeps `start_ts` registered so compaction never discards a version it can see.
+    _snapshot: snapshot::SnapshotPin,
     /// トランザクション ID。
     txn_id: TxnId,
     /// モード。
@@ -2633,9 +2746,15 @@ pub struct LsmTransaction<'a> {
 }
 
 impl<'a> LsmTransaction<'a> {
-    fn new(store: &'a LsmKV, txn_id: TxnId, mode: TxnMode, start_ts: u64) -> Self {
+    fn new(
+        store: &'a LsmKV,
+        txn_id: TxnId,
+        mode: TxnMode,
+        snapshot: snapshot::SnapshotPin,
+    ) -> Self {
         Self {
-            start_ts,
+            start_ts: snapshot.timestamp(),
+            _snapshot: snapshot,
             txn_id,
             mode,
             read_set: HashSet::new(),
@@ -3070,12 +3189,11 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
 
 impl<'a> TxnManager<'a, LsmTransaction<'a>> for LsmTxnManagerRef<'a> {
     fn begin(&'a self, mode: TxnMode) -> Result<LsmTransaction<'a>> {
-        let start_ts = self.store.ts_oracle.next_timestamp();
         Ok(LsmTransaction::new(
             self.store,
             self.allocate_txn_id(),
             mode,
-            start_ts,
+            self.store.pin_snapshot(),
         ))
     }
 
@@ -3104,12 +3222,11 @@ impl KVStore for LsmKV {
 
     fn begin(&self, mode: TxnMode) -> Result<Self::Transaction<'_>> {
         let manager = LsmTxnManagerRef { store: self };
-        let start_ts = self.ts_oracle.next_timestamp();
         Ok(LsmTransaction::new(
             self,
             manager.allocate_txn_id(),
             mode,
-            start_ts,
+            self.pin_snapshot(),
         ))
     }
 
@@ -3166,6 +3283,7 @@ mod kv_store {
             ts_oracle: TimestampOracle::new(1),
             txn_manager: LsmTxnManager::default(),
             commit_lock: Mutex::new(()),
+            snapshots: Arc::default(),
             owned_snapshot_gate: Arc::new(OwnedLsmSnapshotGate::default()),
             next_sstable_id: AtomicU64::new(1),
             wal_used_bytes: AtomicU64::new(0),
@@ -3209,6 +3327,7 @@ mod kv_store {
             ts_oracle: TimestampOracle::new(1),
             txn_manager: LsmTxnManager::default(),
             commit_lock: Mutex::new(()),
+            snapshots: Arc::default(),
             owned_snapshot_gate: Arc::new(OwnedLsmSnapshotGate::default()),
             next_sstable_id: AtomicU64::new(1),
             wal_used_bytes: AtomicU64::new(0),
@@ -3358,6 +3477,7 @@ mod txn {
             ts_oracle: TimestampOracle::new(1),
             txn_manager: LsmTxnManager::default(),
             commit_lock: Mutex::new(()),
+            snapshots: Arc::default(),
             owned_snapshot_gate: Arc::new(OwnedLsmSnapshotGate::default()),
             next_sstable_id: AtomicU64::new(1),
             wal_used_bytes: AtomicU64::new(0),

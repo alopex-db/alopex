@@ -151,6 +151,8 @@ struct OwnedLsmTransactionState {
     mode: TxnMode,
     state: TxnState,
     start_timestamp: u64,
+    /// Keeps `start_timestamp` registered so compaction never discards a version it can see.
+    _snapshot: crate::lsm::SnapshotPin,
     read_set: HashSet<Key>,
     write_set: BTreeMap<Key, Option<Value>>,
     journal_before: BTreeMap<Key, Option<Value>>,
@@ -164,7 +166,8 @@ impl OwnedLsmTransaction {
     fn new(store: Arc<AnyKV>, mode: TxnMode) -> Result<Self> {
         let lsm = Self::lsm_from(&store)?;
         let id = lsm.allocate_owned_transaction_id();
-        let start_timestamp = lsm.ts_oracle.next_timestamp();
+        let snapshot = lsm.pin_snapshot();
+        let start_timestamp = snapshot.timestamp();
         Ok(Self {
             store,
             state: Arc::new(Mutex::new(OwnedLsmTransactionState {
@@ -172,6 +175,7 @@ impl OwnedLsmTransaction {
                 mode,
                 state: TxnState::Active,
                 start_timestamp,
+                _snapshot: snapshot,
                 read_set: HashSet::new(),
                 write_set: BTreeMap::new(),
                 journal_before: BTreeMap::new(),

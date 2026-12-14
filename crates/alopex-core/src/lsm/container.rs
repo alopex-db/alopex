@@ -215,6 +215,18 @@ pub fn container_path_for(data_dir: &Path, policy: &ConvergePolicy) -> Option<Pa
     }
 }
 
+/// Level recorded for each table in a container manifest, by file id.
+pub(crate) type TableLevels = std::collections::HashMap<u64, u32>;
+
+/// The level each manifest table held when its container was written.
+pub(crate) fn manifest_table_levels(manifest: &LsmManifest) -> TableLevels {
+    manifest
+        .tables
+        .iter()
+        .map(|table| (table.file_id, table.level))
+        .collect()
+}
+
 /// Reconstruct level metadata from a manifest without reopening the SSTables.
 pub fn manifest_levels(manifest: &LsmManifest, max_levels: usize) -> Vec<Vec<SSTableMeta>> {
     let mut levels = vec![Vec::new(); max_levels];
@@ -419,6 +431,8 @@ pub(crate) struct RehydrateOutcome {
     pub bytes_read: u64,
     /// File ids whose restored bytes were verified against their section checksum.
     pub restored_file_ids: std::collections::HashSet<u64>,
+    /// Level each restored table held when the container was written.
+    pub table_levels: TableLevels,
     /// Tables left in the container and read from it in place.
     #[cfg(unix)]
     pub embedded: EmbeddedTables,
@@ -471,6 +485,7 @@ pub(crate) fn rehydrate(
                 tables_restored: 0,
                 bytes_read: 0,
                 restored_file_ids: Default::default(),
+                table_levels: Default::default(),
                 #[cfg(unix)]
                 embedded: Default::default(),
             });
@@ -533,6 +548,7 @@ pub(crate) fn rehydrate(
         tables_restored: manifest.tables.len(),
         bytes_read,
         restored_file_ids,
+        table_levels: manifest_table_levels(&manifest),
         #[cfg(unix)]
         embedded: Default::default(),
     })
@@ -575,6 +591,7 @@ fn rehydrate_in_place(
         tables_restored: manifest.tables.len(),
         bytes_read,
         restored_file_ids: ids.into_iter().collect(),
+        table_levels: manifest_table_levels(manifest),
         embedded,
     }))
 }
@@ -634,7 +651,7 @@ pub(crate) fn has_embedded_fence(data_dir: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn write_embedded_fence(data_dir: &Path, ids: &[u64]) -> Result<()> {
+pub(crate) fn write_embedded_fence(data_dir: &Path, ids: &[u64]) -> Result<()> {
     let mut bytes = Vec::with_capacity(16 + ids.len() * 8);
     bytes.extend_from_slice(EMBEDDED_FENCE_MAGIC);
     let count = u32::try_from(ids.len())
@@ -685,7 +702,10 @@ fn read_embedded_fence(data_dir: &Path) -> Result<Vec<u64>> {
 /// unclean close. A later converge may have rewritten the container, so tables are found by file
 /// id in its current manifest; a listed table it no longer holds is an error, never a silent gap.
 #[cfg(unix)]
-pub(crate) fn attach_embedded(container: &Path, data_dir: &Path) -> Result<EmbeddedTables> {
+pub(crate) fn attach_embedded(
+    container: &Path,
+    data_dir: &Path,
+) -> Result<(EmbeddedTables, TableLevels)> {
     let ids = read_embedded_fence(data_dir)?;
     let reader = AlopexFileReader::open_lsm_container(container)?;
     let metadata_sections: Vec<u32> = reader
@@ -697,7 +717,7 @@ pub(crate) fn attach_embedded(container: &Path, data_dir: &Path) -> Result<Embed
         .collect();
     let manifest = match read_manifest(&reader, &metadata_sections) {
         Some(result) => result?,
-        None if ids.is_empty() => return Ok(EmbeddedTables::new()),
+        None if ids.is_empty() => return Ok(Default::default()),
         None => {
             return Err(Error::InvalidFormat(
                 "sidecar reads tables from a container that has no LSM manifest".into(),
@@ -722,7 +742,7 @@ pub(crate) fn attach_embedded(container: &Path, data_dir: &Path) -> Result<Embed
         })?;
         embedded.insert(id, location);
     }
-    Ok(embedded)
+    Ok((embedded, manifest_table_levels(&manifest)))
 }
 
 /// Non-unix targets never create an in-place sidecar; one copied from elsewhere is refused.

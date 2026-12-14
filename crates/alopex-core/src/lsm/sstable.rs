@@ -164,7 +164,7 @@ pub struct SSTableEntry {
     pub sequence: u64,
 }
 
-fn compare_entries(a: (&[u8], u64, u64), b: (&[u8], u64, u64)) -> CmpOrdering {
+pub(crate) fn compare_entries(a: (&[u8], u64, u64), b: (&[u8], u64, u64)) -> CmpOrdering {
     match a.0.cmp(b.0) {
         CmpOrdering::Equal => match b.1.cmp(&a.1) {
             CmpOrdering::Equal => b.2.cmp(&a.2),
@@ -1615,6 +1615,19 @@ impl SSTableReader {
             idx += 1;
         }
         Ok(None)
+    }
+
+    /// Number of data blocks (compaction streams a table block by block).
+    pub(crate) fn block_count(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Every stored version in block `idx`, in table order (key asc, timestamp desc, sequence
+    /// desc). Bypasses the buffer pool so a compaction does not evict the read path's hot blocks;
+    /// the block CRC is still checked.
+    pub(crate) fn read_block_versions(&mut self, idx: usize) -> Result<Vec<SSTableEntry>> {
+        let block = self.read_block_cached(None, None, 0, idx)?;
+        self.decode_block_entries(block.as_slice())
     }
 
     fn read_block_cached(

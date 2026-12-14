@@ -114,8 +114,9 @@ impl LeveledCompaction {
     /// Pick a compaction plan from per-level SSTable metadata.
     ///
     /// The planner chooses:
-    /// - L0 → L1 when `L0.len() >= l0_compaction_trigger`.
-    /// - Otherwise, the first level `n` where `size(Ln) > target_file_size * multiplier^n`.
+    /// - L0 → L1 when `L0.len() >= l0_compaction_trigger` (L0 first, as in Pebble and mini-lsm).
+    /// - Otherwise, among levels `n` where `size(Ln) > target_file_size * multiplier^n`, the one
+    ///   with the highest size ratio, compacting its oldest table into `n + 1`.
     pub fn pick_plan(&self, levels: &[Vec<SSTableMeta>]) -> Option<CompactionPlan> {
         if levels.len() < 2 {
             return None;
@@ -139,32 +140,39 @@ impl LeveledCompaction {
             });
         }
 
-        // Size trigger for levels 1..max_levels-2.
+        // Size trigger for levels 1..max_levels-2. As in mini-lsm's leveled controller
+        // (`mini-lsm-mvcc/src/compact/leveled.rs`), the level furthest over its target goes
+        // first, and within it the oldest table (smallest id) is pushed down.
         let max = self.config.max_levels.min(levels.len());
-        for level in 1..max.saturating_sub(1) {
-            let total: u64 = levels[level].iter().map(|m| m.size_bytes).sum();
+        let mut chosen: Option<(usize, f64)> = None;
+        for (level, tables) in levels
+            .iter()
+            .enumerate()
+            .take(max.saturating_sub(1))
+            .skip(1)
+        {
+            let total: u64 = tables.iter().map(|m| m.size_bytes).sum();
             let limit = self.level_size_limit(level);
             if total > limit {
-                // TODO: choose a better candidate selection strategy (oldest run, smallest overlap,
-                // largest size, etc.). For now we select the first table as a deterministic
-                // placeholder.
-                let input_meta = levels[level].first()?;
-                let input_ids = vec![input_meta.id];
-                let overlaps = levels[level + 1]
-                    .iter()
-                    .filter(|m| m.key_range.overlaps(&input_meta.key_range))
-                    .map(|m| m.id)
-                    .collect();
-                return Some(CompactionPlan {
-                    input_level: level,
-                    output_level: level + 1,
-                    input_ids,
-                    overlapping_output_ids: overlaps,
-                });
+                let ratio = total as f64 / limit.max(1) as f64;
+                if chosen.is_none_or(|(_, best)| ratio > best) {
+                    chosen = Some((level, ratio));
+                }
             }
         }
-
-        None
+        let (level, _) = chosen?;
+        let input_meta = levels[level].iter().min_by_key(|m| m.id)?;
+        let overlaps = levels[level + 1]
+            .iter()
+            .filter(|m| m.key_range.overlaps(&input_meta.key_range))
+            .map(|m| m.id)
+            .collect();
+        Some(CompactionPlan {
+            input_level: level,
+            output_level: level + 1,
+            input_ids: vec![input_meta.id],
+            overlapping_output_ids: overlaps,
+        })
     }
 
     fn level_size_limit(&self, level: usize) -> u64 {
