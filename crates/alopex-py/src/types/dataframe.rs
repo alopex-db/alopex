@@ -57,7 +57,7 @@ impl PyDataFrame {
     }
 }
 
-/// Polars-compatible wrapper returned by ``DataFrame.to_dict(as_series=True)``.
+/// A named Python column backed by native Arrow chunks.
 #[pyclass(name = "Series", frozen, skip_from_py_object)]
 #[derive(Clone)]
 pub struct PySeries {
@@ -67,6 +67,70 @@ pub struct PySeries {
 
 #[pymethods]
 impl PySeries {
+    #[new]
+    #[pyo3(signature = (name = None, values = None, dtype = None, *, strict = true, nan_to_null = false))]
+    fn py_new(
+        py: Python<'_>,
+        name: Option<&Bound<'_, PyAny>>,
+        values: Option<&Bound<'_, PyAny>>,
+        dtype: Option<&Bound<'_, PyAny>>,
+        strict: bool,
+        nan_to_null: bool,
+    ) -> PyResult<Self> {
+        reject_non_default(!strict, "strict=False")?;
+        reject_non_default(nan_to_null, "nan_to_null=True")?;
+        let (name, values) = match name {
+            Some(arg) => match arg.extract::<String>() {
+                Ok(name) => (Some(name), values),
+                Err(_) if values.is_none() => (None, Some(arg)),
+                Err(_) => return Err(PyTypeError::new_err("Series name must be a string")),
+            },
+            None => (None, values),
+        };
+        if let Some(source) = values.and_then(|v| v.extract::<PyRef<'_, PySeries>>().ok()) {
+            source.control.ensure_open()?;
+            let series_name = name.as_deref().unwrap_or(source.inner.name());
+            let inner =
+                Series::from_arrow(series_name, source.inner.to_arrow()).map_err(dataframe_err)?;
+            if let Some(dtype) = dtype {
+                let expected = column_kind(dtype, series_name)?;
+                let empty = PyList::empty(py);
+                if series_from_py(series_name, empty.as_any(), expected)?.dtype() != inner.dtype() {
+                    return Err(PyNotImplementedError::new_err(
+                        "casting existing Series is unsupported",
+                    ));
+                }
+            }
+            return Ok(Self {
+                inner,
+                control: source.control.clone(),
+            });
+        }
+        let name = name.as_deref().unwrap_or("");
+        let values = match values {
+            Some(values) if values.is_instance_of::<PyDict>() => {
+                return Err(PyTypeError::new_err("Series values cannot be a mapping"));
+            }
+            Some(values)
+                if values.is_instance_of::<PyList>() || values.is_instance_of::<PyTuple>() =>
+            {
+                values.clone()
+            }
+            Some(values) => {
+                PyList::new(py, values.try_iter()?.collect::<PyResult<Vec<_>>>()?)?.into_any()
+            }
+            None => PyList::empty(py).into_any(),
+        };
+        let kind = match dtype {
+            Some(dtype) => column_kind(dtype, name)?,
+            None => infer_kind(&values),
+        };
+        Ok(Self {
+            inner: series_from_py(name, &values, kind)?,
+            control: Arc::new(DatabaseControl::new(ThreadMode::Multi)),
+        })
+    }
+
     #[getter]
     fn name(&self) -> PyResult<&str> {
         self.control.ensure_open()?;
@@ -1572,6 +1636,10 @@ fn schema_kind(schema: Option<&Bound<'_, PyDict>>, name: &str) -> PyResult<Optio
     let Some(value) = schema.get_item(name)? else {
         return Ok(None);
     };
+    column_kind(&value, name).map(Some)
+}
+
+fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
     let value = if let Ok(name) = value.extract::<String>() {
         name
     } else {
@@ -1583,15 +1651,15 @@ fn schema_kind(schema: Option<&Bound<'_, PyDict>>, name: &str) -> PyResult<Optio
             .extract::<String>()?
     };
     match value.as_str() {
-        "bool" | "boolean" => Ok(Some(ColumnKind::Boolean)),
-        "utf8" | "str" | "string" => Ok(Some(ColumnKind::Utf8)),
-        "int64" | "int" => Ok(Some(ColumnKind::Int64)),
-        "timestamp_micros" | "datetime" => Ok(Some(ColumnKind::TimestampMicros)),
-        "list_utf8" | "list[str]" | "list" => Ok(Some(ColumnKind::ListUtf8)),
-        "null" => Ok(Some(ColumnKind::Null)),
-        "float64" => Ok(Some(ColumnKind::Float64)),
-        "int32" => Ok(Some(ColumnKind::Int32)),
-        "uint64" => Ok(Some(ColumnKind::UInt64)),
+        "bool" | "boolean" => Ok(ColumnKind::Boolean),
+        "utf8" | "str" | "string" => Ok(ColumnKind::Utf8),
+        "int64" | "int" => Ok(ColumnKind::Int64),
+        "timestamp_micros" | "datetime" => Ok(ColumnKind::TimestampMicros),
+        "list_utf8" | "list[str]" | "list" => Ok(ColumnKind::ListUtf8),
+        "null" => Ok(ColumnKind::Null),
+        "float64" => Ok(ColumnKind::Float64),
+        "int32" => Ok(ColumnKind::Int32),
+        "uint64" => Ok(ColumnKind::UInt64),
         other => Err(PyValueError::new_err(format!(
             "unsupported DataFrame schema for column '{name}': {other}"
         ))),

@@ -361,3 +361,30 @@ def test_dataframe_explicit_boolean_schema(values):
     expected = pl.DataFrame({"flag": values}, schema={"flag": pl.Boolean})
     actual = DataFrame({"flag": values}, schema={"flag": "bool"})
     assert actual.to_dict(as_series=False) == expected.to_dict(as_series=False)
+
+
+
+def test_direct_series_construction():
+    import alopex as ap
+    import polars as pl
+
+    assert _signature_shape(ap.Series) == _signature_shape(pl.Series)
+    for build in (
+        lambda p: p.Series(),
+        lambda p: p.Series([None, 1, 3]),
+        lambda p: p.Series("named", [1, None, 3]),
+        lambda p: p.Series(values=iter([1, 2, None])),
+        lambda p: p.Series("text", ["α", None, ""]),
+        lambda p: p.Series("lists", [["x"], [], None]),
+        lambda p: p.Series("float", [None, 1.5]),
+        lambda p: p.Series("empty", dtype=p.Int32),
+        lambda p: p.Series(p.Series("src", [1, None])),
+        lambda p: p.Series("renamed", p.Series("src", [1, None])),
+    ):
+        result, expected = build(ap), build(pl)
+        assert (result.name, str(result.dtype), result.to_list()) == (
+            expected.name, str(expected.dtype), expected.to_list()
+        )
+    for package in (ap, pl):
+        with pytest.raises(TypeError):
+            package.Series("x", {"not": "a column"})

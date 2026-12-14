@@ -216,6 +216,7 @@ class DataFrame:
 
 
 class Series:
+    def __init__(self, name: Optional[Union[str, Iterable[Any], "Series"]] = None, values: Optional[Union[Iterable[Any], "Series"]] = None, dtype: Optional[Union[type[DataType], DataType]] = None, *, strict: bool = True, nan_to_null: bool = False) -> None: ...
     @property
     def dtype(self) -> DataType: ...
     @property
