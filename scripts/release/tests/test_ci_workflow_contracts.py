@@ -512,7 +512,7 @@ class CiWorkflowContractTests(unittest.TestCase):
 
     def test_trusted_guard_checks_reachable_versions_in_the_real_cargo_graph(self) -> None:
         workflow = self.workflow("trusted-security-audit.yml")
-        step = workflow.split("- name: Verify ignored rkyv advisory remains unreachable", 1)[1]
+        step = workflow.split("- name: Verify rkyv remains unreachable", 1)[1]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n      - ", 1)[0])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -573,7 +573,8 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn('uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25', workflow)
         self.assertIn('working-directory: audit-input', workflow)
         self.assertIn("cargo tree --locked --workspace --all-features --target all --prefix none --format '{p}'", workflow)
-        self.assertIn('cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0235', workflow)
+        self.assertIn('run: cargo audit --file Cargo.lock\n', workflow)
+        self.assertNotIn('--ignore RUSTSEC-', workflow)
         self.assertNotIn("continue-on-error", workflow)
 
     def test_clippy_uses_the_release_msrv_toolchain(self) -> None:
