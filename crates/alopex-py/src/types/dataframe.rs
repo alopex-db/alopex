@@ -696,7 +696,10 @@ pub(crate) fn py_concat(
     parallel: bool,
     strict: Option<bool>,
 ) -> PyResult<PyDataFrame> {
-    reject_non_default(how != "vertical", "non-vertical concat")?;
+    reject_non_default(
+        !matches!(how, "vertical" | "horizontal" | "diagonal"),
+        "concat strategy",
+    )?;
     reject_non_default(rechunk, "rechunk=True")?;
     reject_non_default(!parallel, "parallel=False")?;
     reject_non_default(strict.is_some(), "strict")?;
@@ -720,9 +723,13 @@ pub(crate) fn py_concat(
             Ok(input.inner.clone())
         })
         .collect::<PyResult<Vec<_>>>()?;
-    dataframe_concat(frames)
-        .map(|inner| PyDataFrame::with_control(inner, control))
-        .map_err(dataframe_err)
+    match how {
+        "horizontal" => DataFrame::concat_horizontal(frames),
+        "diagonal" => DataFrame::concat_diagonal(frames),
+        _ => dataframe_concat(frames),
+    }
+    .map(|inner| PyDataFrame::with_control(inner, control))
+    .map_err(dataframe_err)
 }
 
 /// Construct a Phase 3 row-wise string concatenation expression.
