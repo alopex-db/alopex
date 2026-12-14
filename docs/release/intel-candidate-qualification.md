@@ -80,3 +80,5 @@ cleanup fails. This is failure evidence, not a passing qualification record.
 Debug retention is not an acceptance condition. A generic `command_failed`
 identifies the failing owner and exit code; it does not establish the compiler's
 internal cause. Raw debug output is never uploaded by this workflow.
+
+The functional bundle also retains the verified parser target archive and static library. Sealing re-verifies the archive and its static-library digest, so a later packaged-crate consumer can reuse those exact inputs without rebuilding the parser. Their presence does not prove that the independent consumer has run.

@@ -96,6 +96,8 @@ class IntelCandidateBuildTests(unittest.TestCase):
             digest = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
             (bundle / 'qualification.json').write_text(json.dumps({'source': sha, 'version': '0.8.17',
                 'outcome': 'passed', 'artifacts': {'cli': digest, 'parser': digest, 'wheel': digest}}))
+            (bundle / 'fixture.tar.gz').write_bytes(b'archive')
+            (bundle / 'libalopex_sql_parser.a').write_bytes(b'abc')
             (bundle / 'debug.log').write_text('PRIVATE_SENTINEL')
             with self.assertRaisesRegex(ValueError, 'public_bundle_allowlist_mismatch'):
                 build.public_inventory(bundle, bundle / 'alopex-0.8.17-cp311-cp311-macosx_10_12_x86_64.whl')
@@ -139,6 +141,13 @@ class IntelCandidateBuildTests(unittest.TestCase):
                 self.assertEqual(receipt['qualification'], 'native-functional-only')
                 self.assertEqual(receipt['files']['libalopex_sql_parser.dylib']['sha256'], self.record['library']['sha256'])
                 self.assertNotIn(str(root), (args.bundle / 'assets.json').read_text())
+                (args.bundle / 'assets.json').unlink()
+                static = args.bundle / 'libalopex_sql_parser.a'
+                original_static = static.read_bytes()
+                static.write_bytes(b'PRIVATE_SENTINEL')
+                with self.assertRaisesRegex(ValueError, 'parser_static_bytes_mismatch'):
+                    build.seal(args)
+                static.write_bytes(original_static)
                 (root / 'Cargo.lock').write_text('tampered')
                 with self.assertRaisesRegex(ValueError, 'build_source_changed'):
                     build.seal(args)

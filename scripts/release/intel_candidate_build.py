@@ -86,6 +86,8 @@ def stage(args):
     (package_native / 'SHA256SUMS').write_text(record['library']['sha256'] + '  libalopex_sql_parser.dylib\n')
     shutil.copyfile(args.native / 'libalopex_sql_parser.dylib', args.bundle / 'libalopex_sql_parser.dylib')
     shutil.copyfile(records[0], args.bundle / records[0].name)
+    shutil.copyfile(archive, args.bundle / archive.name)
+    shutil.copyfile(args.native / 'libalopex_sql_parser.a', args.bundle / 'libalopex_sql_parser.a')
     (args.bundle / 'build-inputs.json').write_text(json.dumps(identity, sort_keys=True) + '\n')
     with open(os.environ['GITHUB_ENV'], 'a') as stream:
         stream.write('NIM_SQL_PARSER_LIB_DIR=' + str(args.native.resolve()) + '\n')
@@ -117,6 +119,10 @@ def seal(args):
             or qualification['artifacts'] != {k: digest(v) for k, v in expected.items()}):
         raise ValueError('qualification_identity_mismatch')
     public_inventory(args.bundle, wheels[0])
+    target_record = assets.load_canonical_json(next(args.bundle.glob('*' + TARGET + '.json')), 'Intel record')
+    assets.verify_record_archive(target_record, args.bundle / target_record['archive']['filename'])
+    if digest(args.bundle / 'libalopex_sql_parser.a') != target_record['static_library']['sha256']:
+        raise ValueError('parser_static_bytes_mismatch')
     record = {'schema': 'alopex.intel-candidate-assets/v1', **identity,
               'target': TARGET, 'qualification': 'native-functional-only',
               'files': {p.name: {'sha256': digest(p), 'bytes': p.stat().st_size}
@@ -141,7 +147,7 @@ def main():
                  'parser_source_identity_mismatch', 'intel_record_already_present',
                  'one_intel_record_required', 'build_source_changed', 'unexpected_product_source_change',
                  'staged_parser_inputs_changed', 'one_wheel_required', 'qualification_identity_mismatch',
-                 'public_bundle_allowlist_mismatch'}
+                 'public_bundle_allowlist_mismatch', 'one_parser_archive_required', 'parser_static_bytes_mismatch'}
         reason = str(error) if str(error) in known else (
             'parser_asset_contract_failed' if isinstance(error, assets.ParserAssetError) else
             'input_io_failed' if isinstance(error, OSError) else 'candidate_stage_failed')
@@ -189,6 +195,10 @@ def public_inventory(bundle, wheel):
     if len(records) != 1:
         raise ValueError('one_intel_record_required')
     allowed.add(records[0].name)
+    archives = list(bundle.glob('*.tar.gz'))
+    if len(archives) != 1:
+        raise ValueError('one_parser_archive_required')
+    allowed.update({archives[0].name, 'libalopex_sql_parser.a'})
     if set(p.name for p in bundle.iterdir()) != allowed or any(
             p.is_symlink() or not p.is_file() for p in bundle.iterdir()):
         raise ValueError('public_bundle_allowlist_mismatch')
