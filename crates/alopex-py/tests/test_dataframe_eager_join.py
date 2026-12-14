@@ -13,3 +13,11 @@ def test_eager_join_against_polars(how, nulls_equal):
     actual = alopex.DataFrame(left).join(alopex.DataFrame(right), **kwargs)
     assert actual.to_dict(as_series=False) == expected.to_dict(as_series=False)
     assert list(actual.to_dict(as_series=False)) == expected.columns
+
+
+def test_default_join_does_not_match_null_keys():
+    left = alopex.DataFrame({"k": [1, None], "v": [10, 11]})
+    right = alopex.DataFrame({"k": [1, None], "v": [20, 21]})
+    assert left.join(right, "k").to_dict(as_series=False) == {
+        "k": [1], "v": [10], "v_right": [20]
+    }
