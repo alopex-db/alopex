@@ -135,6 +135,25 @@ impl PyDataFrame {
         dataframe_from_py(columns, schema).map(Self::new)
     }
 
+    #[pyo3(signature = (on=None, *, index=None, variable_name=None, value_name=None))]
+    fn unpivot(
+        &self,
+        on: Option<&Bound<'_, PyAny>>,
+        index: Option<&Bound<'_, PyAny>>,
+        variable_name: Option<&str>,
+        value_name: Option<&str>,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        super::dataframe_unpivot::unpivot(
+            &self.inner,
+            on,
+            index,
+            variable_name.unwrap_or("variable"),
+            value_name.unwrap_or("value"),
+        )
+        .map(|frame| Self::with_control(frame, self.control.clone()))
+    }
+
     #[getter]
     fn height(&self) -> PyResult<usize> {
         self.ensure_access()?;
@@ -1920,7 +1939,7 @@ fn downcast_array<'a, T: 'static>(array: &'a ArrayRef, expected: &str) -> PyResu
     })
 }
 
-fn dataframe_err(err: alopex_dataframe::DataFrameError) -> PyErr {
+pub(super) fn dataframe_err(err: alopex_dataframe::DataFrameError) -> PyErr {
     error::to_py_err(err)
 }
 
