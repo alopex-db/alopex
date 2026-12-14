@@ -440,6 +440,48 @@ impl PyDataFrame {
         Ok(self.inner.width())
     }
 
+    #[pyo3(signature = (n=5))]
+    fn head(&self, n: i128) -> PyResult<Self> {
+        self.ensure_access()?;
+        let length = take_rows(self.inner.height(), n)?;
+        Ok(Self::with_control(
+            self.inner.slice(0, length),
+            self.control.clone(),
+        ))
+    }
+
+    #[pyo3(signature = (n=5))]
+    fn tail(&self, n: i128) -> PyResult<Self> {
+        self.ensure_access()?;
+        let height = self.inner.height();
+        let length = take_rows(height, n)?;
+        Ok(Self::with_control(
+            self.inner.slice(height - length, length),
+            self.control.clone(),
+        ))
+    }
+
+    #[pyo3(signature = (offset, length=None))]
+    fn slice(&self, offset: i64, length: Option<i128>) -> PyResult<Self> {
+        self.ensure_access()?;
+        let height = self.inner.height() as i128;
+        let offset = i128::from(offset);
+        let start = if offset < 0 { height + offset } else { offset };
+        // Polars computes a negative length from the original signed offset,
+        // then intersects the resulting interval with the available rows.
+        let length = match length {
+            Some(n) if n < 0 => usize::try_from((height - offset).saturating_add(n))?,
+            Some(n) => usize::try_from(n)?,
+            None => usize::MAX,
+        };
+        let end = (start + length as i128).clamp(0, height);
+        let start = start.clamp(0, height);
+        Ok(Self::with_control(
+            self.inner.slice(start as usize, (end - start) as usize),
+            self.control.clone(),
+        ))
+    }
+
     /// Return the row and column counts in Polars order.
     #[getter]
     fn shape(&self) -> PyResult<(usize, usize)> {
@@ -1215,6 +1257,13 @@ fn expression_from_operand(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
     } else {
         py_scalar(value).map(lit)
     }
+}
+
+fn take_rows(height: usize, n: i128) -> PyResult<usize> {
+    if n < 0 {
+        return Ok((height as i128 + n).max(0) as usize);
+    }
+    Ok(usize::try_from(n)?.min(height))
 }
 
 fn reject_non_default(condition: bool, option: &str) -> PyResult<()> {
