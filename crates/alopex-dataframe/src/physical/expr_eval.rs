@@ -556,8 +556,13 @@ fn eval_function(input: &ArrayRef, function: &ExprFunction) -> Result<ArrayRef> 
             } else {
                 input
             };
-            arrow::compute::cast_with_options(input, dtype, &options)
-                .map_err(|source| DataFrameError::Arrow { source })
+            arrow::compute::cast_with_options(input, dtype, &options).map_err(|source| {
+                if *strict {
+                    DataFrameError::invalid_operation(source.to_string())
+                } else {
+                    DataFrameError::Arrow { source }
+                }
+            })
         }
         ExprFunction::String(function) => eval_string_function(input, function),
         ExprFunction::Datetime(function) => eval_datetime_function(input, function),

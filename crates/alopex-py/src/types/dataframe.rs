@@ -146,6 +146,14 @@ impl PyDataFrame {
         Ok(self.inner.width())
     }
 
+    fn fill_nan(&self, value: f64) -> PyResult<Self> {
+        self.ensure_access()?;
+        self.inner
+            .fill_nan(value)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
     /// Return the row and column counts in Polars order.
     #[getter]
     fn shape(&self) -> PyResult<(usize, usize)> {
@@ -1816,7 +1824,12 @@ fn downcast_array<'a, T: 'static>(array: &'a ArrayRef, expected: &str) -> PyResu
 }
 
 fn dataframe_err(err: alopex_dataframe::DataFrameError) -> PyErr {
-    error::to_py_err(err)
+    match err {
+        alopex_dataframe::DataFrameError::InvalidOperation { .. } => {
+            error::invalid_operation_err(err)
+        }
+        _ => error::to_py_err(err),
+    }
 }
 
 #[cfg(test)]

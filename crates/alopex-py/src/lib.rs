@@ -39,6 +39,10 @@ fn _alopex(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(alopex_wal_test_hooks)]
     m.add_function(wrap_pyfunction!(_arm_wal_test_reference_pause, m)?)?;
     m.add("AlopexError", py.get_type::<error::PyAlopexError>())?;
+    m.add(
+        "InvalidOperationError",
+        py.get_type::<error::InvalidOperationError>(),
+    )?;
     m.add("InvalidCursor", py.get_type::<error::InvalidCursor>())?;
     m.add("ALOPEX_ERROR_CODES", error::ERROR_CODES.to_vec())?;
     m.add_class::<catalog::PyCatalog>()?;
