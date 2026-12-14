@@ -250,6 +250,15 @@ impl SSTableReaderCache {
         Ok(Arc::clone(cache.entry(file_id).or_insert(opened)))
     }
 
+    /// The cached reader for a table, without opening one.
+    fn cached(&self, file_id: u64) -> Option<Arc<Mutex<SSTableReader>>> {
+        self.readers
+            .lock()
+            .expect("lsm sstable reader cache poisoned")
+            .get(&file_id)
+            .cloned()
+    }
+
     fn is_verified(&self, file_id: u64) -> bool {
         self.verified
             .lock()
@@ -1487,7 +1496,17 @@ impl LsmKV {
             .expect("immutable lock poisoned");
         let levels = self.levels.read().expect("levels lock poisoned");
         let tables = levels.iter().flatten().filter(|m| match selection {
-            VisitSelection::Point(k) => m.key_range.contains(k),
+            // A cached reader's in-memory bloom filter can rule a table out without touching
+            // its file; tables with no cached reader are still read.
+            VisitSelection::Point(k) => {
+                m.key_range.contains(k)
+                    && self.sstable_readers.cached(m.id).is_none_or(|reader| {
+                        reader
+                            .lock()
+                            .expect("lsm sstable reader poisoned")
+                            .may_contain(k)
+                    })
+            }
             VisitSelection::Range(s, e) => {
                 s < e
                     && m.key_range.last_key.as_slice() >= s
@@ -1532,6 +1551,64 @@ impl LsmKV {
                 self.sstable_readers.mark_verified(meta.id);
             }
         }
+        struct Candidate<'a> {
+            key: Vec<u8>,
+            value: Option<Vec<u8>>,
+            version: (u64, u64),
+            _lease: Lease<'a>,
+        }
+        /// Each table's first visible entry at or after the current lower bound. A table is
+        /// re-read only after its head was emitted or shadowed, so a range of n rows costs about
+        /// n table reads instead of n x tables.
+        /// Each table's next visible entries at or after the current lower bound, read a few at
+        /// a time so consecutive rows from one table share one block read.
+        struct Head<'a> {
+            queue: std::collections::VecDeque<Candidate<'a>>,
+            done: bool,
+            _slots: Option<Lease<'a>>,
+        }
+        const HEAD_BATCH: usize = 32;
+        const HEAD_BATCH_BYTES: usize = 32 * 1024;
+        let lease =
+            |key: &[u8], value: Option<&[u8]>, version: (u64, u64)| -> Result<Candidate<'_>> {
+                let bytes = key
+                    .len()
+                    .checked_add(if include_value {
+                        value.map_or(0, |v| v.len())
+                    } else {
+                        0
+                    })
+                    .ok_or(Error::MemoryLimitExceeded {
+                        limit: usize::MAX,
+                        requested: usize::MAX,
+                    })?;
+                let lease = admit(bytes)?;
+                Ok(Candidate {
+                    key: key.to_vec(),
+                    value: value.map(|v| {
+                        if include_value {
+                            v.to_vec()
+                        } else {
+                            Vec::new()
+                        }
+                    }),
+                    version,
+                    _lease: lease,
+                })
+            };
+        let _head_slots = admit(
+            count
+                .checked_mul(std::mem::size_of::<Head<'_>>())
+                .ok_or_else(overflow)?,
+        )
+        .map_err(err)?;
+        let mut heads: Vec<Head<'_>> = Vec::with_capacity(count);
+        heads.resize_with(count, || Head {
+            queue: std::collections::VecDeque::new(),
+            done: false,
+            _slots: None,
+        });
+        let point = matches!(selection, VisitSelection::Point(_));
         let mut lower: Option<(Vec<u8>, Lease<'_>)> = None;
         loop {
             let current = match selection {
@@ -1540,59 +1617,47 @@ impl LsmKV {
                 }
                 point => point,
             };
-            struct Candidate<'a> {
-                key: Vec<u8>,
-                value: Option<Vec<u8>>,
-                version: (u64, u64),
-                _lease: Lease<'a>,
-            }
-            let mut best: Option<Candidate<'_>> = None;
-            let mut consider =
-                |key: &[u8], value: Option<&[u8]>, timestamp, sequence| -> Result<bool> {
-                    let version = (timestamp, sequence);
-                    if best.as_ref().is_none_or(|b| {
-                        key < b.key.as_slice() || (key == b.key && version > b.version)
-                    }) {
-                        let bytes = key
-                            .len()
-                            .checked_add(if include_value {
-                                value.map_or(0, |v| v.len())
-                            } else {
-                                0
-                            })
-                            .ok_or(Error::MemoryLimitExceeded {
-                                limit: usize::MAX,
-                                requested: usize::MAX,
-                            })?;
-                        let lease = admit(bytes)?;
-                        best = Some(Candidate {
-                            key: key.to_vec(),
-                            value: value.map(|v| {
-                                if include_value {
-                                    v.to_vec()
-                                } else {
-                                    Vec::new()
-                                }
-                            }),
-                            version,
-                            _lease: lease,
-                        });
-                    }
-                    Ok(false)
+            for (reader, head) in readers.iter_mut().zip(heads.iter_mut()) {
+                if head.done || !head.queue.is_empty() {
+                    continue;
+                }
+                let batch = if point { 1 } else { HEAD_BATCH };
+                if head._slots.is_none() {
+                    head._slots =
+                        Some(admit(batch * std::mem::size_of::<Candidate<'_>>()).map_err(err)?);
+                    head.queue.reserve_exact(batch);
+                }
+                let queue = &mut head.queue;
+                let mut bytes = 0usize;
+                let mut take = |key: &[u8], value: Option<&[u8]>, timestamp, sequence| {
+                    let candidate = lease(key, value, (timestamp, sequence))?;
+                    bytes = bytes.saturating_add(
+                        candidate.key.len() + candidate.value.as_ref().map_or(0, Vec::len),
+                    );
+                    queue.push_back(candidate);
+                    Ok(queue.len() < batch && bytes < HEAD_BATCH_BYTES)
                 };
-            active.first_visible(&imm, current, ts, |k, e| {
-                consider(k, e.value.as_deref(), e.timestamp, e.sequence)
-                    .map(|_| ())
-                    .map_err(err)
-            })?;
-            for reader in &mut readers {
                 match current {
-                    VisitSelection::Point(k) => reader.visit_point(k, ts, admit, &mut consider),
+                    VisitSelection::Point(k) => reader.visit_point(k, ts, admit, &mut take),
                     VisitSelection::Range(s, e) => {
-                        reader.visit_range(s, Some(e), ts, admit, &mut consider)
+                        reader.visit_range(s, Some(e), ts, admit, &mut take)
                     }
                 }
                 .map_err(err)?;
+                head.done = head.queue.is_empty();
+            }
+            let mut memtable: Option<Candidate<'_>> = None;
+            active.first_visible(&imm, current, ts, |k, e| {
+                memtable =
+                    Some(lease(k, e.value.as_deref(), (e.timestamp, e.sequence)).map_err(err)?);
+                Ok(())
+            })?;
+            // Smallest key wins; among equal keys the newest version wins.
+            let mut best: Option<&Candidate<'_>> = memtable.as_ref();
+            for c in heads.iter().filter_map(|head| head.queue.front()) {
+                if best.is_none_or(|b| c.key < b.key || (c.key == b.key && c.version > b.version)) {
+                    best = Some(c);
+                }
             }
             let Some(best) = best else { break };
             if let Some(v) = best.value.as_deref() {
@@ -1600,15 +1665,24 @@ impl LsmKV {
                     return Ok(VisitFlow::Break(()));
                 }
             }
-            if matches!(selection, VisitSelection::Point(_)) {
+            if point {
                 break;
             }
             let len = best.key.len().checked_add(1).ok_or_else(overflow)?;
-            let lease = admit(len).map_err(err)?;
+            let next_lease = admit(len).map_err(err)?;
             let mut next = Vec::with_capacity(len);
             next.extend_from_slice(&best.key);
             next.push(0);
-            lower = Some((next, lease));
+            for head in &mut heads {
+                while head
+                    .queue
+                    .front()
+                    .is_some_and(|c| c.key.as_slice() < next.as_slice())
+                {
+                    head.queue.pop_front();
+                }
+            }
+            lower = Some((next, next_lease));
         }
         Ok(VisitFlow::Continue(()))
     }

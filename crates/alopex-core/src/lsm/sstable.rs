@@ -1237,6 +1237,13 @@ impl SSTableReader {
         )
     }
 
+    /// False only when the bloom filter proves the key is absent from this table.
+    pub(crate) fn may_contain(&self, key: &[u8]) -> bool {
+        self.bloom
+            .as_ref()
+            .is_none_or(|bloom| bloom.may_contain(key))
+    }
+
     fn get_cached(
         &mut self,
         buffer_pool: Option<&BufferPool>,

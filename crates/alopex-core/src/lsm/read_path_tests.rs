@@ -285,3 +285,82 @@ fn admitted_visits_checksum_each_table_once_and_still_reject_corruption() {
 
 /// A byte inside the first data block (just past the fixed-size file header).
 const HEADER_PROBE: usize = 40;
+
+/// The admitted range visit merges per-table heads instead of re-reading every table per row.
+/// Pin it to the model across many overlapping tables, tombstones and old snapshots, for both
+/// ranges and points, with and without values.
+#[test]
+fn admitted_visits_over_many_overlapping_tables_match_the_model() {
+    use crate::kv::{ReadAdmission, VisitFlow, VisitSelection};
+    struct Free;
+    impl ReadAdmission for Free {
+        fn reserve(&self, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn release(&self, _: usize) {}
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_at(dir.path());
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut model: BTreeMap<Key, Option<Vec<u8>>> = BTreeMap::new();
+    let mut snapshots = Vec::new();
+    for round in 0..12u32 {
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        for _ in 0..60 {
+            let k = key((rng.next() % 300) as u32);
+            if rng.next() % 5 == 0 {
+                tx.delete(k.clone()).unwrap();
+                model.insert(k, None);
+            } else {
+                let v = format!("v{round}:{}", rng.next() % 1000).into_bytes();
+                tx.put(k.clone(), v.clone()).unwrap();
+                model.insert(k, Some(v));
+            }
+        }
+        tx.commit_self().unwrap();
+        if round % 3 == 1 {
+            snapshots.push((store.begin(TxnMode::ReadOnly).unwrap(), model.clone()));
+        }
+        if round < 11 {
+            store.flush().unwrap();
+        }
+    }
+    snapshots.push((store.begin(TxnMode::ReadOnly).unwrap(), model.clone()));
+    assert!(store.levels.read().unwrap()[0].len() >= 10);
+    for (tx, model) in &mut snapshots {
+        for (lo, hi) in [(0u32, 300u32), (17, 18), (40, 190), (299, 300), (5, 5)] {
+            let (lo, hi) = (key(lo), key(hi));
+            for include_value in [false, true] {
+                let mut got = Vec::new();
+                tx.visit_entries_admitted(
+                    VisitSelection::Range(&lo, &hi),
+                    include_value,
+                    &Free,
+                    &mut |k, v| {
+                        got.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+                        Ok(VisitFlow::Continue(()))
+                    },
+                )
+                .unwrap();
+                let want: Vec<_> = model
+                    .range(lo.clone()..hi.clone())
+                    .filter_map(|(k, v)| {
+                        v.as_ref()
+                            .map(|v| (k.clone(), include_value.then(|| v.clone())))
+                    })
+                    .collect();
+                assert_eq!(got, want);
+            }
+        }
+        for i in (0..300).step_by(7) {
+            let k = key(i);
+            let mut got = None;
+            tx.visit_entries_admitted(VisitSelection::Point(&k), true, &Free, &mut |_, v| {
+                got = v.map(<[u8]>::to_vec);
+                Ok(VisitFlow::Continue(()))
+            })
+            .unwrap();
+            assert_eq!(got, model.get(&k).cloned().flatten(), "point {i}");
+        }
+    }
+}
