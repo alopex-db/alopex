@@ -11,7 +11,7 @@ use crate::{DataFrameError, Expr, Result, Series};
 #[derive(Debug, Clone)]
 pub struct DataFrame {
     schema: SchemaRef,
-    batches: Vec<RecordBatch>,
+    batches: Arc<[RecordBatch]>,
 }
 
 impl DataFrame {
@@ -76,7 +76,7 @@ impl DataFrame {
 
         Ok(Self {
             schema,
-            batches: vec![batch],
+            batches: Arc::from([batch]),
         })
     }
 
@@ -95,7 +95,10 @@ impl DataFrame {
             }
         }
 
-        Ok(Self { schema, batches })
+        Ok(Self {
+            schema,
+            batches: batches.into(),
+        })
     }
 
     /// Strict vertical concatenation of two or more eager frames.
@@ -119,7 +122,7 @@ impl DataFrame {
     pub fn empty() -> Self {
         Self {
             schema: Arc::new(Schema::empty()),
-            batches: Vec::new(),
+            batches: Arc::from([]),
         }
     }
 
@@ -174,7 +177,11 @@ impl DataFrame {
 
     /// Return the underlying Arrow batches.
     pub fn to_arrow(&self) -> Vec<RecordBatch> {
-        self.batches.clone()
+        self.batches.to_vec()
+    }
+
+    pub(crate) fn into_batches(self) -> Arc<[RecordBatch]> {
+        self.batches
     }
 
     /// Convert this eager `DataFrame` to a `LazyFrame` for query planning/execution.
@@ -231,12 +238,37 @@ impl DataFrame {
 
     /// Return the first `n` rows.
     pub fn head(&self, n: usize) -> Result<Self> {
-        self.clone().lazy().head(n).collect()
+        Ok(self.slice(0, n))
     }
 
     /// Return the last `n` rows.
     pub fn tail(&self, n: usize) -> Result<Self> {
-        self.clone().lazy().tail(n).collect()
+        Ok(self.slice(self.height().saturating_sub(n), n))
+    }
+
+    /// Select a contiguous row range, retaining Arrow buffers and the input schema.
+    pub fn slice(&self, mut offset: usize, mut length: usize) -> Self {
+        let mut selected = Vec::new();
+        for batch in self.batches.iter() {
+            if length == 0 {
+                break;
+            }
+            if offset >= batch.num_rows() {
+                offset -= batch.num_rows();
+                continue;
+            }
+            let take = length.min(batch.num_rows() - offset);
+            selected.push(batch.slice(offset, take));
+            length -= take;
+            offset = 0;
+        }
+        if selected.is_empty() {
+            selected.push(RecordBatch::new_empty(self.schema.clone()));
+        }
+        Self {
+            schema: self.schema.clone(),
+            batches: selected.into(),
+        }
     }
 
     /// Remove duplicate rows.
@@ -306,6 +338,37 @@ mod tests {
             .map(|v| Arc::new(Int32Array::from(v)) as ArrayRef)
             .collect();
         Series::from_arrow(name, arrays).unwrap()
+    }
+
+    #[test]
+    fn row_slice_crosses_arrow_batches_and_preserves_typed_empty_results() {
+        let batch = |values| {
+            DataFrame::new(vec![s_i32("a", vec![values])])
+                .unwrap()
+                .to_arrow()
+                .remove(0)
+        };
+        let frame =
+            DataFrame::from_batches(vec![batch(vec![1, 2]), batch(vec![]), batch(vec![3, 4, 5])])
+                .unwrap();
+        let result = frame.slice(1, 3);
+        let rows: Vec<_> = result
+            .to_arrow()
+            .iter()
+            .map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(rows, [vec![2], vec![3, 4]]);
+        let empty = frame.slice(usize::MAX, usize::MAX);
+        assert_eq!(empty.schema(), frame.schema());
+        assert_eq!(empty.height(), 0);
+        assert_eq!(frame.tail(usize::MAX).unwrap().height(), 5);
     }
 
     #[test]

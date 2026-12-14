@@ -440,6 +440,48 @@ impl PyDataFrame {
         Ok(self.inner.width())
     }
 
+    #[pyo3(signature = (n=5))]
+    fn head(&self, #[pyo3(from_py_with = take_argument)] n: i128) -> PyResult<Self> {
+        self.ensure_access()?;
+        let length = take_rows(self.inner.height(), n)?;
+        Ok(Self::with_control(
+            self.inner.slice(0, length),
+            self.control.clone(),
+        ))
+    }
+
+    #[pyo3(signature = (n=5))]
+    fn tail(&self, #[pyo3(from_py_with = take_argument)] n: i128) -> PyResult<Self> {
+        self.ensure_access()?;
+        let height = self.inner.height();
+        let length = take_rows(height, n)?;
+        Ok(Self::with_control(
+            self.inner.slice(height - length, length),
+            self.control.clone(),
+        ))
+    }
+
+    #[pyo3(signature = (offset, length=None))]
+    fn slice(&self, offset: i64, length: Option<i128>) -> PyResult<Self> {
+        self.ensure_access()?;
+        let height = self.inner.height() as i128;
+        let offset = i128::from(offset);
+        let start = if offset < 0 { height + offset } else { offset };
+        // Polars computes a negative length from the original signed offset,
+        // then intersects the resulting interval with the available rows.
+        let length = match length {
+            Some(n) if n < 0 => row_count((height - offset).saturating_add(n))?,
+            Some(n) => row_count(n)?,
+            None => usize::MAX,
+        };
+        let end = (start + length as i128).clamp(0, height);
+        let start = start.clamp(0, height);
+        Ok(Self::with_control(
+            self.inner.slice(start as usize, (end - start) as usize),
+            self.control.clone(),
+        ))
+    }
+
     /// Return the row and column counts in Polars order.
     #[getter]
     fn shape(&self) -> PyResult<(usize, usize)> {
@@ -456,12 +498,7 @@ impl PyDataFrame {
     #[getter]
     fn schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.ensure_access()?;
-        let types = py.import("alopex.datatypes")?;
-        let schema = types.getattr("Schema")?.call0()?;
-        for field in self.inner.schema().fields() {
-            schema.set_item(field.name(), logical_dtype(&types, field.data_type())?)?;
-        }
-        Ok(schema)
+        python_schema(py, &self.inner.schema())
     }
 
     #[getter]
@@ -681,6 +718,88 @@ impl PyExpr {
 
 #[pymethods]
 impl PyExpr {
+    fn __add__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::add)
+    }
+
+    fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.add(right))
+    }
+
+    fn __sub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::sub)
+    }
+
+    fn __rsub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.sub(right))
+    }
+
+    fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::mul)
+    }
+
+    fn __rmul__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.mul(right))
+    }
+
+    fn __truediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::true_div)
+    }
+
+    fn __rtruediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.true_div(right))
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::eq)
+    }
+
+    fn __ne__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::neq)
+    }
+
+    fn __gt__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::gt)
+    }
+
+    fn __ge__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::ge)
+    }
+
+    fn __lt__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::lt)
+    }
+
+    fn __le__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::le)
+    }
+
+    fn __and__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::and_)
+    }
+
+    fn __rand__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.and_(right))
+    }
+
+    fn __or__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::or_)
+    }
+
+    fn __ror__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.or_(right))
+    }
+
+    fn __invert__(&self) -> PyResult<Self> {
+        self.not_()
+    }
+
+    fn __bool__(&self) -> PyResult<bool> {
+        Err(PyTypeError::new_err(
+            "the truth value of an Expr is ambiguous",
+        ))
+    }
+
     #[getter]
     fn list(&self) -> PyExprListNamespace {
         PyExprListNamespace(self.clone())
@@ -746,6 +865,27 @@ impl PyExpr {
     #[pyo3(signature = (*others))]
     fn or_(&self, others: &Bound<'_, PyTuple>) -> PyResult<Self> {
         self.variadic_binary(others, Expr::or_)
+    }
+
+    fn sum(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.sum(),
+            control: self.control.clone(),
+        })
+    }
+
+    fn mean(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.mean(),
+            control: self.control.clone(),
+        })
+    }
+
+    fn count(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.count(),
+            control: self.control.clone(),
+        })
     }
 
     fn not_(&self) -> PyResult<Self> {
@@ -1006,6 +1146,12 @@ impl PyLazyFrame {
             .map_err(dataframe_err)
     }
 
+    fn collect_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.control.ensure_open()?;
+        let schema = self.inner.collect_schema().map_err(dataframe_err)?;
+        python_schema(py, &schema)
+    }
+
     #[pyo3(signature = (*, chunk_size = None, maintain_order = true, lazy = false, engine = "auto", optimizations = None))]
     fn collect_batches(
         &self,
@@ -1146,6 +1292,29 @@ fn expression_from_operand(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
     } else {
         py_scalar(value).map(lit)
     }
+}
+
+fn take_argument(value: &Bound<'_, PyAny>) -> PyResult<i128> {
+    match value.extract::<i128>() {
+        Err(error)
+            if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(value.py())
+                && value.lt(0)? =>
+        {
+            Ok(i128::MIN)
+        }
+        result => result,
+    }
+}
+
+fn row_count(n: i128) -> PyResult<usize> {
+    usize::try_from(n).map_err(|e| pyo3::exceptions::PyOverflowError::new_err(e.to_string()))
+}
+
+fn take_rows(height: usize, n: i128) -> PyResult<usize> {
+    if n < 0 {
+        return Ok((height as i128 + n).max(0) as usize);
+    }
+    Ok(row_count(n)?.min(height))
 }
 
 fn reject_non_default(condition: bool, option: &str) -> PyResult<()> {
@@ -1901,6 +2070,18 @@ fn dataframe_from_py(
     DataFrame::new(series).map_err(dataframe_err)
 }
 
+fn python_schema<'py>(
+    py: Python<'py>,
+    arrow_schema: &arrow::datatypes::Schema,
+) -> PyResult<Bound<'py, PyAny>> {
+    let types = py.import("alopex.datatypes")?;
+    let schema = types.getattr("Schema")?.call0()?;
+    for field in arrow_schema.fields() {
+        schema.set_item(field.name(), logical_dtype(&types, field.data_type())?)?;
+    }
+    Ok(schema)
+}
+
 fn logical_dtype<'py>(
     types: &Bound<'py, PyModule>,
     dtype: &DataType,
@@ -2354,8 +2535,11 @@ mod tests {
             let selected = frame.select(&names, None).unwrap();
             let added = frame.with_columns(&empty, None).unwrap();
             let filtered = frame.filter(&empty, None).unwrap();
+            let first = frame.head(1).unwrap();
+            let last = frame.tail(1).unwrap();
+            let range = frame.slice(0, Some(1)).unwrap();
             control.begin_close().unwrap();
-            for result in [selected, added, filtered] {
+            for result in [selected, added, filtered, first, last, range] {
                 assert!(result.height().is_err());
             }
             assert!(frame.select(&empty, None).is_err());

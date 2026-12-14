@@ -19,6 +19,14 @@
   "claims": [
     {
       "surface": "LazyFrame",
+      "api": "LazyFrame.collect_schema",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_lazy_batch_schema.py#test_lazy_schema_is_preserved_without_any_output_batches",
+      "issue": 722,
+      "notes": "Streaming-compatible plans resolve ordered logical types without consuming output rows. Other plans and performance remain unqualified."
+    },
+    {
+      "surface": "LazyFrame",
       "api": "LazyFrame.select",
       "status": "implemented-compatible",
       "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
@@ -709,6 +717,54 @@
       "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
     },
     {
+      "api": "Expr.sum",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
+    },
+    {
+      "api": "Expr.mean",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
+    },
+    {
+      "api": "Expr.count",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
+    },
+    {
+      "api": "DataFrame.head",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_slice_reference.py#test_row_selection_matches_values_and_schema",
+      "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
+    },
+    {
+      "api": "DataFrame.tail",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_slice_reference.py#test_row_selection_matches_values_and_schema",
+      "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
+    },
+    {
+      "api": "DataFrame.slice",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_slice_reference.py#test_row_selection_matches_values_and_schema",
+      "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
+    },
+    {
       "surface": "Expr",
       "api": "Expr.list",
       "status": "known-divergence",
@@ -1021,11 +1077,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.head",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_slice_reference.py#test_row_selection_matches_values_and_schema",
+      "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
     },
     {
       "surface": "DataFrame",
@@ -1454,11 +1511,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.slice",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_slice_reference.py#test_row_selection_matches_values_and_schema",
+      "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
     },
     {
       "surface": "DataFrame",
@@ -1503,11 +1561,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.tail",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_slice_reference.py#test_row_selection_matches_values_and_schema",
+      "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
     },
     {
       "surface": "DataFrame",
@@ -2126,11 +2185,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.count",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
     },
     {
       "surface": "Expr",
@@ -2754,11 +2814,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.mean",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
     },
     {
       "surface": "Expr",
@@ -3360,11 +3421,12 @@
       ]
     },
     {
-      "surface": "Expr",
       "api": "Expr.sum",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
     },
     {
       "surface": "Expr",
@@ -4565,8 +4627,9 @@
       "surface": "LazyFrame",
       "api": "LazyFrame.collect_schema",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_lazy_batch_schema.py#test_lazy_schema_is_preserved_without_any_output_batches",
+      "issue": 722,
+      "notes": "Streaming-compatible plans resolve ordered logical types without consuming output rows. Other plans and performance remain unqualified."
     },
     {
       "surface": "LazyFrame",

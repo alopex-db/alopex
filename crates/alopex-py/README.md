@@ -413,3 +413,7 @@ For lazy projections of string lists, `Expr.list` supports `contains(item)`,
 `join(separator)`, and signed `get(index)`. Use `null_on_oob=True` to return a
 null for an out-of-range index. Joining skips null elements by default.
 `list.len()` counts null elements and returns nullable UInt32 lengths.
+
+Lazy expressions accept Python arithmetic and comparison operators for matching
+numeric inputs, reflected scalar arithmetic, and `&`, `|`, and `~` on Boolean
+predicates. True division produces floating-point values from integer inputs.
