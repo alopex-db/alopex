@@ -29,7 +29,10 @@ struct CountingTransaction<'a> {
 
 impl CountingTransaction<'_> {
     fn observe(&self, key: &[u8]) {
-        if key.len() >= 5 && key[0] == 1 {
+        // A table scan reads bounded RowID windows; count the read that starts the table
+        // (prefix or RowID 0), not each window that continues it.
+        let starts_table = key.len() == 5 || key[5..].iter().all(|&b| b == 0);
+        if key.len() >= 5 && key[0] == 1 && starts_table {
             let table = u32::from_be_bytes(key[1..5].try_into().unwrap());
             *self.scans.lock().unwrap().entry(table).or_default() += 1;
         }

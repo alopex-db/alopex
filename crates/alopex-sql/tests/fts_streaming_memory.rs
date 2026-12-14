@@ -169,8 +169,8 @@ fn unindexed_fts_reuses_one_snapshot_cursor_across_limit_refills() {
         );
         let table = catalog.read().unwrap().get_table("docs").unwrap().clone();
 
-        // Reproduce the previous per-refill behavior on this exact flushed fixture. A LIMIT
-        // scan with one-row refills makes one range open for every match plus the EOF probe.
+        // Repeated range scans on this flushed fixture once reopened the table for every
+        // match plus the EOF probe. Open readers are now cached, so they open it once.
         lsm.test_reset_sstable_open_count();
         let bridge = TxnBridge::new(reopened.clone());
         let mut txn = bridge.begin_read().unwrap();
@@ -181,8 +181,8 @@ fn unindexed_fts_reuses_one_snapshot_cursor_across_limit_refills() {
         }
         assert_eq!(
             lsm.test_sstable_open_count(),
-            row_count + 1,
-            "legacy scan reopen count for {row_count} rows"
+            1,
+            "repeated range scans reuse the open reader for {row_count} rows"
         );
         drop(txn);
 
@@ -1173,6 +1173,18 @@ fn check_denial_and_limit(sql: &str, expected: SqlValue) {
                 + 8192
                 + 4096 * (56 + 1)
                 + if indexed { 89 + 32 + 8 } else { 0 };
+            if indexed && sql.contains("FTS_SEARCH") {
+                // The postings alone answer a RowID-only search, so the long document is
+                // neither read nor analyzed and the query fits.
+                assert_eq!(
+                    run(&mut exec, &catalog, sql).unwrap().unwrap().rows,
+                    vec![vec![SqlValue::BigInt(1)], vec![SqlValue::BigInt(2)]]
+                );
+                assert!(sink.0.lock().unwrap().iter().all(|e| e.2 < 8192));
+                assert_eq!(sink.0.lock().unwrap().last().unwrap().2, 0);
+                sink.0.lock().unwrap().clear();
+                continue;
+            }
             let err = run(&mut exec, &catalog, sql).unwrap_err();
             assert!(
                 matches!(err, ExecutorError::ResourceExhausted { ref message } if message == &format!("query memory limit exceeded: {requested} bytes (limit 16384)")),
@@ -1365,7 +1377,14 @@ fn check_literal_source_boundaries(sql: &str, expected: SqlValue, scan_peak: u64
                 directory: spill_dir.path().to_path_buf(),
             },
         ] {
-            let minimum = scan_peak + if indexed { 133 } else { 0 };
+            // An indexed RowID-only FTS_SEARCH is answered from the postings: no row is
+            // decoded or analyzed, so the peak is the output slots 272 + query 11 + owner 133.
+            let posting_only = indexed && sql.starts_with("SELECT row_id FROM FTS_SEARCH");
+            let minimum = if posting_only {
+                272 + 11 + 133
+            } else {
+                scan_peak + if indexed { 133 } else { 0 }
+            };
             for limit in [
                 Some(0),
                 Some(minimum - 1),
@@ -2036,8 +2055,13 @@ fn fts_projected_decoder_skips_unused_text_and_blob() {
         ] {
             let sql = "SELECT row_id FROM FTS_SEARCH('docs','body','token')";
             // Four ordinal slots, five document bytes, eleven query bytes,
-            // five output slots. The index also owns 133 bytes of posting state.
-            let peak = 4 * 48 + 5 + 11 + 5 * 48 + if indexed { 133 } else { 0 };
+            // five output slots. With the index the postings answer the query without
+            // decoding rows: five output slots, Row 32, query 11 and 133 of posting state.
+            let peak = if indexed {
+                5 * 48 + 32 + 11 + 133
+            } else {
+                4 * 48 + 5 + 11 + 5 * 48
+            };
             for limit in [peak - 1, peak] {
                 let rows = evaluate(sql, limit, policy.clone());
                 if limit < peak {
