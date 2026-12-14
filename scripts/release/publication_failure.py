@@ -169,10 +169,12 @@ def git(*args, check=True):
     return subprocess.run(["git", *args], check=check, capture_output=True)
 
 
-def retain(root: Path) -> str:
+def retain(root: Path, projection=False) -> str:
     record, blobs = load_bundle(root)
     branch = (f"report/verify-release-failure-v{record['version']}-"
               f"{record['run_id']}-{record['publication_attempt']}")
+    if projection:
+        branch += "-public-" + contract.bundle_digest(blobs)
     remote = git("ls-remote", "--exit-code", "--heads", "origin", branch, check=False)
     if remote.returncode == 0:
         ref = "refs/remotes/origin/" + branch
@@ -197,7 +199,7 @@ def retain(root: Path) -> str:
     return branch
 
 
-def confirm(root: Path, attempts=20, interval=15, branch=""):
+def confirm(root: Path, attempts=20, interval=15, branch="", projection=False):
     record, blobs = load_bundle(root)
     repository = os.environ.get("DOCS_REPOSITORY", "alopex-db/docs")
     if repository != "alopex-db/docs":
@@ -205,6 +207,8 @@ def confirm(root: Path, attempts=20, interval=15, branch=""):
     if branch and branch != "fix/431-report-failure-ingest":
         raise ValueError("invalid docs branch")
     ref = branch or "main"
+    failure_prefix = contract.stem(record)
+    projected_prefix = contract.projection_failure_stem(record, contract.bundle_digest(blobs)) if projection else failure_prefix
     original = contract.original_stem(record)
     original_paths = ({f"{original}.{ext}" for ext in ("json", "md")}
                       if original else set())
@@ -221,13 +225,20 @@ def confirm(root: Path, attempts=20, interval=15, branch=""):
             for path, expected in blobs.items():
                 if path in original_paths:
                     continue
-                if public_bytes(path, expected, attempt) != expected:
+                destination = projected_prefix + path[len(failure_prefix):]
+                if public_bytes(destination, expected, attempt) != expected:
                     raise ValueError("public bytes differ")
             if original:
                 canonical = {f"{original}.{ext}": blobs[f"{original}.{ext}"]
                              for ext in ("json", "md")}
-                if not all(public_bytes(path, expected, attempt) == expected
-                           for path, expected in canonical.items()):
+                try:
+                    canonical_matches = all(public_bytes(path, expected, attempt) == expected
+                                            for path, expected in canonical.items())
+                except urllib.error.HTTPError as error:
+                    if error.code != 404:
+                        raise
+                    canonical_matches = False
+                if not canonical_matches:
                     snapshot_pair = {f"{snapshot}.{ext}": canonical[f"{original}.{ext}"]
                                      for ext in ("json", "md")}
                     if not all(public_bytes(path, expected, attempt) == expected
@@ -240,8 +251,10 @@ def confirm(root: Path, attempts=20, interval=15, branch=""):
     raise RuntimeError("docs did not publish the exact publication evidence bundle")
 
 
-def cleanup(root: Path):
-    record, _ = load_bundle(root)
+def cleanup(root: Path, projection=False, source_ref_inventory=None):
+    record, blobs = load_bundle(root)
+    if projection:
+        return cleanup_projection(record, blobs, source_ref_inventory)
     branches = [f"report/verify-release-failure-v{record['version']}-{record['run_id']}-{record['publication_attempt']}"]
     if record.get("verification"):
         branches.append(f"report/verify-release-v{record['version']}-{record['run_id']}-{record['verification']['producing_attempt']}")
@@ -251,6 +264,40 @@ def cleanup(root: Path):
             git("push", "origin", "--delete", branch)
         elif remote.returncode != 2:
             raise RuntimeError("cannot confirm report branch state")
+
+
+def cleanup_projection(record, blobs, inventory_path):
+    """Delete only pinned old owners and the exact public projection, atomically."""
+    if inventory_path is None:
+        raise ValueError("source ref ownership inventory required")
+    inventory = {row["ref"]: row["sha"] for row in json.loads(Path(inventory_path).read_text())}
+    base = f"report/verify-release-failure-v{record['version']}-{record['run_id']}-{record['publication_attempt']}"
+    projection = base + "-public-" + contract.bundle_digest(blobs)
+    branches = [projection, base]
+    if record.get("verification"):
+        branches.append(f"report/verify-release-v{record['version']}-{record['run_id']}-{record['verification']['producing_attempt']}")
+    snapshots = []
+    for branch in branches:
+        ref = "refs/heads/" + branch
+        remote = git("ls-remote", "--exit-code", "--heads", "origin", branch, check=False)
+        if remote.returncode == 2:
+            continue
+        if remote.returncode != 0:
+            raise RuntimeError("cannot confirm report ref ownership")
+        oid = remote.stdout.decode().split()[0]
+        if branch == projection:
+            local = "refs/remotes/origin/" + branch
+            git("fetch", "origin", f"{ref}:{local}")
+            if git("rev-parse", local).stdout.decode().strip() != oid:
+                raise ValueError("projection ref moved during cleanup")
+            if any(git("show", f"{local}:{path}").stdout != data for path, data in blobs.items()):
+                raise ValueError("projection ref bytes mismatch")
+        elif inventory.get(ref) != oid:
+            raise ValueError("source ref ownership mismatch")
+        snapshots.append((ref, oid))
+    if snapshots:
+        git("push", "--atomic", *(f"--force-with-lease={ref}:{oid}" for ref, oid in snapshots),
+            "origin", *(":" + ref for ref, oid in snapshots))
 
 
 def main():
@@ -267,6 +314,9 @@ def main():
     for name in ("retain", "confirm", "cleanup"):
         command = sub.add_parser(name)
         command.add_argument("--root", type=Path, required=True)
+        command.add_argument("--projection", action="store_true")
+        if name == "cleanup":
+            command.add_argument("--source-ref-inventory", type=Path)
         if name == "confirm":
             command.add_argument("--branch", default="")
     args = parser.parse_args()
@@ -274,11 +324,11 @@ def main():
         prepare(args.root, args.run_id, args.attempt, args.version,
                 args.publisher_commit, args.stage, args.output)
     elif args.command == "retain":
-        print(retain(args.root))
+        print(retain(args.root, projection=args.projection))
     elif args.command == "confirm":
-        confirm(args.root, branch=args.branch)
+        confirm(args.root, branch=args.branch, projection=args.projection)
     else:
-        cleanup(args.root)
+        cleanup(args.root, projection=args.projection, source_ref_inventory=args.source_ref_inventory)
 
 
 if __name__ == "__main__":

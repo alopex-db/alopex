@@ -228,6 +228,34 @@ impl From<&str> for Scalar {
 }
 
 impl Expr {
+    /// Name and value used by select and with_columns for named expressions.
+    pub(crate) fn projection_binding(&self) -> Option<(&str, &Expr)> {
+        match self {
+            Self::Column(name) => Some((name, self)),
+            Self::Alias { name, expr } => Some((name, expr)),
+            Self::BinaryOp { left, .. } => Some((left.root_name()?, self)),
+            Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn select_name(&self) -> String {
+        self.projection_binding()
+            .map_or_else(|| format!("{self:?}"), |(name, _)| name.to_owned())
+    }
+
+    fn root_name(&self) -> Option<&str> {
+        match self {
+            Self::Column(name) | Self::Alias { name, .. } => Some(name),
+            Self::Literal(_) => Some("literal"),
+            Self::BinaryOp { left, .. } => left.root_name(),
+            Self::UnaryOp { expr, .. } | Self::Agg { expr, .. } => expr.root_name(),
+            Self::Function { input, .. } => input.root_name(),
+            Self::ConcatStr { inputs, .. } => inputs.first()?.root_name(),
+            Self::Wildcard => None,
+        }
+    }
+
     /// Construct a `concat_str` expression from two or more UTF-8 expressions.
     ///
     /// Input arity is validated while the expression is built. Input type validation is performed

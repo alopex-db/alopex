@@ -14,7 +14,7 @@ pub use plan::{
     SourceLimit, StreamingEligibility, StreamingOperator, StreamingPhysicalPlan, StreamingReason,
     StreamingSource,
 };
-pub(crate) use streaming::open_streaming_plan;
+pub(crate) use streaming::{open_streaming_plan, preflight_streaming_schema};
 /// Incremental batch source and stream contracts.
 pub use streaming::{
     BatchOpenContext, BatchSource, BatchSourceFactory, ColumnarSegmentBatchPlan,

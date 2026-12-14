@@ -1,4 +1,5 @@
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -161,12 +162,7 @@ impl PyDataFrame {
     #[getter]
     fn schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.ensure_access()?;
-        let types = py.import("alopex.datatypes")?;
-        let schema = types.getattr("Schema")?.call0()?;
-        for field in self.inner.schema().fields() {
-            schema.set_item(field.name(), logical_dtype(&types, field.data_type())?)?;
-        }
-        Ok(schema)
+        python_schema(py, &self.inner.schema())
     }
 
     #[getter]
@@ -434,7 +430,7 @@ impl PyLazyFrame {
 #[pymethods]
 impl PyLazyFrame {
     #[staticmethod]
-    fn scan_csv(path: &str) -> PyResult<Self> {
+    fn scan_csv(path: PathBuf) -> PyResult<Self> {
         LazyFrame::scan_csv(path)
             .map(|inner| {
                 Self::with_control(inner, Arc::new(DatabaseControl::new(ThreadMode::Multi)))
@@ -443,7 +439,7 @@ impl PyLazyFrame {
     }
 
     #[staticmethod]
-    fn scan_parquet(path: &str) -> PyResult<Self> {
+    fn scan_parquet(path: PathBuf) -> PyResult<Self> {
         LazyFrame::scan_parquet(path)
             .map(|inner| {
                 Self::with_control(inner, Arc::new(DatabaseControl::new(ThreadMode::Multi)))
@@ -576,6 +572,12 @@ impl PyLazyFrame {
             .map_err(dataframe_err)
     }
 
+    fn collect_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.control.ensure_open()?;
+        let schema = self.inner.collect_schema().map_err(dataframe_err)?;
+        python_schema(py, &schema)
+    }
+
     #[pyo3(signature = (*, chunk_size = None, maintain_order = true, lazy = false, engine = "auto", optimizations = None))]
     fn collect_batches(
         &self,
@@ -596,6 +598,18 @@ impl PyLazyFrame {
             .map(|stream| PyDataFrameStream::with_control(stream, self.control.clone()))
             .map_err(dataframe_err)
     }
+}
+
+/// Lazily scan a single local CSV path using the default reader options.
+#[pyfunction(name = "scan_csv")]
+pub(crate) fn py_scan_csv(source: PathBuf) -> PyResult<PyLazyFrame> {
+    PyLazyFrame::scan_csv(source)
+}
+
+/// Lazily scan a single local Parquet path using the default reader options.
+#[pyfunction(name = "scan_parquet")]
+pub(crate) fn py_scan_parquet(source: PathBuf) -> PyResult<PyLazyFrame> {
+    PyLazyFrame::scan_parquet(source)
 }
 
 /// Construct a column-reference expression for lazy DataFrame plans.
@@ -1445,6 +1459,18 @@ fn dataframe_from_py(
         series.push(series_from_py(&name, &values, kind)?);
     }
     DataFrame::new(series).map_err(dataframe_err)
+}
+
+fn python_schema<'py>(
+    py: Python<'py>,
+    arrow_schema: &arrow::datatypes::Schema,
+) -> PyResult<Bound<'py, PyAny>> {
+    let types = py.import("alopex.datatypes")?;
+    let schema = types.getattr("Schema")?.call0()?;
+    for field in arrow_schema.fields() {
+        schema.set_item(field.name(), logical_dtype(&types, field.data_type())?)?;
+    }
+    Ok(schema)
 }
 
 fn logical_dtype<'py>(
