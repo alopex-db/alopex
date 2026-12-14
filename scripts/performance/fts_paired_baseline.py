@@ -7,10 +7,12 @@ import json
 import math
 import os
 import random
+import shutil
 import statistics
 import subprocess
 import sys
 import time
+import tempfile
 from pathlib import Path
 
 
@@ -29,12 +31,23 @@ def ratio_interval(values, seed):
     return [samples[49], samples[1949]]
 
 
-def validate_rows(rows, kind, n):
-    return (
-        rows == [{"hits": n + 1}]
-        if kind == "count"
-        else len(rows) == 2 and rows[0]["id"] == n + 1 and rows[1]["id"] == 1
-    )
+def validate_rows(rows, kind, n, limit=2):
+    if kind == "count":
+        return rows == [{"hits": n + 1}]
+    if kind != "rank":
+        raise ValueError("unknown query kind")
+    expected_ids = [n + 1, *range(1, min(n + 1, limit))]
+    return [row["id"] for row in rows] == expected_ids
+
+
+def ratio_direction(interval, rounds=30):
+    if rounds < 30:
+        return "insufficient_pairs"
+    if interval[0] > 1:
+        return "longer"
+    if interval[1] < 1:
+        return "shorter"
+    return "inconclusive"
 
 
 def worker():
@@ -96,12 +109,24 @@ def worker():
                             for chunk in iter(lambda: f.read(1024 * 1024), b""):
                                 digest.update(chunk)
                             dictionary_hashes[name] = digest.hexdigest()
-                db = Database.open_in_memory()
+                if db is not None:
+                    db.close()
+                persistent_path = request.get("database")
+                db = (
+                    Database.open(persistent_path)
+                    if persistent_path
+                    else Database.open_in_memory()
+                )
                 db.execute_sql("CREATE TABLE docs(id INT PRIMARY KEY, body TEXT)")
                 db.execute_sql(
                     f"INSERT INTO docs SELECT g.n, '{ordinary}' FROM GENERATE_SERIES(1,{n}) AS g(n)"
                 )
                 db.execute_sql(f"INSERT INTO docs VALUES ({n+1}, '{winner}')")
+                if persistent_path:
+                    db.close()
+                    unindexed = Path(persistent_path + "-unindexed")
+                    shutil.copytree(persistent_path, unindexed)
+                    db = Database.open(persistent_path)
                 db.execute_sql(
                     f"CREATE INDEX docs_fts ON docs(body) USING FTS WITH(config={config})"
                 )
@@ -111,17 +136,53 @@ def worker():
                     "plugin_sha256": plugin_hash,
                     "dictionary_sha256": dictionary_hashes,
                 }
+            elif request["op"] in ("build", "reopen"):
+                if request["op"] == "build":
+                    # Use the same closed, unindexed fixture for every build.
+                    # Copy, open, verification and cleanup sit outside the timer.
+                    with tempfile.TemporaryDirectory(dir=unindexed.parent) as scratch:
+                        path = Path(scratch) / "build"
+                        shutil.copytree(unindexed, path)
+                        build_db = Database.open(str(path))
+                        try:
+                            start = time.perf_counter_ns()
+                            build_db.execute_sql(
+                                f"CREATE INDEX docs_fts ON docs(body) USING FTS WITH(config={config})"
+                            )
+                            elapsed = time.perf_counter_ns() - start
+                            check = build_db.execute_sql(
+                                f"SELECT COUNT(*) AS hits FROM FTS_SEARCH('docs','body','{query}','{config}')"
+                            )
+                        finally:
+                            build_db.close()
+                else:
+                    db.close()
+                    start = time.perf_counter_ns()
+                    db = Database.open(persistent_path)
+                    elapsed = time.perf_counter_ns() - start
+                    check = db.execute_sql(
+                        f"SELECT COUNT(*) AS hits FROM FTS_SEARCH('docs','body','{query}','{config}')"
+                    )
+                if not validate_rows(check, "count", n):
+                    raise ValueError("persistent index count mismatch")
+                result = {"elapsed_ns": elapsed, "valid": True}
             else:
+                limit = request.get("limit", 2)
                 sql = (
                     f"SELECT COUNT(*) AS hits FROM FTS_SEARCH('docs','body','{query}','{config}')"
                     if request["kind"] == "count"
-                    else f"SELECT id, document FROM FTS_SEARCH('docs','body','{query}','{config}') ORDER BY rank DESC, id ASC LIMIT 2"
+                    else f"SELECT id, document FROM FTS_SEARCH('docs','body','{query}','{config}') ORDER BY rank DESC, id ASC LIMIT {limit}"
                 )
                 start = time.perf_counter_ns()
                 rows = list(db.execute_sql(sql))
                 elapsed = time.perf_counter_ns() - start
                 n = request["rows"]
-                valid = validate_rows(rows, request["kind"], n)
+                valid = validate_rows(rows, request["kind"], n, limit)
+                if request["kind"] == "rank":
+                    valid = valid and all(
+                        row["document"] == (winner if row["id"] == n + 1 else ordinary)
+                        for row in rows
+                    )
                 if not valid:
                     raise ValueError("result oracle mismatch")
                 result = {"elapsed_ns": elapsed, "valid": True}
@@ -146,6 +207,8 @@ def main():
     p.add_argument("--rows", type=int, nargs="+", default=[1000, 100000])
     p.add_argument("--rounds", type=int, default=30)
     p.add_argument("--warmups", type=int, default=3)
+    p.add_argument("--persistent-phases", action="store_true")
+    p.add_argument("--limits", type=int, nargs="+", default=[2], choices=(2, 10))
     p.add_argument("--seed", type=int, default=922)
     p.add_argument("--output", type=Path)
     a = p.parse_args()
@@ -181,7 +244,13 @@ def main():
         if a.config == "japanese" and not (digest and plugin):
             p.error(arm + " Japanese plugin and expected digest required")
         plugin_hashes[arm] = digest if a.config == "japanese" else None
-    if min(a.rows) < 2 or a.rounds < 1 or a.warmups < 0:
+    if (
+        min(a.rows) < 2
+        or a.rounds < 1
+        or a.warmups < 0
+        or len(set(a.rows)) != len(a.rows)
+        or len(set(a.limits)) != len(a.limits)
+    ):
         p.error("invalid sample configuration")
     processes = {}
 
@@ -194,13 +263,37 @@ def main():
             raise RuntimeError(arm + " worker rejected request: " + reply["error"])
         return reply["ok"]
 
+    directory = tempfile.TemporaryDirectory(prefix="fts-pair-")
     records = []
     artifacts = {}
+
+    def initialize(n, persistent):
+        for arm in processes:
+            identity = ask(
+                arm,
+                {
+                    "op": "init",
+                    "rows": n,
+                    "config": a.config,
+                    "database": (
+                        str(Path(directory.name) / f"{arm}-{n}") if persistent else None
+                    ),
+                    "native_sha256": getattr(a, arm + "_native_sha256"),
+                    "plugin_sha256": plugin_hashes[arm],
+                },
+            )
+            if arm in artifacts and identity != artifacts[arm]:
+                raise ValueError(arm + " artifact changed between cases")
+            artifacts[arm] = identity
+            if identity["version"] != getattr(a, arm + "_version"):
+                raise ValueError(arm + " version mismatch")
+
     try:
         for arm in ("left", "right"):
             processes[arm] = subprocess.Popen(
                 [
                     getattr(a, arm + "_python"),
+                    "-I",
                     str(Path(__file__).resolve()),
                     "--worker",
                 ],
@@ -210,30 +303,35 @@ def main():
                 env=environments[arm],
             )
         rng = random.Random(a.seed)
+        extra_order = random.Random(a.seed + 1)
         for n in a.rows:
-            for arm in processes:
-                identity = ask(
-                    arm,
-                    {
-                        "op": "init",
-                        "rows": n,
-                        "config": a.config,
-                        "native_sha256": getattr(a, arm + "_native_sha256"),
-                        "plugin_sha256": plugin_hashes[arm],
-                    },
+            initialize(n, persistent=False)
+            jobs = [
+                ("query", "count", None),
+                *(("query", "rank", limit) for limit in a.limits),
+            ]
+            if a.persistent_phases:
+                jobs.extend(
+                    [
+                        ("build", "index_build", None),
+                        ("reopen", "database_reopen", None),
+                    ]
                 )
-                if arm in artifacts and identity != artifacts[arm]:
-                    raise ValueError(arm + " artifact changed between cases")
-                artifacts[arm] = identity
-                if identity["version"] != getattr(a, arm + "_version"):
-                    raise ValueError(arm + " version mismatch")
-            for kind in ("count", "rank"):
-                request = {"op": "query", "rows": n, "kind": kind}
+            for op, kind, limit in jobs:
+                if op == "build":
+                    initialize(n, persistent=True)
+                request = {"op": op, "rows": n, "kind": kind, "limit": limit}
                 for _ in range(a.warmups):
                     for arm in processes:
                         ask(arm, request)
                 pairs = []
-                first = rng.choice(("left", "right"))
+                # Preserve the original COUNT and LIMIT 2 pairs at every size.
+                order_rng = (
+                    rng
+                    if kind == "count" or (kind == "rank" and limit == 2)
+                    else extra_order
+                )
+                first = order_rng.choice(("left", "right"))
                 for i in range(a.rounds):
                     order = [first, "right" if first == "left" else "left"]
                     if i % 2:
@@ -242,24 +340,41 @@ def main():
                     pair["order"] = order
                     pairs.append(pair)
                 ratios = [x["right"] / x["left"] for x in pairs]
+                interval = ratio_interval(ratios, a.seed)
                 records.append(
                     {
                         "rows": n,
                         "kind": kind,
+                        "storage": "memory" if op == "query" else "disk",
+                        "limit": limit,
                         "pairs": pairs,
                         "left_ns": summary([x["left"] for x in pairs]),
                         "right_ns": summary([x["right"] for x in pairs]),
                         "right_over_left": summary(ratios),
-                        "paired_median_ratio_bootstrap_95pct": ratio_interval(
-                            ratios, a.seed
+                        "paired_median_ratio_bootstrap_95pct": interval,
+                        "right_latency_direction": ratio_direction(
+                            interval, len(pairs)
                         ),
+                        "operations_per_second_from_median_latency": {
+                            arm: 1e9 / statistics.median(pair[arm] for pair in pairs)
+                            for arm in arms
+                        },
                     }
                 )
         a.output.write_text(
             json.dumps(
                 {
                     "schema_version": 1,
-                    "scope": a.config + " FTS Python execute_sql fully consumed",
+                    "scope": a.config
+                    + (
+                        " FTS Python operation wall time"
+                        if a.persistent_phases
+                        else " FTS Python execute_sql fully consumed"
+                    ),
+                    "persistent_phases": a.persistent_phases,
+                    "ratio_definition": "right_elapsed_ns / left_elapsed_ns within each paired round",
+                    "interval_method": "percentile bootstrap of paired ratios; median statistic; 2000 resamples",
+                    "throughput_definition": "one operation per median elapsed second, one outstanding operation",
                     "artifacts": artifacts,
                     "seed": a.seed,
                     "warmups": a.warmups,
@@ -275,6 +390,7 @@ def main():
             proc.terminate()
         for proc in processes.values():
             proc.wait(timeout=10)
+        directory.cleanup()
 
 
 if __name__ == "__main__":
