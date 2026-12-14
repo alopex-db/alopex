@@ -473,12 +473,12 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn("--prefix none --format '{p}'", audit_job)
         audit_step = audit_job.index("name: Run RustSec audit")
         self.assertLess(tree_guard, audit_step)
-        self.assertIn("remove the RUSTSEC-2026-0235 exception", audit_job)
+        self.assertNotIn("--ignore", audit_job)
         self.assertIn(
             "cargo install cargo-audit --version 0.22.2 --locked", audit_job
         )
         self.assertIn(
-            "cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0235", audit_job
+            "cargo audit --file Cargo.lock", audit_job
         )
         self.assertNotIn("rustsec/audit-check@", audit_job)
         join = workflow.split("  ci-success:", maxsplit=1)[1]
