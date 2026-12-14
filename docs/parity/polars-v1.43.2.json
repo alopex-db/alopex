@@ -739,6 +739,22 @@
       "issue": 722,
       "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
       "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
+    },
+    {
+      "api": "Expr.min",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
+      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
+    },
+    {
+      "api": "Expr.max",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
+      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
     }
   ],
   "entries": [
@@ -2726,11 +2742,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.max",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
+      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -2762,11 +2779,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.min",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
+      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
     },
     {
       "surface": "Expr",

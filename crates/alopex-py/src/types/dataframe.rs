@@ -820,6 +820,20 @@ impl PyExpr {
         self.variadic_binary(others, Expr::or_)
     }
 
+    fn min(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.min(),
+            control: self.control.clone(),
+        })
+    }
+
+    fn max(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.max(),
+            control: self.control.clone(),
+        })
+    }
+
     fn sum(&self) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.sum(),
