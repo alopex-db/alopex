@@ -7,6 +7,8 @@ counted as passes, and no baseline failure hidden behind an overall green label.
 from __future__ import annotations
 
 import argparse
+from functools import wraps
+import hashlib
 import importlib
 import inspect
 import json
@@ -218,12 +220,80 @@ def compare_surfaces(old, new):
     return errors
 
 
+OPTIONS_NODE = (
+    "crates/alopex-py/tests/test_polars_1432_reference.py::"
+    "test_polars_1432_unsupported_options_are_explicitly_rejected"
+)
+OPTIONS_SOURCE_SHA256 = "de301cb2b9a7a4968c8a5e5857be43c2acb0d93cfc87eafb69af6948c7376683"
+
+
+def verify_candidate_options():
+    """Replay each original input after the bundled historical test stops early."""
+    import alopex as ap
+    import polars as pl
+    import pytest
+
+    supported = []
+    frame = ap.DataFrame({"a": [1, 2]})
+
+    def horizontal(api):
+        return api.concat([api.DataFrame({"a": [1, 2]})], how="horizontal")
+
+    for name, operation in [
+        ("nonstrict_mapping", lambda api: api.DataFrame({"a": [1]}, strict=False)),
+        ("horizontal_concat", horizontal),
+    ]:
+        try:
+            actual = operation(ap)
+        except NotImplementedError:
+            continue
+        expected = operation(pl)
+        assert actual.to_dict(as_series=False) == expected.to_dict(as_series=False)
+        assert [(key, str(t)) for key, t in actual.schema.items()] == [
+            (key, str(t)) for key, t in expected.schema.items()
+        ]
+        supported.append(name)
+    with pytest.raises(NotImplementedError):
+        frame.explode("a", keep_nulls=False)
+    with pytest.raises(NotImplementedError):
+        ap.lit(1, dtype="int64")
+    with pytest.raises(NotImplementedError):
+        frame.lazy().collect(background=True)
+    with pytest.raises(NotImplementedError):
+        frame.lazy().collect_batches(lazy=True)
+    assert supported
+    return supported
+
+
 class ReplayPlugin:
-    def __init__(self):
+    def __init__(self, candidate=False):
+        self.candidate = candidate
+        self.capability_transitions = {}
         self.items = {}
         self.collected = []
         self.collection_errors = []
         self.deselected = []
+
+    def pytest_collection_modifyitems(self, items):
+        import pytest
+
+        for item in items:
+            if not self.candidate or item.nodeid != OPTIONS_NODE:
+                continue
+            historical = item.obj
+            source = inspect.getsource(historical).strip()
+            assert hashlib.sha256(source.encode()).hexdigest() == OPTIONS_SOURCE_SHA256
+
+            @wraps(historical)
+            def replay_options():
+                try:
+                    historical()
+                except pytest.fail.Exception as error:
+                    if str(error) != "DID NOT RAISE NotImplementedError":
+                        raise
+                    self.capability_transitions[OPTIONS_NODE] = verify_candidate_options()
+
+            item.obj = replay_options
 
     def pytest_collection_finish(self, session):
         self.collected = [item.nodeid for item in session.items]
@@ -255,7 +325,7 @@ def probe_loopback():
         probe.bind(("127.0.0.1", 0))
 
 
-def replay(source, report):
+def replay(source, report, candidate=False):
     import pytest
     from importlib.metadata import version
 
@@ -268,7 +338,7 @@ def replay(source, report):
         raise RuntimeError(
             "local HTTP test stubs require loopback bind permission"
         ) from error
-    plugin = ReplayPlugin()
+    plugin = ReplayPlugin(candidate)
     arguments = [
         "-q",
         "--tb=short",
@@ -292,6 +362,7 @@ def replay(source, report):
     ]
     code = int(pytest.main(arguments, plugins=[plugin]))
     result = {
+        "capability_transitions": plugin.capability_transitions,
         "version": version("alopex"),
         "exit_code": code,
         "collected": plugin.collected,
@@ -364,6 +435,7 @@ def compare_reports(old, new):
         ), filename
     return {
         "regressions": regressions,
+        "capability_transitions": new.get("capability_transitions", {}),
         "explicit_replacements": replacements,
         "baseline_failures": baseline_failures,
         "skipped": skipped,
@@ -382,13 +454,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["surface", "replay"])
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--candidate", action="store_true")
     parser.add_argument("--source", type=Path)
     args = parser.parse_args()
     if args.mode == "surface":
         surface(args.output)
     else:
         assert args.source is not None
-        replay(args.source, args.output)
+        replay(args.source, args.output, args.candidate)
 
 
 if __name__ == "__main__":
