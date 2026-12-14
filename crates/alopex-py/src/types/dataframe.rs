@@ -225,6 +225,18 @@ impl PyDataFrame {
         let column = columns.extract::<String>().map_err(|_| {
             PyNotImplementedError::new_err("explode currently supports one column name")
         })?;
+        if empty_as_null.is_some() || !keep_nulls {
+            // These options extend List<Utf8> only. Preserve the published
+            // unsupported-option exception for calls outside that input domain.
+            let schema = self.inner.schema();
+            let supports_options = schema.field_with_name(&column).is_ok_and(|field| {
+                matches!(field.data_type(), DataType::List(item) if item.data_type() == &DataType::Utf8)
+            });
+            if !supports_options {
+                reject_non_default(empty_as_null.is_some(), "empty_as_null")?;
+                reject_non_default(!keep_nulls, "keep_nulls=False")?;
+            }
+        }
         self.inner
             .clone()
             .lazy()

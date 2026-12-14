@@ -23,3 +23,15 @@ def test_explode_row_policies_match_polars(items, empty_as_null, keep_nulls):
         return frame.to_dict(as_series=False), [(n, str(t)) for n, t in frame.schema.items()]
 
     assert observed(ap) == observed(pl)
+
+
+@pytest.mark.parametrize("name", ["scalar", "missing"])
+@pytest.mark.parametrize("options", [{"keep_nulls": False}, {"empty_as_null": True}])
+def test_explicit_explode_options_remain_unsupported_outside_list_columns(name, options):
+    import alopex as ap
+
+    frame = ap.DataFrame({"scalar": [1, 2]})
+    with pytest.raises(NotImplementedError):
+        frame.explode(name, **options)
+    with pytest.raises(ap.AlopexError):
+        frame.explode(name)
