@@ -347,3 +347,35 @@ def test_series_int64_scalar_operations(frame_derived):
         for series in (subject, reference):
             with pytest.raises(TypeError):
                 operator.gt(series, "invalid")
+
+
+@pytest.mark.parametrize("frame_derived", [False, True])
+def test_series_reductions_and_scalar_fill(frame_derived):
+    import alopex as ap
+    import polars as pl
+
+    def build(package, dtype, values):
+        typ = getattr(package, dtype)
+        if frame_derived:
+            return package.DataFrame({"x": values}, schema={"x": typ}).to_dict()["x"]
+        return package.Series("x", values, dtype=typ)
+
+    for dtype, values, fill in (
+        ("Int64", [], 0), ("Int64", [None, None], 0), ("Int64", [1, None, 3], 0),
+        ("Int64", [2**63 - 1, None, 2**63 - 1], -1),
+        ("Int32", [2**31 - 1, None, 2**31 - 1], 2**40),
+        ("UInt64", [2**64 - 1, None, 2**64 - 1], 7),
+        ("Float64", [0.5, None, -2.0], 0), ("Null", [None, None], 1),
+        ("Int32", [None, 1], 0.5),
+    ):
+        left, right = build(ap, dtype, values), build(pl, dtype, values)
+        assert left.sum() == right.sum() and type(left.sum()) is type(right.sum())
+        assert left.mean() == right.mean()
+        a, b = left.fill_null(fill), right.fill_null(fill)
+        assert (a.name, str(a.dtype), a.to_list()) == (b.name, str(b.dtype), b.to_list())
+        assert left.to_list() == values
+    for pkg in (ap, pl):
+        series = build(pkg, "Int64", [None, 2])
+        for kwargs in ({}, {"value": 0, "strategy": "zero"}, {"value": 0, "limit": 2}):
+            with pytest.raises(ValueError):
+                series.fill_null(**kwargs)

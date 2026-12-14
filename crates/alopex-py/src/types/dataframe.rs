@@ -108,6 +108,67 @@ impl PySeries {
     }
 }
 
+fn sum_chunks<T: arrow::datatypes::ArrowNumericType>(chunks: &[ArrayRef]) -> PyResult<T::Native> {
+    use arrow::array::{ArrowNativeTypeOp, PrimitiveArray};
+    let mut total = T::Native::ZERO;
+    for chunk in chunks {
+        if let Some(value) =
+            arrow::compute::sum(downcast_array::<PrimitiveArray<T>>(chunk, "numeric")?)
+        {
+            total = total.add_wrapping(value);
+        }
+    }
+    Ok(total)
+}
+
+fn fill_scalar(
+    value: &Bound<'_, PyAny>,
+    source: DataType,
+) -> PyResult<(DataType, arrow::array::Scalar<ArrayRef>)> {
+    use pyo3::types::{PyBool, PyFloat};
+    let literal: ArrayRef = if value.is_instance_of::<PyBool>() {
+        Arc::new(BooleanArray::from(vec![value.extract::<bool>()?]))
+    } else if value.is_instance_of::<PyFloat>() {
+        Arc::new(Float64Array::from(vec![value.extract::<f64>()?]))
+    } else if let Ok(text) = value.extract::<String>() {
+        Arc::new(StringArray::from(vec![text]))
+    } else {
+        let n = value.extract::<i64>()?;
+        if let Ok(n) = i32::try_from(n) {
+            Arc::new(Int32Array::from(vec![n]))
+        } else {
+            Arc::new(Int64Array::from(vec![n]))
+        }
+    };
+    let target = match (&source, literal.data_type()) {
+        (DataType::Null, t) => t.clone(),
+        (t, u) if t == u => source,
+        (
+            DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float64,
+            DataType::Float64,
+        ) => DataType::Float64,
+        (DataType::Int32, DataType::Int64) => DataType::Int64,
+        (DataType::Boolean, DataType::Int32 | DataType::Int64) => literal.data_type().clone(),
+        (
+            DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float64,
+            DataType::Boolean | DataType::Int32 | DataType::Int64,
+        ) => source,
+        _ => {
+            return Err(PyNotImplementedError::new_err(
+                "unsupported Series and fill value types",
+            ))
+        }
+    };
+    let scalar = arrow::compute::cast(&literal, &target)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    if scalar.null_count() != 0 {
+        return Err(PyValueError::new_err(
+            "fill value is outside the Series dtype range",
+        ));
+    }
+    Ok((target, arrow::array::Scalar::new(scalar)))
+}
+
 #[pymethods]
 impl PySeries {
     #[new]
@@ -192,6 +253,98 @@ impl PySeries {
 
     fn __gt__(&self, other: i64) -> PyResult<Self> {
         self.integer_scalar(other, SeriesScalarOp::Greater)
+    }
+
+    fn sum(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        use arrow::datatypes::{Float64Type, Int32Type, Int64Type, UInt64Type};
+        use pyo3::IntoPyObjectExt;
+        self.control.ensure_open()?;
+        let chunks = self.inner.to_arrow();
+        match self.inner.dtype() {
+            DataType::Null => Ok(py.None()),
+            DataType::Int64 => sum_chunks::<Int64Type>(&chunks)?.into_py_any(py),
+            DataType::Int32 => sum_chunks::<Int32Type>(&chunks)?.into_py_any(py),
+            DataType::UInt64 => sum_chunks::<UInt64Type>(&chunks)?.into_py_any(py),
+            DataType::Float64 => sum_chunks::<Float64Type>(&chunks)?.into_py_any(py),
+            DataType::Boolean => {
+                let mut count = 0;
+                for chunk in &chunks {
+                    count += downcast_array::<BooleanArray>(chunk, "Boolean")?.true_count();
+                }
+                count.into_py_any(py)
+            }
+            _ => Err(PyTypeError::new_err(
+                "sum requires a numeric or Boolean Series",
+            )),
+        }
+    }
+
+    fn mean(&self) -> PyResult<Option<f64>> {
+        self.control.ensure_open()?;
+        match self.inner.dtype() {
+            DataType::Null | DataType::Utf8 | DataType::LargeUtf8 | DataType::List(_) => {
+                return Ok(None)
+            }
+            DataType::Float64
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt64
+            | DataType::Boolean => {}
+            _ => {
+                return Err(PyNotImplementedError::new_err(
+                    "mean for this dtype is unsupported",
+                ))
+            }
+        }
+        let mut total = 0.0;
+        let mut count = 0;
+        for chunk in self.inner.to_arrow() {
+            let floats = arrow::compute::cast(&chunk, &DataType::Float64)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let values = downcast_array::<Float64Array>(&floats, "Float64")?;
+            total += arrow::compute::sum(values).unwrap_or_default();
+            count += values.len() - values.null_count();
+        }
+        Ok((count != 0).then(|| total / count as f64))
+    }
+
+    #[pyo3(signature = (value=None, strategy=None, limit=None))]
+    fn fill_null(
+        &self,
+        value: Option<&Bound<'_, PyAny>>,
+        strategy: Option<&str>,
+        limit: Option<usize>,
+    ) -> PyResult<Self> {
+        self.control.ensure_open()?;
+        if strategy.is_some() && value.is_some() {
+            return Err(PyValueError::new_err(
+                "cannot specify both value and strategy",
+            ));
+        }
+        if limit.is_some() && !matches!(strategy, Some("forward" | "backward")) {
+            return Err(PyValueError::new_err(
+                "limit requires forward or backward filling",
+            ));
+        }
+        reject_non_default(strategy.is_some(), "fill strategies")?;
+        let value =
+            value.ok_or_else(|| PyValueError::new_err("must specify a fill value or strategy"))?;
+        let (dtype, replacement) = fill_scalar(value, self.inner.dtype())?;
+        let mut chunks = Vec::new();
+        for chunk in self.inner.to_arrow() {
+            let cast = arrow::compute::cast(&chunk, &dtype)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let missing =
+                arrow::compute::is_null(&cast).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            chunks.push(
+                arrow::compute::kernels::zip::zip(&missing, &replacement, &cast)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            );
+        }
+        Ok(Self {
+            inner: Series::from_arrow(self.inner.name(), chunks).map_err(dataframe_err)?,
+            control: self.control.clone(),
+        })
     }
 
     #[getter]

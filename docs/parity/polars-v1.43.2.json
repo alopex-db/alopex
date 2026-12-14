@@ -580,6 +580,30 @@
       "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_direct_series_construction",
       "issue": 722,
       "notes": "Named and unnamed iterables and existing Series support the default strict constructor for supported column types. Casting and non-default options remain incomplete."
+    },
+    {
+      "surface": "Series",
+      "api": "Series.sum",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
+      "notes": "Numeric and Boolean sums skip NULL values. Other dtype behavior remains partial."
+    },
+    {
+      "surface": "Series",
+      "api": "Series.mean",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
+      "notes": "Numeric and Boolean means skip NULL values. Temporal types remain partial."
+    },
+    {
+      "surface": "Series",
+      "api": "Series.fill_null",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
+      "notes": "Scalar filling is supported for numeric and selected same-type inputs. Strategy-based filling remains open."
     }
   ],
   "entries": [
@@ -5510,8 +5534,9 @@
       "surface": "Series",
       "api": "Series.fill_null",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
+      "notes": "Scalar filling is supported for numeric and selected same-type inputs. Strategy-based filling remains open."
     },
     {
       "surface": "Series",
@@ -5860,8 +5885,9 @@
       "surface": "Series",
       "api": "Series.mean",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
+      "notes": "Numeric and Boolean means skip NULL values. Temporal types remain partial."
     },
     {
       "surface": "Series",
@@ -6420,8 +6446,9 @@
       "surface": "Series",
       "api": "Series.sum",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
+      "notes": "Numeric and Boolean sums skip NULL values. Other dtype behavior remains partial."
     },
     {
       "surface": "Series",
