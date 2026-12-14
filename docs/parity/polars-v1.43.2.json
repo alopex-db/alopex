@@ -572,6 +572,14 @@
       "evidence": "crates/alopex-py/tests/test_dataframe_shape_reference.py",
       "issue": 722,
       "notes": "Candidate package qualification is pending."
+    },
+    {
+      "api": "DataFrame.drop_nulls",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_frame_drop_nulls.py#test_drop_nulls_preserves_order_and_schema",
+      "notes": "Eager column-name subsets are covered. Selector expressions and performance qualification remain pending."
     }
   ],
   "entries": [
@@ -690,11 +698,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.drop_nulls",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_frame_drop_nulls.py#test_drop_nulls_preserves_order_and_schema",
+      "notes": "Eager column-name subsets are covered. Selector expressions and performance qualification remain pending."
     },
     {
       "surface": "DataFrame",
