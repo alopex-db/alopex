@@ -61,12 +61,23 @@ impl FtsBridge {
         row_id: u64,
         row: &[SqlValue],
     ) -> Result<()> {
-        let column = index.column_indices[0];
-        let mut storage = txn.index_storage(index.index_id, false, vec![column]);
-        for term in row_terms(index, row)? {
-            let mut key = row.to_vec();
-            key[column] = SqlValue::Text(term);
-            storage.insert(&key, row_id)?;
+        // Built-in analyzers rank by matched tokens over document tokens, so each posting
+        // carries its term frequency and the document length and ranked term queries need
+        // not re-read the row. Keys are unchanged and older readers never look at values.
+        let with_stats = is_builtin(config(index));
+        let (terms, doc_len) = row_term_counts(index, row)?;
+        for (term, tf) in terms {
+            let key = crate::storage::KeyEncoder::index_key(
+                index.index_id,
+                &SqlValue::Text(term),
+                row_id,
+            )?;
+            let value = if with_stats {
+                encode_posting_stats(tf, doc_len)
+            } else {
+                Vec::new()
+            };
+            txn.inner_mut().put(key, value)?;
         }
         Ok(())
     }
@@ -282,15 +293,60 @@ pub(crate) fn read_projected_row<'txn, S: KVStore + 'txn>(
     outcome
 }
 
+/// Count the visible rows of a row table by visiting its row keys only.
+///
+/// Values are never read or decoded, so `COUNT(*)` costs one key walk instead of
+/// materializing every row. Returns `None` where the backend cannot serve a key-only
+/// snapshot visit (read-write transactions, backends without admitted visits); the
+/// caller then runs the ordinary aggregate.
+pub(crate) fn count_table_rows<'txn, S: KVStore + 'txn>(
+    txn: &mut impl SqlTxn<'txn, S>,
+    table: u32,
+    budget: &mut CheckedMemoryBudget,
+) -> Result<Option<u64>> {
+    if txn.mode() != alopex_core::types::TxnMode::ReadOnly {
+        return Ok(None);
+    }
+    // Row keys are namespace 0x01, table ID, then an 8-byte RowID.
+    let mut start = [0u8; 5];
+    start[0] = 1;
+    start[1..5].copy_from_slice(&table.to_be_bytes());
+    let mut end = [0xff; 14];
+    end[..5].copy_from_slice(&start);
+    let admission = SourceAdmission(RefCell::new(budget));
+    let mut count = 0u64;
+    let visit = txn.inner_mut().visit_entries_admitted(
+        VisitSelection::Range(&start, &end),
+        false,
+        &admission,
+        &mut |_, _| {
+            count += 1;
+            Ok(VisitFlow::Continue(()))
+        },
+    );
+    match visit {
+        Ok(_) => Ok(Some(count)),
+        Err(VisitError::Unsupported) => Ok(None),
+        Err(VisitError::AdmissionDenied { limit, requested }) => {
+            Err(memory_limit_exceeded(requested as u64, limit as u64))
+        }
+        Err(VisitError::Storage(e)) => Err(e.into()),
+        Err(other) => Err(invalid(format!("row count storage visit: {other:?}"))),
+    }
+}
+
 pub(crate) fn lookup_term_postings_from<'txn, S: KVStore + 'txn>(
     txn: &mut impl SqlTxn<'txn, S>,
     index: &IndexMetadata,
     term: &str,
     start_row_id: u64,
     limit: usize,
+    with_stats: bool,
     budget: &mut CheckedMemoryBudget,
 ) -> Result<Vec<u64>> {
     validate_analyzer(index)?;
+    // With stats, each row ID is followed by its packed posting stats.
+    let width = if with_stats { 2 } else { 1 };
     if txn.mode() == alopex_core::types::TxnMode::ReadOnly {
         // Text index prefix: namespace, index ID, text tag, UTF-8 and terminator.
         let key_len = 7 + term.len() + 8;
@@ -307,17 +363,20 @@ pub(crate) fn lookup_term_postings_from<'txn, S: KVStore + 'txn>(
             end.extend_from_slice(&start);
             end.extend_from_slice(&[0xff; 9]);
             start.extend_from_slice(&start_row_id.to_be_bytes());
-            // Caller has already granted limit * sizeof(u64).
-            let mut ids = Vec::with_capacity(limit);
+            // Caller has already granted limit * sizeof(u64), doubled when stats are wanted.
+            let mut ids = Vec::with_capacity(width * limit);
             let visit = txn.inner_mut().visit_entries_admitted(
                 VisitSelection::Range(&start, &end),
-                false,
+                with_stats,
                 &SourceAdmission(RefCell::new(budget)),
-                &mut |key, _| {
+                &mut |key, value| {
                     if key.len() == key_len {
                         ids.push(u64::from_be_bytes(key[key_len - 8..].try_into().unwrap()));
+                        if with_stats {
+                            ids.push(pack_posting_stats(value.and_then(decode_posting_stats)));
+                        }
                     }
-                    Ok(if ids.len() == limit {
+                    Ok(if ids.len() == width * limit {
                         VisitFlow::Break(())
                     } else {
                         VisitFlow::Continue(())
@@ -328,7 +387,7 @@ pub(crate) fn lookup_term_postings_from<'txn, S: KVStore + 'txn>(
         };
         budget.release(bounds_bytes)?;
         match result {
-            Ok(ids) => return Ok(ids),
+            Ok(found) => return Ok(found),
             Err(VisitError::AdmissionDenied { limit, requested }) => {
                 return Err(memory_limit_exceeded(requested as u64, limit as u64));
             }
@@ -339,7 +398,25 @@ pub(crate) fn lookup_term_postings_from<'txn, S: KVStore + 'txn>(
     }
     let column = index.column_indices[0];
     let mut storage = txn.index_storage(index.index_id, false, vec![column]);
-    Ok(storage.lookup_from(&SqlValue::Text(term.to_owned()), start_row_id, limit)?)
+    let ids = storage.lookup_from(&SqlValue::Text(term.to_owned()), start_row_id, limit)?;
+    if !with_stats {
+        return Ok(ids);
+    }
+    // This path reads keys only: postings without stats send their rows to verification.
+    Ok(ids
+        .into_iter()
+        .flat_map(|id| [id, NO_POSTING_STATS])
+        .collect())
+}
+
+/// Packed `(term frequency, document tokens)` of one posting, or [`NO_POSTING_STATS`].
+pub(crate) const NO_POSTING_STATS: u64 = u64::MAX;
+
+fn pack_posting_stats(stats: Option<(u32, u32)>) -> u64 {
+    match stats {
+        Some((tf, len)) => ((tf as u64) << 32) | len as u64,
+        None => NO_POSTING_STATS,
+    }
 }
 
 pub(crate) fn validate_analyzer(index: &IndexMetadata) -> Result<()> {
@@ -382,6 +459,65 @@ fn row_terms(index: &IndexMetadata, row: &[SqlValue]) -> Result<BTreeSet<String>
             .into_iter()
             .map(|token| token.text)
             .collect()),
+        other => Err(ExecutorError::InvalidOperation {
+            operation: "FTS index maintenance".into(),
+            reason: format!("expected TEXT, found {}", other.type_name()),
+        }),
+    }
+}
+
+fn is_builtin(config: &str) -> bool {
+    config.eq_ignore_ascii_case("simple") || config.eq_ignore_ascii_case("english")
+}
+
+/// Leading byte of a posting value that carries `(term frequency, document tokens)`.
+const POSTING_STATS_V1: u8 = 1;
+
+/// Encode a posting's ranking statistics: version byte, then both counts little-endian.
+pub(crate) fn encode_posting_stats(term_frequency: u32, document_tokens: u32) -> Vec<u8> {
+    let mut value = Vec::with_capacity(9);
+    value.push(POSTING_STATS_V1);
+    value.extend_from_slice(&term_frequency.to_le_bytes());
+    value.extend_from_slice(&document_tokens.to_le_bytes());
+    value
+}
+
+/// Decode a posting value written by [`encode_posting_stats`]. Postings written by
+/// releases before the statistics existed have an empty value and decode to `None`, as
+/// does any value this release does not understand; callers then score from the row.
+pub(crate) fn decode_posting_stats(value: &[u8]) -> Option<(u32, u32)> {
+    match value {
+        [POSTING_STATS_V1, rest @ ..] if rest.len() == 8 => Some((
+            u32::from_le_bytes(rest[..4].try_into().ok()?),
+            u32::from_le_bytes(rest[4..].try_into().ok()?),
+        )),
+        _ => None,
+    }
+}
+
+/// Each distinct document token with its occurrence count, and the document's token count.
+fn row_term_counts(
+    index: &IndexMetadata,
+    row: &[SqlValue],
+) -> Result<(std::collections::BTreeMap<String, u32>, u32)> {
+    validate_analyzer(index)?;
+    if index.get_option("fts_format_version") != Some(fts::INDEX_FORMAT_VERSION) {
+        return Err(invalid(
+            "unsupported or missing FTS index format version".into(),
+        ));
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    match &row[index.column_indices[0]] {
+        SqlValue::Null => Ok((counts, 0)),
+        SqlValue::Text(document) => {
+            let tokens = fts::tokenize(config(index), document).map_err(invalid)?;
+            let doc_len = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
+            for token in tokens {
+                let tf: &mut u32 = counts.entry(token.text).or_default();
+                *tf = tf.saturating_add(1);
+            }
+            Ok((counts, doc_len))
+        }
         other => Err(ExecutorError::InvalidOperation {
             operation: "FTS index maintenance".into(),
             reason: format!("expected TEXT, found {}", other.type_name()),

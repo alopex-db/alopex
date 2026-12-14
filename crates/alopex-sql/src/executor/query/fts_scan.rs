@@ -39,6 +39,7 @@ type PostingState = (Box<[TermPostingCursor]>, PostingHeap);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FtsNeededColumns {
     pub(crate) document: bool,
+    pub(crate) rank: bool,
     pub(crate) headline: bool,
     pub(crate) primary_keys: Vec<bool>,
 }
@@ -55,6 +56,7 @@ impl FtsNeededColumns {
     pub(crate) fn all(pk_len: usize) -> Self {
         Self {
             document: true,
+            rank: true,
             headline: true,
             primary_keys: vec![true; pk_len],
         }
@@ -63,10 +65,40 @@ impl FtsNeededColumns {
 
 struct TermPostingCursor {
     term: String,
+    /// Row IDs in ascending order. With `with_stats`, each ID is followed by its packed
+    /// posting stats, and while the cursor's head is in the merge heap the front of the
+    /// buffer is that head's stats.
     buffer: VecDeque<u64>,
     next_row_id: u64,
+    with_stats: bool,
     exhausted: bool,
     needs_refill: bool,
+}
+
+impl TermPostingCursor {
+    fn entry_bytes(&self) -> usize {
+        if self.with_stats {
+            2 * size_of::<u64>()
+        } else {
+            size_of::<u64>()
+        }
+    }
+
+    /// Take the next row ID; its stats stay at the front until the head is retired.
+    fn pop_front(&mut self) -> Option<u64> {
+        self.buffer.pop_front()
+    }
+
+    /// Retire the head that just left the merge heap, returning its stats.
+    fn retire_head(&mut self) -> u64 {
+        if self.with_stats {
+            self.buffer
+                .pop_front()
+                .unwrap_or(fts_bridge::NO_POSTING_STATS)
+        } else {
+            fts_bridge::NO_POSTING_STATS
+        }
+    }
 }
 
 enum FtsMode<'txn> {
@@ -100,6 +132,11 @@ where
     query: fts::Query,
     schema: Vec<ColumnMetadata>,
     needed: FtsNeededColumns,
+    /// The posting index alone answers the query: every candidate matches and no
+    /// column that needs the stored row (document, rank, headline, keys) is read.
+    posting_only: bool,
+    /// Answer rank from posting term counts, verifying rows only where a posting has none.
+    rank_from_postings: bool,
     mode: FtsMode<'txn>,
     row_buffer: VecDeque<Row>,
     pending_error: Option<ExecutorError>,
@@ -211,11 +248,22 @@ where
             };
         drop(args);
         budget.release(arg_bytes)?;
+        let mut needed = needed.unwrap_or_else(|| FtsNeededColumns::all(primary_key_indices.len()));
+        needed.primary_keys.resize(primary_key_indices.len(), false);
+        let builtin =
+            config.eq_ignore_ascii_case("simple") || config.eq_ignore_ascii_case("english");
+        let exact = builtin && posting_set_is_exact(&query);
+        // Rank is the only stored-row output left: postings carrying term counts answer it.
+        let rank_from_postings = exact
+            && needed.rank
+            && !needed.document
+            && !needed.headline
+            && needed.primary_keys.iter().all(|&key| !key);
         let mode = match index {
             Some(index) => match fts_bridge::index_candidate_terms(&index, &query, &mut budget)? {
                 Some(terms) => {
                     let postings_batch = posting_batch_for_budget(&budget, terms.len());
-                    let (cursors, heap) = posting_cursors(terms, &mut budget)?;
+                    let (cursors, heap) = posting_cursors(terms, rank_from_postings, &mut budget)?;
                     FtsMode::Index {
                         index: Box::new(index),
                         cursors,
@@ -240,8 +288,13 @@ where
             },
         };
 
-        let mut needed = needed.unwrap_or_else(|| FtsNeededColumns::all(primary_key_indices.len()));
-        needed.primary_keys.resize(primary_key_indices.len(), false);
+        let rank_from_postings = rank_from_postings && matches!(mode, FtsMode::Index { .. });
+        let posting_only = matches!(mode, FtsMode::Index { .. })
+            && exact
+            && !needed.document
+            && !needed.rank
+            && !needed.headline
+            && needed.primary_keys.iter().all(|&key| !key);
 
         Ok(Self {
             txn,
@@ -252,6 +305,8 @@ where
             query,
             schema,
             needed,
+            posting_only,
+            rank_from_postings,
             mode,
             row_buffer: VecDeque::new(),
             pending_error: None,
@@ -553,10 +608,48 @@ where
                             return Err(err);
                         }
                     };
-                    let Some(row_id) = candidate else {
+                    let Some((row_id, stats)) = candidate else {
                         index_eof = true;
                         break;
                     };
+                    let posting_rank = if self.rank_from_postings {
+                        posting_rank(stats)
+                    } else {
+                        None
+                    };
+                    if self.posting_only || posting_rank.is_some() {
+                        let value_count = 4 + self.primary_key_indices.len();
+                        let mut push =
+                            |budget: &mut CheckedMemoryBudget, row_buffer: &mut VecDeque<Row>| {
+                                push_posting_row(
+                                    budget,
+                                    row_buffer,
+                                    row_id,
+                                    posting_rank,
+                                    value_count,
+                                )
+                            };
+                        let mut pushed = push(&mut self.budget, &mut self.row_buffer);
+                        // Like a stored row, the output row may claim posting read-ahead.
+                        if matches!(pushed, Err(ExecutorError::ResourceExhausted { .. }))
+                            && cursors.iter().any(|c| c.buffer.capacity() > 4)
+                        {
+                            rewind_posting_buffers(cursors, &mut self.budget)?;
+                            pushed = push(&mut self.budget, &mut self.row_buffer);
+                        }
+                        self.budget.release(size_of::<u64>() as u64)?;
+                        match pushed {
+                            Ok(()) => continue,
+                            Err(err) => {
+                                if !self.row_buffer.is_empty() {
+                                    self.pending_error = Some(err);
+                                    index_eof = false;
+                                    break;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
                     let mut prepaid = None;
                     let table_row =
                         if fts_bridge::admits_rows(txn_ref.mode(), &self.budget, &self.table) {
@@ -779,6 +872,57 @@ where
     }
 }
 
+/// Whether the posting lists of a query's terms hold exactly its matches.
+///
+/// A plain term matches a row iff the row's document produced that token, which is exactly
+/// when the index holds a posting for it; an OR of such terms is the union of their lists.
+/// AND, phrases, prefixes and NOT need the document to decide.
+fn posting_set_is_exact(query: &fts::Query) -> bool {
+    match query {
+        fts::Query::Term { prefix: false, .. } => true,
+        fts::Query::Or(a, b) => posting_set_is_exact(a) && posting_set_is_exact(b),
+        _ => false,
+    }
+}
+
+/// Buffer a match answered from the posting index alone: its RowID, with every other output
+/// column NULL because nothing downstream reads them. Charges the row and any queue growth
+/// the same way a scored row is charged.
+fn push_posting_row(
+    budget: &mut CheckedMemoryBudget,
+    buffer: &mut VecDeque<Row>,
+    row_id: u64,
+    rank: Option<f64>,
+    value_count: usize,
+) -> Result<()> {
+    let signed_row_id = i64::try_from(row_id).map_err(|_| ExecutorError::InvalidOperation {
+        operation: "FTS_SEARCH".into(),
+        reason: "row id exceeds BIGINT".into(),
+    })?;
+    let payload = (value_count * size_of::<SqlValue>()) as u64;
+    budget.try_reserve(payload)?;
+    let old_cap = buffer.capacity();
+    if buffer.len() == old_cap {
+        let new_cap = old_cap.max(1) + old_cap;
+        if let Err(err) = budget.try_reserve((new_cap * size_of::<Row>()) as u64) {
+            budget.release(payload)?;
+            return Err(err);
+        }
+        let mut replacement = VecDeque::with_capacity(new_cap);
+        replacement.append(buffer);
+        *buffer = replacement;
+        budget.release((old_cap * size_of::<Row>()) as u64)?;
+    }
+    let mut values = Vec::with_capacity(value_count);
+    values.push(SqlValue::BigInt(signed_row_id));
+    values.resize(value_count, SqlValue::Null);
+    if let Some(rank) = rank {
+        values[2] = SqlValue::Double(rank);
+    }
+    buffer.push_back(Row::new(row_id, values));
+    Ok(())
+}
+
 impl<'a, 'txn, S, T> Drop for FtsSearchIterator<'a, 'txn, S, T>
 where
     S: KVStore + 'txn,
@@ -894,7 +1038,7 @@ where
         predicate: TypedExpr,
     ) -> Result<Self> {
         let postings_batch = posting_batch_for_budget(&budget, terms.len());
-        let (cursors, heap) = posting_cursors(terms, &mut budget)?;
+        let (cursors, heap) = posting_cursors(terms, false, &mut budget)?;
         Ok(Self {
             txn,
             table,
@@ -924,7 +1068,7 @@ where
 
     fn next_match(&mut self) -> Result<Option<Row>> {
         let mut txn = self.txn.borrow_mut();
-        while let Some(row_id) = next_dedup_posting(
+        while let Some((row_id, _)) = next_dedup_posting(
             &mut **txn,
             &self.index,
             &mut self.cursors,
@@ -1192,7 +1336,14 @@ where
                 Some(end) if end < u64::MAX => end,
                 _ => u64::MAX,
             };
-            for entry in storage.range_scan(start, end)? {
+            // Columns the caller pruned are never materialized. A predicate still sees
+            // every column on the unpruned path.
+            let projection = if prune || self.predicate.is_none() {
+                self.needed_columns.as_deref()
+            } else {
+                None
+            };
+            for entry in storage.range_scan_projected(start, end, projection)? {
                 let (row_id, mut values) = entry?;
                 if prune {
                     prune_row_values(&mut values, self.needed_columns.as_deref());
@@ -1627,17 +1778,17 @@ fn refill_cursor<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     let old_bytes = (cursor.buffer.capacity() * size_of::<u64>()) as u64;
     cursor.buffer = VecDeque::new();
     budget.release(old_bytes)?;
+    let entry_bytes = cursor.entry_bytes();
     // Use at most half the available headroom for a bounded fetch. Actual output
     // width is reconciled after hydration by rewinding unconsumed posting tails.
     let mut fetch_cap = if budget.limit_bytes().is_some() {
-        max_fitting_batch_len(budget, 2 * size_of::<u64>() as u64, postings_batch.max(1))
-            .unwrap_or(1)
+        max_fitting_batch_len(budget, 2 * entry_bytes as u64, postings_batch.max(1)).unwrap_or(1)
     } else {
         postings_batch.max(1)
     };
     // The posting producer transfers this allocation to the cursor.
     let (batch, granted) = loop {
-        let granted = (fetch_cap * size_of::<u64>()) as u64;
+        let granted = (fetch_cap * entry_bytes) as u64;
         budget.try_reserve(granted)?;
         match fts_bridge::lookup_term_postings_from(
             txn,
@@ -1645,6 +1796,7 @@ fn refill_cursor<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
             &cursor.term,
             cursor.next_row_id,
             fetch_cap,
+            cursor.with_stats,
             budget,
         ) {
             Ok(batch) => break (batch, granted),
@@ -1674,9 +1826,19 @@ fn refill_cursor<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     } else {
         budget.release(granted - batch_bytes)?;
     }
-    cursor.next_row_id = match batch.last().copied().and_then(|last| last.checked_add(1)) {
+    let last_id = if cursor.with_stats {
+        batch.len().checked_sub(2).map(|i| batch[i])
+    } else {
+        batch.last().copied()
+    };
+    let fetched = if cursor.with_stats {
+        batch.len() / 2
+    } else {
+        batch.len()
+    };
+    cursor.next_row_id = match last_id.and_then(|last| last.checked_add(1)) {
         Some(next) => {
-            if batch.len() < fetch_cap {
+            if fetched < fetch_cap {
                 cursor.exhausted = true;
             }
             next
@@ -1697,7 +1859,16 @@ fn rewind_posting_buffers(
     budget: &mut CheckedMemoryBudget,
 ) -> Result<()> {
     for cursor in cursors {
-        if let Some(first) = cursor.buffer.front().copied() {
+        // With stats, a non-empty buffer starts with the heap head's stats.
+        let head_stats = cursor
+            .with_stats
+            .then(|| cursor.buffer.front().copied())
+            .flatten();
+        let first = cursor
+            .buffer
+            .get(usize::from(head_stats.is_some()))
+            .copied();
+        if let Some(first) = first {
             cursor.next_row_id = first;
             cursor.exhausted = false;
         }
@@ -1709,6 +1880,9 @@ fn rewind_posting_buffers(
             cursor.buffer = VecDeque::with_capacity(4);
         } else {
             cursor.buffer.clear();
+        }
+        if let Some(stats) = head_stats {
+            cursor.buffer.push_back(stats);
         }
     }
     Ok(())
@@ -1726,7 +1900,7 @@ fn replenish_dirty_cursors<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
         if cursor.needs_refill {
             cursor.needs_refill = false;
             if refill_cursor(txn, index, cursor, postings_batch, budget)?
-                && let Some(id) = cursor.buffer.pop_front()
+                && let Some(id) = cursor.pop_front()
             {
                 heap.push(Reverse((id, idx)));
             }
@@ -1741,7 +1915,8 @@ fn schedule_cursor_next(
     heap: &mut BinaryHeap<Reverse<(u64, usize)>>,
 ) {
     let cursor = &mut cursors[idx];
-    if let Some(next_id) = cursor.buffer.pop_front() {
+    cursor.retire_head();
+    if let Some(next_id) = cursor.pop_front() {
         heap.push(Reverse((next_id, idx)));
     } else if !cursor.exhausted {
         cursor.needs_refill = true;
@@ -1755,11 +1930,13 @@ fn next_dedup_posting<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
     heap: &mut BinaryHeap<Reverse<(u64, usize)>>,
     postings_batch: usize,
     budget: &mut CheckedMemoryBudget,
-) -> Result<Option<u64>> {
+) -> Result<Option<(u64, u64)>> {
     replenish_dirty_cursors(txn, index, cursors, heap, postings_batch, budget)?;
     let Some(Reverse((row_id, idx))) = heap.pop() else {
         return Ok(None);
     };
+    // Each cursor holds one heap entry, so the stats at its front belong to this posting.
+    let mut stats = head_stats(&cursors[idx]);
     schedule_cursor_next(cursors, idx, heap);
     // Deduplicate identical row_ids across terms, releasing duplicate 8-byte charges.
     while heap
@@ -1767,13 +1944,55 @@ fn next_dedup_posting<'txn, S: KVStore + 'txn, T: SqlTxn<'txn, S>>(
         .is_some_and(|Reverse((top_id, _))| *top_id == row_id)
     {
         let Reverse((_, dup_idx)) = heap.pop().expect("peeked duplicate");
+        stats = combine_posting_stats(stats, head_stats(&cursors[dup_idx]));
         schedule_cursor_next(cursors, dup_idx, heap);
     }
     budget.try_reserve(size_of::<u64>() as u64)?;
-    Ok(Some(row_id))
+    Ok(Some((row_id, stats)))
 }
 
-fn posting_cursors(terms: Vec<String>, budget: &mut CheckedMemoryBudget) -> Result<PostingState> {
+fn head_stats(cursor: &TermPostingCursor) -> u64 {
+    if cursor.with_stats {
+        cursor
+            .buffer
+            .front()
+            .copied()
+            .unwrap_or(fts_bridge::NO_POSTING_STATS)
+    } else {
+        fts_bridge::NO_POSTING_STATS
+    }
+}
+
+/// Sum the term frequencies of one row's postings for distinct query terms. Every posting of
+/// a row stores the same document length; any posting without stats leaves none.
+fn combine_posting_stats(left: u64, right: u64) -> u64 {
+    if left == fts_bridge::NO_POSTING_STATS || right == fts_bridge::NO_POSTING_STATS {
+        return fts_bridge::NO_POSTING_STATS;
+    }
+    let (left_tf, left_len) = (left >> 32, left & u32::MAX as u64);
+    let (right_tf, right_len) = (right >> 32, right & u32::MAX as u64);
+    if left_len != right_len {
+        return fts_bridge::NO_POSTING_STATS;
+    }
+    match left_tf.checked_add(right_tf) {
+        Some(tf) if tf <= u32::MAX as u64 => (tf << 32) | left_len,
+        _ => fts_bridge::NO_POSTING_STATS,
+    }
+}
+
+/// Builtin rank `matched tokens / document tokens` from packed posting stats.
+fn posting_rank(stats: u64) -> Option<f64> {
+    (stats != fts_bridge::NO_POSTING_STATS).then(|| {
+        let (tf, len) = (stats >> 32, stats & u32::MAX as u64);
+        tf as f64 / len.max(1) as f64
+    })
+}
+
+fn posting_cursors(
+    terms: Vec<String>,
+    with_stats: bool,
+    budget: &mut CheckedMemoryBudget,
+) -> Result<PostingState> {
     let count = terms.len();
     let old_slots = terms.capacity() * size_of::<String>();
     let string_bytes: u64 = terms.iter().map(|s| s.capacity() as u64).sum();
@@ -1784,6 +2003,7 @@ fn posting_cursors(terms: Vec<String>, budget: &mut CheckedMemoryBudget) -> Resu
             term,
             buffer: VecDeque::new(),
             next_row_id: 0,
+            with_stats,
             exhausted: false,
             needs_refill: true,
         })
@@ -1820,6 +2040,7 @@ mod source_owner_tests {
             term,
             buffer: VecDeque::new(),
             next_row_id: 0,
+            with_stats: false,
             exhausted: false,
             needs_refill: true,
         }];
