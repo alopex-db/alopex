@@ -122,6 +122,9 @@ def test_polars_1432_supported_public_signatures():
         (alopex.DataFrame.explode, pl.DataFrame.explode),
         (alopex.DataFrame.to_dict, pl.DataFrame.to_dict),
         (alopex.DataFrame.lazy, pl.DataFrame.lazy),
+        (alopex.DataFrame.select, pl.DataFrame.select),
+        (alopex.DataFrame.filter, pl.DataFrame.filter),
+        (alopex.DataFrame.with_columns, pl.DataFrame.with_columns),
         (alopex.LazyFrame.select, pl.LazyFrame.select),
         (alopex.LazyFrame.filter, pl.LazyFrame.filter),
         (alopex.LazyFrame.with_columns, pl.LazyFrame.with_columns),
@@ -211,6 +214,32 @@ def test_polars_1432_expr_scalar_variadic_and_module_default_values():
     assert concat([frame]).to_dict(as_series=False) == pl.concat([expected]).to_dict(
         as_series=False
     )
+
+
+@pytest.mark.parametrize("operation", [
+    lambda p, f: f.select(["b", "a"]),
+    lambda p, f: f.select(p.col("a"), renamed=p.col("b")),
+    lambda p, f: f.select(),
+    lambda p, f: f.with_columns(p.col("a").add(1).alias("a"), doubled=p.col("a").mul(2)),
+    lambda p, f: f.with_columns(),
+    lambda p, f: f.filter(p.col("a").gt(1), b="y"),
+    lambda p, f: f.filter(p.col("a").gt(8)),
+    lambda p, f: f.filter([True, False, True], [True, True, False]),
+    lambda p, f: f.filter([True, False, True], p.col("a").gt(1)),
+    lambda p, f: f.filter(),
+])
+def test_eager_projections_and_filters_match_polars(operation):
+    import alopex as ap
+    import polars as pl
+
+    values = {"a": [1, None, 3], "b": ["x", None, "y"]}
+    actual = ap.DataFrame(values)
+    result = operation(ap, actual)
+    reference = operation(pl, pl.DataFrame(values))
+    assert type(result) is ap.DataFrame
+    assert list(result.to_dict(as_series=False)) == reference.columns
+    assert result.to_dict(as_series=False) == reference.to_dict(as_series=False)
+    assert actual.to_dict(as_series=False) == values
 
 
 def test_polars_1432_unsupported_options_are_explicitly_rejected():
