@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 
 use alopex_dataframe::expr::Scalar;
 use alopex_dataframe::{
-    col, concat as dataframe_concat, concat_str as dataframe_concat_str, lit,
-    ConcatStrNullBehavior, DataFrame, DataFrameStream, Expr, LazyFrame, Series, StreamOptions,
+    col, concat_str as dataframe_concat_str, lit, ConcatStrNullBehavior, DataFrame,
+    DataFrameStream, Expr, LazyFrame, Series, StreamOptions,
 };
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray,
@@ -760,7 +760,7 @@ pub(crate) fn py_concat(
             Ok(input.inner.clone())
         })
         .collect::<PyResult<Vec<_>>>()?;
-    dataframe_concat(frames)
+    DataFrame::concat_with_null_columns(frames)
         .map(|inner| PyDataFrame::with_control(inner, control))
         .map_err(dataframe_err)
 }
@@ -788,7 +788,7 @@ pub(crate) fn py_concat_str(
     }
     let control = Arc::new(DatabaseControl::new(ThreadMode::Multi));
     let null_behavior = if ignore_nulls {
-        ConcatStrNullBehavior::Ignore
+        ConcatStrNullBehavior::IgnoreWithEmpty
     } else {
         ConcatStrNullBehavior::Propagate
     };
@@ -1921,7 +1921,11 @@ fn downcast_array<'a, T: 'static>(array: &'a ArrayRef, expected: &str) -> PyResu
 }
 
 fn dataframe_err(err: alopex_dataframe::DataFrameError) -> PyErr {
-    error::to_py_err(err)
+    match err {
+        alopex_dataframe::DataFrameError::SchemaMismatch { .. }
+        | alopex_dataframe::DataFrameError::TypeMismatch { .. } => error::schema_error(err),
+        other => error::to_py_err(other),
+    }
 }
 
 #[cfg(test)]

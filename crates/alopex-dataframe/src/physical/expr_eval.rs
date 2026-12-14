@@ -195,13 +195,20 @@ impl<'a> BatchExprEvaluator<'a> {
         let strings = arrays
             .iter()
             .map(|array| {
-                array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
-                    DataFrameError::type_mismatch(
-                        None::<String>,
-                        DataType::Utf8.to_string(),
-                        array.data_type().to_string(),
-                    )
-                })
+                if array.data_type() == &DataType::Null {
+                    return Ok(None);
+                }
+                array
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .map(Some)
+                    .ok_or_else(|| {
+                        DataFrameError::type_mismatch(
+                            None::<String>,
+                            DataType::Utf8.to_string(),
+                            array.data_type().to_string(),
+                        )
+                    })
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -214,17 +221,19 @@ impl<'a> BatchExprEvaluator<'a> {
             let mut propagate_null = false;
 
             for input in &strings {
-                let value = if input.is_null(row) {
+                let value = if let Some(string) = input.filter(|s| s.is_valid(row)) {
+                    string.value(row)
+                } else {
                     match null_behavior {
                         ConcatStrNullBehavior::Propagate => {
                             propagate_null = true;
                             break;
                         }
-                        ConcatStrNullBehavior::Ignore => continue,
+                        ConcatStrNullBehavior::Ignore | ConcatStrNullBehavior::IgnoreWithEmpty => {
+                            continue
+                        }
                         ConcatStrNullBehavior::Replace(value) => value.as_str(),
                     }
-                } else {
-                    input.value(row)
                 };
                 if included > 0 {
                     output.push_str(separator);
@@ -233,7 +242,8 @@ impl<'a> BatchExprEvaluator<'a> {
                 included += 1;
             }
 
-            if propagate_null || included == 0 {
+            if propagate_null || (included == 0 && *null_behavior == ConcatStrNullBehavior::Ignore)
+            {
                 builder.append_null();
             } else {
                 builder.append_value(&output);
@@ -372,6 +382,13 @@ fn scalar_to_array(s: &Scalar, len: usize) -> Result<ArrayRef> {
 fn eval_binary(op: &crate::expr::Operator, lhs: &ArrayRef, rhs: &ArrayRef) -> Result<ArrayRef> {
     use crate::expr::Operator;
 
+    if matches!(
+        op,
+        Operator::Eq | Operator::Neq | Operator::Lt | Operator::Le | Operator::Gt | Operator::Ge
+    ) && (lhs.data_type() == &DataType::Null || rhs.data_type() == &DataType::Null)
+    {
+        return Ok(Arc::new(BooleanArray::new_null(lhs.len())));
+    }
     let l = lhs.as_ref();
     let r = rhs.as_ref();
 
