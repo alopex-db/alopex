@@ -588,6 +588,22 @@
       "evidence": "crates/alopex-py/tests/test_dataframe_shape_reference.py",
       "issue": 722,
       "notes": "Candidate package qualification is pending."
+    },
+    {
+      "api": "DataFrame.drop",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_column_names.py#test_column_name_operations_preserve_schema_order_and_rows",
+      "notes": "Eager ordered column-name projections are covered. Exception classes and performance qualification remain pending."
+    },
+    {
+      "api": "DataFrame.rename",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_column_names.py#test_column_name_operations_preserve_schema_order_and_rows",
+      "notes": "Eager ordered column-name projections are covered. Exception classes and performance qualification remain pending."
     }
   ],
   "entries": [
@@ -685,11 +701,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.drop",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_column_names.py#test_column_name_operations_preserve_schema_order_and_rows",
+      "notes": "Eager ordered column-name projections are covered. Exception classes and performance qualification remain pending."
     },
     {
       "surface": "DataFrame",
@@ -1166,11 +1183,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.rename",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_column_names.py#test_column_name_operations_preserve_schema_order_and_rows",
+      "notes": "Eager ordered column-name projections are covered. Exception classes and performance qualification remain pending."
     },
     {
       "surface": "DataFrame",
