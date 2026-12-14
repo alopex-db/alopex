@@ -385,3 +385,8 @@ print(lazy_frame.collect())
 
 - numpy / polars が未インストールの場合、対応 API は AlopexError を返します。
 - Phase 1 では Parquet のみ対応しています。
+
+`alopex.scan_csv(source)` and `alopex.scan_parquet(source)` return a lazy
+plan for a single local file using the default reader options. Pass a string
+or a path-like object and call `collect()` or `collect_batches()` to read the
+data. Both functions use the same readers as the static methods on `LazyFrame`.

@@ -89,6 +89,140 @@ def test_polars_1432_dataframe_properties_series_and_constructor_defaults():
     )
 
 
+@pytest.mark.parametrize("format", ["csv", "parquet"])
+@pytest.mark.parametrize("as_string", [False, True])
+def test_module_scan_default_local_path(tmp_path, format, as_string):
+    import alopex as ap
+    import polars as pl
+
+    path = tmp_path / f"入力.{format}"
+    expected = pl.DataFrame({"id": [1, 2, 3], "label": ["三", None, "a"]})
+    getattr(expected, f"write_{format}")(path)
+    source = str(path) if as_string else path
+    actual = getattr(ap, f"scan_{format}")(source=source)
+    reference = getattr(pl, f"scan_{format}")(source=source)
+    assert isinstance(actual, ap.LazyFrame)
+    assert actual.collect().to_dict(as_series=False) == reference.collect().to_dict(as_series=False)
+
+
+@pytest.mark.parametrize("first", ["column", "literal", "alias", "nested"])
+@pytest.mark.parametrize("alias", [None, "label"])
+def test_polars_1432_concat_str_output_name(first, alias, tmp_path):
+    import alopex
+    import polars as pl
+
+    path = tmp_path / "strings.csv"
+    path.write_text("left,right\nx,y\n,z\n")
+
+    def project(module, frame):
+        inputs = {
+            "column": module.col("right"),
+            "literal": module.lit("!"),
+            "alias": module.col("left").alias("renamed"),
+            "nested": module.concat_str("right", "left", separator=":"),
+        }
+        expr = module.concat_str(inputs[first], "left", separator="-")
+        if alias is not None:
+            expr = expr.alias(alias)
+        return frame.select(expr)
+
+    reference = project(pl, pl.scan_csv(path)).collect().to_dict(as_series=False)
+    result = project(alopex, alopex.LazyFrame.scan_csv(str(path)))
+    assert result.collect().to_dict(as_series=False) == reference
+    (name,) = reference
+    batches = [
+        batch.to_dict(as_series=False) for batch in result.collect_batches(chunk_size=1)
+    ]
+    assert all(list(batch) == [name] for batch in batches)
+    assert [value for batch in batches for value in batch[name]] == reference[name]
+
+
+@pytest.mark.parametrize("operation", ["select", "with_columns"])
+def test_polars_1432_concat_str_name_collision_requires_alias(operation, tmp_path):
+    import alopex
+    import polars as pl
+
+    path = tmp_path / "strings.csv"
+    path.write_text("a,b\na,b\n")
+    reference_error = (
+        pl.exceptions.DuplicateError
+        if operation == "select"
+        else pl.exceptions.ComputeError
+    )
+    for module, frame, error in (
+        (alopex, alopex.LazyFrame.scan_csv(str(path)), AlopexError),
+        (pl, pl.scan_csv(path), reference_error),
+    ):
+        plan = getattr(frame, operation)(module.col("a"), module.concat_str("a", "b"))
+        with pytest.raises(error, match="duplicate"):
+            plan.collect()
+
+
+def test_polars_1432_streamed_concat_str_long_separator(tmp_path):
+    import alopex
+    import polars as pl
+
+    path = tmp_path / "strings.csv"
+    path.write_text("a,b\n" + "a,b\n" * 5)
+    separator = "x" * 20_000
+    expected = (
+        pl.scan_csv(path).select(pl.concat_str("a", "b", separator=separator)).collect()
+    )
+    plan = alopex.LazyFrame.scan_csv(str(path)).select(
+        alopex.concat_str("a", "b", separator=separator)
+    )
+    result = [
+        v
+        for batch in plan.collect_batches(chunk_size=5)
+        for v in batch.to_dict(as_series=False)["a"]
+    ]
+    assert result == expected.to_dict(as_series=False)["a"]
+
+
+def test_polars_1432_concat_str_filter_observes_computed_name():
+    import alopex
+    import polars as pl
+
+    def run(module):
+        frame = module.DataFrame({"left": ["a", "b"], "right": ["1", "2"]}).lazy()
+        expr = module.concat_str("left", "right", separator="-")
+        outputs = []
+        for name, projected in [("left", expr), ("label", expr.alias("label"))]:
+            selected = frame.select(projected).filter(
+                module.col(name).eq(module.lit("b-2"))
+            )
+            outputs.append(selected.collect().to_dict(as_series=False))
+        return outputs
+
+    assert run(alopex) == run(pl)
+
+
+def test_polars_1432_scanned_concat_str_preserves_unrelated_columns(tmp_path):
+    import alopex
+    import polars as pl
+
+    path = tmp_path / "names.csv"
+    path.write_text("left,right,keep\na,x,1\nb,y,2\n")
+
+    def run(module, frame):
+        expr = module.concat_str("left", "right", separator="-")
+        combined = frame.with_columns(expr)
+        filtered = combined.filter(module.col("left").eq(module.lit("b-y")))
+        renamed = frame.with_columns(expr.alias("label")).select("label")
+        return combined, filtered, renamed
+
+    actual_plans = run(alopex, alopex.LazyFrame.scan_csv(str(path)))
+    reference_plans = run(pl, pl.scan_csv(path))
+    for actual, reference in zip(actual_plans, reference_plans):
+        expected = reference.collect().to_dict(as_series=False)
+        collected = actual.collect().to_dict(as_series=False)
+        assert list(collected) == list(expected)
+        assert collected == expected
+        batches = [batch.to_dict(as_series=False) for batch in actual.collect_batches()]
+        assert all(list(batch) == list(expected) for batch in batches)
+        assert {key: [v for batch in batches for v in batch[key]] for key in expected} == expected
+
+
 def test_polars_1432_expr_scalar_variadic_and_module_default_values():
     import polars as pl
 
@@ -177,6 +311,30 @@ def test_polars_1432_dataframe_lazy_and_error_contracts():
         DataFrame(columns).lazy().select([col("missing")]).collect()
     with pytest.raises(pl.exceptions.ColumnNotFoundError):
         pl.DataFrame(columns).lazy().select("missing").collect()
+
+
+@pytest.mark.parametrize("rows", [0, 5])
+def test_parquet_string_concat_matches_polars_across_batches(tmp_path, rows):
+    import polars as pl
+
+    path = tmp_path / "offsets.parquet"
+    source = pl.DataFrame({"id": [1, 2, 3, 4, 5], "text": ["猫", None, "", "naïve", "🙂"]})
+    source.head(rows).write_parquet(path, row_group_size=2)
+    expected = pl.scan_parquet(path).select(
+        "id", pl.concat_str("text", pl.lit("!")).alias("label")
+    ).collect().to_dict(as_series=False)
+    lazy = LazyFrame.scan_parquet(str(path)).select(
+        col("id"), concat_str("text", lit("!")).alias("label")
+    )
+    assert lazy.collect().to_dict(as_series=False) == expected
+    actual = {"id": [], "label": []}
+    with lazy.collect_batches(chunk_size=2) as batches:
+        for batch in batches:
+            values = batch.to_dict(as_series=False)
+            assert list(values) == list(expected)
+            for name in actual:
+                actual[name].extend(values[name])
+    assert actual == expected
 
 
 def test_polars_1432_csv_parquet_and_streaming_contracts(tmp_path):
