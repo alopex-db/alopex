@@ -620,6 +620,14 @@
       "evidence": "crates/alopex-py/tests/test_dataframe_shape_reference.py",
       "issue": 722,
       "notes": "Candidate package qualification is pending."
+    },
+    {
+      "api": "LazyFrame.__init__",
+      "surface": "LazyFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_frame_mapping.py#test_lazy_schema_and_empty_mapping",
+      "notes": "The eager mapping and empty-schema construction paths also initialize a lazy plan. Other input forms and performance qualification are pending."
     }
   ],
   "entries": [
@@ -4310,11 +4318,12 @@
       "issue": 305
     },
     {
-      "surface": "LazyFrame",
       "api": "LazyFrame.__init__",
+      "surface": "LazyFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_frame_mapping.py#test_lazy_schema_and_empty_mapping",
+      "notes": "The eager mapping and empty-schema construction paths also initialize a lazy plan. Other input forms and performance qualification are pending."
     },
     {
       "surface": "LazyFrame",
