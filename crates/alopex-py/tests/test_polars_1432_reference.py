@@ -209,12 +209,13 @@ def test_polars_1432_csv_parquet_and_streaming_contracts(tmp_path):
         polars_rows = sum(batch.height for batch in polars_lazy.collect_batches())
         assert alopex_rows == polars_rows == expected.height
 
-def test_parquet_string_concat_matches_polars_across_batches(tmp_path):
+@pytest.mark.parametrize("rows", [0, 5])
+def test_parquet_string_concat_matches_polars_across_batches(tmp_path, rows):
     import polars as pl
 
     path = tmp_path / "offsets.parquet"
     source = pl.DataFrame({"id": [1, 2, 3, 4, 5], "text": ["猫", None, "", "naïve", "🙂"]})
-    source.write_parquet(path, row_group_size=2)
+    source.head(rows).write_parquet(path, row_group_size=2)
     expected = pl.scan_parquet(path).select(
         "id", pl.concat_str("text", pl.lit("!")).alias("label")
     ).collect().to_dict(as_series=False)
