@@ -139,6 +139,9 @@ jobs:
           set -euo pipefail
           docs_branch=""
           docs_destination=""
+          if [[ "${SOURCE_REF}" == refs/heads/integration/v0.8.18-candidate || "${SOURCE_REF}" == refs/heads/fix/v0817-431-current-ingestion ]]; then
+            [[ -n "${RECOVERY_RUN_ID}" && "${DESTINATION}" == candidate ]] || { echo "isolated source requires candidate recovery" >&2; exit 1; }
+          fi
           if [[ -n "${RECOVERY_RUN_ID}" ]]; then
             [[ "${EVENT_NAME}" == "workflow_dispatch" ]] || { echo "recovery requires workflow_dispatch" >&2; exit 1; }
             [[ "${RECOVERY_RUN_ID}" =~ ^[1-9][0-9]*$ ]] || { echo "invalid recovery run identity" >&2; exit 1; }
@@ -150,6 +153,7 @@ jobs:
                 docs_destination=candidate
                 ;;
               main)
+                [[ "${SOURCE_REF}" == refs/heads/main ]] || { echo "docs main recovery requires source main" >&2; exit 1; }
                 docs_destination=main
                 ;;
               *) echo "unsupported recovery destination" >&2; exit 1 ;;
@@ -789,15 +793,13 @@ jobs:
           set -euo pipefail
           [[ "${RUN_ID}" =~ ^[1-9][0-9]*$ ]]
           [[ "${ATTEMPT}" =~ ^[1-9][0-9]*$ ]]
-          if [[ -n "${DOCS_DESTINATION}" ]]; then
-            [[ "${EVENT_NAME}" == "workflow_dispatch" ]]
-            [[ "${SOURCE_REF}" == "refs/heads/main" || "${SOURCE_REF}" == "refs/heads/integration/v0.8.18-candidate" || "${SOURCE_REF}" == "refs/heads/fix/v0817-431-current-ingestion" ]]
-            [[ "${DOCS_DESTINATION}" == "candidate" || "${DOCS_DESTINATION}" == "main" ]]
-            if [[ "${DOCS_DESTINATION}" == "candidate" ]]; then
-              [[ "${DOCS_BRANCH}" == "fix/431-report-failure-ingest" ]]
-            else
-              [[ -z "${DOCS_BRANCH}" ]]
-            fi
+          [[ "${EVENT_NAME}" == "workflow_dispatch" ]]
+          [[ "${SOURCE_REF}" == "refs/heads/main" || "${SOURCE_REF}" == "refs/heads/integration/v0.8.18-candidate" || "${SOURCE_REF}" == "refs/heads/fix/v0817-431-current-ingestion" ]]
+          [[ "${DOCS_DESTINATION}" == "candidate" || "${DOCS_DESTINATION}" == "main" ]]
+          if [[ "${DOCS_DESTINATION}" == "candidate" ]]; then
+            [[ "${DOCS_BRANCH}" == "fix/431-report-failure-ingest" ]]
+          else
+            [[ "${SOURCE_REF}" == refs/heads/main && -z "${DOCS_BRANCH}" ]]
           fi
       - name: Record public docs main before branch recovery
         if: needs.validate-request.outputs.docs_destination != ''

@@ -56,10 +56,12 @@ jobs:
       contents: read
     outputs:
       closure: ${{ steps.verify.outputs.result }}
+      source_sha: ${{ steps.verify.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ inputs.core_tag || github.ref_name }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Identify originating Core release workflow
         env:
@@ -84,12 +86,31 @@ jobs:
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/closure
       - id: verify
+        env:
+          REQUESTED_SOURCE: ${{ inputs.source_ref || github.ref_name }}
+          CORE_TAG: ${{ inputs.core_tag || github.ref_name }}
+          CORE_RUN: ${{ inputs.core_run_id }}
+          MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
           result="$(jq -ce . "$RUNNER_TEMP/closure/result.json")"
+          source_sha="$(git rev-parse HEAD)"
+          case "$MODE" in
+            qualification|intel) expected_tag="$CORE_TAG" ;;
+            promotion) expected_tag="alopex-py-$CORE_TAG" ;;
+            *) exit 1 ;;
+          esac
+          test "$REQUESTED_SOURCE" = "$expected_tag"
+          test "$(git rev-parse --verify --end-of-options "refs/tags/${expected_tag}^{commit}")" = "$source_sha"
+          test "$GITHUB_SHA" = "$source_sha"
+          version="${CORE_TAG#v}"
+          RELEASE_CLOSURE_RESULT="$result" RELEASE_CLOSURE_TAG="$CORE_TAG" RELEASE_CLOSURE_RUN_ID="$CORE_RUN" \
+            python3 scripts/release/frozen_closure.py --version "${version%%-rc.*}" --sha "$source_sha"
           echo "result=$result" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
 
   linux:
+    needs: [core-closure]
     timeout-minutes: 90
     name: linux (${{ matrix.target }})
     if: ${{ inputs.mode == 'qualification' }}
@@ -107,7 +128,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -257,6 +278,7 @@ jobs:
 
 
   macos:
+    needs: [core-closure]
     timeout-minutes: 90
     name: macos (${{ matrix.target }})
     if: ${{ inputs.mode == 'qualification' }}
@@ -272,7 +294,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -418,6 +440,7 @@ jobs:
 
 
   windows:
+    needs: [core-closure]
     timeout-minutes: 90
     name: windows (x86_64)
     if: ${{ inputs.mode == 'qualification' }}
@@ -426,7 +449,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -569,6 +592,7 @@ jobs:
 
 
   japanese-bundle:
+    needs: [core-closure]
     timeout-minutes: 90
     name: Japanese offline bundle (${{ matrix.target }})
     if: ${{ inputs.mode == 'qualification' }}
@@ -590,7 +614,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with:
@@ -645,6 +669,7 @@ jobs:
           if-no-files-found: error
 
   sdist:
+    needs: [core-closure]
     timeout-minutes: 30
     name: sdist
     if: ${{ inputs.mode == 'qualification' }}
@@ -653,7 +678,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -719,7 +744,7 @@ jobs:
       - name: Check out verifier from the Core release source
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.core_tag || github.ref_name }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
           path: release-controller
           fetch-depth: 0
           persist-credentials: false
@@ -747,7 +772,7 @@ jobs:
           echo "RELEASE_CLOSURE_RUN_ID=$RELEASE_CLOSURE_RUN_ID" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -784,7 +809,7 @@ jobs:
       - name: Check out verifier from the Core release source
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.core_tag || github.ref_name }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
           path: release-controller
           fetch-depth: 0
           persist-credentials: false
@@ -841,7 +866,7 @@ jobs:
       - name: Check out verifier from the Core release source
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.core_tag || github.ref_name }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
           path: release-controller
           fetch-depth: 0
           persist-credentials: false
@@ -870,7 +895,7 @@ jobs:
       - name: Checkout tagged source
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - name: Download qualified candidate artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -905,7 +930,7 @@ jobs:
   final-release-join:
     name: final-release-join
     runs-on: ubuntu-latest
-    needs: [publish-pypi, github-release]
+    needs: [core-closure, publish-pypi, github-release]
     if: ${{ inputs.mode == 'promotion' && always() && needs.publish-pypi.result == 'success' && needs.github-release.result == 'success' }}
     permissions:
       contents: read
@@ -915,7 +940,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
 
       - name: Resolve exact core and Python workflow identities
         env:
@@ -1071,6 +1096,7 @@ jobs:
           if-no-files-found: error
 
   intel-qualify:
+    needs: [core-closure]
     name: Qualify optional Intel artifacts
     if: ${{ inputs.mode == 'intel' && inputs.intel_artifact_run_id == '' }}
     runs-on: macos-15-intel
@@ -1087,7 +1113,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ inputs.core_tag }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -1229,7 +1255,7 @@ jobs:
       - name: Check out verifier from the Core release source
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.core_tag || github.ref_name }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
           path: release-controller
           fetch-depth: 0
           persist-credentials: false
@@ -1258,7 +1284,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ inputs.core_tag }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'

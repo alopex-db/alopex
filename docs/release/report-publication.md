@@ -107,7 +107,7 @@ A recovery run uses the original `release-verification-RUN-ATTEMPT` artifact;
 private diagnostics in that artifact are not public evidence. The pinned
 v0.8.17 legacy adapter validates both report hashes and the producing run,
 retains the original outcome, and renders the current allowlisted public pair.
-Tool environment values are `unknown`; debug text is omitted.
+The projection preserves admitted environment and responsibility values. If the receiver cannot represent an original observation, recovery stops before creating a public bundle. Debug text is omitted. Docs main recovery requires the main source; candidate and reviewed fix branches may target only the isolated docs branch.
 
 Runs `48946449191` and `48951009361` use the legacy adapter. Other runs
 retain and confirm the standard failure bundle and clean its ordinary source

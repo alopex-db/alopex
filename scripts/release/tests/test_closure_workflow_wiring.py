@@ -27,7 +27,7 @@ class WorkflowWiring(unittest.TestCase):
                     chunk = job(text, owner)
                     self.assertRegex(chunk, rf"needs: \[[^\]]*\b{upstream}\b")
                     self.assertIn(f"needs.{upstream}.outputs.closure", chunk)
-                    self.assertIn("ref: ${{ env.RELEASE_TARGET_SHA }}" if core else "ref: ${{ inputs.core_tag || github.ref_name }}", chunk)
+                    self.assertIn("ref: ${{ env.RELEASE_TARGET_SHA }}" if core else "ref: ${{ needs.core-closure.outputs.source_sha }}", chunk)
                     self.assertNotIn("issues: read", chunk)
                     self.assertNotIn("continue-on-error:", chunk.split("frozen_closure.py")[0])
                     self.assertLess(chunk.index("frozen_closure.py"), chunk.index('>> "$GITHUB_ENV"', chunk.index("frozen_closure.py")))

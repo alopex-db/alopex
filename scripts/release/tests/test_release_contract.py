@@ -365,9 +365,9 @@ class ReleaseContractTests(unittest.TestCase):
             header = workflow.split(f"  {job}:", maxsplit=1)[1].split(
                 "    steps:", maxsplit=1
             )[0]
-            self.assertNotIn("needs:", header)
+            self.assertIn("needs: [core-closure]", header)
         join = workflow.split("  final-release-join:", maxsplit=1)[1]
-        self.assertIn("needs: [publish-pypi, github-release]", join)
+        self.assertIn("needs: [core-closure, publish-pypi, github-release]", join)
         self.assertIn('test "${core_tag_sha}" = "${python_tag_sha}"', join)
 
     def test_v08_demos_are_mandatory(self) -> None:

@@ -26,7 +26,7 @@ class WorkflowExecution(unittest.TestCase):
             root = Path(tmp)
             helpers = root / "release-controller/scripts/release"
             helpers.mkdir(parents=True)
-            for name in ("gate.py", "live_gate.py", "frozen_closure.py"):
+            for name in ("gate.py", "live_gate.py", "frozen_closure.py", "issue_closure_contracts.json"):
                 shutil.copy(ROOT / "scripts/release" / name, helpers)
             # Independent API responses for the known required issues. A sentinel
             # file counts reads and lets us change the service between jobs.
@@ -38,6 +38,8 @@ def response(request, timeout):
     if mode == 'offline': raise OSError('fixture outage')
     if '/contents/' in request.full_url:
         result = {'content': base64.b64encode(b'[workspace.package]\\nversion="0.8.18"').decode()}
+    elif '/milestones/34' in request.full_url:
+        result = {'number':34,'title':'v0.8.18'}
     else:
         result = [{'number': n, 'state':'closed', 'milestone':{'number':34}} for n in
                   (431, 682, 684, 686, 892, 712, 690, 915, 722, 820, 921, 916, 922)]

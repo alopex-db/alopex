@@ -1,8 +1,8 @@
 import copy,unittest
-from scripts.release.gate import check,REQUIRED
+from scripts.release.gate import check,release_contract
 class GateTests(unittest.TestCase):
  def setUp(self):
-  self.c={'version':'0.8.18','required_issues':sorted(REQUIRED)};self.s={'source_sha':'a'*40,'complete':True,'issues':[{'number':n,'state':'closed','milestone':34} for n in REQUIRED]}
+  self.c=release_contract('0.8.18');self.s={'source_sha':'a'*40,'complete':True,'issues':[{'number':n,'state':'closed','milestone':34,'pull_request':False} for n in self.c['required_issues']]}
  def run_gate(self):return check('0.8.18','a'*40,self.c,self.s)
  def test_complete(self):self.assertEqual(self.run_gate()['outcome'],'pass')
  def test_each_open_issue_blocks(self):
@@ -18,7 +18,7 @@ class GateTests(unittest.TestCase):
   self.s['issues'].pop()
   with self.assertRaises(ValueError):self.run_gate()
  def test_new_milestone_issue_blocks(self):
-  self.s['issues'].append({'number':999,'state':'open','milestone':34})
+  self.s['issues'].append({'number':999,'state':'open','milestone':34,'pull_request':False})
   with self.assertRaises(ValueError):self.run_gate()
  def test_stale_source_blocks(self):
   self.s['source_sha']='b'*40
