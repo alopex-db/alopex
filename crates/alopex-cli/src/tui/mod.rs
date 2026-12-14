@@ -15,12 +15,14 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
-use ratatui::Terminal;
+use ratatui_core::layout::{Constraint, Direction, Layout, Rect};
+use ratatui_core::style::{Color, Modifier, Style};
+use ratatui_core::terminal::{Frame, Terminal};
+use ratatui_core::text::{Line, Span};
+use ratatui_crossterm::CrosstermBackend;
+use ratatui_widgets::block::Block;
+use ratatui_widgets::borders::Borders;
+use ratatui_widgets::paragraph::{Paragraph, Wrap};
 
 use crate::error::{CliError, Result};
 use crate::models::{Column, Row};
@@ -155,7 +157,7 @@ impl<'a> TuiApp<'a> {
         }
     }
 
-    pub fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
+    pub fn draw(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
         let mut constraints = Vec::new();
         if self.context_message.is_some() {
@@ -313,7 +315,7 @@ impl<'a> TuiApp<'a> {
 
 #[allow(clippy::too_many_arguments)]
 fn render_status(
-    frame: &mut ratatui::Frame<'_>,
+    frame: &mut Frame<'_>,
     area: Rect,
     search: &SearchState,
     show_help: bool,
@@ -401,7 +403,7 @@ fn render_status(
     frame.render_widget(paragraph, area);
 }
 
-fn render_help(frame: &mut ratatui::Frame<'_>, area: Rect, admin_available: bool) {
+fn render_help(frame: &mut Frame<'_>, area: Rect, admin_available: bool) {
     let help_width = area.width.saturating_sub(4).min(60);
     let help_height = area.height.saturating_sub(4).min(18);
     let rect = Rect::new(
