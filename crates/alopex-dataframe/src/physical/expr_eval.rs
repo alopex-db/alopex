@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use alopex_core::dataframe as core_df;
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, ListArray, NullArray,
-    StringArray, StringBuilder, TimestampMicrosecondArray, UInt64Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray,
+    ListArray, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray, UInt64Array,
 };
 use arrow::datatypes::{DataType, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -194,28 +194,19 @@ impl<'a> BatchExprEvaluator<'a> {
             .collect::<Result<Vec<_>>>()?;
         let strings = arrays
             .iter()
-            .map(|array| {
-                array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
-                    DataFrameError::type_mismatch(
-                        None::<String>,
-                        DataType::Utf8.to_string(),
-                        array.data_type().to_string(),
-                    )
-                })
-            })
+            .map(StringColumn::try_from)
             .collect::<Result<Vec<_>>>()?;
 
         let rows = self.batch.num_rows();
         // Match the retained Arrow capacities to this batch. The default builder
         // reserves 1,024 offsets, and geometric value growth can exceed the
         // preflight reservation even for a few rows with a long separator.
-        let bytes = if strings.iter().all(|array| array.null_count() == 0) {
+        let bytes = if arrays.iter().all(|array| array.null_count() == 0) {
             let separators = rows
                 .saturating_mul(strings.len() - 1)
                 .saturating_mul(separator.len());
             strings.iter().fold(separators, |total, array| {
-                let offsets = array.value_offsets();
-                total.saturating_add((offsets[rows] - offsets[0]) as usize)
+                total.saturating_add(array.byte_len(rows))
             })
         } else {
             (0..rows).fold(0usize, |total, row| {
@@ -251,7 +242,7 @@ impl<'a> BatchExprEvaluator<'a> {
 }
 
 fn concat_row_parts(
-    inputs: &[&StringArray],
+    inputs: &[StringColumn<'_>],
     row: usize,
     separator: &str,
     null_behavior: &ConcatStrNullBehavior,
@@ -259,14 +250,14 @@ fn concat_row_parts(
 ) -> bool {
     let mut included = false;
     for input in inputs {
-        let value = if input.is_null(row) {
+        let value = if let Some(value) = input.get(row) {
+            value
+        } else {
             match null_behavior {
                 ConcatStrNullBehavior::Propagate => return false,
                 ConcatStrNullBehavior::Ignore => continue,
                 ConcatStrNullBehavior::Replace(value) => value.as_str(),
             }
-        } else {
-            input.value(row)
         };
         if included {
             append(separator);
@@ -275,6 +266,48 @@ fn concat_row_parts(
         included = true;
     }
     included
+}
+
+/// Borrow either Arrow string offset width without copying the input buffers.
+pub(super) enum StringColumn<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+}
+
+impl<'a> TryFrom<&'a ArrayRef> for StringColumn<'a> {
+    type Error = DataFrameError;
+
+    fn try_from(array: &'a ArrayRef) -> Result<Self> {
+        if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
+            Ok(Self::Utf8(values))
+        } else if let Some(values) = array.as_any().downcast_ref::<LargeStringArray>() {
+            Ok(Self::LargeUtf8(values))
+        } else {
+            Err(DataFrameError::type_mismatch(
+                None::<String>,
+                "Utf8 or LargeUtf8",
+                array.data_type().to_string(),
+            ))
+        }
+    }
+}
+
+impl<'a> StringColumn<'a> {
+    fn byte_len(&self, rows: usize) -> usize {
+        match self {
+            Self::Utf8(array) => (array.value_offsets()[rows] - array.value_offsets()[0]) as usize,
+            Self::LargeUtf8(array) => {
+                (array.value_offsets()[rows] - array.value_offsets()[0]) as usize
+            }
+        }
+    }
+
+    pub(super) fn get(&self, row: usize) -> Option<&'a str> {
+        match self {
+            Self::Utf8(values) => values.is_valid(row).then(|| values.value(row)),
+            Self::LargeUtf8(values) => values.is_valid(row).then(|| values.value(row)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 
@@ -16,6 +15,7 @@ use crate::physical::budget::{
     ResourceBudget, ResourceReservation, ResourceScope, StreamFailure, StreamFailureClass,
     StreamOptions, StreamTerminal, StreamTerminalState,
 };
+use crate::physical::expr_eval::StringColumn;
 use crate::physical::plan::{
     ScanSource, SourceLimit, StreamingOperator, StreamingPhysicalPlan, StreamingSource,
 };
@@ -528,10 +528,10 @@ fn infer_expression_dtype(expression: &Expr, schema: &SchemaRef) -> Result<DataT
             }
             for input in inputs {
                 let dtype = infer_expression_dtype(input, schema)?;
-                if dtype != DataType::Utf8 {
+                if !matches!(dtype, DataType::Utf8 | DataType::LargeUtf8) {
                     return Err(DataFrameError::type_mismatch(
                         None::<String>,
-                        DataType::Utf8.to_string(),
+                        "Utf8 or LargeUtf8",
                         dtype.to_string(),
                     ));
                 }
@@ -827,38 +827,14 @@ fn concat_string_value_upper_bound(
 fn string_value_upper_bound(expression: &Expr, batch: &RecordBatch) -> Result<u64> {
     match expression {
         E::Column(name) => {
-            let field = schema_field(&batch.schema(), name)?;
-            if field.data_type() != &DataType::Utf8 {
-                return Err(DataFrameError::type_mismatch(
-                    None::<String>,
-                    DataType::Utf8.to_string(),
-                    field.data_type().to_string(),
-                ));
-            }
             let index = batch
                 .schema()
-                .fields()
-                .iter()
-                .position(|field| field.name() == name)
-                .expect("schema_field found the column");
-            let array = batch
-                .column(index)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    DataFrameError::type_mismatch(
-                        None::<String>,
-                        DataType::Utf8.to_string(),
-                        batch.column(index).data_type().to_string(),
-                    )
-                })?;
-            Ok((0..array.len()).fold(0_u64, |bytes, index| {
-                if array.is_null(index) {
-                    bytes
-                } else {
-                    bytes
-                        .saturating_add(u64::try_from(array.value(index).len()).unwrap_or(u64::MAX))
-                }
+                .index_of(name)
+                .map_err(|_| DataFrameError::column_not_found(name.clone()))?;
+            let array = StringColumn::try_from(batch.column(index))?;
+            Ok((0..batch.num_rows()).fold(0_u64, |bytes, row| {
+                let len = array.get(row).map_or(0, str::len);
+                bytes.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))
             }))
         }
         E::Literal(Scalar::Utf8(value)) => Ok(u64::try_from(batch.num_rows())
