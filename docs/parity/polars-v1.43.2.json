@@ -225,8 +225,7 @@
         "return-type",
         "value",
         "error"
-      ],
-      "notes": "Mapping input infers an Arrow Boolean column from the first non-null Python bool. See test_dataframe_infers_boolean_before_integer and test_dataframe_strict_boolean_rejects_following_integer for the pinned reference cases."
+      ]
     },
     {
       "surface": "DataFrame",
@@ -566,8 +565,7 @@
         "return-type",
         "value",
         "error"
-      ],
-      "notes": "Mapping input infers an Arrow Boolean column from the first non-null Python bool. See test_dataframe_infers_boolean_before_integer and test_dataframe_strict_boolean_rejects_following_integer for the pinned reference cases."
+      ]
     },
     {
       "surface": "DataFrame",
