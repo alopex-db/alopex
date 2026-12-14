@@ -441,7 +441,7 @@ impl PyDataFrame {
     }
 
     #[pyo3(signature = (n=5))]
-    fn head(&self, n: i128) -> PyResult<Self> {
+    fn head(&self, #[pyo3(from_py_with = take_argument)] n: i128) -> PyResult<Self> {
         self.ensure_access()?;
         let length = take_rows(self.inner.height(), n)?;
         Ok(Self::with_control(
@@ -451,7 +451,7 @@ impl PyDataFrame {
     }
 
     #[pyo3(signature = (n=5))]
-    fn tail(&self, n: i128) -> PyResult<Self> {
+    fn tail(&self, #[pyo3(from_py_with = take_argument)] n: i128) -> PyResult<Self> {
         self.ensure_access()?;
         let height = self.inner.height();
         let length = take_rows(height, n)?;
@@ -1256,6 +1256,18 @@ fn expression_from_operand(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
         expression.clone_inner()
     } else {
         py_scalar(value).map(lit)
+    }
+}
+
+fn take_argument(value: &Bound<'_, PyAny>) -> PyResult<i128> {
+    match value.extract::<i128>() {
+        Err(error)
+            if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(value.py())
+                && value.lt(0)? =>
+        {
+            Ok(i128::MIN)
+        }
+        result => result,
     }
 }
 
