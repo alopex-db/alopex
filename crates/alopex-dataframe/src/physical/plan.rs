@@ -413,9 +413,13 @@ pub fn analyze_streaming(plan: &PhysicalPlan, options: StreamOptions) -> Streami
 
     match plan {
         PhysicalPlan::ScanExec { source } => match source {
-            ScanSource::DataFrame(_) => StreamingEligibility::Unsupported {
-                subject: PlanSubject::DataFrameScan,
-                reason: StreamingReason::LegacyMaterializedSource,
+            ScanSource::DataFrame(_) => StreamingEligibility::Supported {
+                source_limits: vec![SourceLimit {
+                    source: PlanSubject::DataFrameScan,
+                    code: "retained_frame_must_fit_resource_bound",
+                    description:
+                        "The complete retained input frame must fit the shared memory budget",
+                }],
             },
             ScanSource::Csv { predicate, .. } => {
                 if predicate
@@ -469,7 +473,19 @@ pub fn analyze_streaming(plan: &PhysicalPlan, options: StreamOptions) -> Streami
                 match analyze_streaming(input, options) {
                     StreamingEligibility::Supported {
                         source_limits: input_limits,
-                    } => source_limits.extend(input_limits),
+                    } => {
+                        if input_limits
+                            .iter()
+                            .any(|limit| limit.source == PlanSubject::DataFrameScan)
+                        {
+                            // Unopened concat children retain their eager inputs simultaneously.
+                            return StreamingEligibility::Unsupported {
+                                subject: PlanSubject::Concat,
+                                reason: StreamingReason::LegacyMaterializedSource,
+                            };
+                        }
+                        source_limits.extend(input_limits);
+                    }
                     outcome => return outcome,
                 }
             }

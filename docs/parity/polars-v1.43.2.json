@@ -19,6 +19,14 @@
   "claims": [
     {
       "surface": "LazyFrame",
+      "api": "LazyFrame.collect_schema",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_lazy_batch_schema.py#test_lazy_schema_is_preserved_without_any_output_batches",
+      "issue": 722,
+      "notes": "Streaming-compatible plans resolve ordered logical types without consuming output rows. Other plans and performance remain unqualified."
+    },
+    {
+      "surface": "LazyFrame",
       "api": "LazyFrame.select",
       "status": "implemented-compatible",
       "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
@@ -4510,8 +4518,9 @@
       "surface": "LazyFrame",
       "api": "LazyFrame.collect_schema",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_lazy_batch_schema.py#test_lazy_schema_is_preserved_without_any_output_batches",
+      "issue": 722,
+      "notes": "Streaming-compatible plans resolve ordered logical types without consuming output rows. Other plans and performance remain unqualified."
     },
     {
       "surface": "LazyFrame",
