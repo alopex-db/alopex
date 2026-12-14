@@ -122,6 +122,9 @@ def test_polars_1432_supported_public_signatures():
         (alopex.DataFrame.explode, pl.DataFrame.explode),
         (alopex.DataFrame.to_dict, pl.DataFrame.to_dict),
         (alopex.DataFrame.lazy, pl.DataFrame.lazy),
+        (alopex.DataFrame.select, pl.DataFrame.select),
+        (alopex.DataFrame.filter, pl.DataFrame.filter),
+        (alopex.DataFrame.with_columns, pl.DataFrame.with_columns),
         (alopex.LazyFrame.select, pl.LazyFrame.select),
         (alopex.LazyFrame.filter, pl.LazyFrame.filter),
         (alopex.LazyFrame.with_columns, pl.LazyFrame.with_columns),
@@ -331,6 +334,32 @@ def test_polars_1432_expr_scalar_variadic_and_module_default_values():
     )
 
 
+@pytest.mark.parametrize("operation", [
+    lambda p, f: f.select(["b", "a"]),
+    lambda p, f: f.select(p.col("a"), renamed=p.col("b")),
+    lambda p, f: f.select(),
+    lambda p, f: f.with_columns(p.col("a").add(1).alias("a"), doubled=p.col("a").mul(2)),
+    lambda p, f: f.with_columns(),
+    lambda p, f: f.filter(p.col("a").gt(1), b="y"),
+    lambda p, f: f.filter(p.col("a").gt(8)),
+    lambda p, f: f.filter([True, False, True], [True, True, False]),
+    lambda p, f: f.filter([True, False, True], p.col("a").gt(1)),
+    lambda p, f: f.filter(),
+])
+def test_eager_projections_and_filters_match_polars(operation):
+    import alopex as ap
+    import polars as pl
+
+    values = {"a": [1, None, 3], "b": ["x", None, "y"]}
+    actual = ap.DataFrame(values)
+    result = operation(ap, actual)
+    reference = operation(pl, pl.DataFrame(values))
+    assert type(result) is ap.DataFrame
+    assert list(result.to_dict(as_series=False)) == reference.columns
+    assert result.to_dict(as_series=False) == reference.to_dict(as_series=False)
+    assert actual.to_dict(as_series=False) == values
+
+
 def test_polars_1432_unsupported_options_are_explicitly_rejected():
     frame = DataFrame({"a": [1, 2]})
 
@@ -447,6 +476,34 @@ def test_polars_1432_csv_parquet_and_streaming_contracts(tmp_path):
             alopex_rows = sum(batch.height for batch in batches)
         polars_rows = sum(batch.height for batch in polars_lazy.collect_batches())
         assert alopex_rows == polars_rows == expected.height
+
+@pytest.mark.parametrize("values", [[True, False, None], [None, False, True], [1, True]])
+def test_dataframe_infers_boolean_before_integer(values):
+    import polars as pl
+
+    expected = pl.DataFrame({"flag": values})["flag"].to_list()
+    for factory in (DataFrame, DataFrame.from_columns):
+        actual = factory({"flag": values}).to_dict()["flag"].to_list()
+        assert actual == expected
+        assert list(map(type, actual)) == list(map(type, expected))
+
+
+def test_dataframe_strict_boolean_rejects_following_integer():
+    import polars as pl
+
+    for factory in (DataFrame, DataFrame.from_columns, pl.DataFrame):
+        with pytest.raises(TypeError):
+            factory({"flag": [True, 1]})
+
+
+@pytest.mark.parametrize("values", [[], [None], [False, None]])
+def test_dataframe_explicit_boolean_schema(values):
+    import polars as pl
+
+    expected = pl.DataFrame({"flag": values}, schema={"flag": pl.Boolean})
+    actual = DataFrame({"flag": values}, schema={"flag": "bool"})
+    assert actual.to_dict(as_series=False) == expected.to_dict(as_series=False)
+
 
 
 def test_direct_series_construction():
