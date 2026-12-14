@@ -6,6 +6,20 @@ Select the candidate commit after composition. Record its full Git SHA and the i
 
 Use the wheel and Japanese analyzer archive distributed for v0.8.17 on the selected target. For the candidate, use the wheel and archive from the same passing #892 qualification receipt. Obtain its digest from the qualification record. Install each wheel into its own Python environment on the target. The comparison verifies the installed extension against its wheel and checks the example corpus before timing.
 
+After the candidate is fixed, generate its receipt separately on each target. Take the source SHA, wheel version and both expected artifact hashes from the candidate build record. Install that exact wheel offline into the target environment and use the corpus from the selected source checkout. Under the same offline conditions used for distribution qualification, run:
+
+```sh
+python scripts/release/qualify_fts_distribution.py \
+  --python "$CANDIDATE_PYTHON" --wheel "$CANDIDATE_WHEEL" \
+  --wheel-sha256 "$CANDIDATE_WHEEL_SHA256" --bundle "$CANDIDATE_BUNDLE" \
+  --bundle-sha256 "$CANDIDATE_BUNDLE_SHA256" --version "$CANDIDATE_VERSION" \
+  --source-sha "$CANDIDATE_SHA" --target "$TARGET" \
+  --corpus plugins/tests/japanese_corpus.py --public-result "$CANDIDATE_RECEIPT" \
+  --debug-log "$PRIVATE_DEBUG_LOG" --show-progress
+```
+
+Record the successful receipt and its SHA-256 in the qualification record. Supply that recorded digest to the comparison below. The three v0.8.17 verification results identify the released reference distribution; each candidate requires its own source-bound receipts.
+
 Run the following from the repository root containing the #941 driver. Supply the paths and identifiers for one target at a time. The target values are `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`. On Windows use the corresponding environment's Python executable.
 
 ```sh
