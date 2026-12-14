@@ -67,3 +67,16 @@ produce a passing artifact. Strict seven-crate packaging/independent consumers
 remain a separate #686 condition and are not proved by this job.
 
 Native/translated detection uses [Apple’s sysctl.proc_translated contract](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment/): ENOENT means native; other probe errors are refused.
+
+## Failure diagnostics after cleanup
+
+Each build/stage command writes raw output to the separate debug directory.
+`candidate_diagnostics.py` emits only source, fixed stage, outcome, fixed reason
+and exit code to `.issue686-status/status.jsonl` and the Actions console. It
+never copies unknown exception text, paths or environment data to that record.
+Cleanup removes owned build/debug files; the public status is outside those
+roots and an `always()` artifact step retains that file even when a command or
+cleanup fails. This is failure evidence, not a passing qualification record.
+Debug retention is not an acceptance condition. A generic `command_failed`
+identifies the failing owner and exit code; it does not establish the compiler's
+internal cause. Raw debug output is never uploaded by this workflow.

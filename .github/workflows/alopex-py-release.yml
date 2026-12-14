@@ -1275,24 +1275,34 @@ jobs:
       - name: Build source-bound Intel parser archive
         run: |
           set -euo pipefail
-          bash scripts/build-nim-parser.sh --backend host --target x86_64-apple-darwin \
-            --archive-dir "$RUNNER_TEMP/issue686-parser" > "$DEBUG_DIR/parser.log" 2>&1
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage parser-build \
+            --debug "$DEBUG_DIR/parser.log" --public .issue686-status/status.jsonl -- \
+            bash scripts/build-nim-parser.sh --backend host --target x86_64-apple-darwin \
+            --archive-dir "$RUNNER_TEMP/issue686-parser"
       - name: Stage verified Intel parser inputs
         run: |
           set -euo pipefail
-          python scripts/release/intel_candidate_build.py stage --source "$EXPECTED_SOURCE" \
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage parser-stage \
+            --debug "$DEBUG_DIR/stage.log" --public .issue686-status/status.jsonl -- \
+            python scripts/release/intel_candidate_build.py stage --source "$EXPECTED_SOURCE" \
             --parser-directory "$RUNNER_TEMP/issue686-parser" \
             --native "$RUNNER_TEMP/issue686-native" --bundle intel-candidate-assets
       - name: Build CLI and wheel with the generated strict parser manifest
         run: |
           set -euo pipefail
-          python scripts/compatibility/storage.py --log "$DEBUG_DIR/cli-storage.jsonl" --additional-bytes 2000000000 -- \
-            cargo build --locked --release --target x86_64-apple-darwin -p alopex-cli > "$DEBUG_DIR/cli-build.log" 2>&1
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage cli-build \
+            --debug "$DEBUG_DIR/cli-build.log" --public .issue686-status/status.jsonl -- \
+            python scripts/compatibility/storage.py --log "$DEBUG_DIR/cli-storage.jsonl" --additional-bytes 2000000000 -- \
+            cargo build --locked --release --target x86_64-apple-darwin -p alopex-cli
           cp "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/alopex" intel-candidate-assets/alopex
-          python -m pip install --only-binary=:all: maturin==1.14.1 > "$DEBUG_DIR/maturin.log" 2>&1
-          python scripts/compatibility/storage.py --log "$DEBUG_DIR/wheel-storage.jsonl" --additional-bytes 2000000000 -- \
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage wheel-build \
+            --debug "$DEBUG_DIR/maturin.log" --public .issue686-status/status.jsonl -- \
+            python -m pip install --only-binary=:all: maturin==1.14.1
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage wheel-build \
+            --debug "$DEBUG_DIR/wheel-build.log" --public .issue686-status/status.jsonl -- \
+            python scripts/compatibility/storage.py --log "$DEBUG_DIR/wheel-storage.jsonl" --additional-bytes 2000000000 -- \
             maturin build -m crates/alopex-py/Cargo.toml --release --locked --target x86_64-apple-darwin \
-            --out "$RUNNER_TEMP/issue686-wheels" > "$DEBUG_DIR/wheel-build.log" 2>&1
+            --out "$RUNNER_TEMP/issue686-wheels"
           cp "$RUNNER_TEMP/issue686-wheels/"*.whl intel-candidate-assets/
       - name: Qualify actual Intel artifacts and seal public-only receipt
         run: |
@@ -1302,14 +1312,17 @@ jobs:
           wheels=(intel-candidate-assets/*.whl)
           [[ "${#wheels[@]}" == 1 ]]
           wheel_sha="$(shasum -a 256 "${wheels[0]}" | cut -d ' ' -f 1)"
-          python scripts/release/qualify_intel_candidate.py --source "$EXPECTED_SOURCE" --version "$CANDIDATE_VERSION" \
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage qualification \
+            --debug "$DEBUG_DIR/qualifier.log" --public .issue686-status/status.jsonl -- \
+            python scripts/release/qualify_intel_candidate.py --source "$EXPECTED_SOURCE" --version "$CANDIDATE_VERSION" \
             --cli intel-candidate-assets/alopex --cli-sha256 "$cli_sha" \
             --parser intel-candidate-assets/libalopex_sql_parser.dylib --parser-sha256 "$parser_sha" \
             --wheel "${wheels[0]}" --wheel-sha256 "$wheel_sha" \
-            --public-output intel-candidate-assets/qualification.json --debug-directory "$DEBUG_DIR/qualification" \
-            > "$DEBUG_DIR/qualifier.log" 2>&1
-          python scripts/release/intel_candidate_build.py seal --source "$EXPECTED_SOURCE" \
-            --bundle intel-candidate-assets > "$DEBUG_DIR/seal.log" 2>&1
+            --public-output intel-candidate-assets/qualification.json --debug-directory "$DEBUG_DIR/qualification"
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage seal \
+            --debug "$DEBUG_DIR/seal.log" --public .issue686-status/status.jsonl -- \
+            python scripts/release/intel_candidate_build.py seal --source "$EXPECTED_SOURCE" \
+            --bundle intel-candidate-assets
       - name: Recover owned regenerable outputs
         if: ${{ always() }}
         run: |
@@ -1322,3 +1335,10 @@ jobs:
           name: intel-candidate-assets-${{ github.sha }}
           path: intel-candidate-assets/*
           if-no-files-found: error
+      - name: Preserve allowlisted stage status after cleanup
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: intel-candidate-status-${{ github.sha }}
+          path: .issue686-status/status.jsonl
+          if-no-files-found: ignore

@@ -159,7 +159,8 @@ class IntelCandidateBuildTests(unittest.TestCase):
         self.assertIn('name: Build source-bound Intel parser archive', self.workflow)
         self.assertIn('name: Stage verified Intel parser inputs', self.workflow)
         stage = self.workflow.split('name: Stage verified Intel parser inputs', 1)[1].split('      - name:', 1)[0]
-        self.assertNotIn('stage.log', stage)
+        self.assertIn('--stage parser-stage', stage)
+        self.assertIn('--public .issue686-status/status.jsonl', stage)
 
     def test_stage_failure_emits_only_fixed_reason(self):
         result = subprocess.run([sys.executable, 'scripts/release/intel_candidate_build.py',

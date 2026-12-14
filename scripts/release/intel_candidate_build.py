@@ -176,7 +176,9 @@ def validate_candidate_workflow(text):
     for forbidden in ('gh release', 'git push', 'repository_dispatch', 'intel_release.py', 'pypi', '${{ secrets.'):
         if forbidden in job:
             raise ValueError('candidate_publication_command')
-    if job.count('uses: actions/upload-artifact@') != 1 or '          path: intel-candidate-assets/*\n' not in job:
+    if (job.count('uses: actions/upload-artifact@') != 2
+            or '          path: intel-candidate-assets/*\n' not in job
+            or '          path: .issue686-status/status.jsonl\n' not in job):
         raise ValueError('candidate_upload_boundary')
 
 
