@@ -408,3 +408,7 @@ For scalar string patterns, `Expr.str.replace(pattern, value)` replaces the
 first regex match per value. `Expr.str.split(by)` splits on literal text; an
 empty delimiter splits into Unicode scalar values. `Expr.str.len_chars()`
 counts these scalars and returns a nullable UInt32 column.
+
+Lazy expressions accept Python arithmetic and comparison operators for matching
+numeric inputs, reflected scalar arithmetic, and `&`, `|`, and `~` on Boolean
+predicates. True division produces floating-point values from integer inputs.

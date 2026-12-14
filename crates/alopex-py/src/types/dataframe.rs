@@ -676,6 +676,88 @@ impl PyExpr {
 
 #[pymethods]
 impl PyExpr {
+    fn __add__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::add)
+    }
+
+    fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.add(right))
+    }
+
+    fn __sub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::sub)
+    }
+
+    fn __rsub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.sub(right))
+    }
+
+    fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::mul)
+    }
+
+    fn __rmul__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.mul(right))
+    }
+
+    fn __truediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::true_div)
+    }
+
+    fn __rtruediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.true_div(right))
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::eq)
+    }
+
+    fn __ne__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::neq)
+    }
+
+    fn __gt__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::gt)
+    }
+
+    fn __ge__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::ge)
+    }
+
+    fn __lt__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::lt)
+    }
+
+    fn __le__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::le)
+    }
+
+    fn __and__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::and_)
+    }
+
+    fn __rand__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.and_(right))
+    }
+
+    fn __or__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::or_)
+    }
+
+    fn __ror__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.or_(right))
+    }
+
+    fn __invert__(&self) -> PyResult<Self> {
+        self.not_()
+    }
+
+    fn __bool__(&self) -> PyResult<bool> {
+        Err(PyTypeError::new_err(
+            "the truth value of an Expr is ambiguous",
+        ))
+    }
+
     #[getter]
     fn str(&self) -> PyExprStringNamespace {
         PyExprStringNamespace(self.clone())
