@@ -522,6 +522,24 @@ impl PyDataFrame {
             .map_err(dataframe_err)
     }
 
+    fn null_count(&self) -> PyResult<Self> {
+        self.ensure_access()?;
+        if self.inner.width() == 0 {
+            return Ok(Self::with_control(DataFrame::empty(), self.control.clone()));
+        }
+        let expressions = self
+            .inner
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| col(field.name()).null_count())
+            .collect();
+        self.inner
+            .select(expressions)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
     #[pyo3(signature = (*exprs, **named_exprs))]
     fn select(
         &self,
@@ -844,6 +862,13 @@ impl PyExpr {
     fn mean(&self) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.mean(),
+            control: self.control.clone(),
+        })
+    }
+
+    fn null_count(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.null_count(),
             control: self.control.clone(),
         })
     }

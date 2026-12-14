@@ -163,6 +163,8 @@ pub enum AggFunc {
     Mean,
     /// Count of non-null values.
     Count,
+    /// Count of null values.
+    NullCount,
     /// Minimum of non-null values.
     Min,
     /// Maximum of non-null values.
@@ -446,6 +448,14 @@ impl Expr {
     pub fn count(self) -> Expr {
         Expr::Agg {
             func: AggFunc::Count,
+            expr: Box::new(self),
+        }
+    }
+
+    /// Count logically null values in the input expression.
+    pub fn null_count(self) -> Expr {
+        Expr::Agg {
+            func: AggFunc::NullCount,
             expr: Box::new(self),
         }
     }

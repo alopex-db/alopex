@@ -755,6 +755,22 @@
       "issue": 722,
       "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
       "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
+    },
+    {
+      "api": "DataFrame.null_count",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
+      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
+    },
+    {
+      "api": "Expr.null_count",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
+      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
     }
   ],
   "entries": [
@@ -1271,11 +1287,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.null_count",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
+      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
     },
     {
       "surface": "DataFrame",
@@ -2890,11 +2907,12 @@
       ]
     },
     {
-      "surface": "Expr",
       "api": "Expr.null_count",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
+      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
     },
     {
       "surface": "Expr",

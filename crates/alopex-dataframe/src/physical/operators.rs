@@ -745,6 +745,7 @@ enum AggState {
     Min { v: f64, seen: bool },
     Max { v: f64, seen: bool },
     Count { count: i64 },
+    NullCount { count: u32 },
     Mean { sum: f64, count: i64 },
 }
 
@@ -753,6 +754,7 @@ impl AggState {
         use crate::expr::AggFunc;
         match spec.func {
             AggFunc::Count => Ok(AggState::Count { count: 0 }),
+            AggFunc::NullCount => Ok(AggState::NullCount { count: 0 }),
             AggFunc::Mean => Ok(AggState::Mean { sum: 0.0, count: 0 }),
             AggFunc::Sum => {
                 numeric_kind(&spec.dtype)?;
@@ -778,6 +780,16 @@ impl AggState {
     fn update(&mut self, func: &crate::expr::AggFunc, v: &Scalar, dtype: &DataType) -> Result<()> {
         use crate::expr::AggFunc;
         match func {
+            AggFunc::NullCount => {
+                if let AggState::NullCount { count } = self {
+                    if matches!(v, Scalar::Null) {
+                        *count = count.checked_add(1).ok_or_else(|| {
+                            DataFrameError::invalid_operation("null count exceeds UInt32")
+                        })?;
+                    }
+                }
+                Ok(())
+            }
             AggFunc::Count => {
                 if !matches!(v, Scalar::Null) {
                     if let AggState::Count { count } = self {
@@ -994,6 +1006,7 @@ fn build_grouped_batch(
     for (agg_idx, a) in aggs.iter().enumerate() {
         let out_dtype = match a.func {
             crate::expr::AggFunc::Count => DataType::Int64,
+            crate::expr::AggFunc::NullCount => DataType::UInt32,
             crate::expr::AggFunc::Mean => DataType::Float64,
             crate::expr::AggFunc::Sum | crate::expr::AggFunc::Min | crate::expr::AggFunc::Max => {
                 a.dtype.clone()
@@ -1216,6 +1229,7 @@ fn build_agg_array(
             groups
                 .iter()
                 .map(|g| match &g.aggs[agg_idx] {
+                    AggState::NullCount { count } => Some(*count),
                     AggState::Sum { sum, count } => (*count > 0).then_some(*sum as u32),
                     AggState::Min { v, seen } => (*seen).then_some(*v as u32),
                     AggState::Max { v, seen } => (*seen).then_some(*v as u32),
