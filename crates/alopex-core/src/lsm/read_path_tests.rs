@@ -240,16 +240,17 @@ fn admitted_visits_checksum_each_table_once_and_still_reject_corruption() {
     let visit = |store: &LsmKV| {
         let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
         let mut rows = Vec::new();
-        tx.visit_entries_admitted(
-            VisitSelection::Range(&key(10), &key(20)),
-            true,
-            &Free,
-            &mut |k, v| {
-                rows.push((k.to_vec(), v.map(<[u8]>::to_vec)));
-                Ok(VisitFlow::Continue(()))
-            },
-        )
-        .unwrap();
+        let _ = tx
+            .visit_entries_admitted(
+                VisitSelection::Range(&key(10), &key(20)),
+                true,
+                &Free,
+                &mut |k, v| {
+                    rows.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+                    Ok(VisitFlow::Continue(()))
+                },
+            )
+            .unwrap();
         rows
     };
     let passes = || sstable::FILE_CRC_PASSES.with(std::cell::Cell::get);
@@ -332,16 +333,17 @@ fn admitted_visits_over_many_overlapping_tables_match_the_model() {
             let (lo, hi) = (key(lo), key(hi));
             for include_value in [false, true] {
                 let mut got = Vec::new();
-                tx.visit_entries_admitted(
-                    VisitSelection::Range(&lo, &hi),
-                    include_value,
-                    &Free,
-                    &mut |k, v| {
-                        got.push((k.to_vec(), v.map(<[u8]>::to_vec)));
-                        Ok(VisitFlow::Continue(()))
-                    },
-                )
-                .unwrap();
+                let _ = tx
+                    .visit_entries_admitted(
+                        VisitSelection::Range(&lo, &hi),
+                        include_value,
+                        &Free,
+                        &mut |k, v| {
+                            got.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+                            Ok(VisitFlow::Continue(()))
+                        },
+                    )
+                    .unwrap();
                 let want: Vec<_> = model
                     .range(lo.clone()..hi.clone())
                     .filter_map(|(k, v)| {
@@ -355,12 +357,113 @@ fn admitted_visits_over_many_overlapping_tables_match_the_model() {
         for i in (0..300).step_by(7) {
             let k = key(i);
             let mut got = None;
-            tx.visit_entries_admitted(VisitSelection::Point(&k), true, &Free, &mut |_, v| {
-                got = v.map(<[u8]>::to_vec);
-                Ok(VisitFlow::Continue(()))
-            })
-            .unwrap();
+            let _ = tx
+                .visit_entries_admitted(VisitSelection::Point(&k), true, &Free, &mut |_, v| {
+                    got = v.map(<[u8]>::to_vec);
+                    Ok(VisitFlow::Continue(()))
+                })
+                .unwrap();
             assert_eq!(got, model.get(&k).cloned().flatten(), "point {i}");
         }
     }
+}
+
+/// A reader dropped from the cache (more live tables than the cache holds) is reopened with the
+/// structural checks only, because the table was already fully checksummed in this process.
+#[test]
+fn reopening_an_evicted_reader_skips_the_whole_file_checksum() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_at(dir.path());
+    for round in 0..3u32 {
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        for i in 0..40u32 {
+            tx.put(key(i), vec![round as u8]).unwrap();
+        }
+        tx.commit_self().unwrap();
+        store.flush().unwrap();
+    }
+    let read_all = |store: &LsmKV| {
+        let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+        (0..40u32)
+            .map(|i| tx.get(&key(i)).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let passes = || sstable::FILE_CRC_PASSES.with(std::cell::Cell::get);
+    let expected = read_all(&store);
+    assert!(expected
+        .iter()
+        .all(|v| v.as_deref() == Some([2u8].as_slice())));
+    // Simulate eviction of every reader while the verified set survives.
+    store.sstable_readers.readers.lock().unwrap().clear();
+    let before = passes();
+    assert_eq!(read_all(&store), expected);
+    let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+    assert_eq!(tx.scan_prefix(b"k:").unwrap().count(), 40);
+    assert_eq!(
+        passes(),
+        before,
+        "evicted readers reopen without a whole-file pass"
+    );
+}
+
+#[test]
+fn admitted_visits_reuse_open_readers_and_pooled_blocks() {
+    use crate::kv::{ReadAdmission, VisitFlow, VisitSelection};
+    struct Free;
+    impl ReadAdmission for Free {
+        fn reserve(&self, _: usize) -> Result<()> {
+            Ok(())
+        }
+        fn release(&self, _: usize) {}
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_at(dir.path());
+    for round in 0..3u32 {
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        for i in 0..60u32 {
+            tx.put(key(i), vec![round as u8]).unwrap();
+        }
+        tx.commit_self().unwrap();
+        store.flush().unwrap();
+    }
+    let visit = |store: &LsmKV, selection: VisitSelection<'_>| {
+        let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+        let mut rows = Vec::new();
+        let _ = tx
+            .visit_entries_admitted(selection, true, &Free, &mut |k, v| {
+                rows.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+                Ok(VisitFlow::Continue(()))
+            })
+            .unwrap();
+        rows
+    };
+    let cold = visit(&store, VisitSelection::Range(&key(5), &key(50)));
+    // Ordinary reads open, verify and cache every table and pull their blocks into the pool.
+    let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+    for i in 0..60u32 {
+        assert_eq!(tx.get(&key(i)).unwrap(), Some(vec![2u8]));
+    }
+    drop(tx);
+    let reads = || sstable::ADMITTED_BLOCK_READS.with(std::cell::Cell::get);
+    let before = reads();
+    // The open counter is thread-local; reading a delta leaves the reader cache untouched.
+    let opens_before = store.test_sstable_open_count();
+    assert_eq!(
+        visit(&store, VisitSelection::Range(&key(5), &key(50))),
+        cold
+    );
+    assert_eq!(
+        visit(&store, VisitSelection::Point(&key(7))),
+        vec![(key(7), Some(vec![2u8]))]
+    );
+    assert_eq!(reads(), before, "pooled blocks are not re-read from disk");
+    assert_eq!(
+        store.test_sstable_open_count(),
+        opens_before,
+        "cached readers are reused instead of re-opening files"
+    );
+    assert_eq!(cold.len(), 45);
+    assert!(cold
+        .iter()
+        .all(|(_, v)| v.as_deref() == Some([2u8].as_slice())));
 }

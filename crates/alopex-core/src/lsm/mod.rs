@@ -195,6 +195,29 @@ fn record_test_sstable_open() {
     TEST_SSTABLE_OPEN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
 }
 
+/// Table ids are internal sequential integers, so a multiplicative hash spreads them well and
+/// avoids running SipHash on every read that looks up a table's reader.
+#[derive(Default, Clone, Copy)]
+struct TableIdHasher(u64);
+
+impl std::hash::Hasher for TableIdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ u64::from(*b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type TableIdBuildHasher = std::hash::BuildHasherDefault<TableIdHasher>;
+
 /// Cache of opened SSTable readers, keyed by file id.
 ///
 /// [`SSTableReader::open`] re-reads the whole file to verify its CRC32, so
@@ -204,10 +227,38 @@ fn record_test_sstable_open() {
 /// descriptors.
 #[derive(Default)]
 struct SSTableReaderCache {
-    readers: Mutex<HashMap<u64, Arc<Mutex<SSTableReader>>>>,
+    readers: Mutex<ReaderSlots>,
     /// Table ids whose whole-file CRC passed in this process. Tables are immutable and ids only
     /// grow, so this survives reader-cache eviction (one u64 per table).
-    verified: Mutex<HashSet<u64>>,
+    verified: Mutex<HashSet<u64, TableIdBuildHasher>>,
+}
+
+/// Open readers with a use stamp. When full, the least recently used reader is closed, so a
+/// store with more tables than the limit keeps its hot tables open instead of dropping all.
+#[derive(Default)]
+struct ReaderSlots {
+    map: HashMap<u64, (Arc<Mutex<SSTableReader>>, u64), TableIdBuildHasher>,
+    clock: u64,
+}
+
+impl ReaderSlots {
+    fn touch(&mut self, file_id: u64) -> Option<Arc<Mutex<SSTableReader>>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.map.get_mut(&file_id).map(|(reader, used)| {
+            *used = clock;
+            Arc::clone(reader)
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    fn clear(&mut self) {
+        self.map.clear();
+    }
 }
 
 impl SSTableReaderCache {
@@ -216,19 +267,21 @@ impl SSTableReaderCache {
         file_id: u64,
         path: impl FnOnce() -> PathBuf,
     ) -> Result<Arc<Mutex<SSTableReader>>> {
+        if let Some(reader) = self
+            .readers
+            .lock()
+            .expect("lsm sstable reader cache poisoned")
+            .touch(file_id)
         {
-            let cache = self
-                .readers
-                .lock()
-                .expect("lsm sstable reader cache poisoned");
-            if let Some(reader) = cache.get(&file_id) {
-                return Ok(Arc::clone(reader));
-            }
+            return Ok(reader);
         }
 
         #[cfg(feature = "test-utils")]
         record_test_sstable_open();
-        let opened = Arc::new(Mutex::new(SSTableReader::open(&path())?));
+        // A table evicted from the cache was already fully checksummed; reopening it only
+        // re-runs the structural checks (block CRCs are still checked on every read).
+        let verified = self.is_verified(file_id);
+        let opened = Arc::new(Mutex::new(SSTableReader::open_checked(&path(), !verified)?));
         self.insert(file_id, opened)
     }
 
@@ -243,11 +296,24 @@ impl SSTableReaderCache {
             .readers
             .lock()
             .expect("lsm sstable reader cache poisoned");
-        if cache.len() >= SSTABLE_READER_CACHE_LIMIT {
-            cache.clear();
+        if let Some(existing) = cache.touch(file_id) {
+            return Ok(existing);
         }
+        if cache.map.len() >= SSTABLE_READER_CACHE_LIMIT {
+            if let Some(&coldest) = cache
+                .map
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(id, _)| id)
+            {
+                cache.map.remove(&coldest);
+            }
+        }
+        let clock = cache.clock;
+        cache.map.insert(file_id, (Arc::clone(&opened), clock));
+        drop(cache);
         self.mark_verified(file_id);
-        Ok(Arc::clone(cache.entry(file_id).or_insert(opened)))
+        Ok(opened)
     }
 
     /// The cached reader for a table, without opening one.
@@ -255,8 +321,7 @@ impl SSTableReaderCache {
         self.readers
             .lock()
             .expect("lsm sstable reader cache poisoned")
-            .get(&file_id)
-            .cloned()
+            .touch(file_id)
     }
 
     fn is_verified(&self, file_id: u64) -> bool {
@@ -1526,6 +1591,18 @@ impl LsmKV {
         .map_err(err)?;
         let mut readers = Vec::with_capacity(count);
         for meta in tables {
+            // A table this process already verified and holds open is read through its resident
+            // index: re-opening the file and re-reading its index on every visit dominated the
+            // cost of posting and row lookups.
+            if self.sstable_readers.is_verified(meta.id) {
+                if let Some(cached) = self.sstable_readers.cached(meta.id) {
+                    readers.push((
+                        sstable::AdmittedSSTableReader::resident(cached).map_err(err)?,
+                        meta.id,
+                    ));
+                    continue;
+                }
+            }
             // A u64 filename occupies at most 20 digits plus ".sst".
             let mut name = [0u8; 24];
             let mut output = std::io::Cursor::new(&mut name[..]);
@@ -1543,10 +1620,11 @@ impl LsmKV {
             path.push(&self.sst_dir);
             path.push(std::str::from_utf8(&name[..used]).expect("ASCII table name"));
             let verified = self.sstable_readers.is_verified(meta.id);
-            readers.push(
+            readers.push((
                 sstable::AdmittedSSTableReader::open_checked(&path, !verified, admit)
                     .map_err(err)?,
-            );
+                meta.id,
+            ));
             if !verified {
                 self.sstable_readers.mark_verified(meta.id);
             }
@@ -1617,7 +1695,7 @@ impl LsmKV {
                 }
                 point => point,
             };
-            for (reader, head) in readers.iter_mut().zip(heads.iter_mut()) {
+            for ((reader, file_id), head) in readers.iter_mut().zip(heads.iter_mut()) {
                 if head.done || !head.queue.is_empty() {
                     continue;
                 }
@@ -1637,10 +1715,13 @@ impl LsmKV {
                     queue.push_back(candidate);
                     Ok(queue.len() < batch && bytes < HEAD_BATCH_BYTES)
                 };
+                let pool = (&self.buffer_pool, *file_id);
                 match current {
-                    VisitSelection::Point(k) => reader.visit_point(k, ts, admit, &mut take),
+                    VisitSelection::Point(k) => {
+                        reader.visit_point_pooled(k, ts, pool, admit, &mut take)
+                    }
                     VisitSelection::Range(s, e) => {
-                        reader.visit_range(s, Some(e), ts, admit, &mut take)
+                        reader.visit_range_pooled(s, Some(e), ts, pool, admit, &mut take)
                     }
                 }
                 .map_err(err)?;

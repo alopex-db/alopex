@@ -827,10 +827,6 @@ impl SSTableWriter {
     }
 }
 
-fn validated_file(path: &Path) -> Result<(File, SSTableHeader, SSTableFooter, CompressionType)> {
-    checked_file(path, true)
-}
-
 /// Structural checks always run. The whole-file CRC pass is skipped only when the caller already
 /// verified this immutable file earlier in the process; block CRCs are still checked on every read.
 fn checked_file(
@@ -942,12 +938,24 @@ fn admitted_bytes<L>(n: usize, admit: &impl Fn(usize) -> Result<L>) -> Result<(V
     Ok((bytes, lease))
 }
 
-/// Cold reader retaining just the serialized index and its caller-owned lease.
+/// Admitted reader. A cold one retains just the serialized index and its caller-owned lease; a
+/// resident one borrows an already open, verified reader so a visit costs no file open and no
+/// index read.
 pub struct AdmittedSSTableReader<L> {
-    file: File,
-    index: Vec<u8>,
-    _index_lease: L,
+    source: AdmittedSource<L>,
     compression: CompressionV2,
+}
+
+enum AdmittedSource<L> {
+    Cold {
+        file: File,
+        index: Vec<u8>,
+        _index_lease: L,
+    },
+    /// Locates blocks through the reader's resident index. Blocks are taken from the shared
+    /// buffer pool when it already holds them and otherwise read into admitted buffers; admitted
+    /// reads never add blocks to the pool.
+    Resident { reader: Arc<Mutex<SSTableReader>> },
 }
 
 fn index_key<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<&'a [u8]> {
@@ -1022,9 +1030,30 @@ impl<L> AdmittedSSTableReader<L> {
             return Err(Error::InvalidFormat("SSTable index trailing bytes".into()));
         }
         Ok(Self {
-            file,
-            index: retained.0,
-            _index_lease: retained.1,
+            source: AdmittedSource::Cold {
+                file,
+                index: retained.0,
+                _index_lease: retained.1,
+            },
+            compression,
+        })
+    }
+
+    /// Wrap a cached reader whose whole file this process has already verified.
+    pub(crate) fn resident(reader: Arc<Mutex<SSTableReader>>) -> Result<Self> {
+        let compression = {
+            let guard = reader
+                .lock()
+                .map_err(|_| Error::InvalidFormat("SSTable reader lock poisoned".into()))?;
+            let flag = (guard.header.flags & FLAG_COMPRESSION_MASK) >> 1;
+            let zstd_level = ((guard.header.reserved >> 8) & 0x00FF) as i32;
+            compression_to_v2(compression_from_flag(flag, zstd_level)?)
+        };
+        if !compression.is_available() {
+            return Err(Error::InvalidFormat("SSTable codec unavailable".into()));
+        }
+        Ok(Self {
+            source: AdmittedSource::Resident { reader },
             compression,
         })
     }
@@ -1038,7 +1067,7 @@ impl<L> AdmittedSSTableReader<L> {
         admit: impl Fn(usize) -> Result<B>,
         visit: impl FnMut(&[u8], Option<&[u8]>, u64, u64) -> Result<bool>,
     ) -> Result<()> {
-        self.visit(start, end, false, ts, admit, visit)
+        self.visit(start, end, false, ts, None, admit, visit)
     }
 
     /// Visit the first visible version of one key.
@@ -1049,98 +1078,257 @@ impl<L> AdmittedSSTableReader<L> {
         admit: impl Fn(usize) -> Result<B>,
         visit: impl FnMut(&[u8], Option<&[u8]>, u64, u64) -> Result<bool>,
     ) -> Result<()> {
-        self.visit(key, None, true, ts, admit, visit)
+        self.visit(key, None, true, ts, None, admit, visit)
     }
 
+    /// [`Self::visit_range`] that may serve a resident reader's blocks from `pool`.
+    pub(crate) fn visit_range_pooled<B>(
+        &mut self,
+        start: &[u8],
+        end: Option<&[u8]>,
+        ts: u64,
+        pool: (&BufferPool, u64),
+        admit: impl Fn(usize) -> Result<B>,
+        visit: impl FnMut(&[u8], Option<&[u8]>, u64, u64) -> Result<bool>,
+    ) -> Result<()> {
+        self.visit(start, end, false, ts, Some(pool), admit, visit)
+    }
+
+    /// [`Self::visit_point`] that may serve a resident reader's blocks from `pool`.
+    pub(crate) fn visit_point_pooled<B>(
+        &mut self,
+        key: &[u8],
+        ts: u64,
+        pool: (&BufferPool, u64),
+        admit: impl Fn(usize) -> Result<B>,
+        visit: impl FnMut(&[u8], Option<&[u8]>, u64, u64) -> Result<bool>,
+    ) -> Result<()> {
+        self.visit(key, None, true, ts, Some(pool), admit, visit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn visit<B>(
         &mut self,
         start: &[u8],
         end: Option<&[u8]>,
         point: bool,
         ts: u64,
+        pool: Option<(&BufferPool, u64)>,
         admit: impl Fn(usize) -> Result<B>,
         mut visit: impl FnMut(&[u8], Option<&[u8]>, u64, u64) -> Result<bool>,
     ) -> Result<()> {
-        let mut pos = 4;
-        let mut previous_tail = None;
-        while pos < self.index.len() {
-            let (off, n, first, last) = index_record(&self.index, &mut pos)?;
-            if last < start {
-                continue;
-            }
-            if end.is_some_and(|e| first >= e) || (point && first > start) {
-                break;
-            }
-            let mut physical = admitted_bytes(n as usize, &admit)?;
-            let block = &mut physical.0;
-            self.file.seek(SeekFrom::Start(off))?;
-            self.file.read_exact(block)?;
-            #[cfg(test)]
-            ADMITTED_BLOCK_READS.with(|c| c.set(c.get() + 1));
-            let crc_pos = block.len() - 4;
-            if crc32(&block[..crc_pos]) != u32::from_le_bytes(block[crc_pos..].try_into().unwrap())
-            {
-                return Err(Error::ChecksumMismatch);
-            }
-            let mut head = 0;
-            let count = decode_u32(block, &mut head)? as usize;
-            let len = decode_u32(block, &mut head)? as usize;
-            let input = &block[head..crc_pos];
-            #[cfg(any(feature = "compression-lz4", feature = "compression-zstd"))]
-            let mut decoded;
-            let invalid =
-                || Error::InvalidFormat("SSTable decompressed length or payload invalid".into());
-            let payload = if self.compression == CompressionV2::None {
-                if input.len() != len {
-                    return Err(invalid());
-                }
-                input
-            } else {
-                #[cfg(not(any(feature = "compression-lz4", feature = "compression-zstd")))]
-                return Err(invalid());
-                #[cfg(any(feature = "compression-lz4", feature = "compression-zstd"))]
-                {
-                    decoded = admitted_bytes(len, &admit)?;
-                    let output = &mut decoded.0;
-                    let written: usize = match self.compression {
-                        #[cfg(feature = "compression-lz4")]
-                        CompressionV2::Lz4 => lz4::block::decompress_to_buffer(input, None, output)
-                            .map_err(|_| invalid())?,
-                        #[cfg(feature = "compression-zstd")]
-                        CompressionV2::Zstd { .. } => {
-                            zstd::bulk::decompress_to_buffer(input, &mut output[..])
-                                .map_err(|_| invalid())?
-                        }
-                        _ => return Err(invalid()),
-                    };
-                    if written != len {
-                        return Err(invalid());
+        let compression = self.compression;
+        match &mut self.source {
+            AdmittedSource::Cold { file, index, .. } => {
+                let mut pos = 4;
+                let mut previous_tail = None;
+                while pos < index.len() {
+                    let (off, n, first, last) = index_record(index, &mut pos)?;
+                    if last < start {
+                        continue;
                     }
-                    &output[..]
+                    if end.is_some_and(|e| first >= e) || (point && first > start) {
+                        break;
+                    }
+                    let physical = read_admitted_block(file, off, n, &admit)?;
+                    let (more, tail) = walk_admitted_block(
+                        &physical.0,
+                        compression,
+                        AdmittedWalk {
+                            start,
+                            end,
+                            point,
+                            ts,
+                            last,
+                            previous_tail,
+                        },
+                        &admit,
+                        &mut visit,
+                    )?;
+                    if !more {
+                        break;
+                    }
+                    previous_tail = tail;
                 }
-            };
-            let mut previous = previous_tail;
-            let mut running = Ok(true);
-            visit_entries(payload, count, |key, value, t, seq| {
-                if !matches!(running, Ok(true))
-                    || t > ts
-                    || previous == Some(key)
-                    || key < start
-                    || end.is_some_and(|e| key >= e)
-                    || (point && key != start)
-                {
-                    return;
-                }
-                previous = Some(key);
-                running = visit(key, value, t, seq).map(|more| more && !point);
-            })?;
-            if !running? {
-                break;
             }
-            previous_tail = (previous == Some(last)).then_some(last);
+            AdmittedSource::Resident { reader } => {
+                let mut guard = reader
+                    .lock()
+                    .map_err(|_| Error::InvalidFormat("SSTable reader lock poisoned".into()))?;
+                let SSTableReader {
+                    file,
+                    index,
+                    footer,
+                    ..
+                } = &mut *guard;
+                let mut previous_tail = None;
+                // Blocks are sorted by key, so start at the first block that can hold `start`.
+                let first_block = index.partition_point(|b| b.last_key.as_slice() < start);
+                for meta in &index[first_block..] {
+                    let (off, n) = (meta.offset, meta.size);
+                    let (first, last) = (meta.first_key.as_slice(), meta.last_key.as_slice());
+                    if end.is_some_and(|e| first >= e) || (point && first > start) {
+                        break;
+                    }
+                    if first > last
+                        || n < 12
+                        || off < HEADER_SIZE as u64
+                        || off.checked_add(n.into()).is_none_or(|end| {
+                            end > footer.index_offset
+                                || (footer.bloom_size > 0 && end > footer.bloom_offset)
+                        })
+                    {
+                        return Err(Error::InvalidFormat("SSTable block range invalid".into()));
+                    }
+                    let cached = pool.and_then(|(pool, file_id)| {
+                        pool.get(&BlockId {
+                            file_id,
+                            block_offset: off,
+                        })
+                    });
+                    let walk = AdmittedWalk {
+                        start,
+                        end,
+                        point,
+                        ts,
+                        last,
+                        previous_tail,
+                    };
+                    let (more, tail) = match cached {
+                        // A pooled block was CRC-checked when it entered the pool; charge its
+                        // size while it is borrowed.
+                        Some(block) if block.as_slice().len() == n as usize => {
+                            let _lease = admit(n as usize)?;
+                            walk_admitted_block(
+                                block.as_slice(),
+                                compression,
+                                walk,
+                                &admit,
+                                &mut visit,
+                            )?
+                        }
+                        _ => {
+                            let physical = read_admitted_block(file, off, n, &admit)?;
+                            walk_admitted_block(&physical.0, compression, walk, &admit, &mut visit)?
+                        }
+                    };
+                    if !more {
+                        break;
+                    }
+                    previous_tail = tail;
+                }
+            }
         }
         Ok(())
     }
+}
+
+/// Position of one admitted visit within a table.
+struct AdmittedWalk<'k> {
+    start: &'k [u8],
+    end: Option<&'k [u8]>,
+    point: bool,
+    ts: u64,
+    /// The block's last key, carried over so a key's older versions in the next block are
+    /// skipped.
+    last: &'k [u8],
+    previous_tail: Option<&'k [u8]>,
+}
+
+/// Read one block into an admitted buffer and check its CRC.
+fn read_admitted_block<L>(
+    file: &mut File,
+    off: u64,
+    n: u32,
+    admit: &impl Fn(usize) -> Result<L>,
+) -> Result<(Vec<u8>, L)> {
+    let mut physical = admitted_bytes(n as usize, admit)?;
+    let block = &mut physical.0;
+    file.seek(SeekFrom::Start(off))?;
+    file.read_exact(block)?;
+    #[cfg(test)]
+    ADMITTED_BLOCK_READS.with(|c| c.set(c.get() + 1));
+    let crc_pos = block.len() - 4;
+    if crc32(&block[..crc_pos]) != u32::from_le_bytes(block[crc_pos..].try_into().unwrap()) {
+        return Err(Error::ChecksumMismatch);
+    }
+    Ok(physical)
+}
+
+/// Decode one CRC-checked block and visit its visible entries. Returns whether the visit goes
+/// on and the key to skip at the start of the next block.
+fn walk_admitted_block<'k, B>(
+    block: &[u8],
+    compression: CompressionV2,
+    walk: AdmittedWalk<'k>,
+    admit: &impl Fn(usize) -> Result<B>,
+    visit: &mut impl FnMut(&[u8], Option<&[u8]>, u64, u64) -> Result<bool>,
+) -> Result<(bool, Option<&'k [u8]>)> {
+    let AdmittedWalk {
+        start,
+        end,
+        point,
+        ts,
+        last,
+        previous_tail,
+    } = walk;
+    let crc_pos = block.len() - 4;
+    #[cfg(not(any(feature = "compression-lz4", feature = "compression-zstd")))]
+    let _ = admit;
+    let mut head = 0;
+    let count = decode_u32(block, &mut head)? as usize;
+    let len = decode_u32(block, &mut head)? as usize;
+    let input = &block[head..crc_pos];
+    #[cfg(any(feature = "compression-lz4", feature = "compression-zstd"))]
+    let mut decoded;
+    let invalid = || Error::InvalidFormat("SSTable decompressed length or payload invalid".into());
+    let payload = if compression == CompressionV2::None {
+        if input.len() != len {
+            return Err(invalid());
+        }
+        input
+    } else {
+        #[cfg(not(any(feature = "compression-lz4", feature = "compression-zstd")))]
+        return Err(invalid());
+        #[cfg(any(feature = "compression-lz4", feature = "compression-zstd"))]
+        {
+            decoded = admitted_bytes(len, &admit)?;
+            let output = &mut decoded.0;
+            let written: usize = match compression {
+                #[cfg(feature = "compression-lz4")]
+                CompressionV2::Lz4 => {
+                    lz4::block::decompress_to_buffer(input, None, output).map_err(|_| invalid())?
+                }
+                #[cfg(feature = "compression-zstd")]
+                CompressionV2::Zstd { .. } => {
+                    zstd::bulk::decompress_to_buffer(input, &mut output[..])
+                        .map_err(|_| invalid())?
+                }
+                _ => return Err(invalid()),
+            };
+            if written != len {
+                return Err(invalid());
+            }
+            &output[..]
+        }
+    };
+    let mut previous = previous_tail;
+    let mut running = Ok(true);
+    visit_entries(payload, count, |key, value, t, seq| {
+        if !matches!(running, Ok(true))
+            || t > ts
+            || previous == Some(key)
+            || key < start
+            || end.is_some_and(|e| key >= e)
+            || (point && key != start)
+        {
+            return;
+        }
+        previous = Some(key);
+        running = visit(key, value, t, seq).map(|more| more && !point);
+    })?;
+    let more = running?;
+    Ok((more, (previous == Some(last)).then_some(last)))
 }
 
 /// Reader for SSTable files.
@@ -1159,7 +1347,13 @@ pub struct SSTableReader {
 impl SSTableReader {
     /// Open and validate an SSTable file.
     pub fn open(path: &Path) -> Result<Self> {
-        let (mut file, header, footer, compression) = validated_file(path)?;
+        Self::open_checked(path, true)
+    }
+
+    /// Like [`Self::open`], but skips the whole-file CRC pass when `verify_file_crc` is false.
+    /// Callers pass false only for an immutable table this process has already fully verified.
+    pub(crate) fn open_checked(path: &Path, verify_file_crc: bool) -> Result<Self> {
+        let (mut file, header, footer, compression) = checked_file(path, verify_file_crc)?;
         let footer_bloom_present = footer.bloom_size > 0;
         let compressor = create_compressor(compression_to_v2(compression))
             .map_err(|e| Error::InvalidFormat(format!("SSTable compression unavailable: {e:?}")))?;
