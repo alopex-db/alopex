@@ -307,13 +307,14 @@ pub fn explode_batches(
         let lists = list_utf8_to_core(batch.column(idx))?;
         let exploded = core_df::explode_list_with_options(&lists, options);
         let indices = source_rows_to_indices(&exploded.source_rows)?;
+        let values = Arc::new(StringArray::from(exploded.values)) as ArrayRef;
 
         let mut arrays = Vec::with_capacity(batch.num_columns());
         let mut fields = Vec::with_capacity(batch.num_columns());
         for (col_idx, field) in batch.schema().fields().iter().enumerate() {
             if col_idx == idx {
                 fields.push(Field::new(field.name(), DataType::Utf8, true));
-                arrays.push(Arc::new(StringArray::from(exploded.values)) as ArrayRef);
+                arrays.push(values.clone());
             } else {
                 fields.push(field.as_ref().clone());
                 arrays.push(
