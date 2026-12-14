@@ -101,7 +101,10 @@ impl PyDataFrame {
         height: Option<usize>,
     ) -> PyResult<Self> {
         reject_non_default(schema_overrides.is_some(), "schema_overrides")?;
-        reject_non_default(!strict, "strict=False")?;
+        reject_non_default(
+            !strict && schema.is_some(),
+            "strict=False with an explicit schema",
+        )?;
         reject_non_default(orient.is_some(), "orient")?;
         reject_non_default(infer_schema_length != Some(100), "infer_schema_length")?;
         reject_non_default(nan_to_null, "nan_to_null=True")?;
@@ -112,7 +115,7 @@ impl PyDataFrame {
                 for (name, _) in schema.iter() {
                     empty.set_item(name, PyList::empty(schema.py()))?;
                 }
-                return dataframe_from_py(&empty, Some(schema)).map(Self::new);
+                return dataframe_from_py(&empty, Some(schema), strict).map(Self::new);
             }
             return DataFrame::new(Vec::new())
                 .map(Self::new)
@@ -123,7 +126,7 @@ impl PyDataFrame {
                 "DataFrame data currently supports mappings of column names to values",
             )
         })?;
-        dataframe_from_py(columns, schema).map(Self::new)
+        dataframe_from_py(columns, schema, strict).map(Self::new)
     }
 
     #[staticmethod]
@@ -132,7 +135,7 @@ impl PyDataFrame {
         columns: &Bound<'_, PyDict>,
         schema: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        dataframe_from_py(columns, schema).map(Self::new)
+        dataframe_from_py(columns, schema, true).map(Self::new)
     }
 
     #[getter]
@@ -537,6 +540,32 @@ impl PyLazyFrame {
 
 #[pymethods]
 impl PyLazyFrame {
+    #[new]
+    #[pyo3(signature = (data = None, schema = None, *, schema_overrides = None, strict = true, orient = None, infer_schema_length = 100, nan_to_null = false, height = None))]
+    #[allow(clippy::too_many_arguments)] // Mirrors the Polars 1.43.2 constructor.
+    fn py_new(
+        data: Option<&Bound<'_, PyAny>>,
+        schema: Option<&Bound<'_, PyDict>>,
+        schema_overrides: Option<&Bound<'_, PyAny>>,
+        strict: bool,
+        orient: Option<&Bound<'_, PyAny>>,
+        infer_schema_length: Option<usize>,
+        nan_to_null: bool,
+        height: Option<usize>,
+    ) -> PyResult<Self> {
+        PyDataFrame::py_new(
+            data,
+            schema,
+            schema_overrides,
+            strict,
+            orient,
+            infer_schema_length,
+            nan_to_null,
+            height,
+        )?
+        .lazy()
+    }
+
     #[staticmethod]
     fn scan_csv(path: PathBuf) -> PyResult<Self> {
         LazyFrame::scan_csv(path)
@@ -1558,11 +1587,16 @@ impl PyListNamespace {
 fn dataframe_from_py(
     columns: &Bound<'_, PyDict>,
     schema: Option<&Bound<'_, PyDict>>,
+    strict: bool,
 ) -> PyResult<DataFrame> {
     let mut series = Vec::with_capacity(columns.len());
     for (name, values) in columns.iter() {
         let name = name.extract::<String>()?;
-        let kind = schema_kind(schema, &name)?.unwrap_or_else(|| infer_kind(&values));
+        let kind = if strict {
+            schema_kind(schema, &name)?.unwrap_or_else(|| infer_kind(&values))
+        } else {
+            nonstrict_numeric_kind(&values)?
+        };
         series.push(series_from_py(&name, &values, kind)?);
     }
     DataFrame::new(series).map_err(dataframe_err)
@@ -1636,6 +1670,38 @@ fn schema_kind(schema: Option<&Bound<'_, PyDict>>, name: &str) -> PyResult<Optio
             "unsupported DataFrame schema for column '{name}': {other}"
         ))),
     }
+}
+
+/// Find a common type across every non-null numeric value in a reusable sequence.
+fn nonstrict_numeric_kind(values: &Bound<'_, PyAny>) -> PyResult<ColumnKind> {
+    if !(values.is_instance_of::<PyList>() || values.is_instance_of::<PyTuple>()) {
+        return Err(PyNotImplementedError::new_err(
+            "strict=False requires numeric list or tuple columns",
+        ));
+    }
+    let mut kind = ColumnKind::Null;
+    for item in values.try_iter()? {
+        let item = item?;
+        if item.is_none() {
+            continue;
+        }
+        if item.is_instance_of::<pyo3::types::PyFloat>() {
+            kind = ColumnKind::Float64;
+        } else if item.is_instance_of::<PyBool>() {
+            if kind == ColumnKind::Null {
+                kind = ColumnKind::Boolean;
+            }
+        } else if item.extract::<i64>().is_ok() {
+            if kind != ColumnKind::Float64 {
+                kind = ColumnKind::Int64;
+            }
+        } else {
+            return Err(PyNotImplementedError::new_err(
+                "strict=False supports Boolean, Int64, Float64 and null values",
+            ));
+        }
+    }
+    Ok(kind)
 }
 
 fn infer_kind(values: &Bound<'_, PyAny>) -> ColumnKind {
@@ -1947,7 +2013,7 @@ mod tests {
             columns.set_item("flag", [None::<bool>]).unwrap();
             let schema = PyDict::new(py);
             schema.set_item("flag", "boolean").unwrap();
-            let frame = super::dataframe_from_py(&columns, Some(&schema)).unwrap();
+            let frame = super::dataframe_from_py(&columns, Some(&schema), true).unwrap();
             assert_eq!(
                 frame.schema().field(0).data_type(),
                 &arrow::datatypes::DataType::Boolean

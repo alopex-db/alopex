@@ -246,7 +246,7 @@ def test_polars_1432_unsupported_options_are_explicitly_rejected():
     frame = DataFrame({"a": [1, 2]})
 
     with pytest.raises(NotImplementedError):
-        DataFrame({"a": [1]}, strict=False)
+        DataFrame({"a": ["a", 1]}, strict=False)
     with pytest.raises(NotImplementedError):
         frame.explode("a", keep_nulls=False)
     with pytest.raises(NotImplementedError):
