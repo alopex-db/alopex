@@ -84,6 +84,14 @@
     },
     {
       "surface": "DataFrame",
+      "api": "DataFrame.join",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_dataframe_eager_join.py#test_eager_join_against_polars",
+      "issue": 722,
+      "notes": "Six keyed join strategies and nullable composite keys have value and column-order coverage. Additional options and performance remain unqualified."
+    },
+    {
+      "surface": "DataFrame",
       "api": "DataFrame.to_dict",
       "status": "implemented-compatible",
       "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
@@ -1010,8 +1018,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.join",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_dataframe_eager_join.py#test_eager_join_against_polars",
+      "issue": 722,
+      "notes": "Six keyed join strategies and nullable composite keys have value and column-order coverage. Additional options and performance remain unqualified."
     },
     {
       "surface": "DataFrame",
