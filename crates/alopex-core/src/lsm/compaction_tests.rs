@@ -318,3 +318,71 @@ fn tombstone_is_kept_while_a_table_outside_the_compaction_may_hold_an_older_valu
     assert_eq!(tx.get(&doomed).unwrap(), None);
     assert!(tx.scan_prefix(b"k:").unwrap().all(|(k, _)| k != doomed));
 }
+
+#[test]
+fn full_compaction_leaves_one_level_with_only_live_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = Model::new();
+    {
+        let store = open(dir.path());
+        // Interleave writes and size-triggered compaction so versions and
+        // tombstones end up spread over several levels.
+        for round in 0..12 {
+            write_round(&store, &mut model, round, 150);
+            if round % 3 == 2 {
+                store.compact().unwrap();
+            }
+        }
+        // The newest rounds stay in L0 on top of the compacted levels, with
+        // their tombstones and the values they shadow below them.
+        for round in 12..14 {
+            write_round(&store, &mut model, round, 150);
+        }
+        let before = total_entries(&store);
+        assert!(
+            before > model.len() as u64,
+            "the setup leaves garbage behind: {before} > {}",
+            model.len()
+        );
+
+        store.compact_all().unwrap();
+        let sizes = level_sizes(&store);
+        assert_eq!(
+            sizes.iter().filter(|count| **count > 0).count(),
+            1,
+            "everything sits in one level: {sizes:?}"
+        );
+        assert_eq!(total_entries(&store), model.len() as u64);
+        let mut latest = store.begin(TxnMode::ReadOnly).unwrap();
+        expect(&store, &mut latest, &model, 150);
+        drop(latest);
+
+        // Writes after a full compaction still land and compact normally.
+        write_round(&store, &mut model, 14, 150);
+        store.compact_all().unwrap();
+        assert_eq!(total_entries(&store), model.len() as u64);
+        store.close().unwrap();
+    }
+    let store = open(dir.path());
+    let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+    expect(&store, &mut tx, &model, 150);
+}
+
+#[test]
+fn full_compaction_keeps_values_a_live_snapshot_still_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path());
+    let mut model = Model::new();
+    for round in 0..4 {
+        write_round(&store, &mut model, round, 60);
+    }
+    let mut pinned = store.begin(TxnMode::ReadOnly).unwrap();
+    let pinned_model = model.clone();
+    for round in 4..8 {
+        write_round(&store, &mut model, round, 60);
+    }
+    store.compact_all().unwrap();
+    expect(&store, &mut pinned, &pinned_model, 60);
+    let mut latest = store.begin(TxnMode::ReadOnly).unwrap();
+    expect(&store, &mut latest, &model, 60);
+}

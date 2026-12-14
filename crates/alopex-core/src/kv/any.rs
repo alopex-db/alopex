@@ -63,6 +63,16 @@ impl AnyKV {
         }
     }
 
+    /// Manual full compaction (no-op for in-memory stores).
+    pub fn compact_all(&self) -> Result<()> {
+        match self {
+            Self::Memory(_) => Ok(()),
+            Self::Lsm(kv) => kv.compact_all(),
+            #[cfg(feature = "s3")]
+            Self::S3(kv) => kv.inner().compact_all(),
+        }
+    }
+
     /// 単一 `.alopex` ファイルへ収束する（対象外のバックエンドでは no-op）。
     pub fn converge(&self) -> Result<()> {
         match self {

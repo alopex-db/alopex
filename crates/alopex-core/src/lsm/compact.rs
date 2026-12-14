@@ -199,7 +199,7 @@ impl LsmKV {
             let Some(plan) = planner.pick_plan(&levels) else {
                 break;
             };
-            self.run_compaction(&levels, &plan)?;
+            self.run_compaction(&levels, &plan, true)?;
             changed = true;
         }
         if changed {
@@ -210,7 +210,79 @@ impl LsmKV {
         Ok(changed)
     }
 
-    fn run_compaction(&self, levels: &[Vec<SSTableMeta>], plan: &CompactionPlan) -> Result<()> {
+    /// Manual full compaction (RocksDB `CompactRange` over the whole key space with
+    /// bottommost-level compaction forced; Pebble `DB.Compact`).
+    ///
+    /// Pushes every table down level by level to the deepest level holding data, then
+    /// rewrites that level, so every tombstone and shadowed version no live snapshot can see
+    /// is dropped. Size-triggered compaction leaves those in place until a level outgrows its
+    /// target, which after a bulk rewrite (such as moving rows to new keys) can be never.
+    /// Same locking contract as [`Self::compact_locked`].
+    pub(super) fn compact_all_locked(&self) -> Result<bool> {
+        let mut changed = false;
+        let bottom = {
+            let levels = self.levels.read().expect("lsm levels lock poisoned");
+            match levels.iter().rposition(|level| !level.is_empty()) {
+                Some(bottom) => bottom,
+                None => return Ok(false),
+            }
+        };
+        for level in 0..bottom {
+            let levels = self
+                .levels
+                .read()
+                .expect("lsm levels lock poisoned")
+                .clone();
+            if levels[level].is_empty() {
+                continue;
+            }
+            let input_ids: Vec<u64> = levels[level].iter().map(|meta| meta.id).collect();
+            let overlapping_output_ids: Vec<u64> = levels[level + 1]
+                .iter()
+                .filter(|next| {
+                    levels[level]
+                        .iter()
+                        .any(|input| input.key_range.overlaps(&next.key_range))
+                })
+                .map(|meta| meta.id)
+                .collect();
+            let plan = CompactionPlan {
+                input_level: level,
+                output_level: level + 1,
+                input_ids,
+                overlapping_output_ids,
+            };
+            self.run_compaction(&levels, &plan, true)?;
+            changed = true;
+        }
+        let levels = self
+            .levels
+            .read()
+            .expect("lsm levels lock poisoned")
+            .clone();
+        if !levels[bottom].is_empty() {
+            let plan = CompactionPlan {
+                input_level: bottom,
+                output_level: bottom,
+                input_ids: levels[bottom].iter().map(|meta| meta.id).collect(),
+                overlapping_output_ids: Vec::new(),
+            };
+            self.run_compaction(&levels, &plan, false)?;
+            changed = true;
+        }
+        if changed {
+            self.dirty.store(true, Ordering::Relaxed);
+            self.container_current.store(false, Ordering::Relaxed);
+        }
+        Ok(changed)
+    }
+
+    fn run_compaction(
+        &self,
+        levels: &[Vec<SSTableMeta>],
+        plan: &CompactionPlan,
+        allow_trivial_move: bool,
+    ) -> Result<()> {
         let started = Instant::now();
         let input_ids: HashSet<u64> = plan
             .input_ids
@@ -231,7 +303,10 @@ impl LsmKV {
 
         // Trivial move (fjall): nothing in the output level overlaps and the inputs are
         // disjoint, so the tables keep their bytes and only change level.
-        if plan.overlapping_output_ids.is_empty() && pairwise_disjoint(&inputs) {
+        if allow_trivial_move
+            && plan.overlapping_output_ids.is_empty()
+            && pairwise_disjoint(&inputs)
+        {
             let mut guard = self.levels.write().expect("lsm levels lock poisoned");
             let moved: Vec<SSTableMeta> = guard[plan.input_level]
                 .iter()

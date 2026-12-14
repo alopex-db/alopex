@@ -1452,6 +1452,20 @@ impl LsmKV {
         Ok(())
     }
 
+    /// Manual full compaction: flushes the MemTables, pushes every table to the bottom
+    /// level and rewrites it, dropping every tombstone and shadowed version that no live
+    /// snapshot can see. For use after a bulk rewrite of many keys; the result reaches the
+    /// `.alopex` container at the next converge.
+    pub fn compact_all(&self) -> Result<()> {
+        let _snapshot_writer = self.owned_snapshot_gate.acquire_writer();
+        let _guard = self.commit_lock.lock().expect("lsm commit_lock poisoned");
+        self.flush_inner()?;
+        self.persist_immutable_memtables()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.compact_all_locked()?;
+        Ok(())
+    }
+
     /// メトリクスを取得する。
     pub fn metrics(&self) -> LsmMetricsSnapshot {
         // Atomic カウンタの値を取得し、スナップショットに補完情報を足す。
