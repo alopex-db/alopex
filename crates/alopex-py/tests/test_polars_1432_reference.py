@@ -179,6 +179,30 @@ def test_polars_1432_dataframe_lazy_and_error_contracts():
         pl.DataFrame(columns).lazy().select("missing").collect()
 
 
+@pytest.mark.parametrize("rows", [0, 5])
+def test_parquet_string_concat_matches_polars_across_batches(tmp_path, rows):
+    import polars as pl
+
+    path = tmp_path / "offsets.parquet"
+    source = pl.DataFrame({"id": [1, 2, 3, 4, 5], "text": ["猫", None, "", "naïve", "🙂"]})
+    source.head(rows).write_parquet(path, row_group_size=2)
+    expected = pl.scan_parquet(path).select(
+        "id", pl.concat_str("text", pl.lit("!")).alias("label")
+    ).collect().to_dict(as_series=False)
+    lazy = LazyFrame.scan_parquet(str(path)).select(
+        col("id"), concat_str("text", lit("!")).alias("label")
+    )
+    assert lazy.collect().to_dict(as_series=False) == expected
+    actual = {"id": [], "label": []}
+    with lazy.collect_batches(chunk_size=2) as batches:
+        for batch in batches:
+            values = batch.to_dict(as_series=False)
+            assert list(values) == list(expected)
+            for name in actual:
+                actual[name].extend(values[name])
+    assert actual == expected
+
+
 def test_polars_1432_csv_parquet_and_streaming_contracts(tmp_path):
     import polars as pl
 
@@ -208,26 +232,3 @@ def test_polars_1432_csv_parquet_and_streaming_contracts(tmp_path):
             alopex_rows = sum(batch.height for batch in batches)
         polars_rows = sum(batch.height for batch in polars_lazy.collect_batches())
         assert alopex_rows == polars_rows == expected.height
-
-@pytest.mark.parametrize("rows", [0, 5])
-def test_parquet_string_concat_matches_polars_across_batches(tmp_path, rows):
-    import polars as pl
-
-    path = tmp_path / "offsets.parquet"
-    source = pl.DataFrame({"id": [1, 2, 3, 4, 5], "text": ["猫", None, "", "naïve", "🙂"]})
-    source.head(rows).write_parquet(path, row_group_size=2)
-    expected = pl.scan_parquet(path).select(
-        "id", pl.concat_str("text", pl.lit("!")).alias("label")
-    ).collect().to_dict(as_series=False)
-    lazy = LazyFrame.scan_parquet(str(path)).select(
-        col("id"), concat_str("text", lit("!")).alias("label")
-    )
-    assert lazy.collect().to_dict(as_series=False) == expected
-    actual = {"id": [], "label": []}
-    with lazy.collect_batches(chunk_size=2) as batches:
-        for batch in batches:
-            values = batch.to_dict(as_series=False)
-            assert list(values) == list(expected)
-            for name in actual:
-                actual[name].extend(values[name])
-    assert actual == expected

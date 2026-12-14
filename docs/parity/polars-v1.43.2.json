@@ -501,7 +501,8 @@
         "return-type",
         "value",
         "error"
-      ]
+      ],
+      "notes": "Parquet Utf8/LargeUtf8 concatenation is exercised by test_parquet_string_concat_matches_polars_across_batches for empty and multi-batch inputs."
     },
     {
       "surface": "function",
@@ -7598,7 +7599,8 @@
         "return-type",
         "value",
         "error"
-      ]
+      ],
+      "notes": "Parquet Utf8/LargeUtf8 concatenation is exercised by test_parquet_string_concat_matches_polars_across_batches for empty and multi-batch inputs."
     },
     {
       "surface": "function",
