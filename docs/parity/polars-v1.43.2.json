@@ -261,6 +261,30 @@
     },
     {
       "surface": "DataFrame",
+      "api": "DataFrame.select",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.filter",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.with_columns",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
+    },
+    {
+      "surface": "DataFrame",
       "api": "DataFrame.lazy",
       "status": "implemented-compatible",
       "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
@@ -734,8 +758,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.filter",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
     },
     {
       "surface": "DataFrame",
@@ -1191,8 +1216,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.select",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
     },
     {
       "surface": "DataFrame",
@@ -1481,8 +1507,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.with_columns",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
     },
     {
       "surface": "DataFrame",
