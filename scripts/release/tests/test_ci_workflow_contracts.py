@@ -567,6 +567,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn('if not manifest.is_relative_to(root) or not manifest.is_file():', workflow)
         self.assertIn('name: Select trusted dependency duplication policy', workflow)
         self.assertIn('python3 scripts/release/select_trusted_deny_config.py', workflow)
+        self.assertIn('--staged-lock audit-input/Cargo.lock', workflow)
         self.assertIn('--output trusted-deny.toml', workflow)
         self.assertIn('manifest-path: audit-input/Cargo.toml', workflow)
         self.assertIn('arguments: --all-features --locked --config trusted-deny.toml', workflow)
