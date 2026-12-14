@@ -35,7 +35,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 use crate::lsm::buffer_pool::{BlockId, BufferPool, DataBlock};
@@ -426,11 +426,13 @@ impl BloomFilter {
     }
 
     fn hashes(&self, key: &[u8]) -> (u32, u32) {
-        let h1 = crc32fast::hash(key);
-        let mut tmp = Vec::with_capacity(key.len() + 1);
-        tmp.extend_from_slice(key);
-        tmp.push(0xA5);
-        let h2 = crc32fast::hash(&tmp);
+        // Same values as hashing `key ++ [0xA5]` (the persisted bit layout depends on them),
+        // without allocating a copy of the key on every probe.
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(key);
+        let h1 = hasher.clone().finalize();
+        hasher.update(&[0xA5]);
+        let h2 = hasher.finalize();
         (h1, h2.max(1))
     }
 
@@ -1120,6 +1122,8 @@ pub struct SSTableReader {
     index: Vec<SSTableIndexEntry>,
     bloom: Option<BloomFilter>,
     compressor: Box<dyn Compressor>,
+    /// Blocks are stored uncompressed, so a cached block can be decoded in place.
+    uncompressed: bool,
 }
 
 impl SSTableReader {
@@ -1154,6 +1158,7 @@ impl SSTableReader {
             index,
             bloom,
             compressor,
+            uncompressed: compression == CompressionType::None,
         })
     }
 
@@ -1237,7 +1242,7 @@ impl SSTableReader {
             }
             if key <= block_meta.last_key.as_slice() {
                 let block = self.read_block_cached(buffer_pool, metrics, file_id, idx)?;
-                let (entry_count, payload) = self.decompress_block_entries(&block)?;
+                let (entry_count, payload) = self.decompress_block_entries(block.as_slice())?;
                 if let Some(found) =
                     find_in_encoded_entries(&payload, entry_count, key, read_timestamp)?
                 {
@@ -1255,7 +1260,7 @@ impl SSTableReader {
         metrics: Option<&LsmMetrics>,
         file_id: u64,
         idx: usize,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Arc<DataBlock>> {
         let entry = self
             .index
             .get(idx)
@@ -1267,7 +1272,8 @@ impl SSTableReader {
                 block_offset: entry.offset,
             };
             if let Some(hit) = pool.get(&id) {
-                return Ok(hit.as_slice().to_vec());
+                // Share the cached block instead of copying it on every hit.
+                return Ok(hit);
             }
         }
 
@@ -1291,14 +1297,15 @@ impl SSTableReader {
             return Err(Error::ChecksumMismatch);
         }
 
+        let block = Arc::new(DataBlock::new(bytes));
         if let Some(pool) = buffer_pool {
             let id = BlockId {
                 file_id,
                 block_offset: entry.offset,
             };
-            let _ = pool.put(id, Arc::new(DataBlock::new(bytes.clone())));
+            let _ = pool.put(id, Arc::clone(&block));
         }
-        Ok(bytes)
+        Ok(block)
     }
 
     fn decode_block_entries(&mut self, block: &[u8]) -> Result<Vec<SSTableEntry>> {
@@ -1306,7 +1313,10 @@ impl SSTableReader {
         decode_entries(&payload, entry_count)
     }
 
-    fn decompress_block_entries(&mut self, block: &[u8]) -> Result<(usize, Vec<u8>)> {
+    fn decompress_block_entries<'b>(
+        &mut self,
+        block: &'b [u8],
+    ) -> Result<(usize, std::borrow::Cow<'b, [u8]>)> {
         if block.len() < 4 + 4 + 4 {
             return Err(Error::InvalidFormat("SSTable block too small".into()));
         }
@@ -1315,11 +1325,15 @@ impl SSTableReader {
         let uncompressed_len =
             u32::from_le_bytes(block[4..8].try_into().expect("fixed slice length")) as usize;
         let payload = &block[8..block.len() - 4];
+        if self.uncompressed {
+            // The stored payload is already the encoded entries; decode it in place.
+            return Ok((entry_count, std::borrow::Cow::Borrowed(payload)));
+        }
         let decompressed = self
             .compressor
             .decompress(payload, uncompressed_len)
             .map_err(|e| Error::InvalidFormat(format!("SSTable decompression failed: {e:?}")))?;
-        Ok((entry_count, decompressed))
+        Ok((entry_count, std::borrow::Cow::Owned(decompressed)))
     }
 
     /// Scan keys with the given prefix, returning the latest visible version per key.
@@ -1419,7 +1433,7 @@ impl SSTableReader {
                 continue;
             }
             let block = self.read_block_cached(buffer_pool, metrics, file_id, block_idx)?;
-            let entries = self.decode_block_entries(&block)?;
+            let entries = self.decode_block_entries(block.as_slice())?;
             for e in entries {
                 if e.key.as_slice() < start {
                     continue;
@@ -1447,7 +1461,8 @@ impl SSTableReader {
 /// intentionally separate from the legacy `scan_*` helpers above, which return a complete
 /// `Vec` for compatibility callers.  Owned sessions advance this cursor one key at a time.
 pub struct SSTableCursor {
-    reader: SSTableReader,
+    reader: Arc<Mutex<SSTableReader>>,
+    block_count: usize,
     file_id: u64,
     read_timestamp: u64,
     start: Key,
@@ -1469,14 +1484,39 @@ impl SSTableCursor {
         read_timestamp: u64,
     ) -> Result<Self> {
         let reader = SSTableReader::open(path)?;
-        let mut next_block = 0;
-        while next_block < reader.index.len()
-            && reader.index[next_block].last_key.as_slice() < start.as_slice()
-        {
-            next_block += 1;
-        }
+        Self::open_shared(
+            Arc::new(Mutex::new(reader)),
+            file_id,
+            start,
+            end,
+            read_timestamp,
+        )
+    }
+
+    /// Open a cursor over `[start, end)` on an already-validated, shared reader.
+    ///
+    /// The reader is locked only while a block is read and decoded, so several cursors and point
+    /// lookups can share one open file.
+    pub fn open_shared(
+        reader: Arc<Mutex<SSTableReader>>,
+        file_id: u64,
+        start: Key,
+        end: Option<Key>,
+        read_timestamp: u64,
+    ) -> Result<Self> {
+        let (next_block, block_count) = {
+            let guard = reader
+                .lock()
+                .map_err(|_| Error::InvalidFormat("SSTable reader lock poisoned".into()))?;
+            // First block whose last key is not below `start`.
+            let next_block = guard
+                .index
+                .partition_point(|block| block.last_key.as_slice() < start.as_slice());
+            (next_block, guard.index.len())
+        };
         Ok(Self {
             reader,
+            block_count,
             file_id,
             read_timestamp,
             start,
@@ -1501,17 +1541,22 @@ impl SSTableCursor {
 
         loop {
             if self.entry_index == self.entries.len() {
-                if self.next_block == self.reader.index.len() {
+                if self.next_block == self.block_count {
                     self.exhausted = true;
                     return Ok(None);
                 }
-                let block = self.reader.read_block_cached(
+                let mut reader = self
+                    .reader
+                    .lock()
+                    .map_err(|_| Error::InvalidFormat("SSTable reader lock poisoned".into()))?;
+                let block = reader.read_block_cached(
                     Some(buffer_pool),
                     Some(metrics),
                     self.file_id,
                     self.next_block,
                 )?;
-                self.entries = self.reader.decode_block_entries(&block)?;
+                self.entries = reader.decode_block_entries(block.as_slice())?;
+                drop(reader);
                 self.entry_index = 0;
                 self.next_block += 1;
             }
@@ -1916,7 +1961,11 @@ mod tests {
             CompressionType::None,
             256,
         );
-        let original = reader.read_block_cached(None, None, 0, 0).unwrap();
+        let original = reader
+            .read_block_cached(None, None, 0, 0)
+            .unwrap()
+            .as_slice()
+            .to_vec();
         let second = 8 + 25 + 1 + 1;
         for case in 0..6 {
             let mut block = original.clone();

@@ -19,6 +19,8 @@ pub mod overflow;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod publication_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod read_path_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod scan_tests;
 pub mod sstable;
 pub mod wal;
@@ -206,7 +208,11 @@ struct SSTableReaderCache {
 }
 
 impl SSTableReaderCache {
-    fn get_or_open(&self, file_id: u64, path: &Path) -> Result<Arc<Mutex<SSTableReader>>> {
+    fn get_or_open(
+        &self,
+        file_id: u64,
+        path: impl FnOnce() -> PathBuf,
+    ) -> Result<Arc<Mutex<SSTableReader>>> {
         {
             let cache = self
                 .readers
@@ -219,7 +225,17 @@ impl SSTableReaderCache {
 
         #[cfg(feature = "test-utils")]
         record_test_sstable_open();
-        let opened = Arc::new(Mutex::new(SSTableReader::open(path)?));
+        let opened = Arc::new(Mutex::new(SSTableReader::open(&path())?));
+        self.insert(file_id, opened)
+    }
+
+    /// Keep an already-validated reader (for example one opened while loading levels) so the
+    /// first lookup does not re-read and re-checksum the whole file.
+    fn insert(
+        &self,
+        file_id: u64,
+        opened: Arc<Mutex<SSTableReader>>,
+    ) -> Result<Arc<Mutex<SSTableReader>>> {
         let mut cache = self
             .readers
             .lock()
@@ -778,7 +794,13 @@ impl LsmKV {
         };
         let wal_used_bytes = wal_writer.used_bytes();
         let next_sstable_id = next_sstable_id_from_dir(&sst_dir)?;
-        let levels = load_sstable_levels(&sst_dir, config.compaction.max_levels)?;
+        let (levels, opened_readers) = load_sstable_levels(&sst_dir, config.compaction.max_levels)?;
+        let sstable_readers = SSTableReaderCache::default();
+        for (file_id, reader) in opened_readers {
+            // Loading already validated each file; keep the reader so the first lookup after
+            // open does not read and checksum the whole file a second time.
+            sstable_readers.insert(file_id, Arc::new(Mutex::new(reader)))?;
+        }
 
         let store = Self {
             wal: RwLock::new(wal_writer),
@@ -786,7 +808,7 @@ impl LsmKV {
             immutable_memtables: RwLock::new(VecDeque::new()),
             levels: RwLock::new(levels),
             buffer_pool: BufferPool::new(config.buffer_pool),
-            sstable_readers: SSTableReaderCache::default(),
+            sstable_readers,
             metrics: Arc::clone(&metrics),
             ts_oracle: TimestampOracle::new(next_ts),
             txn_manager: LsmTxnManager::default(),
@@ -1282,8 +1304,10 @@ impl LsmKV {
 
     /// Return a shared, already-validated reader for `file_id`.
     fn sstable_reader(&self, file_id: u64) -> Result<Arc<Mutex<SSTableReader>>> {
+        // Build the path only on a miss: formatting it on every probe dominated the cost of
+        // a point lookup that the Bloom filter rejects.
         self.sstable_readers
-            .get_or_open(file_id, &self.sstable_path_for(file_id))
+            .get_or_open(file_id, || self.sstable_path_for(file_id))
     }
 
     fn persist_immutable_memtables(&self) -> Result<()> {
@@ -1610,11 +1634,11 @@ impl LsmKV {
             }
         }
 
-        // SSTable を探索（L0 → L1..Ln）。
+        // SSTable を探索（L0 → L1..Ln）。各レベル内は新しい表から見る。
         let levels = self.levels.read().expect("lsm levels lock poisoned");
         let mut best: Option<crate::lsm::memtable::MemTableEntry> = None;
         for level in levels.iter() {
-            for meta in level.iter() {
+            for meta in level.iter().rev() {
                 // Skip tables that provably cannot hold the key before paying for
                 // an open, which validates the whole file.
                 if !meta.key_range.contains(key) {
@@ -1626,6 +1650,9 @@ impl LsmKV {
                 let Ok(mut reader) = reader.lock() else {
                     continue;
                 };
+                if !table_may_beat(&reader, read_timestamp, best.as_ref()) {
+                    continue;
+                }
                 let Ok(found) = reader.get_with_buffer_pool(
                     &self.buffer_pool,
                     &self.metrics,
@@ -1687,12 +1714,15 @@ impl LsmKV {
         let levels = self.levels.read().expect("lsm levels lock poisoned");
         let mut best: Option<MemTableEntry> = None;
         for level in levels.iter() {
-            for meta in level {
+            for meta in level.iter().rev() {
                 if !meta.key_range.contains(key) {
                     continue;
                 }
                 let reader = self.sstable_reader(meta.id)?;
                 let mut reader = reader.lock().expect("lsm sstable reader lock poisoned");
+                if !table_may_beat(&reader, read_timestamp, best.as_ref()) {
+                    continue;
+                }
                 let Some(found) = reader.get_with_buffer_pool(
                     &self.buffer_pool,
                     &self.metrics,
@@ -1739,18 +1769,12 @@ impl LsmKV {
             levels
                 .iter()
                 .flatten()
-                .map(|meta| {
-                    (
-                        meta.id,
-                        self.sstable_path_for(meta.id),
-                        meta.key_range.clone(),
-                    )
-                })
+                .map(|meta| (meta.id, meta.key_range.clone()))
                 .collect::<Vec<_>>()
         };
 
         let mut cursors = Vec::new();
-        for (file_id, path, key_range) in tables {
+        for (file_id, key_range) in tables {
             if key_range.last_key.as_slice() < bounds.start().as_slice()
                 || bounds
                     .end()
@@ -1758,10 +1782,10 @@ impl LsmKV {
             {
                 continue;
             }
-            #[cfg(feature = "test-utils")]
-            record_test_sstable_open();
-            cursors.push(SSTableCursor::open(
-                &path,
+            // Share the cached, already-validated reader instead of re-opening (and
+            // re-checksumming) the whole file for every cursor.
+            cursors.push(SSTableCursor::open_shared(
+                self.sstable_reader(file_id)?,
                 file_id,
                 bounds.start().clone(),
                 bounds.end().cloned(),
@@ -1830,12 +1854,12 @@ impl LsmKV {
         let _snapshot_writer = self.owned_snapshot_gate.acquire_writer();
         let _commit_guard = self.commit_lock.lock().expect("lsm commit_lock poisoned");
         for key in read_set {
-            if self.latest_timestamp(key) > start_ts {
+            if self.has_version_after(key, start_ts) {
                 return Err(Error::TxnConflict);
             }
         }
         for key in write_set.keys() {
-            if self.latest_timestamp(key) > start_ts {
+            if self.has_version_after(key, start_ts) {
                 return Err(Error::TxnConflict);
             }
         }
@@ -1949,15 +1973,64 @@ impl LsmKV {
         Ok(())
     }
 
-    fn latest_timestamp(&self, key: &[u8]) -> u64 {
-        let mut best: Option<(u64, u64)> = None;
-        if let Some(e) = self.get_visible_at(key, u64::MAX) {
-            best = Some((e.timestamp, e.sequence));
+    /// OCC validation: whether `key` has a committed version newer than `after_ts`.
+    ///
+    /// Equivalent to `latest_timestamp(key) > after_ts`, but an SSTable whose newest version is
+    /// not newer than `after_ts` cannot change the answer, so it is not probed at all. Tables
+    /// flushed before the transaction began are skipped this way, which keeps commit validation of
+    /// a large read set from touching disk.
+    fn has_version_after(&self, key: &[u8], after_ts: u64) -> bool {
+        if let Some(e) = self
+            .active_memtable
+            .read()
+            .expect("lsm active_memtable lock poisoned")
+            .get(key, u64::MAX)
+        {
+            return e.timestamp > after_ts;
         }
-        match best {
-            Some((ts, _seq)) => ts,
-            None => 0,
+        {
+            let imm = self
+                .immutable_memtables
+                .read()
+                .expect("lsm immutable_memtables lock poisoned");
+            for t in imm.iter().rev() {
+                if let Some(e) = t.get(key, u64::MAX) {
+                    return e.timestamp > after_ts;
+                }
+            }
         }
+        let levels = self.levels.read().expect("lsm levels lock poisoned");
+        for level in levels.iter() {
+            for meta in level.iter().rev() {
+                if !meta.key_range.contains(key) {
+                    continue;
+                }
+                let Ok(reader) = self.sstable_reader(meta.id) else {
+                    continue;
+                };
+                let Ok(mut reader) = reader.lock() else {
+                    continue;
+                };
+                if reader.entry_count() > 0
+                    && reader.min_timestamp() <= reader.max_timestamp()
+                    && reader.max_timestamp() <= after_ts
+                {
+                    continue;
+                }
+                if let Ok(Some(found)) = reader.get_with_buffer_pool(
+                    &self.buffer_pool,
+                    &self.metrics,
+                    meta.id,
+                    key,
+                    u64::MAX,
+                ) {
+                    if found.timestamp > after_ts {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn scan_prefix_visible(
@@ -1998,9 +2071,17 @@ impl LsmKV {
         }
 
         // SSTable もマージ（L0→Ln、同一キーは新しい timestamp/sequence を採用）。
+        let prefix_end = lexical_prefix_end(prefix);
         let levels = self.levels.read().expect("lsm levels lock poisoned");
         for level in levels.iter() {
             for meta in level.iter() {
+                if meta.key_range.last_key.as_slice() < prefix
+                    || prefix_end
+                        .as_ref()
+                        .is_some_and(|end| meta.key_range.first_key.as_slice() >= end.as_slice())
+                {
+                    continue;
+                }
                 let Ok(reader) = self.sstable_reader(meta.id) else {
                     continue;
                 };
@@ -2084,10 +2165,18 @@ impl LsmKV {
         let levels = self.levels.read().expect("lsm levels lock poisoned");
         for level in levels.iter() {
             for meta in level.iter() {
-                let path = self.sstable_path_for(meta.id);
-                #[cfg(feature = "test-utils")]
-                record_test_sstable_open();
-                let Ok(mut reader) = SSTableReader::open(&path) else {
+                // A table outside [start, end) contributes nothing; skip it before touching it.
+                if meta.key_range.last_key.as_slice() < start
+                    || (!end.is_empty() && meta.key_range.first_key.as_slice() >= end)
+                {
+                    continue;
+                }
+                // Reuse the validated reader: opening one re-reads and re-checksums the whole
+                // file, which made every range scan cost the size of every live SSTable.
+                let Ok(reader) = self.sstable_reader(meta.id) else {
+                    continue;
+                };
+                let Ok(mut reader) = reader.lock() else {
                     continue;
                 };
                 let Ok(entries) = reader.scan_range_with_buffer_pool(
@@ -2196,10 +2285,37 @@ fn next_sstable_id_from_dir(dir: &Path) -> Result<u64> {
     Ok(max_id.saturating_add(1))
 }
 
-fn load_sstable_levels(dir: &Path, max_levels: usize) -> Result<Vec<Vec<SSTableMeta>>> {
+/// Whether `reader` can still hold the version a point lookup at `read_timestamp` returns.
+///
+/// A table whose every version is newer than the snapshot has nothing visible, and a table whose
+/// newest version is older than the best candidate found so far cannot replace it (ties on the
+/// timestamp are still probed because the sequence breaks them). Footer timestamps are written by
+/// [`SSTableWriter`] for every table, so this only skips work, never a visible version.
+fn table_may_beat(
+    reader: &SSTableReader,
+    read_timestamp: u64,
+    best: Option<&MemTableEntry>,
+) -> bool {
+    if reader.entry_count() == 0 || reader.min_timestamp() > reader.max_timestamp() {
+        return true;
+    }
+    if reader.min_timestamp() > read_timestamp {
+        return false;
+    }
+    match best {
+        Some(best) => reader.max_timestamp() >= best.timestamp,
+        None => true,
+    }
+}
+
+/// SSTable levels found on disk, plus the readers opened (and validated) while finding them.
+type LoadedLevels = (Vec<Vec<SSTableMeta>>, Vec<(u64, SSTableReader)>);
+
+fn load_sstable_levels(dir: &Path, max_levels: usize) -> Result<LoadedLevels> {
     let mut levels = vec![Vec::new(); max_levels];
+    let mut readers = Vec::new();
     if max_levels == 0 || !dir.exists() {
-        return Ok(levels);
+        return Ok((levels, readers));
     }
 
     for entry in fs::read_dir(dir)? {
@@ -2235,9 +2351,13 @@ fn load_sstable_levels(dir: &Path, max_levels: usize) -> Result<Vec<Vec<SSTableM
             },
         };
         levels[0].push(meta);
+        readers.push((file_id, reader));
     }
+    // `read_dir` order is unspecified; keep L0 in flush order (file ids only grow) so lookups
+    // that walk it newest-first see the newest table first after a reopen too.
+    levels[0].sort_by_key(|meta| meta.id);
 
-    Ok(levels)
+    Ok((levels, readers))
 }
 
 fn apply_wal_replay(mem: &mut MemTable, entries: &[crate::lsm::wal::WalEntry]) -> u64 {

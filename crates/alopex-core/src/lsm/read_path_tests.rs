@@ -1,0 +1,215 @@
+//! Read-path contracts for versions spread over many SSTables (issue #920, read side).
+//!
+//! Point lookups probe tables newest-first and skip tables that cannot hold a better version,
+//! range scans and owned cursors share the cached readers, and commit validation skips tables
+//! older than the transaction. These tests pin the visible results to a reference model so those
+//! shortcuts can never change what a snapshot sees.
+use super::*;
+use std::collections::BTreeMap;
+
+fn store_at(path: &Path) -> LsmKV {
+    let config = LsmKVConfig {
+        wal: WalConfig {
+            segment_size: 64 * 1024,
+            max_segments: 16,
+            sync_mode: SyncMode::NoSync,
+        },
+        checkpoint: CheckpointConfig {
+            auto_checkpoint: false,
+            ..Default::default()
+        },
+        memtable: MemTableConfig {
+            flush_threshold: usize::MAX,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    LsmKV::open_with_config(path, config).unwrap().0
+}
+
+fn key(i: u32) -> Key {
+    format!("k:{i:04}").into_bytes()
+}
+
+/// Deterministic xorshift so the test needs no extra dependency.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+type Model = BTreeMap<Key, Value>;
+
+fn expect_snapshot(store: &LsmKV, tx: &mut LsmTransaction<'_>, model: &Model, keys: u32) {
+    for i in 0..keys + 2 {
+        assert_eq!(
+            tx.get(&key(i)).unwrap(),
+            model.get(&key(i)).cloned(),
+            "get {i}"
+        );
+    }
+    let all: Vec<(Key, Value)> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    assert_eq!(tx.scan_prefix(b"k:").unwrap().collect::<Vec<_>>(), all);
+    let (lo, hi) = (key(keys / 4), key(keys * 3 / 4));
+    let window: Vec<(Key, Value)> = model
+        .range(lo.clone()..hi.clone())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    assert_eq!(tx.scan_range(&lo, &hi).unwrap().collect::<Vec<_>>(), window);
+    let _ = store;
+}
+
+fn expect_cursor(store: &LsmKV, model: &Model, keys: u32) {
+    let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+    let (lo, hi) = (key(keys / 4), key(keys * 3 / 4));
+    let mut cursor = tx
+        .scan_range_cursor(&lo, &hi)
+        .unwrap()
+        .expect("lsm owns cursors");
+    let mut seen = Vec::new();
+    while let Some(entry) = cursor.next_entry().unwrap() {
+        seen.push(entry);
+    }
+    let window: Vec<(Key, Value)> = model
+        .range(lo..hi)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    assert_eq!(seen, window);
+}
+
+#[test]
+fn snapshots_over_many_overlapping_tables_match_the_model() {
+    const KEYS: u32 = 200;
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_at(dir.path());
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut model = Model::new();
+    let mut snapshots: Vec<(LsmTransaction<'_>, Model)> = Vec::new();
+
+    for round in 0..12u32 {
+        for batch in 0..3 {
+            let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+            for _ in 0..40 {
+                let k = key((rng.next() % u64::from(KEYS)) as u32);
+                if rng.next().is_multiple_of(5) {
+                    tx.delete(k.clone()).unwrap();
+                    model.remove(&k);
+                } else {
+                    let v = format!("r{round}b{batch}:{}", rng.next() % 1000).into_bytes();
+                    tx.put(k.clone(), v.clone()).unwrap();
+                    model.insert(k, v);
+                }
+            }
+            tx.commit_self().unwrap();
+        }
+        // Keep an older snapshot open across later flushes; it must keep seeing its own past.
+        if round % 3 == 0 {
+            snapshots.push((store.begin(TxnMode::ReadOnly).unwrap(), model.clone()));
+        }
+        store.flush().unwrap();
+    }
+    assert!(store.levels.read().unwrap()[0].len() >= 10);
+
+    let mut latest = store.begin(TxnMode::ReadOnly).unwrap();
+    expect_snapshot(&store, &mut latest, &model, KEYS);
+    expect_cursor(&store, &model, KEYS);
+    for (tx, snapshot_model) in &mut snapshots {
+        expect_snapshot(&store, tx, snapshot_model, KEYS);
+    }
+}
+
+#[test]
+fn reopen_keeps_reads_identical() {
+    const KEYS: u32 = 120;
+    let dir = tempfile::tempdir().unwrap();
+    let mut model = Model::new();
+    {
+        let store = store_at(dir.path());
+        let mut rng = Rng(42);
+        for round in 0..6u32 {
+            let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+            for _ in 0..60 {
+                let k = key((rng.next() % u64::from(KEYS)) as u32);
+                let v = format!("r{round}:{}", rng.next() % 100).into_bytes();
+                tx.put(k.clone(), v.clone()).unwrap();
+                model.insert(k, v);
+            }
+            tx.commit_self().unwrap();
+            store.flush().unwrap();
+        }
+    }
+    let store = store_at(dir.path());
+    let ids: Vec<u64> = store.levels.read().unwrap()[0]
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    assert_eq!(ids, sorted, "L0 is kept in flush order after reopen");
+    let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+    expect_snapshot(&store, &mut tx, &model, KEYS);
+    expect_cursor(&store, &model, KEYS);
+}
+
+#[test]
+fn commit_conflicts_still_see_versions_in_newer_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_at(dir.path());
+    let mut seed = store.begin(TxnMode::ReadWrite).unwrap();
+    seed.put(key(1), b"v0".to_vec()).unwrap();
+    seed.commit_self().unwrap();
+    store.flush().unwrap();
+
+    let mut stale = store.begin(TxnMode::ReadWrite).unwrap();
+    assert_eq!(stale.get(&key(1)).unwrap(), Some(b"v0".to_vec()));
+    let mut newer = store.begin(TxnMode::ReadWrite).unwrap();
+    newer.put(key(1), b"v1".to_vec()).unwrap();
+    newer.commit_self().unwrap();
+    // The newer version now lives only in an SSTable flushed after `stale` began.
+    store.flush().unwrap();
+    stale.put(key(2), b"x".to_vec()).unwrap();
+    assert!(matches!(stale.commit_self(), Err(Error::TxnConflict)));
+
+    // A transaction that began after every flush validates without a conflict.
+    let mut fresh = store.begin(TxnMode::ReadWrite).unwrap();
+    assert_eq!(fresh.get(&key(1)).unwrap(), Some(b"v1".to_vec()));
+    fresh.put(key(1), b"v2".to_vec()).unwrap();
+    fresh.commit_self().unwrap();
+}
+
+#[cfg(feature = "test-utils")]
+#[test]
+fn range_scans_and_cursors_open_each_table_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_at(dir.path());
+    for round in 0..4u32 {
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        for i in 0..50 {
+            tx.put(key(round * 50 + i), b"v".to_vec()).unwrap();
+        }
+        tx.commit_self().unwrap();
+        store.flush().unwrap();
+    }
+    let mut warm = store.begin(TxnMode::ReadOnly).unwrap();
+    assert_eq!(warm.scan_range(&key(0), &key(200)).unwrap().count(), 200);
+    drop(warm);
+
+    store.test_reset_sstable_open_count();
+    for _ in 0..3 {
+        let mut tx = store.begin(TxnMode::ReadOnly).unwrap();
+        assert_eq!(tx.scan_range(&key(10), &key(190)).unwrap().count(), 180);
+        let mut cursor = tx.scan_range_cursor(&key(10), &key(190)).unwrap().unwrap();
+        let mut n = 0;
+        while cursor.next_entry().unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 180);
+    }
+    // The reset also empties the reader cache: each table is opened once in total, not once per
+    // scan or cursor (the old path opened 4 tables x 2 readers x 3 rounds = 24 times).
+    assert_eq!(store.test_sstable_open_count(), 4);
+}
