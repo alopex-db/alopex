@@ -15,7 +15,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, TimeUnit};
 use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAnyMethods, PyDict, PyList, PyTuple};
+use pyo3::types::{PyAnyMethods, PyBool, PyDict, PyList, PyTuple};
 
 use crate::embedded::stream::NativeStreamError;
 use crate::embedded::thread_mode::{DatabaseControl, ThreadMode};
@@ -23,6 +23,7 @@ use crate::error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColumnKind {
+    Boolean,
     Utf8,
     Null,
     Float64,
@@ -1546,6 +1547,7 @@ fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
             .extract::<String>()?
     };
     match value.as_str() {
+        "bool" | "boolean" => Ok(ColumnKind::Boolean),
         "utf8" | "str" | "string" => Ok(ColumnKind::Utf8),
         "int64" | "int" => Ok(ColumnKind::Int64),
         "timestamp_micros" | "datetime" => Ok(ColumnKind::TimestampMicros),
@@ -1571,6 +1573,9 @@ fn infer_kind(values: &Bound<'_, PyAny>) -> ColumnKind {
         if item.cast::<PyList>().is_ok() || item.cast::<PyTuple>().is_ok() {
             return ColumnKind::ListUtf8;
         }
+        if item.is_instance_of::<PyBool>() {
+            return ColumnKind::Boolean;
+        }
         if item.extract::<i64>().is_ok() {
             return ColumnKind::Int64;
         }
@@ -1584,6 +1589,12 @@ fn infer_kind(values: &Bound<'_, PyAny>) -> ColumnKind {
 
 fn series_from_py(name: &str, values: &Bound<'_, PyAny>, kind: ColumnKind) -> PyResult<Series> {
     let array: ArrayRef = match kind {
+        ColumnKind::Boolean => {
+            let values = values
+                .try_iter()?
+                .map(|item| item?.extract::<Option<bool>>());
+            Arc::new(BooleanArray::from(values.collect::<PyResult<Vec<_>>>()?))
+        }
         ColumnKind::Utf8 => Arc::new(StringArray::from(py_utf8_values(values)?)),
         ColumnKind::Int64 => Arc::new(Int64Array::from(py_i64_values(values)?)),
         ColumnKind::TimestampMicros => {
@@ -1851,6 +1862,22 @@ mod tests {
         array_to_py_list, DataFrameStreamRegistry, DatabaseControl, PyDataFrame, PyDataFrameStream,
         ThreadMode,
     };
+
+    #[test]
+    fn boolean_schema_preserves_arrow_dtype_for_all_nulls() {
+        Python::initialize();
+        Python::attach(|py| {
+            let columns = PyDict::new(py);
+            columns.set_item("flag", [None::<bool>]).unwrap();
+            let schema = PyDict::new(py);
+            schema.set_item("flag", "boolean").unwrap();
+            let frame = super::dataframe_from_py(&columns, Some(&schema)).unwrap();
+            assert_eq!(
+                frame.schema().field(0).data_type(),
+                &arrow::datatypes::DataType::Boolean
+            );
+        });
+    }
 
     #[test]
     fn dataframe_is_empty_uses_rows_and_checks_lifecycle() {
