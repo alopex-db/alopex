@@ -37,3 +37,33 @@ all release acceptance conditions, or Intel publication. Those remain separate
 #686 checks. In particular, do not call the existing `intel` publication mode
 as a shortcut: it has downstream upload behavior. A passing local record is
 not permission to create tags, publish assets or modify released bytes.
+
+## Candidate producer (no publication)
+
+The existing Python release workflow has a separate `intel-candidate` mode.
+Dispatch it on the exact selected workflow/source commit, with `core_run_id=0`,
+`source_ref=FULL_WORKFLOW_SHA`, and empty tag/publication-retry inputs. Only the
+native Intel candidate job runs; all delivery modes are excluded. Its receipt
+labels the result `native-functional-only`, not full release qualification.
+
+The source's actual workspace version is used. During v0.8.18 development the
+checkout may still declare 0.8.17: do not relabel these artifacts 0.8.18. Repeat
+qualification on the final versioned candidate before accepting the release.
+
+The producer builds the pinned parser source, verifies its target record/archive,
+and generates a candidate-only vendor manifest adding that Intel record. The
+strict resolver's manifest pin and Python native sidecars are staged accordingly;
+no local-build override or fictional stable tag is used. `build-inputs.json`
+binds the original source/tree/lock, original and staged parser manifest, target
+record/archive, and staged resolver pin. Other tracked product edits fail sealing.
+This records the generated build inputs explicitly instead of claiming that the
+staged working tree is identical to the source tree.
+
+The artifact contains the CLI, parser library/target record, wheel, generated
+manifest, input receipt and functional qualification only. Debug logs and the
+isolated environment are separate and are not uploaded. Owned build outputs are
+removed before upload; a failed build, qualification, seal or cleanup cannot
+produce a passing artifact. Strict seven-crate packaging/independent consumers
+remain a separate #686 condition and are not proved by this job.
+
+Native/translated detection uses [Apple’s sysctl.proc_translated contract](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment/): ENOENT means native; other probe errors are refused.

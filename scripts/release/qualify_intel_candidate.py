@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Qualify pinned Intel candidate artifacts without any publication operation."""
 import argparse
+import ctypes
+import errno
 import os
 import hashlib
 import json
@@ -27,6 +29,29 @@ def preflight(source, artifacts, system=None, machine=None):
             raise ValueError('artifact_digest_mismatch')
 
 
+def translated_state(value, error=0):
+    # Apple documents ENOENT as native; other sysctl failures are not evidence.
+    if error == errno.ENOENT:
+        return 0
+    if error or value not in (0, 1):
+        raise ValueError('translation_probe_failed')
+    return value
+
+
+def require_native_intel():
+    if platform.system() != 'Darwin' or platform.machine() != 'x86_64':
+        raise ValueError('native_intel_required')
+    libc = ctypes.CDLL(None, use_errno=True)
+    value = ctypes.c_int()
+    size = ctypes.c_size_t(ctypes.sizeof(value))
+    call = libc.sysctlbyname
+    call.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t]
+    call.restype = ctypes.c_int
+    rc = call(b'sysctl.proc_translated', ctypes.byref(value), ctypes.byref(size), None, 0)
+    if translated_state(value.value, ctypes.get_errno() if rc == -1 else 0) != 0:
+        raise ValueError('native_intel_required')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--source', required=True)
@@ -43,9 +68,8 @@ def main():
     if any(getattr(a, n).is_symlink() for n in artifacts):
         raise ValueError('regular_artifact_required')
     preflight(a.source, artifacts)
-    if subprocess.check_output(['sysctl', '-n', 'hw.optional.arm64'], text=True).strip() != '0':
-        raise ValueError('native_intel_required')
-    if not re.fullmatch(r'0\.8\.18(?:-rc\.[1-9][0-9]*)?', a.version):
+    require_native_intel()
+    if not re.fullmatch(r'0\.8\.(?:17|18)(?:-rc\.[1-9][0-9]*)?', a.version):
         raise ValueError('unsupported_version')
     if a.public_output.exists() or a.public_output.resolve().is_relative_to(a.debug_directory.resolve()):
         raise ValueError('separate_fresh_public_output_required')
