@@ -706,9 +706,35 @@ pub(crate) fn py_lit(
     dtype: Option<&Bound<'_, PyAny>>,
     allow_object: bool,
 ) -> PyResult<PyExpr> {
-    reject_non_default(dtype.is_some(), "lit dtype")?;
     reject_non_default(allow_object, "allow_object=True")?;
-    Ok(PyExpr::new(lit(py_scalar(&value)?)))
+    let expr = PyExpr::new(lit(py_scalar(&value)?));
+    match dtype {
+        Some(target) => expr.cast(target, true),
+        None => Ok(expr),
+    }
+}
+
+/// Evaluate a scalar projection against one row with no input columns.
+#[pyfunction(name = "select")]
+#[pyo3(signature = (*exprs, **named_exprs))]
+pub(crate) fn py_select(
+    exprs: &Bound<'_, PyTuple>,
+    named_exprs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyDataFrame> {
+    use arrow::datatypes::Schema;
+    use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+
+    let expressions = expressions_from_args(exprs, named_exprs)?;
+    if expressions.is_empty() {
+        return Ok(PyDataFrame::new(DataFrame::empty()));
+    }
+    let one_row = RecordBatchOptions::new().with_row_count(Some(1));
+    let input = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), Vec::new(), &one_row)
+        .map_err(|source| dataframe_err(alopex_dataframe::DataFrameError::Arrow { source }))?;
+    let frame = DataFrame::from_batches(vec![input])
+        .and_then(|input| input.select(expressions))
+        .map_err(dataframe_err)?;
+    Ok(PyDataFrame::new(frame))
 }
 
 /// Strict vertical eager concatenation using Phase 3's schema/null/row-order semantics.

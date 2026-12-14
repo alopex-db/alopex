@@ -628,6 +628,14 @@
       "issue": 722,
       "evidence": "crates/alopex-py/tests/test_polars_numeric_cast.py#test_numeric_cast_preserves_values_name_dtype",
       "notes": "Int64 and Float64 numeric targets are covered. Other targets, exception classes and performance qualification remain pending."
+    },
+    {
+      "api": "select",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_scalar_projection.py#test_typed_literals_match_polars",
+      "notes": "Scalar expression projection covers explicit Int64 and Float64 literal targets. Additional expression inputs, integer width inference and performance qualification remain open."
     }
   ],
   "entries": [
@@ -7894,6 +7902,14 @@
       "status": "not-yet-implemented",
       "evidence": "docs/parity/README.md",
       "issue": 305
+    },
+    {
+      "api": "select",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_scalar_projection.py#test_typed_literals_match_polars",
+      "notes": "Scalar expression projection covers explicit Int64 and Float64 literal targets. Additional expression inputs, integer width inference and performance qualification remain open."
     },
     {
       "surface": "LazyFrame",
