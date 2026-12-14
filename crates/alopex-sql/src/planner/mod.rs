@@ -840,7 +840,12 @@ pub fn plan_statement_for_routing<C: Catalog + ?Sized>(
     })
 }
 
-fn routing_input_for_plan(
+/// Extract routing input from a plan the caller already built for `statement`.
+///
+/// Callers that plan a statement for execution can reuse that plan here instead of planning it a
+/// second time with [`plan_statement_for_routing`]; for the same statement and catalog view the
+/// result is identical.
+pub fn routing_input_for_plan(
     statement: &Statement,
     plan: &LogicalPlan,
 ) -> Result<RoutingInput, PlannerError> {

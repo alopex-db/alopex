@@ -77,7 +77,7 @@ pub use planner::{
     PlanningDiagnosticSeverity, ProjectedColumn, Projection, ResolvedColumn, ResolvedType,
     RoutingInput, SortExpr, TableReference, TableReferenceAccess, TableReferenceExtractor,
     TableReferenceSource, TypeChecker, TypedAssignment, TypedExpr, TypedExprKind,
-    plan_sql_for_routing, plan_statement_for_routing,
+    plan_sql_for_routing, plan_statement_for_routing, routing_input_for_plan,
 };
 
 // Storage types

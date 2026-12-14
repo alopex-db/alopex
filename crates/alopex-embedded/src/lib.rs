@@ -513,6 +513,7 @@ impl Database {
         &self,
         catalog: &C,
         statement: &alopex_sql::Statement,
+        executed_plan: Option<&alopex_sql::LogicalPlan>,
         statement_index: usize,
     ) {
         let Ok(mut state) = self.cluster_state.write() else {
@@ -521,6 +522,7 @@ impl Database {
         state.record_routing(
             catalog,
             statement,
+            executed_plan,
             statement_index,
             self.table_info_cache_epoch(),
         );

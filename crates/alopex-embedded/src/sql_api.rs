@@ -301,7 +301,8 @@ where
                                 let catalog = db.sql_catalog.read().expect("catalog lock poisoned");
                                 let (_, overlay) = borrowed.split_parts();
                                 let view = TxnCatalogView::new(&*catalog, &*overlay);
-                                db.record_routing(&view, statement, 0);
+                                // Parameterised plans keep the unbound re-plan so diagnostics stay as before.
+                                db.record_routing(&view, statement, None, 0);
                             }
 
                             results.push(
@@ -394,7 +395,12 @@ fn execute_statements_owned(
                         let catalog = db.sql_catalog.read().expect("catalog lock poisoned");
                         let (_, overlay) = borrowed.split_parts();
                         let view = TxnCatalogView::new(&*catalog, &*overlay);
-                        db.record_routing(&view, stmt, statement_index);
+                        db.record_routing(
+                            &view,
+                            stmt,
+                            parameters.is_none().then_some(&plan),
+                            statement_index,
+                        );
                     }
 
                     last = executor
@@ -668,7 +674,12 @@ impl Database {
                 let catalog = self.sql_catalog.read().expect("catalog lock poisoned");
                 let (_, overlay) = borrowed.split_parts();
                 let view = TxnCatalogView::new(&*catalog, &*overlay);
-                self.record_routing(&view, stmt, statement_index);
+                self.record_routing(
+                    &view,
+                    stmt,
+                    parameters.is_none().then_some(&plan),
+                    statement_index,
+                );
             }
 
             results.push(
@@ -1088,7 +1099,8 @@ impl<'a> Transaction<'a> {
                 let catalog = sql_catalog.read().expect("catalog lock poisoned");
                 let (_, overlay) = borrowed.split_parts();
                 let view = TxnCatalogView::new(&*catalog, &*overlay);
-                self.db.record_routing(&view, stmt, statement_index);
+                self.db
+                    .record_routing(&view, stmt, Some(&plan), statement_index);
             }
 
             last = executor

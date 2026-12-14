@@ -5,7 +5,10 @@ use alopex_cluster::{
     TableRef,
 };
 use alopex_sql::catalog::{Catalog, TableMetadata};
-use alopex_sql::planner::{plan_statement_for_routing, TableReferenceAccess, TableReferenceSource};
+use alopex_sql::planner::{
+    plan_statement_for_routing, routing_input_for_plan, TableReferenceAccess, TableReferenceSource,
+};
+use alopex_sql::LogicalPlan;
 use alopex_sql::Statement;
 
 pub(crate) struct EmbeddedClusterState {
@@ -57,18 +60,25 @@ impl EmbeddedClusterState {
         &mut self,
         catalog: &C,
         statement: &Statement,
+        executed_plan: Option<&LogicalPlan>,
         statement_index: usize,
         catalog_epoch: u64,
     ) {
         let plan_id = format!("embedded.statement.{statement_index}");
-        let Ok(planned) = plan_statement_for_routing(catalog, statement) else {
+        // Reuse the plan the caller built for execution against this same catalog view: planning
+        // the statement a second time only for routing cost as much as executing a point query.
+        let routing_input = match executed_plan {
+            Some(plan) => routing_input_for_plan(statement, plan),
+            None => plan_statement_for_routing(catalog, statement).map(|p| p.routing_input),
+        };
+        let Ok(routing_input) = routing_input else {
             self.latest_routing_diagnostics = self.unavailable_diagnostics(plan_id, catalog_epoch);
             return;
         };
 
         let catalog_snapshot = catalog_snapshot(catalog, catalog_epoch);
-        let table_references = planned
-            .table_references()
+        let table_references = routing_input
+            .table_references
             .iter()
             .map(|reference| {
                 QueryTableReference::new(
