@@ -154,6 +154,38 @@ impl PyDataFrame {
         Ok((self.inner.height(), self.inner.width()))
     }
 
+    #[pyo3(signature = (value=None, strategy=None, limit=None, *, matches_supertype=true))]
+    fn fill_null(
+        &self,
+        value: Option<&Bound<'_, PyAny>>,
+        strategy: Option<&str>,
+        limit: Option<usize>,
+        matches_supertype: bool,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        if strategy.is_some() && value.is_some() {
+            return Err(PyValueError::new_err(
+                "cannot specify both value and strategy",
+            ));
+        }
+        if limit.is_some() && !matches!(strategy, Some("forward" | "backward")) {
+            return Err(PyValueError::new_err(
+                "limit requires forward or backward filling",
+            ));
+        }
+        reject_non_default(strategy.is_some(), "frame fill strategies")?;
+        let value =
+            value.ok_or_else(|| PyValueError::new_err("must specify a fill value or strategy"))?;
+        if value.is_instance_of::<PyBool>() || !value.is_instance_of::<pyo3::types::PyInt>() {
+            return Err(PyNotImplementedError::new_err(
+                "frame scalar fill requires an integer",
+            ));
+        }
+        super::dataframe_fill::fill_integer(&self.inner, value.extract()?, matches_supertype)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
     /// Return whether the frame contains no rows, irrespective of its schema width.
     fn is_empty(&self) -> PyResult<bool> {
         self.ensure_access()?;

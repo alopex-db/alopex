@@ -6,6 +6,7 @@ mod catalog;
 pub(crate) mod cluster;
 mod config;
 mod dataframe;
+mod dataframe_fill;
 mod results;
 
 pub use catalog::{PyCatalogInfo, PyColumnInfo, PyNamespaceInfo, PyTableInfo};
