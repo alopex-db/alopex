@@ -57,7 +57,7 @@ impl PyDataFrame {
     }
 }
 
-/// Polars-compatible wrapper returned by ``DataFrame.to_dict(as_series=True)``.
+/// A named Python column backed by native Arrow chunks.
 #[pyclass(name = "Series", frozen, skip_from_py_object)]
 #[derive(Clone)]
 pub struct PySeries {
@@ -67,6 +67,74 @@ pub struct PySeries {
 
 #[pymethods]
 impl PySeries {
+    #[new]
+    #[pyo3(signature = (name = None, values = None, dtype = None, *, strict = true, nan_to_null = false))]
+    fn py_new(
+        py: Python<'_>,
+        name: Option<&Bound<'_, PyAny>>,
+        values: Option<&Bound<'_, PyAny>>,
+        dtype: Option<&Bound<'_, PyAny>>,
+        strict: bool,
+        nan_to_null: bool,
+    ) -> PyResult<Self> {
+        reject_non_default(
+            !strict && dtype.is_some(),
+            "strict=False with an explicit dtype",
+        )?;
+        reject_non_default(nan_to_null, "nan_to_null=True")?;
+        let (name, values) = match name {
+            Some(arg) => match arg.extract::<String>() {
+                Ok(name) => (Some(name), values),
+                Err(_) if values.is_none() => (None, Some(arg)),
+                Err(_) => return Err(PyTypeError::new_err("Series name must be a string")),
+            },
+            None => (None, values),
+        };
+        if let Some(source) = values.and_then(|v| v.extract::<PyRef<'_, PySeries>>().ok()) {
+            source.control.ensure_open()?;
+            let series_name = name.as_deref().unwrap_or(source.inner.name());
+            let inner =
+                Series::from_arrow(series_name, source.inner.to_arrow()).map_err(dataframe_err)?;
+            if let Some(dtype) = dtype {
+                let expected = column_kind(dtype, series_name)?;
+                let empty = PyList::empty(py);
+                if series_from_py(series_name, empty.as_any(), expected)?.dtype() != inner.dtype() {
+                    return Err(PyNotImplementedError::new_err(
+                        "casting existing Series is unsupported",
+                    ));
+                }
+            }
+            return Ok(Self {
+                inner,
+                control: source.control.clone(),
+            });
+        }
+        let name = name.as_deref().unwrap_or("");
+        let values = match values {
+            Some(values) if values.is_instance_of::<PyDict>() => {
+                return Err(PyTypeError::new_err("Series values cannot be a mapping"));
+            }
+            Some(values)
+                if values.is_instance_of::<PyList>() || values.is_instance_of::<PyTuple>() =>
+            {
+                values.clone()
+            }
+            Some(values) => {
+                PyList::new(py, values.try_iter()?.collect::<PyResult<Vec<_>>>()?)?.into_any()
+            }
+            None => PyList::empty(py).into_any(),
+        };
+        let kind = match dtype {
+            Some(dtype) => column_kind(dtype, name)?,
+            None if !strict => nonstrict_numeric_kind(&values)?,
+            None => infer_kind(&values),
+        };
+        Ok(Self {
+            inner: series_from_py(name, &values, kind)?,
+            control: Arc::new(DatabaseControl::new(ThreadMode::Multi)),
+        })
+    }
+
     #[getter]
     fn name(&self) -> PyResult<&str> {
         self.control.ensure_open()?;
@@ -101,7 +169,10 @@ impl PyDataFrame {
         height: Option<usize>,
     ) -> PyResult<Self> {
         reject_non_default(schema_overrides.is_some(), "schema_overrides")?;
-        reject_non_default(!strict, "strict=False")?;
+        reject_non_default(
+            !strict && schema.is_some(),
+            "strict=False with an explicit schema",
+        )?;
         reject_non_default(orient.is_some(), "orient")?;
         reject_non_default(infer_schema_length != Some(100), "infer_schema_length")?;
         reject_non_default(nan_to_null, "nan_to_null=True")?;
@@ -112,7 +183,7 @@ impl PyDataFrame {
                 for (name, _) in schema.iter() {
                     empty.set_item(name, PyList::empty(schema.py()))?;
                 }
-                return dataframe_from_py(&empty, Some(schema)).map(Self::new);
+                return dataframe_from_py(&empty, Some(schema), strict).map(Self::new);
             }
             return DataFrame::new(Vec::new())
                 .map(Self::new)
@@ -123,7 +194,7 @@ impl PyDataFrame {
                 "DataFrame data currently supports mappings of column names to values",
             )
         })?;
-        dataframe_from_py(columns, schema).map(Self::new)
+        dataframe_from_py(columns, schema, strict).map(Self::new)
     }
 
     #[staticmethod]
@@ -132,7 +203,7 @@ impl PyDataFrame {
         columns: &Bound<'_, PyDict>,
         schema: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        dataframe_from_py(columns, schema).map(Self::new)
+        dataframe_from_py(columns, schema, true).map(Self::new)
     }
 
     #[getter]
@@ -537,6 +608,32 @@ impl PyLazyFrame {
 
 #[pymethods]
 impl PyLazyFrame {
+    #[new]
+    #[pyo3(signature = (data = None, schema = None, *, schema_overrides = None, strict = true, orient = None, infer_schema_length = 100, nan_to_null = false, height = None))]
+    #[allow(clippy::too_many_arguments)] // Mirrors the Polars 1.43.2 constructor.
+    fn py_new(
+        data: Option<&Bound<'_, PyAny>>,
+        schema: Option<&Bound<'_, PyDict>>,
+        schema_overrides: Option<&Bound<'_, PyAny>>,
+        strict: bool,
+        orient: Option<&Bound<'_, PyAny>>,
+        infer_schema_length: Option<usize>,
+        nan_to_null: bool,
+        height: Option<usize>,
+    ) -> PyResult<Self> {
+        PyDataFrame::py_new(
+            data,
+            schema,
+            schema_overrides,
+            strict,
+            orient,
+            infer_schema_length,
+            nan_to_null,
+            height,
+        )?
+        .lazy()
+    }
+
     #[staticmethod]
     fn scan_csv(path: PathBuf) -> PyResult<Self> {
         LazyFrame::scan_csv(path)
@@ -1558,11 +1655,16 @@ impl PyListNamespace {
 fn dataframe_from_py(
     columns: &Bound<'_, PyDict>,
     schema: Option<&Bound<'_, PyDict>>,
+    strict: bool,
 ) -> PyResult<DataFrame> {
     let mut series = Vec::with_capacity(columns.len());
     for (name, values) in columns.iter() {
         let name = name.extract::<String>()?;
-        let kind = schema_kind(schema, &name)?.unwrap_or_else(|| infer_kind(&values));
+        let kind = if strict {
+            schema_kind(schema, &name)?.unwrap_or_else(|| infer_kind(&values))
+        } else {
+            nonstrict_numeric_kind(&values)?
+        };
         series.push(series_from_py(&name, &values, kind)?);
     }
     DataFrame::new(series).map_err(dataframe_err)
@@ -1612,6 +1714,10 @@ fn schema_kind(schema: Option<&Bound<'_, PyDict>>, name: &str) -> PyResult<Optio
     let Some(value) = schema.get_item(name)? else {
         return Ok(None);
     };
+    column_kind(&value, name).map(Some)
+}
+
+fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
     let value = if let Ok(name) = value.extract::<String>() {
         name
     } else {
@@ -1623,19 +1729,51 @@ fn schema_kind(schema: Option<&Bound<'_, PyDict>>, name: &str) -> PyResult<Optio
             .extract::<String>()?
     };
     match value.as_str() {
-        "bool" | "boolean" => Ok(Some(ColumnKind::Boolean)),
-        "utf8" | "str" | "string" => Ok(Some(ColumnKind::Utf8)),
-        "int64" | "int" => Ok(Some(ColumnKind::Int64)),
-        "timestamp_micros" | "datetime" => Ok(Some(ColumnKind::TimestampMicros)),
-        "list_utf8" | "list[str]" | "list" => Ok(Some(ColumnKind::ListUtf8)),
-        "null" => Ok(Some(ColumnKind::Null)),
-        "float64" => Ok(Some(ColumnKind::Float64)),
-        "int32" => Ok(Some(ColumnKind::Int32)),
-        "uint64" => Ok(Some(ColumnKind::UInt64)),
+        "bool" | "boolean" => Ok(ColumnKind::Boolean),
+        "utf8" | "str" | "string" => Ok(ColumnKind::Utf8),
+        "int64" | "int" => Ok(ColumnKind::Int64),
+        "timestamp_micros" | "datetime" => Ok(ColumnKind::TimestampMicros),
+        "list_utf8" | "list[str]" | "list" => Ok(ColumnKind::ListUtf8),
+        "null" => Ok(ColumnKind::Null),
+        "float64" => Ok(ColumnKind::Float64),
+        "int32" => Ok(ColumnKind::Int32),
+        "uint64" => Ok(ColumnKind::UInt64),
         other => Err(PyValueError::new_err(format!(
             "unsupported DataFrame schema for column '{name}': {other}"
         ))),
     }
+}
+
+/// Find a common type across every non-null numeric value in a reusable sequence.
+fn nonstrict_numeric_kind(values: &Bound<'_, PyAny>) -> PyResult<ColumnKind> {
+    if !(values.is_instance_of::<PyList>() || values.is_instance_of::<PyTuple>()) {
+        return Err(PyNotImplementedError::new_err(
+            "strict=False requires numeric list or tuple columns",
+        ));
+    }
+    let mut kind = ColumnKind::Null;
+    for item in values.try_iter()? {
+        let item = item?;
+        if item.is_none() {
+            continue;
+        }
+        if item.is_instance_of::<pyo3::types::PyFloat>() {
+            kind = ColumnKind::Float64;
+        } else if item.is_instance_of::<PyBool>() {
+            if kind == ColumnKind::Null {
+                kind = ColumnKind::Boolean;
+            }
+        } else if item.extract::<i64>().is_ok() {
+            if kind != ColumnKind::Float64 {
+                kind = ColumnKind::Int64;
+            }
+        } else {
+            return Err(PyNotImplementedError::new_err(
+                "strict=False supports Boolean, Int64, Float64 and null values",
+            ));
+        }
+    }
+    Ok(kind)
 }
 
 fn infer_kind(values: &Bound<'_, PyAny>) -> ColumnKind {
@@ -1947,7 +2085,7 @@ mod tests {
             columns.set_item("flag", [None::<bool>]).unwrap();
             let schema = PyDict::new(py);
             schema.set_item("flag", "boolean").unwrap();
-            let frame = super::dataframe_from_py(&columns, Some(&schema)).unwrap();
+            let frame = super::dataframe_from_py(&columns, Some(&schema), true).unwrap();
             assert_eq!(
                 frame.schema().field(0).data_type(),
                 &arrow::datatypes::DataType::Boolean

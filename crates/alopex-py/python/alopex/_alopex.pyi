@@ -222,6 +222,7 @@ class DataFrame:
 
 
 class Series:
+    def __init__(self, name: Optional[Union[str, Iterable[Any], "Series"]] = None, values: Optional[Union[Iterable[Any], "Series"]] = None, dtype: Optional[Union[type[DataType], DataType]] = None, *, strict: bool = True, nan_to_null: bool = False) -> None: ...
     @property
     def dtype(self) -> DataType: ...
     @property
@@ -507,6 +508,19 @@ class DataFrameStream(Iterator[DataFrame]):
 
 
 class LazyFrame:
+    def __init__(
+        self,
+        data: Optional[Dict[str, List[Any]]] = None,
+        schema: Optional[Dict[str, Union[str, DataType, type[DataType]]]] = None,
+        *,
+        schema_overrides: Optional[Dict[str, str]] = None,
+        strict: bool = True,
+        orient: Optional[str] = None,
+        infer_schema_length: Optional[int] = 100,
+        nan_to_null: bool = False,
+        height: Optional[int] = None,
+    ) -> None: ...
+
     @staticmethod
     def scan_csv(path: Union[str, PathLike[str]]) -> "LazyFrame": ...
 
