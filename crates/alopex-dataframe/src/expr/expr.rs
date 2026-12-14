@@ -182,6 +182,8 @@ pub enum ConcatStrNullBehavior {
     Propagate,
     /// Omit null inputs; a row whose inputs are all null remains null.
     Ignore,
+    /// Omit null inputs, yielding an empty string when no input remains.
+    IgnoreWithEmpty,
     /// Replace every null input with this string before concatenation.
     Replace(String),
 }

@@ -21,6 +21,11 @@ use pyo3::{PyErr, Python};
 /// Raises:
 ///     AlopexError: Raised when an operation fails with a generic error.
 create_exception!(crate::error, PyAlopexError, PyException);
+create_exception!(crate::error, SchemaError, PyAlopexError);
+
+pub(crate) fn schema_error(err: impl Display) -> PyErr {
+    with_code(SchemaError::new_err(err.to_string()), GENERIC_ERROR_CODE)
+}
 
 /// A malformed or mismatched Python scan continuation token.
 create_exception!(crate::error, InvalidCursor, PyValueError);

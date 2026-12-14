@@ -110,6 +110,52 @@ impl DataFrame {
         crate::LazyFrame::concat(lazy_inputs)?.collect()
     }
 
+    /// Resolve untyped null columns in appended frames against the first input.
+    /// Typed columns and field names must still satisfy the strict concat contract.
+    pub fn concat_with_null_columns(mut inputs: Vec<Self>) -> Result<Self> {
+        let Some(first) = inputs.first() else {
+            return Self::concat(inputs);
+        };
+        let target = first.schema();
+        for frame in inputs.iter_mut().skip(1) {
+            if frame.schema == target || frame.width() != target.fields().len() {
+                continue;
+            }
+            let compatible = frame
+                .schema
+                .fields()
+                .iter()
+                .zip(target.fields())
+                .all(|(src, dst)| {
+                    src == dst
+                        || (src.name() == dst.name()
+                            && src.data_type() == &arrow::datatypes::DataType::Null
+                            && dst.is_nullable())
+                });
+            if !compatible {
+                continue;
+            }
+            for batch in &mut frame.batches {
+                let columns = batch
+                    .columns()
+                    .iter()
+                    .zip(target.fields())
+                    .map(|(array, field)| {
+                        if array.data_type() == field.data_type() {
+                            array.clone()
+                        } else {
+                            arrow::array::new_null_array(field.data_type(), array.len())
+                        }
+                    })
+                    .collect();
+                *batch = RecordBatch::try_new(target.clone(), columns)
+                    .map_err(|source| DataFrameError::Arrow { source })?;
+            }
+            frame.schema = target.clone();
+        }
+        Self::concat(inputs)
+    }
+
     /// Alias for `DataFrame::new`.
     pub fn from_series(series: Vec<Series>) -> Result<Self> {
         Self::new(series)

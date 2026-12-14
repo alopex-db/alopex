@@ -504,7 +504,7 @@ fn infer_expression_dtype(expression: &Expr, schema: &SchemaRef) -> Result<DataT
                 | Operator::Lt
                 | Operator::Ge
                 | Operator::Le => {
-                    if left != right {
+                    if left != right && left != DataType::Null && right != DataType::Null {
                         return Err(DataFrameError::type_mismatch(
                             None::<String>,
                             left.to_string(),
@@ -533,7 +533,7 @@ fn infer_expression_dtype(expression: &Expr, schema: &SchemaRef) -> Result<DataT
             }
             for input in inputs {
                 let dtype = infer_expression_dtype(input, schema)?;
-                if dtype != DataType::Utf8 {
+                if !matches!(dtype, DataType::Utf8 | DataType::Null) {
                     return Err(DataFrameError::type_mismatch(
                         None::<String>,
                         DataType::Utf8.to_string(),
@@ -822,7 +822,8 @@ fn concat_string_value_upper_bound(
             .saturating_mul(u64::try_from(inputs.len()).unwrap_or(u64::MAX))
             .saturating_mul(u64::try_from(value.len()).unwrap_or(u64::MAX)),
         crate::expr::ConcatStrNullBehavior::Propagate
-        | crate::expr::ConcatStrNullBehavior::Ignore => 0,
+        | crate::expr::ConcatStrNullBehavior::Ignore
+        | crate::expr::ConcatStrNullBehavior::IgnoreWithEmpty => 0,
     };
     Ok(input_values
         .saturating_add(separators)
@@ -833,6 +834,9 @@ fn string_value_upper_bound(expression: &Expr, batch: &RecordBatch) -> Result<u6
     match expression {
         E::Column(name) => {
             let field = schema_field(&batch.schema(), name)?;
+            if field.data_type() == &DataType::Null {
+                return Ok(0);
+            }
             if field.data_type() != &DataType::Utf8 {
                 return Err(DataFrameError::type_mismatch(
                     None::<String>,
