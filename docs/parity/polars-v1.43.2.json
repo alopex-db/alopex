@@ -572,6 +572,14 @@
       "evidence": "crates/alopex-py/tests/test_dataframe_shape_reference.py",
       "issue": 722,
       "notes": "Candidate package qualification is pending."
+    },
+    {
+      "api": "Expr.cast",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_numeric_cast.py#test_numeric_cast_preserves_values_name_dtype",
+      "notes": "Int64 and Float64 numeric targets are covered. Other targets, exception classes and performance qualification remain pending."
     }
   ],
   "entries": [
@@ -1887,11 +1895,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.cast",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_numeric_cast.py#test_numeric_cast_preserves_values_name_dtype",
+      "notes": "Int64 and Float64 numeric targets are covered. Other targets, exception classes and performance qualification remain pending."
     },
     {
       "surface": "Expr",

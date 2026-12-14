@@ -300,6 +300,30 @@ impl PyExpr {
 
 #[pymethods]
 impl PyExpr {
+    #[pyo3(signature = (dtype, *, strict=true))]
+    fn cast(&self, dtype: &Bound<'_, PyAny>, strict: bool) -> PyResult<Self> {
+        let input = Box::new(self.clone_inner()?);
+        let types = dtype.py().import("alopex.datatypes")?;
+        for (name, target) in [("Int64", DataType::Int64), ("Float64", DataType::Float64)] {
+            let class = types.getattr(name)?;
+            if dtype.is(&class) || dtype.is_instance(&class)? {
+                return Ok(Self {
+                    inner: Expr::Function {
+                        input,
+                        function: alopex_dataframe::expr::ExprFunction::Cast {
+                            dtype: target,
+                            strict,
+                        },
+                    },
+                    control: self.control.clone(),
+                });
+            }
+        }
+        Err(PyNotImplementedError::new_err(
+            "cast supports Int64 and Float64 targets",
+        ))
+    }
+
     fn alias(&self, name: String) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.alias(name),

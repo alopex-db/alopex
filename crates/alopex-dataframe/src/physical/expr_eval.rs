@@ -453,6 +453,14 @@ fn eval_binary(op: &crate::expr::Operator, lhs: &ArrayRef, rhs: &ArrayRef) -> Re
 
 fn eval_function(input: &ArrayRef, function: &ExprFunction) -> Result<ArrayRef> {
     match function {
+        ExprFunction::Cast { dtype, strict } => {
+            let options = arrow::compute::CastOptions {
+                safe: !strict,
+                ..Default::default()
+            };
+            arrow::compute::cast_with_options(input, dtype, &options)
+                .map_err(|source| DataFrameError::Arrow { source })
+        }
         ExprFunction::String(function) => eval_string_function(input, function),
         ExprFunction::Datetime(function) => eval_datetime_function(input, function),
         ExprFunction::List(function) => eval_list_function(input, function),
