@@ -72,6 +72,7 @@ def test_polars_1432_dataframe_properties_series_and_constructor_defaults():
     polars_frame = pl.DataFrame({"id": [1, 2], "label": ["one", None]})
 
     assert alopex_frame.height == polars_frame.height
+    assert alopex_frame.shape == polars_frame.shape
     assert alopex_frame.width == polars_frame.width
     assert alopex_frame.to_dict(as_series=False) == polars_frame.to_dict(as_series=False)
     alopex_series = alopex_frame.to_dict()
