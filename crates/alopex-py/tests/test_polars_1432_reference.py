@@ -289,3 +289,29 @@ def test_polars_1432_csv_parquet_and_streaming_contracts(tmp_path):
             alopex_rows = sum(batch.height for batch in batches)
         polars_rows = sum(batch.height for batch in polars_lazy.collect_batches())
         assert alopex_rows == polars_rows == expected.height
+
+
+def test_direct_series_construction():
+    import alopex as ap
+    import polars as pl
+
+    assert _signature_shape(ap.Series) == _signature_shape(pl.Series)
+    for build in (
+        lambda p: p.Series(),
+        lambda p: p.Series([None, 1, 3]),
+        lambda p: p.Series("named", [1, None, 3]),
+        lambda p: p.Series(values=iter([1, 2, None])),
+        lambda p: p.Series("text", ["α", None, ""]),
+        lambda p: p.Series("lists", [["x"], [], None]),
+        lambda p: p.Series("float", [None, 1.5]),
+        lambda p: p.Series("empty", dtype=p.Int32),
+        lambda p: p.Series(p.Series("src", [1, None])),
+        lambda p: p.Series("renamed", p.Series("src", [1, None])),
+    ):
+        result, expected = build(ap), build(pl)
+        assert (result.name, str(result.dtype), result.to_list()) == (
+            expected.name, str(expected.dtype), expected.to_list()
+        )
+    for package in (ap, pl):
+        with pytest.raises(TypeError):
+            package.Series("x", {"not": "a column"})

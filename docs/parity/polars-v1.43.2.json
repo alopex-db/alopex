@@ -572,6 +572,14 @@
       "evidence": "crates/alopex-py/tests/test_dataframe_shape_reference.py",
       "issue": 722,
       "notes": "Candidate package qualification is pending."
+    },
+    {
+      "surface": "Series",
+      "api": "Series.__init__",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_direct_series_construction",
+      "issue": 722,
+      "notes": "Named and unnamed iterables and existing Series support the default strict constructor for supported column types. Casting and non-default options remain incomplete."
     }
   ],
   "entries": [
@@ -4968,8 +4976,9 @@
       "surface": "Series",
       "api": "Series.__init__",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_direct_series_construction",
+      "issue": 722,
+      "notes": "Named and unnamed iterables and existing Series support the default strict constructor for supported column types. Casting and non-default options remain incomplete."
     },
     {
       "surface": "Series",
