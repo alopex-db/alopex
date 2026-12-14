@@ -26,6 +26,8 @@ def test_timestamp_public_values_and_schema_round_trip(unit, zone, tmp_path):
         for value, reference in zip(values["ts"], expected["ts"]):
             if value is not None:
                 assert type(value) is datetime
+                if zone is not None:
+                    assert value.tzinfo.key == reference.tzinfo.key == zone
                 assert value.fold == reference.fold
                 assert value.utcoffset() == reference.utcoffset()
 

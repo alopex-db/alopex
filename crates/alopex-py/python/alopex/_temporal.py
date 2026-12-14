@@ -5,8 +5,6 @@ from datetime import datetime, timedelta, timezone
 def _zone(name):
     if name is None:
         return None
-    if name == "UTC":
-        return timezone.utc
     try:
         from zoneinfo import ZoneInfo
     except ImportError:  # Python 3.8
@@ -22,7 +20,11 @@ def timestamp_values(ticks, unit, zone):
         if tick is None:
             result.append(None)
             continue
-        micros = tick // 1000 if unit == "ns" else tick * 1000 if unit == "ms" else tick
+        micros = tick
+        if unit == "ns":
+            micros //= 1000
+        elif unit == "ms":
+            micros *= 1000
         value = epoch + timedelta(microseconds=micros)
         result.append(value.astimezone(tz) if tz else value)
     return result
@@ -37,6 +39,10 @@ def timestamp_ticks(values, unit):
                 value = value.astimezone(timezone.utc).replace(tzinfo=None)
             delta = value - epoch
             micros = (delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds
-            value = micros // 1000 if unit == "ms" else micros * 1000 if unit == "ns" else micros
+            value = micros
+            if unit == "ms":
+                value //= 1000
+            elif unit == "ns":
+                value *= 1000
         result.append(value)
     return result
