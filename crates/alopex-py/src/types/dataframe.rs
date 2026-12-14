@@ -318,7 +318,10 @@ impl PySeries {
             total += arrow::compute::sum(values).unwrap_or_default();
             count += values.len() - values.null_count();
         }
-        Ok((count != 0).then(|| total / count as f64))
+        if count == 0 {
+            return Ok(None);
+        }
+        Ok(Some(total / count as f64))
     }
 
     #[pyo3(signature = (value=None, strategy=None, limit=None))]
@@ -639,6 +642,46 @@ impl PyDataFrame {
             .implode()
             .map(|frame| Self::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
+    }
+
+    #[pyo3(signature = (other, on, how="inner", *, nulls_equal=false, maintain_order=None))]
+    fn join(
+        &self,
+        other: &PyDataFrame,
+        on: &Bound<'_, PyAny>,
+        how: &str,
+        nulls_equal: bool,
+        maintain_order: Option<&str>,
+    ) -> PyResult<Self> {
+        use alopex_dataframe::{ops::join::join_shared_keys, JoinType};
+        self.ensure_access()?;
+        other.ensure_access()?;
+        let keys = match on.extract::<String>() {
+            Ok(name) => vec![name],
+            Err(_) => on.extract::<Vec<String>>()?,
+        };
+        let kind = match how {
+            "inner" => JoinType::Inner,
+            "left" => JoinType::Left,
+            "right" => JoinType::Right,
+            "full" => JoinType::Full,
+            "semi" => JoinType::Semi,
+            "anti" => JoinType::Anti,
+            _ => return Err(PyNotImplementedError::new_err("unsupported join strategy")),
+        };
+        if !matches!(maintain_order, None | Some("none" | "left" | "left_right")) {
+            return Err(PyNotImplementedError::new_err("unsupported join order"));
+        }
+        join_shared_keys(
+            self.inner.to_arrow(),
+            other.inner.to_arrow(),
+            keys,
+            kind,
+            nulls_equal,
+        )
+        .and_then(DataFrame::from_batches)
+        .map(|frame| Self::with_control(frame, self.control.clone()))
+        .map_err(dataframe_err)
     }
 
     /// Create a lazy plan while retaining this DataFrame's thread/close policy.
