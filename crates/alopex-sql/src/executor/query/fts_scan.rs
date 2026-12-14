@@ -619,7 +619,7 @@ where
                     };
                     if self.posting_only || posting_rank.is_some() {
                         let value_count = 4 + self.primary_key_indices.len();
-                        let mut push =
+                        let push =
                             |budget: &mut CheckedMemoryBudget, row_buffer: &mut VecDeque<Row>| {
                                 push_posting_row(
                                     budget,

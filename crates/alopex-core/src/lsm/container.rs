@@ -51,8 +51,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::lsm::checkpoint::{save_checkpoint_meta, CheckpointMeta};
+#[cfg(unix)]
+use crate::lsm::sstable::EmbeddedTable;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::lsm::sstable::{sstable_format_version, SSTableReader};
+use crate::lsm::sstable::{sstable_format_version, SSTableReader, TableLocation};
+#[cfg(unix)]
+use std::sync::Arc;
+
+/// Tables read in place from the container, by file id.
+#[cfg(unix)]
+pub(crate) type EmbeddedTables = std::collections::HashMap<u64, EmbeddedTable>;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::lsm::wal::{WalConfig, WalWriter, WAL_FORMAT_VERSION};
 #[cfg(not(target_arch = "wasm32"))]
@@ -71,6 +79,11 @@ pub const SIDECAR_WAL_FILE: &str = "lsm.wal";
 pub const SIDECAR_CHECKPOINT_FILE: &str = "checkpoint.meta";
 /// The SSTable sub-directory inside a sidecar working directory.
 pub const SIDECAR_SST_DIR: &str = "sst";
+/// Directory for tables flushed after an in-place restore (see [`rehydrate`]). In that layout
+/// `sst` is a regular file listing the tables still read from the container.
+pub const SIDECAR_TABLES_DIR: &str = "tables";
+#[cfg(not(target_arch = "wasm32"))]
+const EMBEDDED_FENCE_MAGIC: &[u8; 8] = b"ALXEMB1\n";
 
 /// いつ `.alopex` コンテナへ収束するかのポリシー。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -302,20 +315,20 @@ pub(crate) fn write_container(
 ) -> Result<ConvergeResult> {
     write_container_version(
         container,
-        sst_dir,
         tables,
         converged_lsn,
         WAL_FORMAT_VERSION,
+        &|id| TableLocation::File(sstable_path(sst_dir, id)),
     )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_container_version(
     container: &Path,
-    sst_dir: &Path,
     tables: &[SSTableMeta],
     converged_lsn: u64,
     wal_format_version: u16,
+    locate: &dyn Fn(u64) -> TableLocation,
 ) -> Result<ConvergeResult> {
     let version = if wal_format_version == super::wal::overflow::FORMAT_VERSION {
         FileVersion::WAL_OVERFLOW
@@ -333,9 +346,9 @@ pub(crate) fn write_container_version(
 
     let build = (|| -> Result<()> {
         for meta in tables {
-            let path = sstable_path(sst_dir, meta.id);
-            let bytes = fs::read(&path)?;
-            let entry_count = SSTableReader::open(&path)?.entry_count();
+            let location = locate(meta.id);
+            let bytes = location.read_all()?;
+            let entry_count = SSTableReader::open_at(&location, true)?.entry_count();
             // NOTE: key ranges are intentionally *not* registered with the writer.
             // L0 tables legitimately overlap, and `validate_key_range` would reject
             // them with `FormatError::KeyRangeOverlap` (裁定 D3 / risk log).
@@ -396,7 +409,7 @@ pub(crate) fn write_container_version(
 
 /// What [`rehydrate`] reconstructed from a container.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct RehydrateOutcome {
     /// Restored LSN; the timestamp oracle must resume above this value.
     pub converged_lsn: u64,
@@ -406,6 +419,9 @@ pub(crate) struct RehydrateOutcome {
     pub bytes_read: u64,
     /// File ids whose restored bytes were verified against their section checksum.
     pub restored_file_ids: std::collections::HashSet<u64>,
+    /// Tables left in the container and read from it in place.
+    #[cfg(unix)]
+    pub embedded: EmbeddedTables,
 }
 
 /// Rebuild a sidecar working directory from a self-contained container.
@@ -455,6 +471,8 @@ pub(crate) fn rehydrate(
                 tables_restored: 0,
                 bytes_read: 0,
                 restored_file_ids: Default::default(),
+                #[cfg(unix)]
+                embedded: Default::default(),
             });
         }
         None => {
@@ -470,6 +488,11 @@ pub(crate) fn rehydrate(
         return Err(Error::InvalidFormat(
             "container manifest WAL version exceeds its fence".into(),
         ));
+    }
+    #[cfg(unix)]
+    if let Some(outcome) = rehydrate_in_place(container, data_dir, &reader, &manifest)? {
+        finish_rehydrate(data_dir, wal_config, manifest.converged_lsn, wal_version)?;
+        return Ok(outcome);
     }
     let sst_dir = data_dir.join(SIDECAR_SST_DIR);
     crate::storage::publication::create_dir_all(&sst_dir)?;
@@ -510,7 +533,206 @@ pub(crate) fn rehydrate(
         tables_restored: manifest.tables.len(),
         bytes_read,
         restored_file_ids,
+        #[cfg(unix)]
+        embedded: Default::default(),
     })
+}
+
+/// Restore without copying any table: each SSTable section is checked against its checksum in
+/// the mapped container and then read from the container itself for as long as this process runs.
+///
+/// The sidecar records the embedded table ids in a regular file named `sst`, where older
+/// versions expect the table directory. An older binary that finds this live sidecar after a
+/// crash fails to open it instead of silently dropping the embedded tables; tables flushed later
+/// go to `tables/`. Returns `None` when a section is not stored uncompressed, which no writer of
+/// this format produces, so the caller falls back to copying.
+#[cfg(unix)]
+fn rehydrate_in_place(
+    container: &Path,
+    data_dir: &Path,
+    reader: &AlopexFileReader,
+    manifest: &LsmManifest,
+) -> Result<Option<RehydrateOutcome>> {
+    let file = open_container_file(container)?;
+    let mut embedded = EmbeddedTables::with_capacity(manifest.tables.len());
+    let mut bytes_read = 0u64;
+    crate::storage::publication::create_dir_all(data_dir)?;
+    for table in &manifest.tables {
+        let Some(location) = embedded_section(reader, table, &file)? else {
+            return Ok(None);
+        };
+        bytes_read = bytes_read.saturating_add(location.len);
+        embedded.insert(table.file_id, location);
+    }
+    let mut ids: Vec<u64> = embedded.keys().copied().collect();
+    ids.sort_unstable();
+    write_embedded_fence(data_dir, &ids)?;
+    let tables_dir = data_dir.join(SIDECAR_TABLES_DIR);
+    crate::storage::publication::create_dir_all(&tables_dir)?;
+    sync_dir(data_dir)?;
+    Ok(Some(RehydrateOutcome {
+        converged_lsn: manifest.converged_lsn,
+        tables_restored: manifest.tables.len(),
+        bytes_read,
+        restored_file_ids: ids.into_iter().collect(),
+        embedded,
+    }))
+}
+
+/// Open the container for positional reads, checking it is the file the mapped reader saw.
+#[cfg(unix)]
+fn open_container_file(container: &Path) -> Result<Arc<File>> {
+    use std::os::unix::fs::MetadataExt;
+    let file = File::open(container)?;
+    let opened = file.metadata()?;
+    let named = fs::metadata(container)?;
+    if opened.dev() != named.dev() || opened.ino() != named.ino() {
+        return Err(Error::InvalidFormat(
+            "container was replaced while being opened".into(),
+        ));
+    }
+    Ok(Arc::new(file))
+}
+
+/// Check one manifest table's section in place and locate its bytes, or `None` when the section
+/// is compressed and so cannot be read in place.
+#[cfg(unix)]
+fn embedded_section(
+    reader: &AlopexFileReader,
+    table: &LsmManifestTable,
+    file: &Arc<File>,
+) -> Result<Option<EmbeddedTable>> {
+    let entry = reader.verify_section_in_place(table.section_id)?;
+    if entry.section_type != SectionType::SSTable {
+        return Err(Error::InvalidFormat(format!(
+            "container section {} is not an SSTable",
+            table.section_id
+        )));
+    }
+    if entry.compression != CompressionAlgorithm::None
+        || entry.uncompressed_length != entry.compressed_length
+    {
+        return Ok(None);
+    }
+    if entry.compressed_length != table.size_bytes {
+        return Err(Error::InvalidFormat(format!(
+            "container section {} length {} does not match manifest size {}",
+            table.section_id, entry.compressed_length, table.size_bytes
+        )));
+    }
+    Ok(Some(EmbeddedTable {
+        file: Arc::clone(file),
+        offset: entry.offset,
+        len: entry.compressed_length,
+    }))
+}
+
+/// Whether this sidecar reads some tables in place from its container.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn has_embedded_fence(data_dir: &Path) -> bool {
+    fs::symlink_metadata(data_dir.join(SIDECAR_SST_DIR)).is_ok_and(|meta| meta.is_file())
+}
+
+#[cfg(unix)]
+fn write_embedded_fence(data_dir: &Path, ids: &[u64]) -> Result<()> {
+    let mut bytes = Vec::with_capacity(16 + ids.len() * 8);
+    bytes.extend_from_slice(EMBEDDED_FENCE_MAGIC);
+    let count = u32::try_from(ids.len())
+        .map_err(|_| Error::InvalidFormat("too many container tables".into()))?;
+    bytes.extend_from_slice(&count.to_le_bytes());
+    for id in ids {
+        bytes.extend_from_slice(&id.to_le_bytes());
+    }
+    let crc = crc32fast::hash(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    let target = data_dir.join(SIDECAR_SST_DIR);
+    let tmp = data_dir.join("sst.tmp");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    crate::storage::publication::replace_file(&tmp, &target)?;
+    sync_dir(data_dir)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_embedded_fence(data_dir: &Path) -> Result<Vec<u64>> {
+    let bytes = fs::read(data_dir.join(SIDECAR_SST_DIR))?;
+    let invalid = || Error::InvalidFormat("sidecar container table list is corrupt".into());
+    if bytes.len() < 16 || &bytes[..8] != EMBEDDED_FENCE_MAGIC {
+        return Err(invalid());
+    }
+    let (body, crc) = bytes.split_at(bytes.len() - 4);
+    if crc32fast::hash(body) != u32::from_le_bytes(crc.try_into().expect("four bytes")) {
+        return Err(Error::ChecksumMismatch);
+    }
+    let count = u32::from_le_bytes(body[8..12].try_into().expect("four bytes")) as usize;
+    let ids = &body[12..];
+    if ids.len() != count.checked_mul(8).ok_or_else(invalid)? {
+        return Err(invalid());
+    }
+    Ok(ids
+        .chunks_exact(8)
+        .map(|id| u64::from_le_bytes(id.try_into().expect("eight bytes")))
+        .collect())
+}
+
+/// Reattach the tables a live in-place sidecar reads from its container, after a crash or an
+/// unclean close. A later converge may have rewritten the container, so tables are found by file
+/// id in its current manifest; a listed table it no longer holds is an error, never a silent gap.
+#[cfg(unix)]
+pub(crate) fn attach_embedded(container: &Path, data_dir: &Path) -> Result<EmbeddedTables> {
+    let ids = read_embedded_fence(data_dir)?;
+    let reader = AlopexFileReader::open_lsm_container(container)?;
+    let metadata_sections: Vec<u32> = reader
+        .section_index()
+        .entries
+        .iter()
+        .filter(|entry| entry.section_type == SectionType::Metadata)
+        .map(|entry| entry.section_id)
+        .collect();
+    let manifest = match read_manifest(&reader, &metadata_sections) {
+        Some(result) => result?,
+        None if ids.is_empty() => return Ok(EmbeddedTables::new()),
+        None => {
+            return Err(Error::InvalidFormat(
+                "sidecar reads tables from a container that has no LSM manifest".into(),
+            ))
+        }
+    };
+    let file = open_container_file(container)?;
+    let mut embedded = EmbeddedTables::with_capacity(ids.len());
+    for id in ids {
+        let table = manifest
+            .tables
+            .iter()
+            .find(|table| table.file_id == id)
+            .ok_or_else(|| {
+                Error::InvalidFormat(format!(
+                    "container {} no longer holds table {id} that the sidecar reads from it",
+                    container.display()
+                ))
+            })?;
+        let location = embedded_section(&reader, table, &file)?.ok_or_else(|| {
+            Error::InvalidFormat(format!("container table {id} is not stored uncompressed"))
+        })?;
+        embedded.insert(id, location);
+    }
+    Ok(embedded)
+}
+
+/// Non-unix targets never create an in-place sidecar; one copied from elsewhere is refused.
+#[cfg(all(not(unix), not(target_arch = "wasm32")))]
+pub(crate) fn reject_embedded_fence(data_dir: &Path) -> Result<()> {
+    let _ = read_embedded_fence(data_dir)?;
+    Err(Error::InvalidFormat(
+        "this sidecar reads tables in place from its container, which this platform does not support"
+            .into(),
+    ))
 }
 
 /// Read the manifest out of the first decodable Metadata section.
@@ -614,8 +836,14 @@ pub(crate) fn prune_sidecar(data_dir: &Path) -> Result<()> {
         fs::remove_file(&checkpoint_path)?;
     }
     let sst_dir = data_dir.join(SIDECAR_SST_DIR);
-    if sst_dir.exists() {
-        fs::remove_dir_all(&sst_dir)?;
+    match fs::symlink_metadata(&sst_dir) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(&sst_dir)?,
+        Ok(_) => fs::remove_file(&sst_dir)?,
+        Err(_) => {}
+    }
+    let tables_dir = data_dir.join(SIDECAR_TABLES_DIR);
+    if tables_dir.exists() {
+        fs::remove_dir_all(&tables_dir)?;
     }
     fs::remove_dir_all(data_dir)?;
     sync_parent_dir(data_dir)?;

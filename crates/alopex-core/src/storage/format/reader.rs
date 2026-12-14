@@ -200,6 +200,24 @@ impl AlopexFileReader {
             .find_by_id(section_id)
             .ok_or(FormatError::IncompleteWrite)
     }
+
+    /// Verify a section's checksum against the mapped bytes, without copying them, and return
+    /// its index entry so the caller can read the section in place.
+    pub(crate) fn verify_section_in_place(
+        &self,
+        section_id: u32,
+    ) -> Result<&SectionEntry, FormatError> {
+        let entry = self.entry(section_id)?;
+        let offset = usize::try_from(entry.offset).map_err(|_| FormatError::IncompleteWrite)?;
+        let len =
+            usize::try_from(entry.compressed_length).map_err(|_| FormatError::IncompleteWrite)?;
+        let bytes = offset
+            .checked_add(len)
+            .and_then(|end| self.mmap.get(offset..end))
+            .ok_or(FormatError::IncompleteWrite)?;
+        checksum::verify(bytes, self.header.checksum_algorithm, entry.checksum as u64)?;
+        Ok(entry)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

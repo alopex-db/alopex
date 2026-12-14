@@ -829,12 +829,140 @@ impl SSTableWriter {
 
 /// Structural checks always run. The whole-file CRC pass is skipped only when the caller already
 /// verified this immutable file earlier in the process; block CRCs are still checked on every read.
+/// Where an immutable table's bytes live: its own file, or a byte range of a container that this
+/// process holds open. Tables never change once written, so either form can be read concurrently.
+#[derive(Clone, Debug)]
+pub(crate) enum TableLocation {
+    /// A standalone `.sst` file.
+    File(PathBuf),
+    /// A stored-uncompressed SSTable section of an open `.alopex` container.
+    #[cfg(unix)]
+    Embedded(EmbeddedTable),
+}
+
+/// A table read in place from a container file. The descriptor keeps the container's bytes alive
+/// even after a later converge renames a new container over the same path.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+pub(crate) struct EmbeddedTable {
+    pub(crate) file: Arc<File>,
+    pub(crate) offset: u64,
+    pub(crate) len: u64,
+}
+
+impl TableLocation {
+    fn open(&self) -> Result<TableFile> {
+        match self {
+            TableLocation::File(path) => {
+                let file = OpenOptions::new().read(true).open(path)?;
+                let len = file.metadata()?.len();
+                Ok(TableFile {
+                    source: TableSource::File(file),
+                    base: 0,
+                    len,
+                    pos: 0,
+                })
+            }
+            #[cfg(unix)]
+            TableLocation::Embedded(table) => Ok(TableFile {
+                source: TableSource::Shared(Arc::clone(&table.file)),
+                base: table.offset,
+                len: table.len,
+                pos: 0,
+            }),
+        }
+    }
+
+    /// Size of the table in bytes.
+    pub(crate) fn len(&self) -> Result<u64> {
+        match self {
+            TableLocation::File(path) => Ok(std::fs::metadata(path)?.len()),
+            #[cfg(unix)]
+            TableLocation::Embedded(table) => Ok(table.len),
+        }
+    }
+
+    /// Read the whole table.
+    pub(crate) fn read_all(&self) -> Result<Vec<u8>> {
+        let mut file = self.open()?;
+        let mut bytes = vec![
+            0u8;
+            usize::try_from(file.len).map_err(|_| {
+                Error::InvalidFormat("SSTable larger than the address space".into())
+            })?
+        ];
+        file.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+enum TableSource {
+    File(File),
+    #[cfg(unix)]
+    Shared(Arc<File>),
+}
+
+/// Positional reader over one table. On unix every read is a single `pread` at the tracked
+/// position, so a block read costs one system call instead of a seek plus a read.
+pub(crate) struct TableFile {
+    source: TableSource,
+    base: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl TableFile {
+    fn file(&self) -> &File {
+        match &self.source {
+            TableSource::File(file) => file,
+            #[cfg(unix)]
+            TableSource::Shared(file) => file,
+        }
+    }
+}
+
+impl Read for TableFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.len.saturating_sub(self.pos);
+        let want = (buf.len() as u64).min(remaining) as usize;
+        if want == 0 {
+            return Ok(0);
+        }
+        let at = self.base + self.pos;
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(self.file(), &mut buf[..want], at)?;
+        #[cfg(not(unix))]
+        let n = {
+            let mut file = self.file();
+            file.seek(SeekFrom::Start(at))?;
+            file.read(&mut buf[..want])?
+        };
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for TableFile {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(p) => Some(p),
+            SeekFrom::End(d) => self.len.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        let target = target.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before table start")
+        })?;
+        self.pos = target;
+        Ok(target)
+    }
+}
+
 fn checked_file(
-    path: &Path,
+    location: &TableLocation,
     verify_file_crc: bool,
-) -> Result<(File, SSTableHeader, SSTableFooter, CompressionType)> {
-    let mut file = OpenOptions::new().read(true).open(path)?;
-    let file_len = file.metadata()?.len();
+) -> Result<(TableFile, SSTableHeader, SSTableFooter, CompressionType)> {
+    let mut file = location.open()?;
+    let file_len = file.len;
     if file_len < (HEADER_SIZE + FOOTER_SIZE) as u64 {
         return Err(Error::InvalidFormat("SSTable file too small".into()));
     }
@@ -902,7 +1030,7 @@ fn checked_file(
     Ok((file, header, footer, compression))
 }
 
-fn verify_file_crc32(file: &mut File, data_end: u64, expected: u32) -> Result<()> {
+fn verify_file_crc32(file: &mut TableFile, data_end: u64, expected: u32) -> Result<()> {
     #[cfg(test)]
     FILE_CRC_PASSES.with(|c| c.set(c.get() + 1));
     file.seek(SeekFrom::Start(0))?;
@@ -948,7 +1076,7 @@ pub struct AdmittedSSTableReader<L> {
 
 enum AdmittedSource<L> {
     Cold {
-        file: File,
+        file: TableFile,
         index: Vec<u8>,
         _index_lease: L,
     },
@@ -980,17 +1108,18 @@ fn index_record<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<(u64, u32, &'a [
 impl<L> AdmittedSSTableReader<L> {
     /// Validate the file and retain an admitted serialized index. Bloom bits stay on disk.
     pub fn open(path: &Path, admit: impl Fn(usize) -> Result<L>) -> Result<Self> {
-        Self::open_checked(path, true, admit)
+        Self::open_at(&TableLocation::File(path.to_path_buf()), true, admit)
     }
 
-    /// Like [`Self::open`], but skips the whole-file CRC pass when `verify_file_crc` is false.
-    /// Callers pass false only for an immutable table this process has already fully verified.
-    pub(crate) fn open_checked(
-        path: &Path,
+    /// Like [`Self::open`], but reads the table wherever `location` holds it, and skips the
+    /// whole-file CRC pass when `verify_file_crc` is false. Callers pass false only for an
+    /// immutable table this process has already fully verified.
+    pub(crate) fn open_at(
+        location: &TableLocation,
         verify_file_crc: bool,
         admit: impl Fn(usize) -> Result<L>,
     ) -> Result<Self> {
-        let (mut file, _, footer, compression) = checked_file(path, verify_file_crc)?;
+        let (mut file, _, footer, compression) = checked_file(location, verify_file_crc)?;
         let compression = compression_to_v2(compression);
         if !compression.is_available() {
             return Err(Error::InvalidFormat("SSTable codec unavailable".into()));
@@ -1237,7 +1366,7 @@ struct AdmittedWalk<'k> {
 
 /// Read one block into an admitted buffer and check its CRC.
 fn read_admitted_block<L>(
-    file: &mut File,
+    file: &mut TableFile,
     off: u64,
     n: u32,
     admit: &impl Fn(usize) -> Result<L>,
@@ -1333,8 +1462,7 @@ fn walk_admitted_block<'k, B>(
 
 /// Reader for SSTable files.
 pub struct SSTableReader {
-    file: File,
-    _path: PathBuf,
+    file: TableFile,
     header: SSTableHeader,
     footer: SSTableFooter,
     index: Vec<SSTableIndexEntry>,
@@ -1353,7 +1481,12 @@ impl SSTableReader {
     /// Like [`Self::open`], but skips the whole-file CRC pass when `verify_file_crc` is false.
     /// Callers pass false only for an immutable table this process has already fully verified.
     pub(crate) fn open_checked(path: &Path, verify_file_crc: bool) -> Result<Self> {
-        let (mut file, header, footer, compression) = checked_file(path, verify_file_crc)?;
+        Self::open_at(&TableLocation::File(path.to_path_buf()), verify_file_crc)
+    }
+
+    /// Like [`Self::open_checked`], but reads the table wherever `location` holds it.
+    pub(crate) fn open_at(location: &TableLocation, verify_file_crc: bool) -> Result<Self> {
+        let (mut file, header, footer, compression) = checked_file(location, verify_file_crc)?;
         let footer_bloom_present = footer.bloom_size > 0;
         let compressor = create_compressor(compression_to_v2(compression))
             .map_err(|e| Error::InvalidFormat(format!("SSTable compression unavailable: {e:?}")))?;
@@ -1376,7 +1509,6 @@ impl SSTableReader {
 
         Ok(Self {
             file,
-            _path: path.to_path_buf(),
             header,
             footer,
             index,

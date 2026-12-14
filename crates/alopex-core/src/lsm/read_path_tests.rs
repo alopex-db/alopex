@@ -309,7 +309,7 @@ fn admitted_visits_over_many_overlapping_tables_match_the_model() {
         let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
         for _ in 0..60 {
             let k = key((rng.next() % 300) as u32);
-            if rng.next() % 5 == 0 {
+            if rng.next().is_multiple_of(5) {
                 tx.delete(k.clone()).unwrap();
                 model.insert(k, None);
             } else {

@@ -265,7 +265,7 @@ impl SSTableReaderCache {
     fn get_or_open(
         &self,
         file_id: u64,
-        path: impl FnOnce() -> PathBuf,
+        location: impl FnOnce() -> sstable::TableLocation,
     ) -> Result<Arc<Mutex<SSTableReader>>> {
         if let Some(reader) = self
             .readers
@@ -281,7 +281,7 @@ impl SSTableReaderCache {
         // A table evicted from the cache was already fully checksummed; reopening it only
         // re-runs the structural checks (block CRCs are still checked on every read).
         let verified = self.is_verified(file_id);
-        let opened = Arc::new(Mutex::new(SSTableReader::open_checked(&path(), !verified)?));
+        let opened = Arc::new(Mutex::new(SSTableReader::open_at(&location(), !verified)?));
         self.insert(file_id, opened)
     }
 
@@ -628,6 +628,9 @@ pub struct LsmKV {
     pub last_checkpoint_ms: AtomicU64,
     /// 収束先の `.alopex` コンテナ（対象外なら `None`）。
     container_path: Option<PathBuf>,
+    /// Tables read in place from the container instead of from `sst_dir` (fixed at open).
+    #[cfg(unix)]
+    embedded_tables: container::EmbeddedTables,
     #[cfg(not(target_arch = "wasm32"))]
     overflow: Option<overflow::OverflowState>,
     /// 直近の収束以降にコミットがあったか。
@@ -749,7 +752,39 @@ impl LsmKV {
 
         crate::storage::publication::create_dir_all(&data_dir)?;
         let wal_path = data_dir.join(container::SIDECAR_WAL_FILE);
-        let sst_dir = data_dir.join(container::SIDECAR_SST_DIR);
+        let rehydrated = restored.is_some();
+        let Restored {
+            prechecked,
+            #[cfg(unix)]
+                embedded: mut embedded_tables,
+        } = restored.unwrap_or_default();
+        #[cfg(unix)]
+        let mut prechecked = prechecked;
+        // A sidecar that reads tables in place from its container keeps a table list where
+        // older versions expect the table directory, and flushes into `tables/` instead.
+        #[cfg(not(target_arch = "wasm32"))]
+        let in_place = container::has_embedded_fence(&data_dir);
+        #[cfg(target_arch = "wasm32")]
+        let in_place = false;
+        #[cfg(unix)]
+        if in_place && !rehydrated {
+            let container = container_path.as_deref().ok_or_else(|| {
+                Error::InvalidFormat(
+                    "sidecar reads tables from a container but none is configured".into(),
+                )
+            })?;
+            embedded_tables = container::attach_embedded(container, &data_dir)?;
+            prechecked.extend(embedded_tables.keys().copied());
+        }
+        #[cfg(all(not(unix), not(target_arch = "wasm32")))]
+        if in_place {
+            container::reject_embedded_fence(&data_dir)?;
+        }
+        let sst_dir = data_dir.join(if in_place {
+            container::SIDECAR_TABLES_DIR
+        } else {
+            container::SIDECAR_SST_DIR
+        });
         crate::storage::publication::create_dir_all(&sst_dir)?;
         let checkpoint_path = data_dir.join(container::SIDECAR_CHECKPOINT_FILE);
 
@@ -886,13 +921,26 @@ impl LsmKV {
             wal_writer
         };
         let wal_used_bytes = wal_writer.used_bytes();
-        let next_sstable_id = next_sstable_id_from_dir(&sst_dir)?;
-        let prechecked = restored.clone().unwrap_or_default();
-        let (levels, opened_readers) =
-            load_sstable_levels(&sst_dir, config.compaction.max_levels, &prechecked)?;
+        #[cfg(unix)]
+        let embedded_locations: Vec<(u64, sstable::TableLocation)> = embedded_tables
+            .iter()
+            .map(|(id, table)| (*id, sstable::TableLocation::Embedded(table.clone())))
+            .collect();
+        #[cfg(not(unix))]
+        let embedded_locations: Vec<(u64, sstable::TableLocation)> = Vec::new();
+        let next_sstable_id = embedded_locations
+            .iter()
+            .map(|(id, _)| id.saturating_add(1))
+            .fold(next_sstable_id_from_dir(&sst_dir)?, u64::max);
+        let (levels, opened_readers) = load_sstable_levels(
+            &sst_dir,
+            config.compaction.max_levels,
+            &prechecked,
+            embedded_locations,
+        )?;
         // A store rebuilt from the container whose WAL replayed nothing holds exactly what the
         // container holds, so closing it must not rewrite the container.
-        let container_current = restored.is_some() && recovered.min_timestamp().is_none();
+        let container_current = rehydrated && recovered.min_timestamp().is_none();
         let sstable_readers = SSTableReaderCache::default();
         for (file_id, reader) in opened_readers {
             // Loading already validated each file; keep the reader so the first lookup after
@@ -916,6 +964,8 @@ impl LsmKV {
             wal_used_bytes: AtomicU64::new(wal_used_bytes),
             last_checkpoint_ms: AtomicU64::new(last_checkpoint_ms),
             container_path,
+            #[cfg(unix)]
+            embedded_tables,
             #[cfg(not(target_arch = "wasm32"))]
             overflow: overflow_state,
             dirty: AtomicBool::new(false),
@@ -953,7 +1003,7 @@ impl LsmKV {
         container_path: Option<&Path>,
         config: &LsmKVConfig,
         metrics: &LsmMetrics,
-    ) -> Result<Option<std::collections::HashSet<u64>>> {
+    ) -> Result<Option<Restored>> {
         let Some(container_path) = container_path else {
             return Ok(None);
         };
@@ -981,7 +1031,11 @@ impl LsmKV {
             bytes_read = outcome.bytes_read,
             "Rehydrated a sidecar working directory from a single .alopex container"
         );
-        Ok(Some(outcome.restored_file_ids))
+        Ok(Some(Restored {
+            prechecked: outcome.restored_file_ids,
+            #[cfg(unix)]
+            embedded: outcome.embedded,
+        }))
     }
 
     /// WASM has no container writer, so nothing ever converges there.
@@ -991,7 +1045,7 @@ impl LsmKV {
         _container_path: Option<&Path>,
         _config: &LsmKVConfig,
         _metrics: &LsmMetrics,
-    ) -> Result<Option<std::collections::HashSet<u64>>> {
+    ) -> Result<Option<Restored>> {
         Ok(None)
     }
 
@@ -1212,7 +1266,6 @@ impl LsmKV {
             .collect();
         let result = container::write_container_version(
             container_path,
-            &self.sst_dir,
             &tables,
             converged_lsn,
             if self.overflow.is_some() {
@@ -1220,6 +1273,7 @@ impl LsmKV {
             } else {
                 WAL_FORMAT_VERSION
             },
+            &|id| self.table_location(id),
         )?;
 
         // 4. Only now may the WAL be reclaimed. Truncating before the container is
@@ -1405,12 +1459,21 @@ impl LsmKV {
         self.sst_dir.join(format!("{file_id}.sst"))
     }
 
+    /// Where `file_id`'s bytes live: in place in the container, or in its own file.
+    fn table_location(&self, file_id: u64) -> sstable::TableLocation {
+        #[cfg(unix)]
+        if let Some(table) = self.embedded_tables.get(&file_id) {
+            return sstable::TableLocation::Embedded(table.clone());
+        }
+        sstable::TableLocation::File(self.sstable_path_for(file_id))
+    }
+
     /// Return a shared, already-validated reader for `file_id`.
     fn sstable_reader(&self, file_id: u64) -> Result<Arc<Mutex<SSTableReader>>> {
         // Build the path only on a miss: formatting it on every probe dominated the cost of
         // a point lookup that the Bloom filter rejects.
         self.sstable_readers
-            .get_or_open(file_id, || self.sstable_path_for(file_id))
+            .get_or_open(file_id, || self.table_location(file_id))
     }
 
     fn persist_immutable_memtables(&self) -> Result<()> {
@@ -1609,6 +1672,23 @@ impl LsmKV {
                     continue;
                 }
             }
+            #[cfg(unix)]
+            if let Some(table) = self.embedded_tables.get(&meta.id) {
+                let verified = self.sstable_readers.is_verified(meta.id);
+                readers.push((
+                    sstable::AdmittedSSTableReader::open_at(
+                        &sstable::TableLocation::Embedded(table.clone()),
+                        !verified,
+                        admit,
+                    )
+                    .map_err(err)?,
+                    meta.id,
+                ));
+                if !verified {
+                    self.sstable_readers.mark_verified(meta.id);
+                }
+                continue;
+            }
             // A u64 filename occupies at most 20 digits plus ".sst".
             let mut name = [0u8; 24];
             let mut output = std::io::Cursor::new(&mut name[..]);
@@ -1627,8 +1707,12 @@ impl LsmKV {
             path.push(std::str::from_utf8(&name[..used]).expect("ASCII table name"));
             let verified = self.sstable_readers.is_verified(meta.id);
             readers.push((
-                sstable::AdmittedSSTableReader::open_checked(&path, !verified, admit)
-                    .map_err(err)?,
+                sstable::AdmittedSSTableReader::open_at(
+                    &sstable::TableLocation::File(path),
+                    !verified,
+                    admit,
+                )
+                .map_err(err)?,
                 meta.id,
             ));
             if !verified {
@@ -2489,6 +2573,16 @@ fn table_may_beat(
 /// SSTable levels found on disk, plus the readers opened (and validated) while finding them.
 type LoadedLevels = (Vec<Vec<SSTableMeta>>, Vec<(u64, SSTableReader)>);
 
+/// What restoring from the container produced.
+#[derive(Default)]
+struct Restored {
+    /// Tables whose exact bytes were just checked against the container's section checksums.
+    prechecked: std::collections::HashSet<u64>,
+    /// Tables left in the container and read from it in place.
+    #[cfg(unix)]
+    embedded: container::EmbeddedTables,
+}
+
 /// `prechecked` names tables whose exact bytes were just verified against the container's
 /// section checksum while being restored; re-checksumming each whole file would read every
 /// byte of the database a second time on open. Block CRCs are still checked on every read.
@@ -2496,10 +2590,33 @@ fn load_sstable_levels(
     dir: &Path,
     max_levels: usize,
     prechecked: &std::collections::HashSet<u64>,
+    embedded: Vec<(u64, sstable::TableLocation)>,
 ) -> Result<LoadedLevels> {
     let mut levels = vec![Vec::new(); max_levels];
     let mut readers = Vec::new();
-    if max_levels == 0 || !dir.exists() {
+    if max_levels == 0 {
+        return Ok((levels, readers));
+    }
+    // Tables in the container are never skipped: an unreadable one is an error, because
+    // dropping it would silently lose its data.
+    for (file_id, location) in embedded {
+        let reader = SSTableReader::open_at(&location, !prechecked.contains(&file_id))?;
+        let Some((first_key, last_key)) = reader.key_range() else {
+            continue;
+        };
+        levels[0].push(SSTableMeta {
+            id: file_id,
+            level: 0,
+            size_bytes: location.len()?,
+            key_range: KeyRange {
+                first_key,
+                last_key,
+            },
+        });
+        readers.push((file_id, reader));
+    }
+    if !dir.exists() {
+        levels[0].sort_by_key(|meta| meta.id);
         return Ok((levels, readers));
     }
 
@@ -3138,6 +3255,8 @@ mod kv_store {
             wal_used_bytes: AtomicU64::new(0),
             last_checkpoint_ms: AtomicU64::new(0),
             container_path: None,
+            #[cfg(unix)]
+            embedded_tables: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             overflow: None,
             dirty: AtomicBool::new(false),
@@ -3179,6 +3298,8 @@ mod kv_store {
             wal_used_bytes: AtomicU64::new(0),
             last_checkpoint_ms: AtomicU64::new(0),
             container_path: None,
+            #[cfg(unix)]
+            embedded_tables: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             overflow: None,
             dirty: AtomicBool::new(false),
@@ -3326,6 +3447,8 @@ mod txn {
             wal_used_bytes: AtomicU64::new(0),
             last_checkpoint_ms: AtomicU64::new(0),
             container_path: None,
+            #[cfg(unix)]
+            embedded_tables: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             overflow: None,
             dirty: AtomicBool::new(false),
