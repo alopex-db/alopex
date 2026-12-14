@@ -76,6 +76,14 @@
     },
     {
       "surface": "DataFrame",
+      "api": "DataFrame.join",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_dataframe_eager_join.py#test_eager_join_against_polars",
+      "issue": 722,
+      "notes": "Six keyed join strategies and nullable composite keys have value and column-order coverage. Additional options and performance remain unqualified."
+    },
+    {
+      "surface": "DataFrame",
       "api": "DataFrame.to_dict",
       "status": "implemented-compatible",
       "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
@@ -229,6 +237,30 @@
     },
     {
       "surface": "DataFrame",
+      "api": "DataFrame.schema",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_public_dataframe_schema_and_series_dtype",
+      "issue": 722,
+      "notes": "Source-derived logical type metadata is exposed for supported types; full ordinary-operation qualification remains pending."
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.dtypes",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_public_dataframe_schema_and_series_dtype",
+      "issue": 722,
+      "notes": "Source-derived logical type metadata is exposed for supported types; full ordinary-operation qualification remains pending."
+    },
+    {
+      "surface": "Series",
+      "api": "Series.dtype",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_public_dataframe_schema_and_series_dtype",
+      "issue": 722,
+      "notes": "Source-derived logical type metadata is exposed for supported types; full ordinary-operation qualification remains pending."
+    },
+    {
+      "surface": "DataFrame",
       "api": "DataFrame.__init__",
       "status": "implemented-compatible",
       "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_polars_1432_dataframe_properties_series_and_constructor_defaults",
@@ -274,6 +306,30 @@
         "value",
         "error"
       ]
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.select",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.filter",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.with_columns",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
     },
     {
       "surface": "DataFrame",
@@ -692,8 +748,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.dtypes",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_public_dataframe_schema_and_series_dtype",
+      "issue": 722,
+      "notes": "Source-derived logical type metadata is exposed for supported types; full ordinary-operation qualification remains pending."
     },
     {
       "surface": "DataFrame",
@@ -750,8 +807,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.filter",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
     },
     {
       "surface": "DataFrame",
@@ -936,8 +994,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.join",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_dataframe_eager_join.py#test_eager_join_against_polars",
+      "issue": 722,
+      "notes": "Six keyed join strategies and nullable composite keys have value and column-order coverage. Additional options and performance remain unqualified."
     },
     {
       "surface": "DataFrame",
@@ -1200,15 +1259,17 @@
       "surface": "DataFrame",
       "api": "DataFrame.schema",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_public_dataframe_schema_and_series_dtype",
+      "issue": 722,
+      "notes": "Source-derived logical type metadata is exposed for supported types; full ordinary-operation qualification remains pending."
     },
     {
       "surface": "DataFrame",
       "api": "DataFrame.select",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
     },
     {
       "surface": "DataFrame",
@@ -1497,8 +1558,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.with_columns",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_eager_projections_and_filters_match_polars",
+      "issue": 722,
+      "notes": "Eager mapping, expression and predicate paths have reference coverage; full ordinary-operation qualification is pending."
     },
     {
       "surface": "DataFrame",
@@ -5364,8 +5426,9 @@
       "surface": "Series",
       "api": "Series.dtype",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_public_dataframe_schema_and_series_dtype",
+      "issue": 722,
+      "notes": "Source-derived logical type metadata is exposed for supported types; full ordinary-operation qualification remains pending."
     },
     {
       "surface": "Series",

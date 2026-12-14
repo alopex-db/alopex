@@ -9,13 +9,14 @@ use alopex_dataframe::{
     ConcatStrNullBehavior, DataFrame, DataFrameStream, Expr, LazyFrame, Series, StreamOptions,
 };
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Int32Array, Int64Array, LargeStringArray, ListArray,
-    ListBuilder, StringArray, StringBuilder, TimestampMicrosecondArray, UInt64Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray,
+    ListArray, ListBuilder, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray,
+    UInt64Array,
 };
 use arrow::datatypes::{DataType, TimeUnit};
 use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAnyMethods, PyDict, PyList, PyTuple};
+use pyo3::types::{PyAnyMethods, PyBool, PyDict, PyList, PyTuple};
 
 use crate::embedded::stream::NativeStreamError;
 use crate::embedded::thread_mode::{DatabaseControl, ThreadMode};
@@ -23,7 +24,12 @@ use crate::error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColumnKind {
+    Boolean,
     Utf8,
+    Null,
+    Float64,
+    Int32,
+    UInt64,
     Int64,
     TimestampMicros,
     ListUtf8,
@@ -67,6 +73,12 @@ impl PySeries {
         Ok(self.inner.name())
     }
 
+    #[getter]
+    fn dtype<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.control.ensure_open()?;
+        logical_dtype(&py.import("alopex.datatypes")?, &self.inner.dtype())
+    }
+
     fn to_list(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
         self.control.ensure_open()?;
         series_to_py_list(py, &self.inner)
@@ -95,6 +107,13 @@ impl PyDataFrame {
         reject_non_default(nan_to_null, "nan_to_null=True")?;
         reject_non_default(height.is_some(), "height")?;
         let Some(data) = data else {
+            if let Some(schema) = schema {
+                let empty = PyDict::new(schema.py());
+                for (name, _) in schema.iter() {
+                    empty.set_item(name, PyList::empty(schema.py()))?;
+                }
+                return dataframe_from_py(&empty, Some(schema)).map(Self::new);
+            }
             return DataFrame::new(Vec::new())
                 .map(Self::new)
                 .map_err(dataframe_err);
@@ -139,6 +158,22 @@ impl PyDataFrame {
     fn is_empty(&self) -> PyResult<bool> {
         self.ensure_access()?;
         Ok(self.inner.height() == 0)
+    }
+
+    #[getter]
+    fn schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.ensure_access()?;
+        let types = py.import("alopex.datatypes")?;
+        let schema = types.getattr("Schema")?.call0()?;
+        for field in self.inner.schema().fields() {
+            schema.set_item(field.name(), logical_dtype(&types, field.data_type())?)?;
+        }
+        Ok(schema)
+    }
+
+    #[getter]
+    fn dtypes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.schema(py)?.call_method0("dtypes")
     }
 
     #[pyo3(signature = (*, as_series = true))]
@@ -199,12 +234,138 @@ impl PyDataFrame {
             .map_err(dataframe_err)
     }
 
+    #[pyo3(signature = (*exprs, **named_exprs))]
+    fn select(
+        &self,
+        exprs: &Bound<'_, PyTuple>,
+        named_exprs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        let expressions = expressions_from_args(exprs, named_exprs)?;
+        if expressions.is_empty() {
+            return Ok(Self::with_control(DataFrame::empty(), self.control.clone()));
+        }
+        self.inner
+            .select(expressions)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
+    #[pyo3(signature = (*exprs, **named_exprs))]
+    fn with_columns(
+        &self,
+        exprs: &Bound<'_, PyTuple>,
+        named_exprs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        self.inner
+            .with_columns(expressions_from_args(exprs, named_exprs)?)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
+    #[pyo3(signature = (*predicates, **constraints))]
+    fn filter(
+        &self,
+        predicates: &Bound<'_, PyTuple>,
+        constraints: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        let mut expressions = Vec::new();
+        let mut mask: Option<BooleanArray> = None;
+        for predicate in predicates.iter() {
+            let mask_values = (predicate.is_instance_of::<PyList>()
+                || predicate.is_instance_of::<PyTuple>())
+            .then(|| predicate.extract::<Vec<bool>>().ok())
+            .flatten();
+            if let Some(values) = mask_values {
+                if values.len() == 1 {
+                    expressions.push(lit(values[0]));
+                    continue;
+                }
+                if values.len() != self.inner.height() {
+                    return Err(PyValueError::new_err(
+                        "filter mask length must match frame height",
+                    ));
+                }
+                let values = BooleanArray::from(values);
+                mask = Some(match mask {
+                    Some(previous) => arrow::compute::and(&previous, &values)
+                        .map_err(|e| error::to_py_err(e.to_string()))?,
+                    None => values,
+                });
+            } else {
+                append_expression_args(&predicate, &mut expressions)?;
+            }
+        }
+        let mut frame = self.inner.clone();
+        if let Some(mask) = mask {
+            let mut offset = 0;
+            let batches = frame
+                .to_arrow()
+                .into_iter()
+                .map(|batch| {
+                    let rows = batch.num_rows();
+                    let selected =
+                        arrow::compute::filter_record_batch(&batch, &mask.slice(offset, rows));
+                    offset += rows;
+                    selected.map_err(|e| error::to_py_err(e.to_string()))
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            frame = DataFrame::from_batches(batches).map_err(dataframe_err)?;
+        }
+        if let Some(predicate) = filter_expression(expressions, constraints)? {
+            frame = frame.filter(predicate).map_err(dataframe_err)?;
+        }
+        Ok(Self::with_control(frame, self.control.clone()))
+    }
+
     fn implode(&self) -> PyResult<Self> {
         self.ensure_access()?;
         self.inner
             .implode()
             .map(|frame| Self::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
+    }
+
+    #[pyo3(signature = (other, on, how="inner", *, nulls_equal=false, maintain_order=None))]
+    fn join(
+        &self,
+        other: &PyDataFrame,
+        on: &Bound<'_, PyAny>,
+        how: &str,
+        nulls_equal: bool,
+        maintain_order: Option<&str>,
+    ) -> PyResult<Self> {
+        use alopex_dataframe::{ops::join::join_shared_keys, JoinType};
+        self.ensure_access()?;
+        other.ensure_access()?;
+        let keys = match on.extract::<String>() {
+            Ok(name) => vec![name],
+            Err(_) => on.extract::<Vec<String>>()?,
+        };
+        let kind = match how {
+            "inner" => JoinType::Inner,
+            "left" => JoinType::Left,
+            "right" => JoinType::Right,
+            "full" => JoinType::Full,
+            "semi" => JoinType::Semi,
+            "anti" => JoinType::Anti,
+            _ => return Err(PyNotImplementedError::new_err("unsupported join strategy")),
+        };
+        if !matches!(maintain_order, None | Some("none" | "left" | "left_right")) {
+            return Err(PyNotImplementedError::new_err("unsupported join order"));
+        }
+        join_shared_keys(
+            self.inner.to_arrow(),
+            other.inner.to_arrow(),
+            keys,
+            kind,
+            nulls_equal,
+        )
+        .and_then(DataFrame::from_batches)
+        .map(|frame| Self::with_control(frame, self.control.clone()))
+        .map_err(dataframe_err)
     }
 
     /// Create a lazy plan while retaining this DataFrame's thread/close policy.
@@ -445,16 +606,9 @@ impl PyLazyFrame {
         constraints: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         self.control.ensure_open()?;
-        let mut predicates = expressions_from_args(predicates, None)?;
-        if let Some(constraints) = constraints {
-            for (name, value) in constraints.iter() {
-                predicates.push(col(&name.extract::<String>()?).eq(lit(py_scalar(&value)?)));
-            }
-        }
-        let predicate = predicates
-            .into_iter()
-            .reduce(Expr::and_)
-            .ok_or_else(|| PyTypeError::new_err("filter requires at least one predicate"))?;
+        let predicate =
+            filter_expression(expressions_from_args(predicates, None)?, constraints)?
+                .ok_or_else(|| PyTypeError::new_err("filter requires at least one predicate"))?;
         Ok(Self::with_control(
             self.inner.clone().filter(predicate),
             self.control.clone(),
@@ -684,6 +838,18 @@ fn append_expression_args(value: &Bound<'_, PyAny>, output: &mut Vec<Expr>) -> P
         output.push(expression_from_any(value)?);
     }
     Ok(())
+}
+
+fn filter_expression(
+    mut predicates: Vec<Expr>,
+    constraints: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Option<Expr>> {
+    if let Some(constraints) = constraints {
+        for (name, value) in constraints.iter() {
+            predicates.push(col(&name.extract::<String>()?).eq(lit(py_scalar(&value)?)));
+        }
+    }
+    Ok(predicates.into_iter().reduce(Expr::and_))
 }
 
 fn expressions_from_args(
@@ -1402,6 +1568,43 @@ fn dataframe_from_py(
     DataFrame::new(series).map_err(dataframe_err)
 }
 
+fn logical_dtype<'py>(
+    types: &Bound<'py, PyModule>,
+    dtype: &DataType,
+) -> PyResult<Bound<'py, PyAny>> {
+    let name = match dtype {
+        DataType::Null => "Null",
+        DataType::Boolean => "Boolean",
+        DataType::Int32 => "Int32",
+        DataType::Int64 => "Int64",
+        DataType::UInt64 => "UInt64",
+        DataType::Float64 => "Float64",
+        DataType::Utf8 | DataType::LargeUtf8 => "String",
+        DataType::List(field) | DataType::LargeList(field) => {
+            return types
+                .getattr("List")?
+                .call1((logical_dtype(types, field.data_type())?,));
+        }
+        DataType::Timestamp(unit, zone) => {
+            let unit = match unit {
+                TimeUnit::Second => {
+                    return Err(PyNotImplementedError::new_err("second-resolution Datetime"))
+                }
+                TimeUnit::Millisecond => "ms",
+                TimeUnit::Microsecond => "us",
+                TimeUnit::Nanosecond => "ns",
+            };
+            return types.getattr("Datetime")?.call1((unit, zone.as_deref()));
+        }
+        other => {
+            return Err(PyNotImplementedError::new_err(format!(
+                "unsupported logical dtype: {other}"
+            )))
+        }
+    };
+    types.getattr(name)?.call0()
+}
+
 fn schema_kind(schema: Option<&Bound<'_, PyDict>>, name: &str) -> PyResult<Option<ColumnKind>> {
     let Some(schema) = schema else {
         return Ok(None);
@@ -1409,12 +1612,26 @@ fn schema_kind(schema: Option<&Bound<'_, PyDict>>, name: &str) -> PyResult<Optio
     let Some(value) = schema.get_item(name)? else {
         return Ok(None);
     };
-    let value = value.extract::<String>()?;
+    let value = if let Ok(name) = value.extract::<String>() {
+        name
+    } else {
+        value
+            .py()
+            .import("alopex.datatypes")?
+            .getattr("_constructor_kind")?
+            .call1((value,))?
+            .extract::<String>()?
+    };
     match value.as_str() {
+        "bool" | "boolean" => Ok(Some(ColumnKind::Boolean)),
         "utf8" | "str" | "string" => Ok(Some(ColumnKind::Utf8)),
         "int64" | "int" => Ok(Some(ColumnKind::Int64)),
         "timestamp_micros" | "datetime" => Ok(Some(ColumnKind::TimestampMicros)),
         "list_utf8" | "list[str]" | "list" => Ok(Some(ColumnKind::ListUtf8)),
+        "null" => Ok(Some(ColumnKind::Null)),
+        "float64" => Ok(Some(ColumnKind::Float64)),
+        "int32" => Ok(Some(ColumnKind::Int32)),
+        "uint64" => Ok(Some(ColumnKind::UInt64)),
         other => Err(PyValueError::new_err(format!(
             "unsupported DataFrame schema for column '{name}': {other}"
         ))),
@@ -1432,21 +1649,46 @@ fn infer_kind(values: &Bound<'_, PyAny>) -> ColumnKind {
         if item.cast::<PyList>().is_ok() || item.cast::<PyTuple>().is_ok() {
             return ColumnKind::ListUtf8;
         }
+        if item.is_instance_of::<PyBool>() {
+            return ColumnKind::Boolean;
+        }
         if item.extract::<i64>().is_ok() {
             return ColumnKind::Int64;
         }
+        if item.is_instance_of::<pyo3::types::PyFloat>() {
+            return ColumnKind::Float64;
+        }
         return ColumnKind::Utf8;
     }
-    ColumnKind::Utf8
+    ColumnKind::Null
 }
 
 fn series_from_py(name: &str, values: &Bound<'_, PyAny>, kind: ColumnKind) -> PyResult<Series> {
     let array: ArrayRef = match kind {
+        ColumnKind::Boolean => {
+            let values = values
+                .try_iter()?
+                .map(|item| item?.extract::<Option<bool>>());
+            Arc::new(BooleanArray::from(values.collect::<PyResult<Vec<_>>>()?))
+        }
         ColumnKind::Utf8 => Arc::new(StringArray::from(py_utf8_values(values)?)),
         ColumnKind::Int64 => Arc::new(Int64Array::from(py_i64_values(values)?)),
         ColumnKind::TimestampMicros => {
             Arc::new(TimestampMicrosecondArray::from(py_i64_values(values)?))
         }
+        ColumnKind::Null => {
+            let mut len = 0;
+            for item in values.try_iter()? {
+                if !item?.is_none() {
+                    return Err(PyTypeError::new_err("non-null value in a Null column"));
+                }
+                len += 1;
+            }
+            Arc::new(NullArray::new(len))
+        }
+        ColumnKind::Int32 => Arc::new(Int32Array::from(values.extract::<Vec<Option<i32>>>()?)),
+        ColumnKind::UInt64 => Arc::new(UInt64Array::from(values.extract::<Vec<Option<u64>>>()?)),
+        ColumnKind::Float64 => Arc::new(Float64Array::from(values.extract::<Vec<Option<f64>>>()?)),
         ColumnKind::ListUtf8 => list_utf8_from_py(values)?,
     };
     Series::from_arrow(name, vec![array]).map_err(dataframe_err)
@@ -1543,6 +1785,11 @@ fn series_to_py_list(py: Python<'_>, series: &Series) -> PyResult<Py<PyList>> {
 
 fn array_to_py_list(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
     match array.data_type() {
+        DataType::Null => Ok(PyList::new(py, (0..array.len()).map(|_| py.None()))?.unbind()),
+        DataType::Float64 => {
+            let values = downcast_array::<Float64Array>(array, "Float64Array")?;
+            Ok(PyList::new(py, values.iter())?.unbind())
+        }
         DataType::Utf8 => utf8_array_to_py(py, array),
         DataType::LargeUtf8 => large_utf8_array_to_py(py, array),
         DataType::Boolean => bool_array_to_py(py, array),
@@ -1693,6 +1940,22 @@ mod tests {
     };
 
     #[test]
+    fn boolean_schema_preserves_arrow_dtype_for_all_nulls() {
+        Python::initialize();
+        Python::attach(|py| {
+            let columns = PyDict::new(py);
+            columns.set_item("flag", [None::<bool>]).unwrap();
+            let schema = PyDict::new(py);
+            schema.set_item("flag", "boolean").unwrap();
+            let frame = super::dataframe_from_py(&columns, Some(&schema)).unwrap();
+            assert_eq!(
+                frame.schema().field(0).data_type(),
+                &arrow::datatypes::DataType::Boolean
+            );
+        });
+    }
+
+    #[test]
     fn dataframe_is_empty_uses_rows_and_checks_lifecycle() {
         pyo3::Python::initialize();
         Python::attach(|_| {
@@ -1734,6 +1997,30 @@ mod tests {
     }
 
     #[test]
+    fn eager_transform_results_retain_the_database_lifetime() {
+        Python::initialize();
+        Python::attach(|py| {
+            let control = Arc::new(DatabaseControl::new(ThreadMode::Multi));
+            let frame = PyDataFrame::with_control(
+                expression_dataframe(vec![1], vec!["x"]),
+                control.clone(),
+            );
+            let names = pyo3::types::PyTuple::new(py, ["a"]).unwrap();
+            let empty = pyo3::types::PyTuple::empty(py);
+            let selected = frame.select(&names, None).unwrap();
+            let added = frame.with_columns(&empty, None).unwrap();
+            let filtered = frame.filter(&empty, None).unwrap();
+            control.begin_close().unwrap();
+            for result in [selected, added, filtered] {
+                assert!(result.height().is_err());
+            }
+            assert!(frame.select(&empty, None).is_err());
+            assert!(frame.with_columns(&empty, None).is_err());
+            assert!(frame.filter(&empty, None).is_err());
+        });
+    }
+
+    #[test]
     fn large_utf8_arrow_values_convert_to_python_lists() {
         pyo3::Python::initialize();
         Python::attach(|py| {
@@ -1761,6 +2048,36 @@ mod tests {
             .unwrap(),
         ])
         .unwrap()
+    }
+
+    #[test]
+    fn schema_access_rejects_closed_database_handles() {
+        Python::initialize();
+        Python::attach(|py| {
+            let control = Arc::new(DatabaseControl::new(ThreadMode::Multi));
+            let frame = PyDataFrame::with_control(
+                expression_dataframe(vec![1], vec!["x"]),
+                control.clone(),
+            );
+            let series = super::PySeries {
+                inner: frame.inner.column("a").unwrap(),
+                control: control.clone(),
+            };
+            control.begin_close().unwrap();
+            for result in [frame.schema(py), frame.dtypes(py), series.dtype(py)] {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("database is closing"));
+            }
+            control.finish_close().unwrap();
+            for result in [frame.schema(py), frame.dtypes(py), series.dtype(py)] {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("database is closed"));
+            }
+        });
     }
 
     fn error_code(py: Python<'_>, error: pyo3::PyErr) -> String {
