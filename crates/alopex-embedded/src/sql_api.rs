@@ -395,12 +395,7 @@ fn execute_statements_owned(
                         let catalog = db.sql_catalog.read().expect("catalog lock poisoned");
                         let (_, overlay) = borrowed.split_parts();
                         let view = TxnCatalogView::new(&*catalog, &*overlay);
-                        db.record_routing(
-                            &view,
-                            stmt,
-                            parameters.is_none().then_some(&plan),
-                            statement_index,
-                        );
+                        db.record_routing(&view, stmt, Some(&plan), statement_index);
                     }
 
                     last = executor
@@ -599,24 +594,6 @@ impl Database {
         // through the external-transaction bridge would hide the store from
         // the executor and correctly reject the operation. Keep the
         // auto-commit public API usable for a standalone PRAGMA.
-        if stmts.len() == 1 {
-            let overlay = CatalogOverlay::new();
-            let plan = {
-                let catalog = self.sql_catalog.read().expect("catalog lock poisoned");
-                plan_stmt(&*catalog, &overlay, &stmts[0], parameters)?
-            };
-            if matches!(stmts[0].kind, StatementKind::Pragma { .. })
-                || alopex_sql::executor::is_store_direct_plan(&plan)
-            {
-                let mut executor: Executor<_, _> =
-                    Executor::new(self.store.clone(), self.sql_catalog.clone());
-                return executor
-                    .execute(plan)
-                    .map(|result| vec![result])
-                    .map_err(|e| Error::Sql(alopex_sql::SqlError::from(e)));
-            }
-        }
-
         let requires_write = stmts.iter().any(stmt_requires_write);
         let mode = if requires_write {
             TxnMode::ReadWrite
@@ -634,6 +611,32 @@ impl Database {
                 .expect("hnsw cache gate lock poisoned"),
         );
         let mut txn = self.store.begin(mode).map_err(Error::Core)?;
+        // A lone statement is planned once, here, against the catalog this
+        // transaction reads. That single plan decides whether the statement
+        // runs against the store itself (PRAGMA and store-direct calls, which
+        // must not run through the external-transaction bridge) and is
+        // otherwise executed below, instead of planning the statement again.
+        let mut first_plan = None;
+        if stmts.len() == 1 {
+            let overlay = CatalogOverlay::new();
+            let plan = {
+                let catalog = self.sql_catalog.read().expect("catalog lock poisoned");
+                plan_stmt(&*catalog, &overlay, &stmts[0], parameters)?
+            };
+            if matches!(stmts[0].kind, StatementKind::Pragma { .. })
+                || alopex_sql::executor::is_store_direct_plan(&plan)
+            {
+                drop(txn);
+                drop(cache_gate);
+                let mut executor: Executor<_, _> =
+                    Executor::new(self.store.clone(), self.sql_catalog.clone());
+                return executor
+                    .execute(plan)
+                    .map(|result| vec![result])
+                    .map_err(|e| Error::Sql(alopex_sql::SqlError::from(e)));
+            }
+            first_plan = Some(plan);
+        }
         let (epoch, cached_hnsw_entries) = self.hnsw_cache_snapshot();
         let hnsw_cache_epoch = Some(epoch);
         if mode == TxnMode::ReadWrite {
@@ -664,22 +667,22 @@ impl Database {
             Executor::new(self.store.clone(), self.sql_catalog.clone());
         let mut results = Vec::with_capacity(stmts.len());
         for (statement_index, stmt) in stmts.iter().enumerate() {
-            let plan = {
-                let catalog = self.sql_catalog.read().expect("catalog lock poisoned");
-                let (_, overlay) = borrowed.split_parts();
-                plan_stmt(&*catalog, &*overlay, stmt, parameters)?
+            let plan = match first_plan.take() {
+                Some(plan) => plan,
+                None => {
+                    let catalog = self.sql_catalog.read().expect("catalog lock poisoned");
+                    let (_, overlay) = borrowed.split_parts();
+                    plan_stmt(&*catalog, &*overlay, stmt, parameters)?
+                }
             };
 
             {
                 let catalog = self.sql_catalog.read().expect("catalog lock poisoned");
                 let (_, overlay) = borrowed.split_parts();
                 let view = TxnCatalogView::new(&*catalog, &*overlay);
-                self.record_routing(
-                    &view,
-                    stmt,
-                    parameters.is_none().then_some(&plan),
-                    statement_index,
-                );
+                // Bound parameters change values, never which tables a plan
+                // touches, so the executed plan serves routing as well.
+                self.record_routing(&view, stmt, Some(&plan), statement_index);
             }
 
             results.push(

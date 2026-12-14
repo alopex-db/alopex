@@ -3,12 +3,19 @@
 use super::PlannerError;
 use crate::ast::dml::{NamedWindow, OrderByExpr, Select, SelectItem};
 use crate::ast::expr::{Expr, ExprKind, WindowSpec};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// Resolve named-window inheritance without crossing a SELECT query-block
 /// boundary. The parser preserves references; this module owns scope,
 /// duplicate/undefined/cycle diagnostics, and inheritance constraints.
-pub(super) fn resolve_named_windows(stmt: &Select) -> Result<Select, PlannerError> {
+pub(super) fn resolve_named_windows(stmt: &Select) -> Result<Cow<'_, Select>, PlannerError> {
+    // Resolution only rewrites `OVER` specifications and only validates the
+    // WINDOW clause, so a block with neither is returned as it stands instead
+    // of being copied for every plan.
+    if stmt.windows.is_empty() && !select_has_over(stmt) {
+        return Ok(Cow::Borrowed(stmt));
+    }
     let mut resolver = NamedWindowResolver::new(&stmt.windows)?;
     resolver.validate_all()?;
     let mut resolved = stmt.clone();
@@ -37,7 +44,88 @@ pub(super) fn resolve_named_windows(stmt: &Select) -> Result<Select, PlannerErro
         order.expr = resolver.resolve_expr(&order.expr)?;
     }
     resolved.windows.clear();
-    Ok(resolved)
+    Ok(Cow::Owned(resolved))
+}
+
+/// Whether any expression that [`resolve_named_windows`] rewrites holds an
+/// `OVER` specification. Walks exactly the positions `resolve_expr` visits.
+fn select_has_over(stmt: &Select) -> bool {
+    stmt.projection.iter().any(|item| match item {
+        SelectItem::Expr { expr, .. } => expr_has_over(expr),
+        _ => false,
+    }) || stmt.selection.as_ref().is_some_and(expr_has_over)
+        || stmt.group_by.as_ref().is_some_and(|group_by| {
+            group_by
+                .iter()
+                .any(|item| item.exprs().into_iter().any(expr_has_over))
+        })
+        || stmt.having.as_ref().is_some_and(expr_has_over)
+        || stmt.qualify.as_ref().is_some_and(expr_has_over)
+        || stmt.order_by.iter().any(|order| expr_has_over(&order.expr))
+}
+
+fn expr_has_over(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::BinaryOp { left, right, .. } | ExprKind::IsDistinctFrom { left, right, .. } => {
+            expr_has_over(left) || expr_has_over(right)
+        }
+        ExprKind::UnaryOp { operand, .. }
+        | ExprKind::Cast { expr: operand, .. }
+        | ExprKind::TryCast { expr: operand, .. }
+        | ExprKind::IsNull { expr: operand, .. }
+        | ExprKind::TruthPredicate { expr: operand, .. } => expr_has_over(operand),
+        ExprKind::Row { items } => items.iter().any(expr_has_over),
+        ExprKind::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(expr_has_over)
+                || branches
+                    .iter()
+                    .any(|branch| expr_has_over(&branch.when) || expr_has_over(&branch.then))
+                || else_expr.as_deref().is_some_and(expr_has_over)
+        }
+        ExprKind::FunctionCall {
+            args,
+            order_by,
+            within_group,
+            filter,
+            over,
+            ..
+        } => {
+            over.is_some()
+                || args.iter().any(expr_has_over)
+                || order_by.iter().any(|order| expr_has_over(&order.expr))
+                || within_group.iter().any(|order| expr_has_over(&order.expr))
+                || filter.as_deref().is_some_and(expr_has_over)
+        }
+        ExprKind::Between {
+            expr, low, high, ..
+        } => expr_has_over(expr) || expr_has_over(low) || expr_has_over(high),
+        ExprKind::Like {
+            expr,
+            pattern,
+            escape,
+            ..
+        } => {
+            expr_has_over(expr)
+                || expr_has_over(pattern)
+                || escape.as_deref().is_some_and(expr_has_over)
+        }
+        ExprKind::InList { expr, list, .. } => {
+            expr_has_over(expr) || list.iter().any(expr_has_over)
+        }
+        ExprKind::InSubquery { expr, .. } | ExprKind::Quantified { expr, .. } => {
+            expr_has_over(expr)
+        }
+        ExprKind::Parameter { .. }
+        | ExprKind::Literal { .. }
+        | ExprKind::ColumnRef { .. }
+        | ExprKind::VectorLiteral { .. }
+        | ExprKind::ScalarSubquery { .. }
+        | ExprKind::Exists { .. } => false,
+    }
 }
 
 struct NamedWindowResolver {

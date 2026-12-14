@@ -147,6 +147,15 @@ pub trait Catalog {
     /// without holding a catalog lock.
     fn list_tables(&self) -> Vec<TableMetadata>;
 
+    /// Visit the name of every table [`Catalog::list_tables`] would return,
+    /// without copying table metadata. Names may repeat; a visited name may
+    /// resolve to no table through [`Catalog::get_table`].
+    fn visit_table_names(&self, visit: &mut dyn FnMut(&str)) {
+        for table in self.list_tables() {
+            visit(&table.name);
+        }
+    }
+
     /// Whether catalog changes should be persisted to KV storage.
     fn persistence_enabled(&self) -> bool {
         false

@@ -1205,6 +1205,15 @@ impl<'a, S: KVStore> Catalog for TxnCatalogView<'a, S> {
         }
         tables
     }
+
+    fn visit_table_names(&self, visit: &mut dyn FnMut(&str)) {
+        for name in self.catalog.inner.table_names() {
+            visit(name);
+        }
+        for fqn in self.overlay.added_tables.keys() {
+            visit(&fqn.table);
+        }
+    }
 }
 
 /// 永続カタログ実装。
@@ -2800,6 +2809,12 @@ impl<S: KVStore> Catalog for PersistentCatalog<S> {
             }
         }
         tables
+    }
+
+    fn visit_table_names(&self, visit: &mut dyn FnMut(&str)) {
+        for name in self.inner.table_names() {
+            visit(name);
+        }
     }
 
     fn persistence_enabled(&self) -> bool {

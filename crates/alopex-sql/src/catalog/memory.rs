@@ -206,4 +206,10 @@ impl Catalog for MemoryCatalog {
     fn list_tables(&self) -> Vec<TableMetadata> {
         self.tables.values().cloned().collect()
     }
+
+    fn visit_table_names(&self, visit: &mut dyn FnMut(&str)) {
+        for table in self.tables.values() {
+            visit(&table.name);
+        }
+    }
 }

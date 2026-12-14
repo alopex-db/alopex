@@ -802,3 +802,40 @@ fn prepared_statement_is_send_and_text_binding_cannot_change_sql_structure() {
         .unwrap();
     assert!(database.execute_sql("SELECT id FROM items").is_ok());
 }
+
+#[test]
+fn prepared_statement_routing_matches_the_same_query_with_literals() {
+    let database = Arc::new(Database::new());
+    database
+        .execute_sql("CREATE TABLE routed(id INT PRIMARY KEY, v TEXT)")
+        .unwrap();
+    database
+        .execute_sql("INSERT INTO routed VALUES (1, 'a'), (2, 'b')")
+        .unwrap();
+
+    database
+        .execute_sql("SELECT v FROM routed WHERE id = 2")
+        .unwrap();
+    let literal = database.routing_diagnostics().unwrap();
+
+    let mut statement = database
+        .prepare("SELECT v FROM routed WHERE id = ?")
+        .unwrap();
+    statement.bind(1, SqlValue::Integer(2)).unwrap();
+    let ExecutionResult::Query(rows) = statement.execute().unwrap() else {
+        panic!("prepared SELECT must return rows");
+    };
+    assert_eq!(rows.rows, vec![vec![SqlValue::Text("b".into())]]);
+    let prepared = database.routing_diagnostics().unwrap();
+    assert_eq!(prepared, literal);
+
+    let mut session = database.sql_session();
+    let mut statement = session
+        .prepare("SELECT v FROM routed WHERE id = ?")
+        .unwrap();
+    statement.bind(1, SqlValue::Integer(2)).unwrap();
+    statement.execute().unwrap();
+    drop(statement);
+    drop(session);
+    assert_eq!(database.routing_diagnostics().unwrap(), literal);
+}

@@ -2904,7 +2904,7 @@ impl<'a, C: Catalog + ?Sized> Planner<'a, C> {
         enclosing_ctes: &CtePlans,
     ) -> Result<PlannedRelation, PlannerError> {
         let resolved_stmt = resolve_named_windows(stmt)?;
-        let stmt = &resolved_stmt;
+        let stmt: &Select = &resolved_stmt;
         let ctes = self.plan_ctes(stmt, enclosing_ctes)?;
         if !stmt.set_operations.is_empty() {
             // D7: the trailing ORDER BY belongs to the whole set operation,
