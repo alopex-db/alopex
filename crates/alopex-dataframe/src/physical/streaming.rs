@@ -346,14 +346,19 @@ fn open_scan_source(source: ScanSource, context: BatchOpenContext) -> Result<Box
         ScanSource::DataFrame(df) => {
             let schema = df.schema();
             let batches = df.into_batches();
-            let bytes = batches
-                .iter()
-                .map(record_batch_memory_size)
-                .fold(0, u64::saturating_add);
+            let bytes =
+                batches
+                    .iter()
+                    .fold(std::mem::size_of_val(&*batches) as u64, |total, batch| {
+                        total
+                            .saturating_add(std::mem::size_of_val(batch.columns()) as u64)
+                            .saturating_add(record_batch_memory_size(batch))
+                    });
             let retained = context.budget.reserve(ResourceScope::Source, bytes)?;
             Ok(Box::new(FrameBatchSource {
                 schema,
-                batches: batches.into_iter().peekable(),
+                batches,
+                index: 0,
                 offset: 0,
                 context,
                 _retained: retained,
@@ -365,7 +370,8 @@ fn open_scan_source(source: ScanSource, context: BatchOpenContext) -> Result<Box
 /// Arrow slices share the eager input buffers. Charge those buffers through termination.
 struct FrameBatchSource {
     schema: SchemaRef,
-    batches: std::iter::Peekable<std::vec::IntoIter<RecordBatch>>,
+    batches: Arc<[RecordBatch]>,
+    index: usize,
     offset: usize,
     context: BatchOpenContext,
     _retained: ResourceReservation,
@@ -377,10 +383,10 @@ impl BatchSource for FrameBatchSource {
     }
 
     fn next_batch(&mut self) -> Result<Option<StreamBatch>> {
-        while let Some(batch) = self.batches.peek() {
+        while let Some(batch) = self.batches.get(self.index) {
             let remaining = batch.num_rows() - self.offset;
             if remaining == 0 {
-                self.batches.next();
+                self.index += 1;
                 self.offset = 0;
                 continue;
             }
