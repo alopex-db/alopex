@@ -1272,14 +1272,17 @@ jobs:
         with:
           targets: x86_64-apple-darwin
       - uses: ./.github/actions/setup-nim-parser-toolchain
-      - name: Build and stage source-bound Intel parser
+      - name: Build source-bound Intel parser archive
         run: |
           set -euo pipefail
           bash scripts/build-nim-parser.sh --backend host --target x86_64-apple-darwin \
             --archive-dir "$RUNNER_TEMP/issue686-parser" > "$DEBUG_DIR/parser.log" 2>&1
+      - name: Stage verified Intel parser inputs
+        run: |
+          set -euo pipefail
           python scripts/release/intel_candidate_build.py stage --source "$EXPECTED_SOURCE" \
             --parser-directory "$RUNNER_TEMP/issue686-parser" \
-            --native "$RUNNER_TEMP/issue686-native" --bundle intel-candidate-assets > "$DEBUG_DIR/stage.log" 2>&1
+            --native "$RUNNER_TEMP/issue686-native" --bundle intel-candidate-assets
       - name: Build CLI and wheel with the generated strict parser manifest
         run: |
           set -euo pipefail

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import subprocess
 import tomllib
 
@@ -133,7 +134,19 @@ def main():
     parser.add_argument('--parser-directory', type=Path)
     parser.add_argument('--native', type=Path)
     args = parser.parse_args()
-    (stage if args.command == 'stage' else seal)(args)
+    try:
+        (stage if args.command == 'stage' else seal)(args)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        known = {'source_sha_required', 'source_checkout_mismatch', 'intel_record_required',
+                 'parser_source_identity_mismatch', 'intel_record_already_present',
+                 'one_intel_record_required', 'build_source_changed', 'unexpected_product_source_change',
+                 'staged_parser_inputs_changed', 'one_wheel_required', 'qualification_identity_mismatch',
+                 'public_bundle_allowlist_mismatch'}
+        reason = str(error) if str(error) in known else (
+            'parser_asset_contract_failed' if isinstance(error, assets.ParserAssetError) else
+            'input_io_failed' if isinstance(error, OSError) else 'candidate_stage_failed')
+        print('INTEL_CANDIDATE_' + args.command.upper() + ':' + reason, file=sys.stderr)
+        raise SystemExit(1)
 
 
 

@@ -154,3 +154,17 @@ class IntelCandidateBuildTests(unittest.TestCase):
                                          'CARGO_TARGET_DIR: ${{ runner.temp }}/issue686-target')
         with self.assertRaisesRegex(ValueError, 'unsupported_job_env_context'):
             build.validate_candidate_workflow(workflow)
+
+    def test_stage_owner_is_separate_from_parser_build(self):
+        self.assertIn('name: Build source-bound Intel parser archive', self.workflow)
+        self.assertIn('name: Stage verified Intel parser inputs', self.workflow)
+        stage = self.workflow.split('name: Stage verified Intel parser inputs', 1)[1].split('      - name:', 1)[0]
+        self.assertNotIn('stage.log', stage)
+
+    def test_stage_failure_emits_only_fixed_reason(self):
+        result = subprocess.run([sys.executable, 'scripts/release/intel_candidate_build.py',
+            'stage', '--source', 'PRIVATE_SENTINEL', '--bundle', '/not-used'],
+            text=True, capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.strip(), 'INTEL_CANDIDATE_STAGE:source_sha_required')
+        self.assertNotIn('PRIVATE_SENTINEL', result.stdout + result.stderr)
