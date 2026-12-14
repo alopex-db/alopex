@@ -45,3 +45,18 @@ def test_schema_dtypes_match_their_public_families(tmp_path):
         for dtype, family in [(schema["time"], api.Datetime), (schema["items"], api.List)]:
             assert dtype == family
             assert family == dtype
+
+
+@pytest.mark.requires_polars
+def test_parquet_string_schema_and_values_round_trip(tmp_path):
+    import polars as pl
+
+    data = {"text": ["", "é", None, "x" * 40],
+            "items": [["", None, "x" * 40], [], None, ["東京"]]}
+    path = tmp_path / "strings.parquet"
+    pl.DataFrame(data).write_parquet(path)
+    frame = ap.LazyFrame.scan_parquet(str(path)).collect()
+    assert frame.schema["text"] == ap.String
+    assert frame.schema["items"] == ap.List(ap.String)
+    assert frame.to_dict(as_series=False) == pl.read_parquet(path).to_dict(as_series=False)
+    assert frame.to_dict()["items"].to_list() == data["items"]

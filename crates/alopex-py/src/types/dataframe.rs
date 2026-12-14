@@ -9,9 +9,9 @@ use alopex_dataframe::{
     ConcatStrNullBehavior, DataFrame, DataFrameStream, Expr, LazyFrame, Series, StreamOptions,
 };
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray,
-    ListArray, ListBuilder, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray,
-    UInt64Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeListArray,
+    LargeStringArray, ListArray, ListBuilder, NullArray, StringArray, StringBuilder,
+    StringViewArray, TimestampMicrosecondArray, UInt64Array,
 };
 use arrow::datatypes::{DataType, TimeUnit};
 use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
@@ -1579,7 +1579,7 @@ fn logical_dtype<'py>(
         DataType::Int64 => "Int64",
         DataType::UInt64 => "UInt64",
         DataType::Float64 => "Float64",
-        DataType::Utf8 | DataType::LargeUtf8 => "String",
+        dt if dt.is_string() => "String",
         DataType::List(field) | DataType::LargeList(field) => {
             return types
                 .getattr("List")?
@@ -1792,14 +1792,22 @@ fn array_to_py_list(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
         }
         DataType::Utf8 => utf8_array_to_py(py, array),
         DataType::LargeUtf8 => large_utf8_array_to_py(py, array),
+        DataType::Utf8View => {
+            let values = downcast_array::<StringViewArray>(array, "StringViewArray")?;
+            Ok(PyList::new(py, values.iter())?.unbind())
+        }
         DataType::Boolean => bool_array_to_py(py, array),
         DataType::Int32 => int32_array_to_py(py, array),
         DataType::Int64 => int64_array_to_py(py, array),
         DataType::UInt64 => uint64_array_to_py(py, array),
         DataType::Timestamp(TimeUnit::Microsecond, _) => timestamp_array_to_py(py, array),
-        DataType::List(field) if field.data_type() == &DataType::Utf8 => {
-            list_utf8_array_to_py(py, array)
+        DataType::List(field) if field.data_type().is_string() => {
+            list_utf8_array_to_py(py, downcast_array::<ListArray>(array, "ListArray")?.iter())
         }
+        DataType::LargeList(field) if field.data_type().is_string() => list_utf8_array_to_py(
+            py,
+            downcast_array::<LargeListArray>(array, "LargeListArray")?.iter(),
+        ),
         other => Err(error::to_py_err(format!(
             "unsupported DataFrame column type for Python conversion: {other}"
         ))),
@@ -1897,16 +1905,16 @@ fn timestamp_array_to_py(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList
     Ok(values.unbind())
 }
 
-fn list_utf8_array_to_py(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
-    let array = downcast_array::<ListArray>(array, "ListArray")?;
+fn list_utf8_array_to_py(
+    py: Python<'_>,
+    rows: impl Iterator<Item = Option<ArrayRef>>,
+) -> PyResult<Py<PyList>> {
     let values = PyList::empty(py);
-    for row in 0..array.len() {
-        if array.is_null(row) {
-            values.append(py.None())?;
-            continue;
+    for row in rows {
+        match row {
+            Some(items) => values.append(array_to_py_list(py, &items)?)?,
+            None => values.append(py.None())?,
         }
-        let item_array = array.value(row);
-        values.append(utf8_array_to_py(py, &item_array)?.bind(py))?;
     }
     Ok(values.unbind())
 }
