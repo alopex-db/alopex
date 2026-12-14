@@ -608,3 +608,11 @@ saving source/native hashes and compact results.
 See the [source-bound report, exact build identity and reproduction steps](../../docs/build-performance/v0.8.17/wal-overflow-public-api-cost.md).
 This is a separate public API experiment; do not pool it with Linux Rust-direct
 KV results, or call it general latency/throughput or release-wheel qualification.
+
+The frozen Polars test that groups six unsupported options runs unchanged on
+both wheels. On the candidate, if its first newly supported input ends that
+test early, the replay checks all six inputs individually. Only horizontal
+concatenation and non-strict construction of the original integer mapping may
+now succeed. Accepted results must match Polars 1.43.2 in schema, column order
+and values. The other four inputs must still raise NotImplementedError. The
+candidate report names each observed addition under capability_transitions.
