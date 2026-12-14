@@ -525,7 +525,14 @@ impl PyDataFrame {
     fn null_count(&self) -> PyResult<Self> {
         self.ensure_access()?;
         if self.inner.width() == 0 {
-            return Ok(Self::with_control(DataFrame::empty(), self.control.clone()));
+            use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+            let options = RecordBatchOptions::new().with_row_count(Some(1));
+            let batch = RecordBatch::try_new_with_options(self.inner.schema(), vec![], &options)
+                .map_err(|source| {
+                    dataframe_err(alopex_dataframe::DataFrameError::Arrow { source })
+                })?;
+            let result = DataFrame::from_batches(vec![batch]).map_err(dataframe_err)?;
+            return Ok(Self::with_control(result, self.control.clone()));
         }
         let expressions = self
             .inner

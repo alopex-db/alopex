@@ -23,3 +23,10 @@ def test_null_counts(data, expression):
         return [(k, str(t)) for k, t in result.schema.items()], result.to_dict(as_series=False)
 
     assert observe(ap) == observe(pl)
+
+
+def test_empty_schema_count_has_one_row():
+    import alopex as ap
+    import polars as pl
+
+    assert ap.DataFrame({}).null_count().shape == pl.DataFrame({}).null_count().shape == (1, 0)
