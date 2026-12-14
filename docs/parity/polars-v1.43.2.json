@@ -229,6 +229,30 @@
     },
     {
       "surface": "DataFrame",
+      "api": "DataFrame.schema",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_public_dataframe_schema_and_series_dtype",
+      "issue": 722,
+      "notes": "Source-derived logical type metadata is exposed for supported types; full ordinary-operation qualification remains pending."
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.dtypes",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_public_dataframe_schema_and_series_dtype",
+      "issue": 722,
+      "notes": "Source-derived logical type metadata is exposed for supported types; full ordinary-operation qualification remains pending."
+    },
+    {
+      "surface": "Series",
+      "api": "Series.dtype",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_public_dataframe_schema_and_series_dtype",
+      "issue": 722,
+      "notes": "Source-derived logical type metadata is exposed for supported types; full ordinary-operation qualification remains pending."
+    },
+    {
+      "surface": "DataFrame",
       "api": "DataFrame.__init__",
       "status": "implemented-compatible",
       "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_polars_1432_dataframe_properties_series_and_constructor_defaults",
@@ -692,8 +716,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.dtypes",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_public_dataframe_schema_and_series_dtype",
+      "issue": 722,
+      "notes": "Source-derived logical type metadata is exposed for supported types; full ordinary-operation qualification remains pending."
     },
     {
       "surface": "DataFrame",
@@ -1200,8 +1225,9 @@
       "surface": "DataFrame",
       "api": "DataFrame.schema",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_public_dataframe_schema_and_series_dtype",
+      "issue": 722,
+      "notes": "Source-derived logical type metadata is exposed for supported types; full ordinary-operation qualification remains pending."
     },
     {
       "surface": "DataFrame",
@@ -5364,8 +5390,9 @@
       "surface": "Series",
       "api": "Series.dtype",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_public_dataframe_schema_and_series_dtype",
+      "issue": 722,
+      "notes": "Source-derived logical type metadata is exposed for supported types; full ordinary-operation qualification remains pending."
     },
     {
       "surface": "Series",

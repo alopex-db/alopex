@@ -32,6 +32,87 @@ def test_signature_shape_compares_default_values():
     assert _signature_shape(alopex_api) != _signature_shape(reference_api)
 
 
+def test_public_dataframe_schema_and_series_dtype():
+    import alopex as ap
+    import polars as pl
+
+    data = {"i": [2, None], "text": ["三", None], "items": [["a", None], []],
+            "nothing": [None, None], "measure": [1.5, None]}
+    actual, expected = ap.DataFrame(data), pl.DataFrame(data)
+    assert isinstance(actual.schema, ap.Schema)
+    assert actual.schema.names() == expected.schema.names()
+    assert actual.dtypes == [ap.Int64, ap.String, ap.List(ap.String), ap.Null, ap.Float64]
+    assert list(map(str, actual.schema.dtypes())) == list(map(str, expected.schema.dtypes()))
+    assert actual.to_dict(as_series=False) == expected.to_dict(as_series=False)
+    for name, series in actual.to_dict().items():
+        assert str(series.dtype) == str(expected[name].dtype)
+        assert series.dtype == actual.schema[name]
+        assert series.to_list() == expected[name].to_list()
+    assert actual.schema["items"].inner == ap.String
+    snapshot = actual.schema
+    snapshot.pop("i")
+    assert actual.schema.names() == list(data)
+    with pytest.raises(AttributeError):
+        actual.schema = {}
+
+
+def test_explicit_native_numeric_types_can_round_trip():
+    import math
+    import alopex as ap
+    import polars as pl
+
+    data = {"small": [-2, None, 0], "large": [2**63 + 3, None, 0],
+            "float": [float("nan"), None, float("inf")]}
+    actual = ap.DataFrame(data, schema={"small": ap.Int32, "large": ap.UInt64, "float": ap.Float64})
+    expected = pl.DataFrame(data, schema={"small": pl.Int32, "large": pl.UInt64, "float": pl.Float64})
+    copied = ap.DataFrame(actual.to_dict(as_series=False), schema=actual.schema)
+    assert actual.schema == copied.schema
+    assert list(map(str, actual.dtypes)) == list(map(str, expected.dtypes))
+    for name in ("small", "large"):
+        assert copied.to_dict()[name].to_list() == expected[name].to_list()
+    values = copied.to_dict()["float"].to_list()
+    assert math.isnan(values[0]) and math.isnan(expected["float"][0])
+    assert values[1:] == expected["float"].to_list()[1:]
+
+
+def test_empty_and_explicit_schema_preserve_types_and_order():
+    import alopex as ap
+    import polars as pl
+
+    for actual, expected in (
+        (ap.DataFrame(), pl.DataFrame()),
+        (ap.DataFrame({"a": []}), pl.DataFrame({"a": []})),
+        (ap.DataFrame(schema={"z": ap.Int64, "a": ap.List(ap.String)}),
+         pl.DataFrame(schema={"z": pl.Int64, "a": pl.List(pl.String)})),
+        (ap.DataFrame({"x": [None]}, schema={"x": ap.Int64()}),
+         pl.DataFrame({"x": [None]}, schema={"x": pl.Int64()})),
+    ):
+        assert actual.schema.names() == expected.schema.names()
+        assert list(map(str, actual.dtypes)) == list(map(str, expected.dtypes))
+        assert actual.to_dict(as_series=False) == expected.to_dict(as_series=False)
+
+
+def test_parquet_arrow_logical_dtypes(tmp_path):
+    import alopex as ap
+    import polars as pl
+
+    path = tmp_path / "types.parquet"
+    data = {"flag": [True, None], "small": [12, None], "count": [21, None],
+            "str": ["é", None], "when": [0, None]}
+    schema = {"flag": pl.Boolean, "small": pl.Int32, "count": pl.UInt64,
+              "str": pl.String, "when": pl.Datetime("us", "UTC")}
+    pl.DataFrame(data, schema=schema).write_parquet(path)
+    actual, expected = ap.LazyFrame.scan_parquet(str(path)).collect(), pl.read_parquet(path)
+    assert list(map(str, actual.dtypes)) == list(map(str, expected.dtypes))
+    assert actual.schema["when"].time_unit == "us"
+    assert actual.schema["when"].time_zone == "UTC"
+    assert actual.to_dict()["when"].dtype == ap.Datetime("us", "UTC")
+    for name in ("flag", "small", "count", "str"):
+        values = actual.to_dict()[name].to_list()
+        assert values == expected[name].to_list()
+        assert type(values[0]) is type(expected[name][0])
+
+
 def test_polars_1432_supported_public_signatures():
     import alopex
     import polars as pl

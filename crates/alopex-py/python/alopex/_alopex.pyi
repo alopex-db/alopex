@@ -2,6 +2,8 @@ from builtins import str as _str
 from os import PathLike
 from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple, Union, TypedDict, overload
 
+from .datatypes import DataType, Schema
+
 class KeyScanPage(TypedDict):
     entries: List[Tuple[bytes, bytes]]
     next_cursor: Optional[bytes]
@@ -168,7 +170,7 @@ class DataFrame:
     def __init__(
         self,
         data: Optional[Dict[str, List[Any]]] = None,
-        schema: Optional[Dict[str, str]] = None,
+        schema: Optional[Dict[str, Union[str, DataType, type[DataType]]]] = None,
         *,
         schema_overrides: Optional[Dict[str, str]] = None,
         strict: bool = True,
@@ -181,7 +183,7 @@ class DataFrame:
     @staticmethod
     def from_columns(
         columns: Dict[str, List[Any]],
-        schema: Optional[Dict[str, str]] = None,
+        schema: Optional[Dict[str, Union[str, DataType, type[DataType]]]] = None,
     ) -> "DataFrame": ...
 
     @property
@@ -192,6 +194,10 @@ class DataFrame:
     def shape(self) -> tuple[int, int]: ...
     def is_empty(self) -> bool: ...
     def to_dict(self, *, as_series: bool = True) -> Dict[str, Union["Series", List[Any]]]: ...
+    @property
+    def schema(self) -> Schema: ...
+    @property
+    def dtypes(self) -> List[DataType]: ...
     def str(self, column: _str) -> StringNamespace: ...
     def dt(self, column: _str) -> DatetimeNamespace: ...
     def list(self, column: _str) -> ListNamespace: ...
@@ -207,6 +213,8 @@ class DataFrame:
 
 
 class Series:
+    @property
+    def dtype(self) -> DataType: ...
     @property
     def name(self) -> str: ...
     def to_list(self) -> List[Any]: ...
