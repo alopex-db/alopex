@@ -1,121 +1,88 @@
-# Development and official verification
+# Development owns verification
 
-Contract fixed 2026-12-14: UC-DEV-ADMISSION.
-
-A contributor prepares a reviewable source revision locally. The integration
-owner admits it to GitHub only after checking local evidence, review, automatic
-workflow fan-out and the shared submission order. The release owner qualifies
-the composed candidate before the maintainer decides publication. Passing a
-local gate is preparation evidence, never GitHub or release qualification.
+UC-DEV-LOCAL-VERIFICATION, fixed 2026-12-14 before implementation, supersedes
+the provisional admission-only UC-DEV-ADMISSION. The goal is to complete as much
+verification as possible during development and avoid heavy repeated PR CI.
+Research and adoption rationale: [project evidence](development-verification-research.md).
 
 ## Stage contracts
 
-| Stage / owner | Input → output | Entry / pass | Stop / next action |
+| Stage / owner | Input → output | Admission and pass | Stop / next action |
 | --- | --- | --- | --- |
-| Development / contributor | UC, base, working changes → diagnosis and patch | Reproduce the claim at its real boundary; retain failing assertion | Diagnose locally; no exploratory push |
-| Local readiness / contributor | Clean head, explicit claim-to-check plan → executed-check receipt | Every named check exits zero on unchanged base/head and unchanged plan | Missing tool, failure or source change invalidates readiness |
-| Review / reviewer, integration owner | Diff, claims, receipt → review rationale in plan | No unresolved findings; every claim names an observable check and its limits | Fix and repeat affected checks; changing the plan invalidates receipt |
-| Admission / integration owner | Receipt, review, fresh complete run snapshot, workflow list, coordinated lane → admission | No duplicate active source/event; queue within declared budget; all automatic workflows inventoried | Keep work local; owner reassesses at queue deadline |
-| Official PR verification / CI owner | Admitted PR revision → source-bound required checks | Existing required checks and review pass at actual PR merge/head revision | Audit failure and downstream path locally before retry; never use CI bisection |
-| Candidate composition / integration owner | Reviewed PRs and dependencies → exact candidate SHA, integration results | Compose in dependency order; check shared interfaces and affected consumers | PR evidence alone does not qualify a different composed tree |
-| Release qualification / release owner | Exact candidate, pinned tools/assets → functional, compatibility and performance evidence | All pre-release acceptance criteria pass before RC/stable publication | Keep qualification open; no deferral to shipped-product reports |
-| Publication / maintainer | Qualified candidate and release decision → approved assets/tag | Separate publication authorization, normal release process | Admission grants no publication or security authority |
-| Delivery follow-up / original owner | Official result and delivered version → acceptance/issue state | Read back results, preserve evidence, remove obsolete local outputs | Report unresolved criteria at their owning issue |
+| Development / implementer | UC, diff, failure reproduction → fixed behavior and regression | Real boundary assertion, focused tests, affected consumers, lint, faults/edges, shared-interface review | Diagnose locally; no trial pushes |
+| Local verification / implementer | Selected source/profile/tools → executed commands and private receipt | Shared executable profiles; selected checks all pass; source unchanged; record unavailable platform checks | Missing tool/failure is incomplete, never a pass |
+| Review / reviewer and implementer | Diff + local evidence → resolved findings and integration scope | User behavior, test depth, dependencies and risks reviewed; fix locally | No CI substitution for implementation review |
+| PR / CI owner | Locally ready reviewed source → fast official contracts and platform evidence | Existing required aggregate validates jobs assigned to PR, builds/security and source-bound functional gates | Preserve failure, audit affected downstream path locally before retry |
+| Candidate composition / integration owner | Dependency-ordered PRs → exact candidate SHA and full integration evidence | Full workspace/toolchain/coverage tests on composed source; no dropping OS/architecture coverage | Different candidate invalidates qualification; PR greens alone insufficient |
+| Release qualification / release owner | Exact candidate and pinned assets → compatibility/performance/functional acceptance | Complete all pre-release criteria before RC/stable publication | Never defer to shipped-product reports |
+| Publication / maintainer | Qualified candidate + separate decision → approved tags/assets | Normal release process and actual authorization | Local success/CI admission does not authorize publication |
+| Follow-up / original owner | Official run and delivery → issue acceptance and evidence | Own CI to completion, read back result, retain compact evidence and reclaim obsolete outputs | Keep unresolved criteria at their issue owner |
 
-## Existing automation and evidence boundaries
+Development includes preparing dependencies, toolchains, native parser, Python
+extension and runtime loaders; reproducing faults, testing affected consumers,
+reviewing the diff and making repairs. The developer owns these until they pass.
+A test author also owns the test's oracle and boundary: a mocked external tool
+result cannot establish real interoperability. A source-bound failing assertion
+is retained when a product defect is exposed and routed through the release lane.
 
-`ci.yml` runs on PRs and main/integration/release pushes. Its scope job classifies
-product/security/HNSW changes and its final CI Success job joins results.
-`alopex-py.yml`, `alopex-cli.yml`, `compatibility.yml`, `parity-harness.yml`, and
-`release-process.yml` add path-filtered automatic work. Read their actual branch,
-path and job/matrix conditions for **both** the PR and subsequent merge before
-admission. Integration/release pushes preserve their evidence, so a merge may
-add work even after a PR passed. Concurrency supersession is not admission.
-Manual stress, compatibility and performance qualification belong to their
-candidate/release decisions; they are not automatic responses to every PR.
-Trusted security audit has a separate trusted boundary; never execute PR code
-there to manufacture local readiness.
+## Implementation and acceptance contract
 
-A workflow edit can change job dependencies, runner labels, matrix expansion,
-permissions and artifacts. Inventory all of them in the plan's `fanout` rationale.
-Do not reduce coverage or change protected required-check names to save capacity.
-This change adds a fast gate regression to the existing CI scope job; it creates
-no workflow and removes no check. It proves the gate's behavior, not that every
-contributor used it. Branch protection/rulesets remain unchanged.
+Add shared executable verification profiles for clippy, full workspace tests,
+coverage and isolated Python Rust tests. CI and local execution use the same
+commands. Add a local driver that invokes existing `run-lane-ci.sh` preparation,
+serializes the shared target per host and writes a private receipt only on a
+successful unchanged-source run. A focused profile remains available during
+iteration; the implementer must expand to affected consumers before review.
 
-Evidence reuse requires the same source, check inputs, tools and boundary.
-The receipt binds the full head/base and plan; it deliberately does not reuse
-results across different SHAs. Candidate qualification additionally binds the
-composed candidate and assets. Later optimizations may reuse dependency evidence
-with explicit dependency fingerprints, never by assuming two green PRs compose.
+Move repeated beta clippy, full workspace compatibility tests and coverage from
+per-PR execution to main/integration/release composition pushes. PRs retain
+stable clippy, formatting, formal checks, builds, security and the existing
+source-bound functional release-surface gate. Preserve the complete moved
+commands at candidate stage and the final aggregate's failure behavior. No
+protected check name, ruleset, assertion, release gate or publication requirement
+is removed. CI still owns independent official evidence at its actual boundary.
 
-## Local admission tool
+Tests must execute actual entrypoints against temporary Git repositories and
+literal expected commands/conditions. Cover missing profiles/tools, failing
+commands, dirty/changed source, source-bound receipts and existing busy-host
+lock. Verify PR/candidate aggregate outcomes for every failed/skipped dependency,
+and mutation of stage policy. Run full existing workflow contract consumers.
+A local driver's success does not prove another OS, hosted allocation or release
+qualification. Receipt is private preparation evidence, not a forgeable shortcut
+to a protected official check.
 
-Use `python3 scripts/ci/development_gate.py` from a clean task checkout. Store
-plans, receipts, snapshots and raw diagnostics outside tracked source. Public
-outputs must contain only allowlisted conclusions, never local paths or raw logs.
-The plan is a reviewed execution contract, not a replacement for tests:
+## Evidence reuse and admission
 
-```json
-{
-  "repository": "alopex-db/alopex",
-  "base": "<40 hex commit>",
-  "head": "<40 hex commit>",
-  "branch": "ci/example",
-  "event": "pull_request",
-  "claims": [{"claim": "stale readiness is rejected", "checks": ["gate"], "limit": "does not prove provider capacity"}],
-  "checks": [{"id": "gate", "argv": ["python3", "-m", "unittest", "scripts.ci.test_development_gate"]}],
-  "review": {"owner": "reviewer", "result": "passed", "rationale": "reviewed claims and changed boundaries"},
-  "fanout": {"workflows": ["ci.yml"], "rationale": "include every matching workflow and matrix/runner budget for this event and subsequent merge"},
-  "coordination": {"owner": "integration owner", "lane": "development-process", "rationale": "agreed submission order", "queue_deadline": "<UTC ISO timestamp>"}
-}
-```
+Reuse Cargo build outputs through the existing shared target and fixed profiles.
+Receipts bind source tree, profile and tools. Do not reuse successful test results
+across changed inputs, toolchains, platform, features or environment. Source
+unchanged alone does not prove unchanged external dependencies. No new shared
+cache service or receipt-upload security boundary is introduced.
 
-`prepare --plan PLAN --receipt RECEIPT` executes checks without a shell, records
-exit codes, and refuses dirty or changed source. A failed check produces no
-passing receipt. It captures no raw output in the receipt; check diagnostics stay
-on the operator's private console/log.
+Before CI-triggering push/PR/merge/dispatch, the integration owner reviews every
+matching workflow, matrix expansion, exact labels, fresh paginated queued/running
+observations, budgets, shared lane order and queue deadline. Run counts are not
+runner slots. Existing concurrency cancellation does not reserve capacity. Keep
+independent work local during backlog; do not repeatedly poll unchanged state or
+submit duplicates. Never cancel/retry unrelated runs. Queue observations and raw
+logs stay private; public reports contain only allowlisted conclusions.
 
-`check --plan PLAN --receipt RECEIPT --snapshot SNAPSHOT` validates admission.
-Snapshot schema: `repository`, UTC `observed_at`, `complete: true`, and `runs`,
-where runs are raw GitHub run records (`id`, `head_sha`, `event`, `status`).
-Include all pages for queued, in_progress, waiting, pending and requested states;
-record inability to establish completeness as `complete: false`. Snapshot is a
-trusted operator observation, not cryptographic provider proof. Default maximum
-age is 300 seconds and default queued-run budget is zero. Run counts are not
-runner slots. Raising the budget requires observed runner-label headroom and a
-coordinated plan, not a guessed account limit. A fresh empty snapshot still does
-not guarantee allocation. The check never cancels or retries existing work.
+## Lifecycle, rollout and rollback
 
-`push` takes the same inputs plus `--remote origin`; after validation it holds a
-repository-common lock through the exact `HEAD:refs/heads/<plan branch>` push.
-It disallows main/integration/release destinations. It uses a persistent
-source/event reservation to reject another submission after a successful push
-or an ambiguous push response; reconcile the remote ref and run before removing
-the reservation manually. A failure before remote sending may safely be fixed
-locally. The lock coordinates linked worktrees on this host only. Other hosts
-and PR creation/merge/dispatch must use the same shared integration owner and
-fresh `check`; this tool does not intercept arbitrary git/API clients.
-
-## Rollout, recovery and lifecycle
-
-| Path / artifact | Responsibility / migration | Removal / verification |
+| Path/artifact | Action / target responsibility | Verification / removal |
 | --- | --- | --- |
-| `scripts/local-ci.sh` | Keep as optional act executor; not readiness authority | No deletion; platform workflows still need real provider evidence |
-| `scripts/ci/development_gate.py` | Add explicit prepare/check/push entrypoint | Revert tool and its CI test step together to roll back |
-| gate regression tests / CI scope step | Guard admission behavior in existing fast job | Remove together on rollback; existing required checks retained |
-| private plan/receipt/snapshot | Canonical local preparation and admission inputs | Retain compact accepted evidence; delete obsolete diagnostics after reconciliation |
-| common Git admission lock/reservations | Serialize local sends and prevent uncertain duplicate send | Never delete unresolved reservations just to retry |
+| `scripts/run-lane-ci.sh` | Keep dependency/native/Python preparation | Existing consumers retained |
+| `scripts/ci/run-verification.sh` | Add shared executable commands | Literal command contracts and real local execution |
+| `scripts/verify-development.py` | Add local source-bound verification runner | Entrypoint failures, source mutation and lock tests |
+| `ci.yml` + aggregate helper | Move heavy repetition to composition; keep official PR decision | Exhaustive aggregate outcomes and stage conditions |
+| `scripts/local-ci.sh` / `container-ci.sh` | Keep optional act debugging; not readiness authority | No deletion/behavior change |
+| provisional `development_gate.py` | Delete before adoption; superseded proposal | No references or consumers remain |
+| private receipt/log | Store locally, never publish host paths/tool diagnostics | Delete obsolete raw outputs after accepted evidence retained |
 
-Adopt first in the process-improvement lane, then other owners' submission
-commands. No global hooks, branch protection, tags, releases or public
-infrastructure are changed. Rollback restores previous submission practice;
-it must not discard official evidence or cancel runs. A direct-client bypass is
-an explicit limitation, to be evaluated after adoption rather than concealed.
-
-Acceptance: real temporary Git repositories exercise dirty/stale revisions,
-failed commands, plan mutation, missing/review inputs, incomplete/stale queue
-snapshots, backlog and duplicate runs. A local bare remote exercises successful
-push plus repeat rejection; existing classifier and workflow contracts remain
-passing. Admission cannot prove platform allocation, actual required checks or
-release acceptance; those stay at their named downstream boundaries.
+Adopt local profiles first; validate workflow contracts before submitting one
+reviewable change. Reconcile prior candidate workflow fixes before integration.
+PRs continue under current protection settings. Candidate composition must run
+full moved checks and the existing qualification workflow before publication.
+Rollback reverts the local entrypoints, stage conditions and aggregate together;
+it restores the previous expensive PR behavior, never discards official evidence
+or cancels active runs. No tags/releases/public infrastructure/security changes.
