@@ -55,6 +55,7 @@ pub fn register(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dataframe::py_scan_csv, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_scan_parquet, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_col, m)?)?;
+    m.add_function(wrap_pyfunction!(dataframe::py_all, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_lit, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_concat, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_concat_str, m)?)?;

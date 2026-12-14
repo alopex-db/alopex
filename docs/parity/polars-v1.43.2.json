@@ -620,6 +620,14 @@
       "evidence": "crates/alopex-py/tests/test_dataframe_shape_reference.py",
       "issue": 722,
       "notes": "Candidate package qualification is pending."
+    },
+    {
+      "api": "all",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_wildcard.py#test_wildcard_projection",
+      "notes": "Wildcard projection preserves schema order and values. Named Boolean reductions and performance qualification remain pending."
     }
   ],
   "entries": [
@@ -7630,6 +7638,14 @@
       "status": "not-yet-implemented",
       "evidence": "docs/parity/README.md",
       "issue": 305
+    },
+    {
+      "api": "all",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_wildcard.py#test_wildcard_projection",
+      "notes": "Wildcard projection preserves schema order and values. Named Boolean reductions and performance qualification remain pending."
     },
     {
       "surface": "function",
