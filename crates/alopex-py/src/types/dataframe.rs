@@ -318,7 +318,10 @@ impl PySeries {
             total += arrow::compute::sum(values).unwrap_or_default();
             count += values.len() - values.null_count();
         }
-        Ok((count != 0).then(|| total / count as f64))
+        if count == 0 {
+            return Ok(None);
+        }
+        Ok(Some(total / count as f64))
     }
 
     #[pyo3(signature = (value=None, strategy=None, limit=None))]
