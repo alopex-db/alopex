@@ -19,6 +19,14 @@
   "claims": [
     {
       "surface": "LazyFrame",
+      "api": "LazyFrame.collect_schema",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_lazy_batch_schema.py#test_lazy_schema_is_preserved_without_any_output_batches",
+      "issue": 722,
+      "notes": "Streaming-compatible plans resolve ordered logical types without consuming output rows. Other plans and performance remain unqualified."
+    },
+    {
+      "surface": "LazyFrame",
       "api": "LazyFrame.select",
       "status": "implemented-compatible",
       "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
@@ -612,6 +620,14 @@
       "evidence": "crates/alopex-py/tests/test_dataframe_shape_reference.py",
       "issue": 722,
       "notes": "Candidate package qualification is pending."
+    },
+    {
+      "api": "Expr.cast",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_numeric_cast.py#test_numeric_cast_preserves_values_name_dtype",
+      "notes": "Int64 and Float64 numeric targets are covered. Other targets, exception classes and performance qualification remain pending."
     }
   ],
   "entries": [
@@ -1930,11 +1946,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.cast",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_numeric_cast.py#test_numeric_cast_preserves_values_name_dtype",
+      "notes": "Int64 and Float64 numeric targets are covered. Other targets, exception classes and performance qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -4401,8 +4418,9 @@
       "surface": "LazyFrame",
       "api": "LazyFrame.collect_schema",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_lazy_batch_schema.py#test_lazy_schema_is_preserved_without_any_output_batches",
+      "issue": 722,
+      "notes": "Streaming-compatible plans resolve ordered logical types without consuming output rows. Other plans and performance remain unqualified."
     },
     {
       "surface": "LazyFrame",

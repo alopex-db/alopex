@@ -240,6 +240,15 @@ impl LazyFrame {
         DataFrame::from_batches(batches)
     }
 
+    /// Resolve the output schema for a supported streaming plan without consuming rows.
+    pub fn collect_schema(&self) -> Result<arrow::datatypes::SchemaRef> {
+        let options = StreamOptions::default();
+        let optimized = Optimizer::optimize(&self.plan);
+        let physical = crate::physical::compile(&optimized)?;
+        let compiled = crate::physical::compile_streaming(&physical, options)?;
+        crate::physical::preflight_streaming_schema(&compiled, &BatchOpenContext::new(options))
+    }
+
     /// Materialize a supported bounded stream while reserving every retained output batch.
     ///
     /// This deliberately uses the streaming source/operator path and never wraps the eager

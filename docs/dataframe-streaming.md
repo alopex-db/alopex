@@ -39,7 +39,7 @@ while let Some(batch) = stream.next_batch()? {
 | Parquet file scan | 対応 | 対応 | 選択した row group と行の順序を保存する。一つの選択 row group の宣言済み上限が予算に収まらないと、page decode 前に拒否する。page 単位への分割はしない。 |
 | V08 columnar segment | embedded の直接 API | `Database::stream_columnar_segment_v08` の直接 API | provision 済みの range-addressable V08 segment だけが対象。DataFrame `LazyFrame` の scan source にはまだ接続していない。 |
 | 旧 V2 columnar segment | 既存互換経路 | 非対応 | pseudo-streaming は行わない。streaming 要求は `requires_v08_chunked_layout` で拒否する。 |
-| in-memory `DataFrame` scan | 対応 | 非対応 | 既に materialize 済みの legacy source なので `legacy_materialized_source` で事前拒否する。eager executor への fallback は行わない。 |
+| in-memory `DataFrame` scan | 対応 | 対応 | 入力全体の Arrow バッファを予算に計上し、行数上限ごとのスライスを返す。複数の入力を同時に保持する in-memory concat は対象外。 |
 
 CSV/Parquet の schema はソース生成前には既知でない。したがって、file scan を含む `LazyFrame::concat` の不一致は bounded preflight で `concat_schema_mismatch` となる。既知 schema の input だけから成る concat は計画構築時に同じ不一致を報告する。どちらも暗黙の型変換・列並べ替えは行わない。
 

@@ -163,12 +163,7 @@ impl PyDataFrame {
     #[getter]
     fn schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.ensure_access()?;
-        let types = py.import("alopex.datatypes")?;
-        let schema = types.getattr("Schema")?.call0()?;
-        for field in self.inner.schema().fields() {
-            schema.set_item(field.name(), logical_dtype(&types, field.data_type())?)?;
-        }
-        Ok(schema)
+        python_schema(py, &self.inner.schema())
     }
 
     #[getter]
@@ -388,6 +383,30 @@ impl PyExpr {
 
 #[pymethods]
 impl PyExpr {
+    #[pyo3(signature = (dtype, *, strict=true))]
+    fn cast(&self, dtype: &Bound<'_, PyAny>, strict: bool) -> PyResult<Self> {
+        let input = Box::new(self.clone_inner()?);
+        let types = dtype.py().import("alopex.datatypes")?;
+        for (name, target) in [("Int64", DataType::Int64), ("Float64", DataType::Float64)] {
+            let class = types.getattr(name)?;
+            if dtype.is(&class) || dtype.is_instance(&class)? {
+                return Ok(Self {
+                    inner: Expr::Function {
+                        input,
+                        function: alopex_dataframe::expr::ExprFunction::Cast {
+                            dtype: target,
+                            strict,
+                        },
+                    },
+                    control: self.control.clone(),
+                });
+            }
+        }
+        Err(PyNotImplementedError::new_err(
+            "cast supports Int64 and Float64 targets",
+        ))
+    }
+
     fn alias(&self, name: String) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.alias(name),
@@ -631,6 +650,12 @@ impl PyLazyFrame {
             .collect()
             .map(|frame| PyDataFrame::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
+    }
+
+    fn collect_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.control.ensure_open()?;
+        let schema = self.inner.collect_schema().map_err(dataframe_err)?;
+        python_schema(py, &schema)
     }
 
     #[pyo3(signature = (*, chunk_size = None, maintain_order = true, lazy = false, engine = "auto", optimizations = None))]
@@ -1526,6 +1551,18 @@ fn dataframe_from_py(
         series.push(series_from_py(&name, &values, kind)?);
     }
     DataFrame::new(series).map_err(dataframe_err)
+}
+
+fn python_schema<'py>(
+    py: Python<'py>,
+    arrow_schema: &arrow::datatypes::Schema,
+) -> PyResult<Bound<'py, PyAny>> {
+    let types = py.import("alopex.datatypes")?;
+    let schema = types.getattr("Schema")?.call0()?;
+    for field in arrow_schema.fields() {
+        schema.set_item(field.name(), logical_dtype(&types, field.data_type())?)?;
+    }
+    Ok(schema)
 }
 
 fn logical_dtype<'py>(
