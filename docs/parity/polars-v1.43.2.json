@@ -707,6 +707,51 @@
       "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
       "issue": 722,
       "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr",
+      "api": "Expr.list",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
+    },
+    {
+      "surface": "Expr.list",
+      "api": "Expr.list.len",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
+    },
+    {
+      "surface": "Expr.list",
+      "api": "Expr.list.get",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
+    },
+    {
+      "surface": "Expr.list",
+      "api": "Expr.list.join",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
+    },
+    {
+      "surface": "Expr.list",
+      "api": "Expr.list.contains",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
     }
   ],
   "entries": [
@@ -2630,9 +2675,11 @@
     {
       "surface": "Expr",
       "api": "Expr.list",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -3798,9 +3845,11 @@
     {
       "surface": "Expr.list",
       "api": "Expr.list.contains",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
     },
     {
       "surface": "Expr.list",
@@ -3868,9 +3917,11 @@
     {
       "surface": "Expr.list",
       "api": "Expr.list.get",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
     },
     {
       "surface": "Expr.list",
@@ -3889,9 +3940,11 @@
     {
       "surface": "Expr.list",
       "api": "Expr.list.join",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
     },
     {
       "surface": "Expr.list",
@@ -3903,9 +3956,11 @@
     {
       "surface": "Expr.list",
       "api": "Expr.list.len",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
     },
     {
       "surface": "Expr.list",

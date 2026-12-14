@@ -682,6 +682,11 @@ impl PyExpr {
 #[pymethods]
 impl PyExpr {
     #[getter]
+    fn list(&self) -> PyExprListNamespace {
+        PyExprListNamespace(self.clone())
+    }
+
+    #[getter]
     fn str(&self) -> PyExprStringNamespace {
         PyExprStringNamespace(self.clone())
     }
@@ -751,6 +756,35 @@ impl PyExpr {
     }
 }
 
+/// List operations on a string-list expression.
+#[pyclass(name = "ExprListNamespace", frozen, skip_from_py_object)]
+pub struct PyExprListNamespace(PyExpr);
+
+#[pymethods]
+impl PyExprListNamespace {
+    fn len(&self) -> PyResult<PyExpr> {
+        self.0.map_expression(|expr| expr.list().len_u32())
+    }
+
+    #[pyo3(signature = (item, *, nulls_equal=true))]
+    fn contains(&self, item: Option<String>, nulls_equal: bool) -> PyResult<PyExpr> {
+        self.0
+            .map_expression(|expr| expr.list().contains_nullable(item, nulls_equal))
+    }
+
+    #[pyo3(signature = (separator, *, ignore_nulls=true))]
+    fn join(&self, separator: String, ignore_nulls: bool) -> PyResult<PyExpr> {
+        self.0
+            .map_expression(|expr| expr.list().join_nullable(separator, ignore_nulls))
+    }
+
+    #[pyo3(signature = (index, *, null_on_oob=false))]
+    fn get(&self, index: i64, null_on_oob: bool) -> PyResult<PyExpr> {
+        self.0
+            .map_expression(|expr| expr.list().get(index, null_on_oob))
+    }
+}
+
 /// String operations on an expression in a lazy plan.
 #[pyclass(name = "ExprStringNamespace", frozen, skip_from_py_object)]
 pub struct PyExprStringNamespace(PyExpr);
@@ -758,35 +792,36 @@ pub struct PyExprStringNamespace(PyExpr);
 #[pymethods]
 impl PyExprStringNamespace {
     fn replace(&self, pattern: String, value: String) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().replace_first(pattern, value))
+        self.0
+            .map_expression(|expr| expr.str().replace_first(pattern, value))
     }
 
     fn split(&self, by: String) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().split(by))
+        self.0.map_expression(|expr| expr.str().split(by))
     }
 
     fn len_chars(&self) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().len_chars_u32())
+        self.0.map_expression(|expr| expr.str().len_chars_u32())
     }
 
     fn to_lowercase(&self) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().to_lowercase())
+        self.0.map_expression(|expr| expr.str().to_lowercase())
     }
 
     fn to_uppercase(&self) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().to_uppercase())
+        self.0.map_expression(|expr| expr.str().to_uppercase())
     }
 
     fn contains(&self, pattern: String) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().contains(pattern))
+        self.0.map_expression(|expr| expr.str().contains(pattern))
     }
 }
 
-impl PyExprStringNamespace {
-    fn expression(&self, build: impl FnOnce(Expr) -> Expr) -> PyResult<PyExpr> {
+impl PyExpr {
+    fn map_expression(&self, build: impl FnOnce(Expr) -> Expr) -> PyResult<PyExpr> {
         Ok(PyExpr {
-            inner: build(self.0.clone_inner()?),
-            control: self.0.control.clone(),
+            inner: build(self.clone_inner()?),
+            control: self.control.clone(),
         })
     }
 }
