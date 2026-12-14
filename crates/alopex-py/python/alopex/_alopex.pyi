@@ -532,6 +532,7 @@ class LazyFrame:
         optimizations: Any = ...,
         **_kwargs: Any,
     ) -> DataFrame: ...
+    def collect_schema(self) -> Schema: ...
     def collect_batches(
         self,
         *,

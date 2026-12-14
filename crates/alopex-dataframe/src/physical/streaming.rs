@@ -404,7 +404,7 @@ impl BatchSource for FrameBatchSource {
     }
 }
 
-fn preflight_streaming_schema(
+pub(crate) fn preflight_streaming_schema(
     plan: &StreamingPhysicalPlan,
     context: &BatchOpenContext,
 ) -> Result<SchemaRef> {
