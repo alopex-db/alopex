@@ -11,7 +11,7 @@ use crate::{DataFrameError, Expr, Result, Series};
 #[derive(Debug, Clone)]
 pub struct DataFrame {
     schema: SchemaRef,
-    batches: Vec<RecordBatch>,
+    batches: Arc<[RecordBatch]>,
 }
 
 impl DataFrame {
@@ -76,7 +76,7 @@ impl DataFrame {
 
         Ok(Self {
             schema,
-            batches: vec![batch],
+            batches: Arc::from([batch]),
         })
     }
 
@@ -95,7 +95,10 @@ impl DataFrame {
             }
         }
 
-        Ok(Self { schema, batches })
+        Ok(Self {
+            schema,
+            batches: batches.into(),
+        })
     }
 
     /// Strict vertical concatenation of two or more eager frames.
@@ -156,7 +159,7 @@ impl DataFrame {
                 if let Ok(index) = frame.schema.index_of(field.name()) {
                     let source = frame.schema.field(index).data_type();
                     if source == &DataType::Utf8 && dtype == &DataType::LargeUtf8 {
-                        for batch in &frame.batches {
+                        for batch in frame.batches.iter() {
                             chunks.push(
                                 arrow::compute::cast(batch.column(index), dtype)
                                     .map_err(|source| DataFrameError::Arrow { source })?,
@@ -195,7 +198,7 @@ impl DataFrame {
     pub fn empty() -> Self {
         Self {
             schema: Arc::new(Schema::empty()),
-            batches: Vec::new(),
+            batches: Arc::from([]),
         }
     }
 
@@ -250,7 +253,11 @@ impl DataFrame {
 
     /// Return the underlying Arrow batches.
     pub fn to_arrow(&self) -> Vec<RecordBatch> {
-        self.batches.clone()
+        self.batches.to_vec()
+    }
+
+    pub(crate) fn into_batches(self) -> Arc<[RecordBatch]> {
+        self.batches
     }
 
     /// Convert this eager `DataFrame` to a `LazyFrame` for query planning/execution.
@@ -382,6 +389,34 @@ mod tests {
             .map(|v| Arc::new(Int32Array::from(v)) as ArrayRef)
             .collect();
         Series::from_arrow(name, arrays).unwrap()
+    }
+
+    #[test]
+    fn diagonal_concat_widens_string_offsets() {
+        use arrow::array::LargeStringArray;
+
+        let narrow: ArrayRef = Arc::new(StringArray::from(vec!["first"]));
+        let wide: ArrayRef = Arc::new(LargeStringArray::from(vec!["second"]));
+        let frames = [narrow, wide]
+            .into_iter()
+            .map(|array| {
+                DataFrame::new(vec![Series::from_arrow("s", vec![array]).unwrap()]).unwrap()
+            })
+            .collect();
+        let result = DataFrame::concat_diagonal(frames).unwrap();
+        let batches = result.to_arrow();
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<LargeStringArray>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect();
+        assert_eq!(values, [Some("first"), Some("second")]);
     }
 
     #[test]

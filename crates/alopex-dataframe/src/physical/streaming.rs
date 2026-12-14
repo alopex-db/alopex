@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 
@@ -16,6 +15,7 @@ use crate::physical::budget::{
     ResourceBudget, ResourceReservation, ResourceScope, StreamFailure, StreamFailureClass,
     StreamOptions, StreamTerminal, StreamTerminalState,
 };
+use crate::physical::expr_eval::StringColumn;
 use crate::physical::plan::{
     ScanSource, SourceLimit, StreamingOperator, StreamingPhysicalPlan, StreamingSource,
 };
@@ -343,10 +343,64 @@ fn open_scan_source(source: ScanSource, context: BatchOpenContext) -> Result<Box
             let factory = crate::io::ParquetBatchSourceFactory::from_scan(path, None, projection);
             factory.open(context)
         }
-        ScanSource::DataFrame(_) => Err(DataFrameError::streaming_unsupported(
-            "dataframe_scan",
-            "legacy_materialized_source",
-        )),
+        ScanSource::DataFrame(df) => {
+            let schema = df.schema();
+            let batches = df.into_batches();
+            let bytes =
+                batches
+                    .iter()
+                    .fold(std::mem::size_of_val(&*batches) as u64, |total, batch| {
+                        total
+                            .saturating_add(std::mem::size_of_val(batch.columns()) as u64)
+                            .saturating_add(record_batch_memory_size(batch))
+                    });
+            let retained = context.budget.reserve(ResourceScope::Source, bytes)?;
+            Ok(Box::new(FrameBatchSource {
+                schema,
+                batches,
+                index: 0,
+                offset: 0,
+                context,
+                _retained: retained,
+            }))
+        }
+    }
+}
+
+/// Arrow slices share the eager input buffers. Charge those buffers through termination.
+struct FrameBatchSource {
+    schema: SchemaRef,
+    batches: Arc<[RecordBatch]>,
+    index: usize,
+    offset: usize,
+    context: BatchOpenContext,
+    _retained: ResourceReservation,
+}
+
+impl BatchSource for FrameBatchSource {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn next_batch(&mut self) -> Result<Option<StreamBatch>> {
+        while let Some(batch) = self.batches.get(self.index) {
+            let remaining = batch.num_rows() - self.offset;
+            if remaining == 0 {
+                self.index += 1;
+                self.offset = 0;
+                continue;
+            }
+            let rows = remaining.min(self.context.options.batch_rows.get());
+            // A retained output slice can keep its full parent buffers alive.
+            let reservation = self
+                .context
+                .budget
+                .reserve_batch(ResourceScope::Output, record_batch_memory_size(batch))?;
+            let slice = batch.slice(self.offset, rows);
+            self.offset += rows;
+            return Ok(Some(StreamBatch::new(slice, reservation)));
+        }
+        Ok(None)
     }
 }
 
@@ -355,6 +409,7 @@ fn preflight_streaming_schema(
     context: &BatchOpenContext,
 ) -> Result<SchemaRef> {
     let source_schema = match &plan.source {
+        StreamingSource::Scan(ScanSource::DataFrame(df)) => df.schema(),
         StreamingSource::Scan(source) => {
             let mut source = open_scan_source(source.clone(), context.clone())?;
             let schema = source.schema();
@@ -422,36 +477,31 @@ fn infer_projection_schema(
                 match expression {
                     E::Wildcard => fields.extend(schema.fields().iter().cloned()),
                     E::Column(name) => fields.push(schema_field(schema, name)?),
-                    E::Alias { expr, name } => fields.push(Arc::new(Field::new(
-                        name,
-                        infer_expression_dtype(expr, schema)?,
-                        true,
-                    ))),
-                    expression => fields.push(Arc::new(Field::new(
-                        format!("{expression:?}"),
-                        infer_expression_dtype(expression, schema)?,
-                        true,
-                    ))),
+                    expression => {
+                        fields.push(Arc::new(Field::new(
+                            expression.select_name(),
+                            infer_expression_dtype(expression, schema)?,
+                            true,
+                        )));
+                    }
                 }
             }
+            operators::unique_projection_names(fields.iter().map(|field| field.name().as_str()))?;
             Ok(Arc::new(Schema::new(fields)))
         }
         ProjectionKind::WithColumns => {
+            operators::unique_assignment_names(expressions)?;
             let mut fields = schema
                 .fields()
                 .iter()
                 .map(|field| field.as_ref().clone())
                 .collect::<Vec<_>>();
             for expression in expressions {
-                let (name, expression) = match expression {
-                    E::Alias { expr, name } => (name, expr.as_ref()),
-                    E::Column(name) => (name, expression),
-                    _ => {
-                        return Err(DataFrameError::invalid_operation(
-                            "with_columns requires alias for non-column expressions",
-                        ))
-                    }
-                };
+                let (name, expression) = expression.projection_binding().ok_or_else(|| {
+                    DataFrameError::invalid_operation(
+                        "with_columns requires alias for non-column expressions",
+                    )
+                })?;
                 let field = Field::new(name, infer_expression_dtype(expression, schema)?, true);
                 if let Some(index) = fields.iter().position(|existing| existing.name() == name) {
                     fields[index] = field;
@@ -533,10 +583,10 @@ fn infer_expression_dtype(expression: &Expr, schema: &SchemaRef) -> Result<DataT
             }
             for input in inputs {
                 let dtype = infer_expression_dtype(input, schema)?;
-                if dtype != DataType::Utf8 {
+                if !matches!(dtype, DataType::Utf8 | DataType::LargeUtf8) {
                     return Err(DataFrameError::type_mismatch(
                         None::<String>,
-                        DataType::Utf8.to_string(),
+                        "Utf8 or LargeUtf8",
                         dtype.to_string(),
                     ));
                 }
@@ -832,38 +882,14 @@ fn concat_string_value_upper_bound(
 fn string_value_upper_bound(expression: &Expr, batch: &RecordBatch) -> Result<u64> {
     match expression {
         E::Column(name) => {
-            let field = schema_field(&batch.schema(), name)?;
-            if field.data_type() != &DataType::Utf8 {
-                return Err(DataFrameError::type_mismatch(
-                    None::<String>,
-                    DataType::Utf8.to_string(),
-                    field.data_type().to_string(),
-                ));
-            }
             let index = batch
                 .schema()
-                .fields()
-                .iter()
-                .position(|field| field.name() == name)
-                .expect("schema_field found the column");
-            let array = batch
-                .column(index)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    DataFrameError::type_mismatch(
-                        None::<String>,
-                        DataType::Utf8.to_string(),
-                        batch.column(index).data_type().to_string(),
-                    )
-                })?;
-            Ok((0..array.len()).fold(0_u64, |bytes, index| {
-                if array.is_null(index) {
-                    bytes
-                } else {
-                    bytes
-                        .saturating_add(u64::try_from(array.value(index).len()).unwrap_or(u64::MAX))
-                }
+                .index_of(name)
+                .map_err(|_| DataFrameError::column_not_found(name.clone()))?;
+            let array = StringColumn::try_from(batch.column(index))?;
+            Ok((0..batch.num_rows()).fold(0_u64, |bytes, row| {
+                let len = array.get(row).map_or(0, str::len);
+                bytes.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))
             }))
         }
         E::Literal(Scalar::Utf8(value)) => Ok(u64::try_from(batch.num_rows())

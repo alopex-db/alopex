@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 
+use arrow::record_batch::{RecordBatch, RecordBatchReader};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::{ArrowWriter, ProjectionMask};
 
@@ -85,10 +86,14 @@ pub fn read_parquet_with_options(
         .build()
         .map_err(|source| DataFrameError::Parquet { source })?;
 
-    let batches = reader
+    let schema = reader.schema();
+    let mut batches = reader
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|source| DataFrameError::Arrow { source })?;
 
+    if batches.is_empty() {
+        batches.push(RecordBatch::new_empty(schema));
+    }
     let mut df = DataFrame::from_batches(batches)?;
 
     if let Some(predicate) = options.predicate.clone() {
