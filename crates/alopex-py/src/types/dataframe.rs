@@ -52,6 +52,15 @@ impl PyDataFrame {
         Self { inner, control }
     }
 
+    fn project_columns(&self, expressions: Vec<Expr>) -> PyResult<Self> {
+        let frame = if expressions.is_empty() {
+            DataFrame::empty()
+        } else {
+            self.inner.select(expressions).map_err(dataframe_err)?
+        };
+        Ok(Self::with_control(frame, self.control.clone()))
+    }
+
     fn ensure_access(&self) -> PyResult<()> {
         self.control.ensure_open()
     }
@@ -145,6 +154,72 @@ impl PyDataFrame {
     fn width(&self) -> PyResult<usize> {
         self.ensure_access()?;
         Ok(self.inner.width())
+    }
+
+    #[pyo3(signature = (*columns, strict=true))]
+    fn drop(&self, columns: &Bound<'_, PyTuple>, strict: bool) -> PyResult<Self> {
+        self.ensure_access()?;
+        let schema = self.inner.schema();
+        let mut omitted = std::collections::HashSet::new();
+        for column in columns.iter() {
+            if let Ok(name) = column.extract::<String>() {
+                omitted.insert(name);
+            } else {
+                for value in column.try_iter()? {
+                    omitted.insert(value?.extract::<String>()?);
+                }
+            }
+        }
+        if strict {
+            for name in &omitted {
+                schema
+                    .field_with_name(name)
+                    .map_err(|_| PyValueError::new_err(format!("column not found: {name}")))?;
+            }
+        }
+        let expressions = schema
+            .fields()
+            .iter()
+            .filter(|f| !omitted.contains(f.name()))
+            .map(|f| col(f.name()))
+            .collect();
+        self.project_columns(expressions)
+    }
+
+    #[pyo3(signature = (mapping, *, strict=true))]
+    fn rename(&self, mapping: &Bound<'_, PyAny>, strict: bool) -> PyResult<Self> {
+        self.ensure_access()?;
+        let schema = self.inner.schema();
+        let mut expressions = Vec::with_capacity(schema.fields().len());
+        let mut names = std::collections::HashSet::new();
+        let replacements = if mapping.is_callable() {
+            None
+        } else {
+            Some(mapping.extract::<std::collections::BTreeMap<String, String>>()?)
+        };
+        if strict {
+            if let Some(map) = &replacements {
+                for source in map.keys() {
+                    schema.field_with_name(source).map_err(|_| {
+                        PyValueError::new_err(format!("column not found: {source}"))
+                    })?;
+                }
+            }
+        }
+        for field in schema.fields() {
+            let source = field.name();
+            let target = match &replacements {
+                Some(map) => map.get(source).unwrap_or(source).clone(),
+                None => mapping.call1((source,))?.extract::<String>()?,
+            };
+            if !names.insert(target.clone()) {
+                return Err(PyValueError::new_err(format!(
+                    "duplicate column name: {target}"
+                )));
+            }
+            expressions.push(col(source).alias(target));
+        }
+        self.project_columns(expressions)
     }
 
     /// Return the row and column counts in Polars order.
