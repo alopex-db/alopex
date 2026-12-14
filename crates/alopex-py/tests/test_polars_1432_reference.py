@@ -315,3 +315,35 @@ def test_direct_series_construction():
     for package in (ap, pl):
         with pytest.raises(TypeError):
             package.Series("x", {"not": "a column"})
+
+
+@pytest.mark.parametrize("frame_derived", [False, True])
+def test_series_int64_scalar_operations(frame_derived):
+    import math
+    import operator
+
+    import alopex as ap
+    import polars as pl
+
+    def column(package, values):
+        if frame_derived:
+            return package.DataFrame({"x": values}, schema={"x": package.Int64}).to_dict()["x"]
+        return package.Series("x", values, dtype=package.Int64)
+
+    for values in ([], [None, None], [-3, 0, None, 5], [2**63 - 1, -(2**63)]):
+        subject, reference = column(ap, values), column(pl, values)
+        for operation in (operator.add, operator.sub, operator.mul, operator.truediv, operator.gt):
+            for rhs in (0, 2, -1, 3, -5):
+                result, expected = operation(subject, rhs), operation(reference, rhs)
+                assert (result.name, str(result.dtype)) == (expected.name, str(expected.dtype))
+                actual_values, expected_values = result.to_list(), expected.to_list()
+                assert len(actual_values) == len(expected_values)
+                for actual, expected in zip(actual_values, expected_values):
+                    if isinstance(expected, float) and math.isnan(expected):
+                        assert math.isnan(actual)
+                    else:
+                        assert actual == expected
+        assert subject.to_list() == values
+        for series in (subject, reference):
+            with pytest.raises(TypeError):
+                operator.gt(series, "invalid")

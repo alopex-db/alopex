@@ -63,6 +63,51 @@ pub struct PySeries {
     control: Arc<DatabaseControl>,
 }
 
+#[derive(Clone, Copy)]
+enum SeriesScalarOp {
+    Add,
+    Subtract,
+    Multiply,
+    Divide,
+    Greater,
+}
+
+impl PySeries {
+    fn integer_scalar(&self, rhs: i64, op: SeriesScalarOp) -> PyResult<Self> {
+        use arrow::compute::kernels::{cmp, numeric};
+        self.control.ensure_open()?;
+        if self.inner.dtype() != DataType::Int64 {
+            return Err(PyTypeError::new_err(
+                "integer scalar operations require an Int64 Series",
+            ));
+        }
+        let scalar = Int64Array::new_scalar(rhs);
+        let mut result = Vec::new();
+        for array in self.inner.to_arrow() {
+            let chunk = match op {
+                SeriesScalarOp::Add => numeric::add_wrapping(&array, &scalar),
+                SeriesScalarOp::Subtract => numeric::sub_wrapping(&array, &scalar),
+                SeriesScalarOp::Multiply => numeric::mul_wrapping(&array, &scalar),
+                SeriesScalarOp::Greater => {
+                    cmp::gt(&array, &scalar).map(|a| Arc::new(a) as ArrayRef)
+                }
+                SeriesScalarOp::Divide => {
+                    let floats = arrow::compute::cast(&array, &DataType::Float64)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    // Polars scales by the reciprocal for scalar true division.
+                    numeric::mul(&floats, &Float64Array::new_scalar((rhs as f64).recip()))
+                }
+            }
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            result.push(chunk);
+        }
+        Ok(Self {
+            inner: Series::from_arrow(self.inner.name(), result).map_err(dataframe_err)?,
+            control: self.control.clone(),
+        })
+    }
+}
+
 #[pymethods]
 impl PySeries {
     #[new]
@@ -127,6 +172,26 @@ impl PySeries {
             inner: series_from_py(name, &values, kind)?,
             control: Arc::new(DatabaseControl::new(ThreadMode::Multi)),
         })
+    }
+
+    fn __add__(&self, other: i64) -> PyResult<Self> {
+        self.integer_scalar(other, SeriesScalarOp::Add)
+    }
+
+    fn __sub__(&self, other: i64) -> PyResult<Self> {
+        self.integer_scalar(other, SeriesScalarOp::Subtract)
+    }
+
+    fn __mul__(&self, other: i64) -> PyResult<Self> {
+        self.integer_scalar(other, SeriesScalarOp::Multiply)
+    }
+
+    fn __truediv__(&self, other: i64) -> PyResult<Self> {
+        self.integer_scalar(other, SeriesScalarOp::Divide)
+    }
+
+    fn __gt__(&self, other: i64) -> PyResult<Self> {
+        self.integer_scalar(other, SeriesScalarOp::Greater)
     }
 
     #[getter]
