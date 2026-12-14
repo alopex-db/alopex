@@ -470,8 +470,8 @@ impl PyDataFrame {
         // Polars computes a negative length from the original signed offset,
         // then intersects the resulting interval with the available rows.
         let length = match length {
-            Some(n) if n < 0 => usize::try_from((height - offset).saturating_add(n))?,
-            Some(n) => usize::try_from(n)?,
+            Some(n) if n < 0 => row_count((height - offset).saturating_add(n))?,
+            Some(n) => row_count(n)?,
             None => usize::MAX,
         };
         let end = (start + length as i128).clamp(0, height);
@@ -1259,11 +1259,15 @@ fn expression_from_operand(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
     }
 }
 
+fn row_count(n: i128) -> PyResult<usize> {
+    usize::try_from(n).map_err(|e| pyo3::exceptions::PyOverflowError::new_err(e.to_string()))
+}
+
 fn take_rows(height: usize, n: i128) -> PyResult<usize> {
     if n < 0 {
         return Ok((height as i128 + n).max(0) as usize);
     }
-    Ok(usize::try_from(n)?.min(height))
+    Ok(row_count(n)?.min(height))
 }
 
 fn reject_non_default(condition: bool, option: &str) -> PyResult<()> {
@@ -2484,8 +2488,11 @@ mod tests {
             let selected = frame.select(&names, None).unwrap();
             let added = frame.with_columns(&empty, None).unwrap();
             let filtered = frame.filter(&empty, None).unwrap();
+            let first = frame.head(1).unwrap();
+            let last = frame.tail(1).unwrap();
+            let range = frame.slice(0, Some(1)).unwrap();
             control.begin_close().unwrap();
-            for result in [selected, added, filtered] {
+            for result in [selected, added, filtered, first, last, range] {
                 assert!(result.height().is_err());
             }
             assert!(frame.select(&empty, None).is_err());
