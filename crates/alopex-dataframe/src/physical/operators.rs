@@ -202,6 +202,64 @@ fn expand_projection_exprs(exprs: &[Expr], schema: &Schema) -> Result<Vec<(Strin
     Ok(out)
 }
 
+/// Reduce row groups in first-seen order with projection naming and dtype semantics.
+pub(crate) fn grouped_reductions(
+    input: Vec<RecordBatch>,
+    keys: &[Expr],
+    aggs: &[Expr],
+) -> Result<Vec<RecordBatch>> {
+    use super::reduction::reduce_projection;
+    use arrow::array::UInt64Array;
+    let first = input
+        .first()
+        .ok_or_else(|| DataFrameError::invalid_operation("grouping requires input schema"))?;
+    if keys.is_empty() || aggs.is_empty() {
+        return Err(DataFrameError::invalid_operation(
+            "expected keys and aggregation expressions",
+        ));
+    }
+    let arrow_error = |source| DataFrameError::Arrow { source };
+    let schema = first.schema();
+    let batch = arrow::compute::concat_batches(&schema, &input).map_err(arrow_error)?;
+    let specs = keys
+        .iter()
+        .map(|key| resolve_column_expr(key, &schema))
+        .collect::<Result<Vec<_>>>()?;
+    let mut lookup = HashMap::new();
+    let mut groups: Vec<Vec<u64>> = Vec::new();
+    for row in 0..batch.num_rows() {
+        let key = specs
+            .iter()
+            .map(|s| key_value_from_array(batch.column(s.index).as_ref(), row))
+            .collect::<Result<Vec<_>>>()?;
+        let index = *lookup.entry(GroupKey(key)).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[index].push(row as u64);
+    }
+    let encode = |rows: &[u64]| -> Result<RecordBatch> {
+        let selected = arrow::compute::take_record_batch(&batch, &UInt64Array::from(rows.to_vec()))
+            .map_err(arrow_error)?;
+        let reduced = reduce_projection(std::slice::from_ref(&selected), aggs)?;
+        let height = usize::from(!rows.is_empty());
+        let mut fields = Vec::new();
+        let mut arrays = Vec::new();
+        for spec in &specs {
+            fields.push(Field::new(&spec.name, spec.dtype.clone(), true));
+            arrays.push(selected.column(spec.index).slice(0, height));
+        }
+        fields.extend(reduced.schema().fields().iter().map(|f| f.as_ref().clone()));
+        arrays.extend(reduced.columns().iter().map(|c| c.slice(0, height)));
+        unique_projection_names(fields.iter().map(|f| f.name().as_str()))?;
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(arrow_error)
+    };
+    if groups.is_empty() {
+        return Ok(vec![encode(&[])?]);
+    }
+    groups.iter().map(|rows| encode(rows)).collect()
+}
+
 /// Aggregate record batches using group keys and aggregation expressions.
 pub fn aggregate_batches(
     input: Vec<RecordBatch>,

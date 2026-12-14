@@ -641,6 +641,20 @@ impl PyDataFrame {
             .map_err(dataframe_err)
     }
 
+    #[pyo3(signature = (*by, maintain_order=false, **named_by))]
+    fn group_by(
+        &self,
+        by: &Bound<'_, PyTuple>,
+        maintain_order: bool,
+        named_by: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyGroupBy> {
+        Ok(PyGroupBy(self.lazy()?.group_by(
+            by,
+            maintain_order,
+            named_by,
+        )?))
+    }
+
     /// Create a lazy plan while retaining this DataFrame's thread/close policy.
     fn lazy(&self) -> PyResult<PyLazyFrame> {
         self.ensure_access()?;
@@ -979,6 +993,22 @@ impl PyLazyFrame {
 
 #[pymethods]
 impl PyLazyFrame {
+    #[pyo3(signature = (*by, maintain_order=false, **named_by))]
+    fn group_by(
+        &self,
+        by: &Bound<'_, PyTuple>,
+        maintain_order: bool,
+        named_by: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyLazyGroupBy> {
+        // First-seen order also satisfies the unspecified-order contract.
+        let _ = maintain_order;
+        self.control.ensure_open()?;
+        Ok(PyLazyGroupBy {
+            frame: self.clone(),
+            keys: expressions_from_args(by, named_by)?,
+        })
+    }
+
     #[staticmethod]
     fn scan_csv(path: PathBuf) -> PyResult<Self> {
         LazyFrame::scan_csv(path)
@@ -1243,6 +1273,46 @@ pub(crate) fn py_concat_str(
     dataframe_concat_str(expressions, separator, null_behavior)
         .map(|inner| PyExpr { inner, control })
         .map_err(dataframe_err)
+}
+
+#[pyclass(name = "LazyGroupBy", frozen)]
+pub struct PyLazyGroupBy {
+    frame: PyLazyFrame,
+    keys: Vec<Expr>,
+}
+
+#[pymethods]
+impl PyLazyGroupBy {
+    #[pyo3(signature = (*aggs, **named_aggs))]
+    fn agg(
+        &self,
+        aggs: &Bound<'_, PyTuple>,
+        named_aggs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyLazyFrame> {
+        let plan = self
+            .frame
+            .clone_inner()?
+            .group_by(self.keys.clone())
+            .agg_reductions(expressions_from_args(aggs, named_aggs)?);
+        Ok(PyLazyFrame::with_control(plan, self.frame.control.clone()))
+    }
+}
+
+#[pyclass(name = "GroupBy", frozen)]
+pub struct PyGroupBy(PyLazyGroupBy);
+
+#[pymethods]
+impl PyGroupBy {
+    #[pyo3(signature = (*aggs, **named_aggs))]
+    fn agg(
+        &self,
+        aggs: &Bound<'_, PyTuple>,
+        named_aggs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyDataFrame> {
+        let plan = self.0.agg(aggs, named_aggs)?;
+        let result = plan.inner.collect().map_err(dataframe_err)?;
+        Ok(PyDataFrame::with_control(result, plan.control))
+    }
 }
 
 fn expression_from_any(value: &Bound<'_, PyAny>) -> PyResult<Expr> {

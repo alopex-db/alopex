@@ -771,6 +771,22 @@
       "issue": 722,
       "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
       "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
+    },
+    {
+      "api": "DataFrame.group_by",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_group_reductions.py#test_grouped_reductions",
+      "notes": "Scalar grouped reductions over column keys are verified. Other aggregations and performance qualification remain pending."
+    },
+    {
+      "api": "LazyFrame.group_by",
+      "surface": "LazyFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_group_reductions.py#test_grouped_reductions",
+      "notes": "Scalar grouped reductions over column keys are verified. Other aggregations and performance qualification remain pending."
     }
   ],
   "entries": [
@@ -1019,11 +1035,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.group_by",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_group_reductions.py#test_grouped_reductions",
+      "notes": "Scalar grouped reductions over column keys are verified. Other aggregations and performance qualification remain pending."
     },
     {
       "surface": "DataFrame",
@@ -4724,11 +4741,12 @@
       "issue": 305
     },
     {
-      "surface": "LazyFrame",
       "api": "LazyFrame.group_by",
+      "surface": "LazyFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_group_reductions.py#test_grouped_reductions",
+      "notes": "Scalar grouped reductions over column keys are verified. Other aggregations and performance qualification remain pending."
     },
     {
       "surface": "LazyFrame",

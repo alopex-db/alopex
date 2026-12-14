@@ -97,10 +97,12 @@ fn predicate_pushdown(plan: LogicalPlan) -> LogicalPlan {
             }
         }
         LogicalPlan::Aggregate {
+            typed_reductions,
             input,
             group_by,
             aggs,
         } => LogicalPlan::Aggregate {
+            typed_reductions,
             input: Box::new(predicate_pushdown(*input)),
             group_by,
             aggs,
@@ -361,6 +363,7 @@ fn projection_pushdown_inner(
             required,
         ),
         LogicalPlan::Aggregate {
+            typed_reductions,
             input,
             group_by,
             aggs,
@@ -372,6 +375,7 @@ fn projection_pushdown_inner(
             let (new_input, _) = projection_pushdown_inner(*input, RequiredColumns::Some(needed));
             (
                 LogicalPlan::Aggregate {
+                    typed_reductions,
                     input: Box::new(new_input),
                     group_by,
                     aggs,
