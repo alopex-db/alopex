@@ -267,6 +267,11 @@ impl PyExpr {
 
 #[pymethods]
 impl PyExpr {
+    #[getter]
+    fn str(&self) -> PyExprStringNamespace {
+        PyExprStringNamespace(self.clone())
+    }
+
     fn alias(&self, name: String) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.alias(name),
@@ -328,6 +333,34 @@ impl PyExpr {
         Ok(Self {
             inner: self.clone_inner()?.not_(),
             control: self.control.clone(),
+        })
+    }
+}
+
+/// String operations on an expression in a lazy plan.
+#[pyclass(name = "ExprStringNamespace", frozen, skip_from_py_object)]
+pub struct PyExprStringNamespace(PyExpr);
+
+#[pymethods]
+impl PyExprStringNamespace {
+    fn to_lowercase(&self) -> PyResult<PyExpr> {
+        self.expression(|expr| expr.str().to_lowercase())
+    }
+
+    fn to_uppercase(&self) -> PyResult<PyExpr> {
+        self.expression(|expr| expr.str().to_uppercase())
+    }
+
+    fn contains(&self, pattern: String) -> PyResult<PyExpr> {
+        self.expression(|expr| expr.str().contains(pattern))
+    }
+}
+
+impl PyExprStringNamespace {
+    fn expression(&self, build: impl FnOnce(Expr) -> Expr) -> PyResult<PyExpr> {
+        Ok(PyExpr {
+            inner: build(self.0.clone_inner()?),
+            control: self.0.control.clone(),
         })
     }
 }

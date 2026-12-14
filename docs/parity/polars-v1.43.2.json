@@ -517,8 +517,7 @@
         "return-type",
         "value",
         "error"
-      ],
-      "notes": "Parquet Utf8/LargeUtf8 concatenation is exercised by test_parquet_string_concat_matches_polars_across_batches for empty and multi-batch inputs."
+      ]
     },
     {
       "surface": "function",
@@ -565,6 +564,42 @@
       "evidence": "crates/alopex-py/tests/test_dataframe_shape_reference.py",
       "issue": 722,
       "notes": "Candidate package qualification is pending."
+    },
+    {
+      "surface": "Expr",
+      "api": "Expr.str",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.to_lowercase",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.to_uppercase",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.contains",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
     }
   ],
   "entries": [
@@ -3136,9 +3171,11 @@
     {
       "surface": "Expr",
       "api": "Expr.str",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr",
@@ -3915,9 +3952,11 @@
     {
       "surface": "Expr.str",
       "api": "Expr.str.contains",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr.str",
@@ -4216,9 +4255,11 @@
     {
       "surface": "Expr.str",
       "api": "Expr.str.to_lowercase",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr.str",
@@ -4237,9 +4278,11 @@
     {
       "surface": "Expr.str",
       "api": "Expr.str.to_uppercase",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr.str",
@@ -7615,8 +7658,7 @@
         "return-type",
         "value",
         "error"
-      ],
-      "notes": "Parquet Utf8/LargeUtf8 concatenation is exercised by test_parquet_string_concat_matches_polars_across_batches for empty and multi-batch inputs."
+      ]
     },
     {
       "surface": "function",

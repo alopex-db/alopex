@@ -612,24 +612,9 @@ fn eval_list_function(input: &ArrayRef, function: &ListFunction) -> Result<Array
 }
 
 fn utf8_to_core(input: &ArrayRef) -> Result<Vec<Option<String>>> {
-    let array = input
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| {
-            DataFrameError::type_mismatch(
-                None::<String>,
-                DataType::Utf8.to_string(),
-                input.data_type().to_string(),
-            )
-        })?;
-    Ok((0..array.len())
-        .map(|idx| {
-            if array.is_null(idx) {
-                None
-            } else {
-                Some(array.value(idx).to_string())
-            }
-        })
+    let column = StringColumn::try_from(input)?;
+    Ok((0..input.len())
+        .map(|row| column.get(row).map(str::to_owned))
         .collect())
 }
 
