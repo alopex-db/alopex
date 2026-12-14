@@ -65,13 +65,17 @@ fn in_memory_scan_slices_rows_and_releases_retained_input() {
     let values: ArrayRef = Arc::new(Int64Array::from(vec![1_i64, 2, 3]));
     let df = DataFrame::new(vec![Series::from_arrow("a", vec![values]).unwrap()]).unwrap();
     let plan = df.lazy();
-    let mut stream = plan.collect_streaming(options()).unwrap();
+    let mut stream = plan.clone().collect_streaming(options()).unwrap();
     assert!(stream.budget().usage().reserved_bytes > 0);
     for _ in 0..3 {
         assert_eq!(stream.next_batch().unwrap().unwrap().height(), 1);
     }
     assert!(stream.next_batch().unwrap().is_none());
     assert_eq!(stream.budget().usage().reserved_bytes, 0);
+    let mut cancelled = plan.clone().collect_streaming(options()).unwrap();
+    cancelled.next_batch().unwrap();
+    cancelled.cancel().unwrap();
+    assert_eq!(cancelled.budget().usage().reserved_bytes, 0);
     let mut tiny = options();
     tiny.memory_limit_bytes = 1;
     assert!(matches!(
