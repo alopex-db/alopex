@@ -6,6 +6,7 @@ from pathlib import Path
 from scripts.reference_tests.polars_public_inventory import (
     EXPECTED_MATERIALIZED_ROWS,
     materialize,
+    normalize_claims,
 )
 
 
@@ -17,7 +18,10 @@ class PolarsPublicInventoryTests(unittest.TestCase):
         self.payload = json.loads(LEDGER.read_text(encoding="utf-8"))
 
     def test_materializes_exact_public_inventory(self):
-        self.assertEqual(len(materialize(self.payload)), EXPECTED_MATERIALIZED_ROWS)
+        self.assertEqual(self.payload["claims"], normalize_claims(self.payload["claims"]))
+        expected = materialize(self.payload)
+        self.assertEqual(len(expected), EXPECTED_MATERIALIZED_ROWS)
+        self.assertEqual(self.payload["entries"], expected)
 
     def test_rejects_missing_unknown_and_duplicate_claims(self):
         missing = copy.deepcopy(self.payload)

@@ -519,12 +519,138 @@ impl PyDataFrame {
             .map_err(dataframe_err)
     }
 
+    #[pyo3(signature = (*exprs, **named_exprs))]
+    fn select(
+        &self,
+        exprs: &Bound<'_, PyTuple>,
+        named_exprs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        let expressions = expressions_from_args(exprs, named_exprs)?;
+        if expressions.is_empty() {
+            return Ok(Self::with_control(DataFrame::empty(), self.control.clone()));
+        }
+        self.inner
+            .select(expressions)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
+    #[pyo3(signature = (*exprs, **named_exprs))]
+    fn with_columns(
+        &self,
+        exprs: &Bound<'_, PyTuple>,
+        named_exprs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        self.inner
+            .with_columns(expressions_from_args(exprs, named_exprs)?)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
+    #[pyo3(signature = (*predicates, **constraints))]
+    fn filter(
+        &self,
+        predicates: &Bound<'_, PyTuple>,
+        constraints: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        let mut expressions = Vec::new();
+        let mut mask: Option<BooleanArray> = None;
+        for predicate in predicates.iter() {
+            let mask_values = (predicate.is_instance_of::<PyList>()
+                || predicate.is_instance_of::<PyTuple>())
+            .then(|| predicate.extract::<Vec<bool>>().ok())
+            .flatten();
+            if let Some(values) = mask_values {
+                if values.len() == 1 {
+                    expressions.push(lit(values[0]));
+                    continue;
+                }
+                if values.len() != self.inner.height() {
+                    return Err(PyValueError::new_err(
+                        "filter mask length must match frame height",
+                    ));
+                }
+                let values = BooleanArray::from(values);
+                mask = Some(match mask {
+                    Some(previous) => arrow::compute::and(&previous, &values)
+                        .map_err(|e| error::to_py_err(e.to_string()))?,
+                    None => values,
+                });
+            } else {
+                append_expression_args(&predicate, &mut expressions)?;
+            }
+        }
+        let mut frame = self.inner.clone();
+        if let Some(mask) = mask {
+            let mut offset = 0;
+            let batches = frame
+                .to_arrow()
+                .into_iter()
+                .map(|batch| {
+                    let rows = batch.num_rows();
+                    let selected =
+                        arrow::compute::filter_record_batch(&batch, &mask.slice(offset, rows));
+                    offset += rows;
+                    selected.map_err(|e| error::to_py_err(e.to_string()))
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            frame = DataFrame::from_batches(batches).map_err(dataframe_err)?;
+        }
+        if let Some(predicate) = filter_expression(expressions, constraints)? {
+            frame = frame.filter(predicate).map_err(dataframe_err)?;
+        }
+        Ok(Self::with_control(frame, self.control.clone()))
+    }
+
     fn implode(&self) -> PyResult<Self> {
         self.ensure_access()?;
         self.inner
             .implode()
             .map(|frame| Self::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
+    }
+
+    #[pyo3(signature = (other, on, how="inner", *, nulls_equal=false, maintain_order=None))]
+    fn join(
+        &self,
+        other: &PyDataFrame,
+        on: &Bound<'_, PyAny>,
+        how: &str,
+        nulls_equal: bool,
+        maintain_order: Option<&str>,
+    ) -> PyResult<Self> {
+        use alopex_dataframe::{ops::join::join_shared_keys, JoinType};
+        self.ensure_access()?;
+        other.ensure_access()?;
+        let keys = match on.extract::<String>() {
+            Ok(name) => vec![name],
+            Err(_) => on.extract::<Vec<String>>()?,
+        };
+        let kind = match how {
+            "inner" => JoinType::Inner,
+            "left" => JoinType::Left,
+            "right" => JoinType::Right,
+            "full" => JoinType::Full,
+            "semi" => JoinType::Semi,
+            "anti" => JoinType::Anti,
+            _ => return Err(PyNotImplementedError::new_err("unsupported join strategy")),
+        };
+        if !matches!(maintain_order, None | Some("none" | "left" | "left_right")) {
+            return Err(PyNotImplementedError::new_err("unsupported join order"));
+        }
+        join_shared_keys(
+            self.inner.to_arrow(),
+            other.inner.to_arrow(),
+            keys,
+            kind,
+            nulls_equal,
+        )
+        .and_then(DataFrame::from_batches)
+        .map(|frame| Self::with_control(frame, self.control.clone()))
+        .map_err(dataframe_err)
     }
 
     /// Create a lazy plan while retaining this DataFrame's thread/close policy.
@@ -765,16 +891,9 @@ impl PyLazyFrame {
         constraints: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         self.control.ensure_open()?;
-        let mut predicates = expressions_from_args(predicates, None)?;
-        if let Some(constraints) = constraints {
-            for (name, value) in constraints.iter() {
-                predicates.push(col(&name.extract::<String>()?).eq(lit(py_scalar(&value)?)));
-            }
-        }
-        let predicate = predicates
-            .into_iter()
-            .reduce(Expr::and_)
-            .ok_or_else(|| PyTypeError::new_err("filter requires at least one predicate"))?;
+        let predicate =
+            filter_expression(expressions_from_args(predicates, None)?, constraints)?
+                .ok_or_else(|| PyTypeError::new_err("filter requires at least one predicate"))?;
         Ok(Self::with_control(
             self.inner.clone().filter(predicate),
             self.control.clone(),
@@ -1004,6 +1123,18 @@ fn append_expression_args(value: &Bound<'_, PyAny>, output: &mut Vec<Expr>) -> P
         output.push(expression_from_any(value)?);
     }
     Ok(())
+}
+
+fn filter_expression(
+    mut predicates: Vec<Expr>,
+    constraints: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Option<Expr>> {
+    if let Some(constraints) = constraints {
+        for (name, value) in constraints.iter() {
+            predicates.push(col(&name.extract::<String>()?).eq(lit(py_scalar(&value)?)));
+        }
+    }
+    Ok(predicates.into_iter().reduce(Expr::and_))
 }
 
 fn expressions_from_args(
@@ -2152,6 +2283,30 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn eager_transform_results_retain_the_database_lifetime() {
+        Python::initialize();
+        Python::attach(|py| {
+            let control = Arc::new(DatabaseControl::new(ThreadMode::Multi));
+            let frame = PyDataFrame::with_control(
+                expression_dataframe(vec![1], vec!["x"]),
+                control.clone(),
+            );
+            let names = pyo3::types::PyTuple::new(py, ["a"]).unwrap();
+            let empty = pyo3::types::PyTuple::empty(py);
+            let selected = frame.select(&names, None).unwrap();
+            let added = frame.with_columns(&empty, None).unwrap();
+            let filtered = frame.filter(&empty, None).unwrap();
+            control.begin_close().unwrap();
+            for result in [selected, added, filtered] {
+                assert!(result.height().is_err());
+            }
+            assert!(frame.select(&empty, None).is_err());
+            assert!(frame.with_columns(&empty, None).is_err());
+            assert!(frame.filter(&empty, None).is_err());
+        });
     }
 
     #[test]

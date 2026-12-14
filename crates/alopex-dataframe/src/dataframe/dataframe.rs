@@ -11,7 +11,7 @@ use crate::{DataFrameError, Expr, Result, Series};
 #[derive(Debug, Clone)]
 pub struct DataFrame {
     schema: SchemaRef,
-    batches: Vec<RecordBatch>,
+    batches: Arc<[RecordBatch]>,
 }
 
 impl DataFrame {
@@ -76,7 +76,7 @@ impl DataFrame {
 
         Ok(Self {
             schema,
-            batches: vec![batch],
+            batches: Arc::from([batch]),
         })
     }
 
@@ -95,7 +95,10 @@ impl DataFrame {
             }
         }
 
-        Ok(Self { schema, batches })
+        Ok(Self {
+            schema,
+            batches: batches.into(),
+        })
     }
 
     /// Strict vertical concatenation of two or more eager frames.
@@ -119,7 +122,7 @@ impl DataFrame {
     pub fn empty() -> Self {
         Self {
             schema: Arc::new(Schema::empty()),
-            batches: Vec::new(),
+            batches: Arc::from([]),
         }
     }
 
@@ -174,7 +177,11 @@ impl DataFrame {
 
     /// Return the underlying Arrow batches.
     pub fn to_arrow(&self) -> Vec<RecordBatch> {
-        self.batches.clone()
+        self.batches.to_vec()
+    }
+
+    pub(crate) fn into_batches(self) -> Arc<[RecordBatch]> {
+        self.batches
     }
 
     /// Convert this eager `DataFrame` to a `LazyFrame` for query planning/execution.
