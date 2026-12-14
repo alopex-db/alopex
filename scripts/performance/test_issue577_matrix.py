@@ -2,12 +2,34 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import Mock, patch
 
 import issue577_matrix
 from issue577_matrix import ComparisonPolicy, ComparisonRejected, GeneratedOutputBudget
 from issue577_cases import digest
+
+
+class NativeAdapterDependencyTests(unittest.TestCase):
+    def test_native_tokio_pin_matches_product_lock_and_floor(self):
+        native = Path(__file__).resolve().parent / "issue577_native"
+        workspace = native.parents[2]
+
+        def manifest(path):
+            with path.open("rb") as source:
+                return tomllib.load(source)
+
+        def tokio_versions(lock):
+            return [p["version"] for p in manifest(lock)["package"] if p["name"] == "tokio"]
+
+        product = tokio_versions(workspace / "Cargo.lock")
+        self.assertEqual(len(product), 1)
+        self.assertEqual(tokio_versions(native / "Cargo.lock"), product)
+        self.assertEqual(manifest(native / "Cargo.toml")["dependencies"]["tokio"]["version"],
+                         "=" + product[0])
+        floor = manifest(workspace / "Cargo.toml")["workspace"]["dependencies"]["tokio"]["version"]
+        self.assertGreaterEqual(tuple(map(int, floor.split("."))), (1, 54, 2))
 
 
 class ComparisonAdmissionTests(unittest.TestCase):
