@@ -5317,25 +5317,25 @@
         "python": "3.11.11"
       },
       "environment": {
-        "fingerprint": "5a0a4e550837d8a3"
+        "fingerprint": "59919348eddcd84c"
       },
       "lock_hash": "a779410ed0ef5954a254c26a85b3c16d70988f44df37822b15213c510f5a11a3",
-      "measured_at": "2026-12-14T16:04:39.870227+00:00",
+      "measured_at": "2026-12-14T19:27:56.778914+00:00",
       "metrics": {
         "read_overhead_pct": {
           "direction": "lower_is_better",
           "unit": "%",
-          "value": 0.7094422253918738
+          "value": 0.5260439236511866
         },
         "scan_overhead_ms": {
           "direction": "lower_is_better",
           "unit": "ms",
-          "value": 0.0005740000062814946
+          "value": 0.001151999998683096
         },
         "write_overhead_pct": {
           "direction": "lower_is_better",
           "unit": "%",
-          "value": 1.2699717811518014
+          "value": 0.37005436804122427
         }
       },
       "profile": "gha-ubuntu-24.04-x64-single-core-v1",
@@ -5356,25 +5356,25 @@
         "python": "3.11.11"
       },
       "environment": {
-        "fingerprint": "59919348eddcd84c"
+        "fingerprint": "5a0a4e550837d8a3"
       },
       "lock_hash": "a779410ed0ef5954a254c26a85b3c16d70988f44df37822b15213c510f5a11a3",
-      "measured_at": "2026-12-14T19:27:56.778914+00:00",
+      "measured_at": "2026-12-15T23:16:19.742911+00:00",
       "metrics": {
         "read_overhead_pct": {
           "direction": "lower_is_better",
           "unit": "%",
-          "value": 0.5260439236511866
+          "value": 0.37323259264947084
         },
         "scan_overhead_ms": {
           "direction": "lower_is_better",
           "unit": "ms",
-          "value": 0.001151999998683096
+          "value": 0.0005638000288854528
         },
         "write_overhead_pct": {
           "direction": "lower_is_better",
           "unit": "%",
-          "value": 0.37005436804122427
+          "value": 0.606132225291177
         }
       },
       "profile": "gha-ubuntu-24.04-x64-single-core-v1",

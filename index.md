@@ -5,8 +5,8 @@ Only records with identical environment and workload fingerprints are compared.
 
 | Measured at | Commit | Profile | Environment | Workload | scan_overhead_ms | read_overhead_pct | write_overhead_pct |
 |---|---|---|---|---|---:|---:|---:|
+| 2026-12-15T23:16:19.742911+00:00 | `3d485497bb90` | `gha-ubuntu-24.04-x64-single-core-v1` | `5a0a4e550837d8a3` | `a0c790ece692` | 0.0006 | 0.3732 | 0.6061 |
 | 2026-12-14T19:27:56.778914+00:00 | `3d485497bb90` | `gha-ubuntu-24.04-x64-single-core-v1` | `59919348eddcd84c` | `a0c790ece692` | 0.0012 | 0.5260 | 0.3701 |
-| 2026-12-14T16:04:39.870227+00:00 | `3d485497bb90` | `gha-ubuntu-24.04-x64-single-core-v1` | `5a0a4e550837d8a3` | `a0c790ece692` | 0.0006 | 0.7094 | 1.2700 |
 | 2026-12-13T21:07:50.823933+00:00 | `0adfd2f12fa5` | `gha-ubuntu-24.04-x64-single-core-v1` | `5a0a4e550837d8a3` | `a0c790ece692` | 0.0011 | 0.3756 | 0.3261 |
 | 2026-12-13T17:52:52.111180+00:00 | `15f49416feb8` | `gha-ubuntu-24.04-x64-single-core-v1` | `d28e7d2f03562ef6` | `a0c790ece692` | 0.0011 | 0.6548 | 0.6199 |
 | 2026-10-20T00:28:34.262123+00:00 | `9e90a3e698e3` | `gha-ubuntu-24.04-x64-single-core-v1` | `7cdec954640cccd4` | `24582af1beab` | 0.0012 | 0.3381 | 0.6211 |
