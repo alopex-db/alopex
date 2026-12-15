@@ -586,7 +586,11 @@ fn rolling_integer_mean(input: &ArrayRef, window: usize, min_samples: usize) -> 
             sum += i128::from(values.value(row));
             count += 1;
         }
-        (count > 0 && count >= min_samples).then(|| sum as f64 / count as f64)
+        if count > 0 && count >= min_samples {
+            Some(sum as f64 / count as f64)
+        } else {
+            None
+        }
     });
     Ok(Arc::new(Float64Array::from_iter(result)))
 }
