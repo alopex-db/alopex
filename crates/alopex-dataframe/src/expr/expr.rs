@@ -157,6 +157,8 @@ pub enum UnaryOperator {
 /// Supported aggregation functions.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum AggFunc {
+    /// Collect input rows into one list, including nulls.
+    Implode,
     /// Sum of non-null values.
     Sum,
     /// Mean of non-null values.
@@ -454,6 +456,14 @@ impl Expr {
     pub fn min(self) -> Expr {
         Expr::Agg {
             func: AggFunc::Min,
+            expr: Box::new(self),
+        }
+    }
+
+    /// Collect values in input order into a single list.
+    pub fn implode(self) -> Expr {
+        Expr::Agg {
+            func: AggFunc::Implode,
             expr: Box::new(self),
         }
     }

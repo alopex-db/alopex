@@ -863,6 +863,13 @@ impl PyExpr {
         self.variadic_binary(others, Expr::or_)
     }
 
+    fn implode(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.implode(),
+            control: self.control.clone(),
+        })
+    }
+
     fn min(&self) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.min(),
@@ -2279,6 +2286,17 @@ fn array_to_py_list(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
         }
         DataType::UInt64 => uint64_array_to_py(py, array),
         DataType::Timestamp(TimeUnit::Microsecond, _) => timestamp_array_to_py(py, array),
+        DataType::LargeList(_) => {
+            let array = downcast_array::<arrow::array::LargeListArray>(array, "LargeListArray")?;
+            let values = PyList::empty(py);
+            for item in array.iter() {
+                match item {
+                    Some(child) => values.append(array_to_py_list(py, &child)?)?,
+                    None => values.append(py.None())?,
+                }
+            }
+            Ok(values.unbind())
+        }
         DataType::List(field) if field.data_type() == &DataType::Utf8 => {
             list_utf8_array_to_py(py, array)
         }

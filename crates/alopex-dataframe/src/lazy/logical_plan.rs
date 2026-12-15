@@ -332,6 +332,7 @@ fn fmt_expr(expr: &Expr) -> String {
                 AggFunc::Sum => "sum",
                 AggFunc::Mean => "mean",
                 AggFunc::Count => "count",
+                AggFunc::Implode => "implode",
                 AggFunc::Min => "min",
                 AggFunc::Max => "max",
             };
