@@ -179,6 +179,15 @@ class StageTests(unittest.TestCase):
                 changed['release-reuse']['outputs']['source_sha'] = 'c' * 40
                 self.assertFalse(validate_reused_jobs(changed, owner, SHA))
 
+    def test_native_build_upload_matches_cargo_binary(self):
+        manifest = (ROOT / "crates/alopex-cli/Cargo.toml").read_text()
+        self.assertRegex(manifest, r'(?m)^\[\[bin\]\]\s+name = "alopex"$')
+        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        build = workflow.split("\n  build:\n", 1)[1].split("\n  v08-release-gate:", 1)[0]
+        upload = build.split("      - name: Upload artifacts\n", 1)[1].split("      - ", 1)[0]
+        self.assertIn("path: target/release/alopex${{ runner.os == 'Windows' && '.exe' || '' }}", upload)
+        self.assertIn("if-no-files-found: error", upload)
+
     def test_workflow_and_shared_command_contract(self):
         source = (ROOT / '.github/workflows/ci.yml').read_text()
         jobs = dict(re.findall(r'\n  ([a-z][a-z0-9-]*):\n(.*?)(?=\n  [a-z][a-z0-9-]*:\n|\Z)', source, re.S))
