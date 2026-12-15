@@ -54,6 +54,8 @@ pub fn register(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNamespaceInfo>()?;
     m.add_class::<PyTableInfo>()?;
     m.add_class::<PyColumnInfo>()?;
+    m.add_function(wrap_pyfunction!(dataframe::py_read_csv, m)?)?;
+    m.add_function(wrap_pyfunction!(dataframe::py_read_parquet, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_scan_csv, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_scan_parquet, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_col, m)?)?;

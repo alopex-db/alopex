@@ -773,6 +773,38 @@
       "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
     },
     {
+      "api": "read_csv",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
+    },
+    {
+      "api": "read_parquet",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
+    },
+    {
+      "api": "DataFrame.write_csv",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
+    },
+    {
+      "api": "DataFrame.write_parquet",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
+    },
+    {
       "surface": "Expr",
       "api": "Expr.list",
       "status": "known-divergence",
@@ -1797,11 +1829,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.write_csv",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
     },
     {
       "surface": "DataFrame",
@@ -1860,11 +1893,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.write_parquet",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
     },
     {
       "surface": "Expr",
@@ -7941,11 +7975,12 @@
       "issue": 305
     },
     {
-      "surface": "function",
       "api": "read_csv",
+      "surface": "function",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
     },
     {
       "surface": "function",
@@ -8032,11 +8067,12 @@
       "issue": 305
     },
     {
-      "surface": "function",
       "api": "read_parquet",
+      "surface": "function",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
     },
     {
       "surface": "function",

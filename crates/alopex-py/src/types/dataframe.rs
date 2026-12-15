@@ -443,6 +443,16 @@ impl PyDataFrame {
         Ok(self.inner.width())
     }
 
+    fn write_csv(&self, file: PathBuf) -> PyResult<()> {
+        self.ensure_access()?;
+        alopex_dataframe::write_csv(file, &self.inner).map_err(dataframe_err)
+    }
+
+    fn write_parquet(&self, file: PathBuf) -> PyResult<()> {
+        self.ensure_access()?;
+        alopex_dataframe::write_parquet(file, &self.inner).map_err(dataframe_err)
+    }
+
     #[pyo3(signature = (n=5))]
     fn head(&self, #[pyo3(from_py_with = take_argument)] n: i128) -> PyResult<Self> {
         self.ensure_access()?;
@@ -1218,6 +1228,55 @@ impl PyLazyFrame {
 }
 
 /// Lazily scan a single local CSV path using the default reader options.
+#[pyfunction(name = "read_csv", signature = (source, *, separator=",", null_values=None, schema_overrides=None))]
+pub(crate) fn py_read_csv(
+    source: PathBuf,
+    separator: &str,
+    null_values: Option<&Bound<'_, PyAny>>,
+    schema_overrides: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyDataFrame> {
+    let [delimiter] = separator.as_bytes() else {
+        return Err(PyValueError::new_err("separator must be a single byte"));
+    };
+    let mut options = alopex_dataframe::io::CsvReadOptions::default().with_delimiter(*delimiter);
+    if let Some(values) = null_values {
+        let tokens = match values.extract::<String>() {
+            Ok(value) => vec![value],
+            Err(_) => values.extract::<Vec<String>>()?,
+        };
+        options = options.with_null_values(tokens);
+    }
+    let mut overrides = std::collections::HashMap::new();
+    if let Some(schema) = schema_overrides {
+        for (name, dtype) in schema.iter() {
+            let name = name.extract::<String>()?;
+            let kind = column_kind(&dtype, &name)?;
+            let empty = PyList::empty(schema.py());
+            overrides.insert(
+                name.clone(),
+                series_from_py(&name, empty.as_any(), kind)?.dtype(),
+            );
+        }
+    }
+    alopex_dataframe::io::read_csv_with_schema_overrides(source, &options, &overrides)
+        .map(PyDataFrame::new)
+        .map_err(dataframe_err)
+}
+
+#[pyfunction(name = "read_parquet", signature = (source, *, columns=None))]
+pub(crate) fn py_read_parquet(
+    source: PathBuf,
+    columns: Option<Vec<String>>,
+) -> PyResult<PyDataFrame> {
+    let options = alopex_dataframe::io::ParquetReadOptions {
+        columns,
+        ..Default::default()
+    };
+    alopex_dataframe::io::read_parquet_with_options(source, &options)
+        .map(PyDataFrame::new)
+        .map_err(dataframe_err)
+}
+
 #[pyfunction(name = "scan_csv")]
 pub(crate) fn py_scan_csv(source: PathBuf) -> PyResult<PyLazyFrame> {
     PyLazyFrame::scan_csv(source)

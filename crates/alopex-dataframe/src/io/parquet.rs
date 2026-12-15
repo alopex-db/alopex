@@ -98,11 +98,11 @@ pub fn read_parquet_with_options(
 
     if let Some(predicate) = options.predicate.clone() {
         df = df.filter(predicate)?;
-        if let Some(columns) = options.columns.as_deref() {
-            df = df.select(columns.iter().map(|name| col(name)).collect())?;
-        }
     }
-
+    // The physical projection mask uses file order; restore the caller's column order.
+    if let Some(columns) = options.columns.as_deref() {
+        df = df.select(columns.iter().map(|name| col(name)).collect())?;
+    }
     Ok(df)
 }
 
