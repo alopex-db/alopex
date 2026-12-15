@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import alopex as ap
 import pytest
@@ -59,3 +59,12 @@ def test_false_filter_order_for_invalid_python_objects():
         assert frame.filter(False, object()).height == 0
         with pytest.raises((TypeError, ValueError)):
             frame.filter(object(), False)
+
+
+@pytest.mark.parametrize("values", [[], [None], [date.min, None, date(2024, 2, 29), date.max]])
+def test_date32_constructor_schema_and_values(values):
+    for explicit in ([True, False] if any(values) else [True]):
+        reference = pl.DataFrame({"d": values}, schema={"d": pl.Date} if explicit else None)
+        actual = ap.DataFrame({"d": values}, schema={"d": ap.Date} if explicit else None)
+        assert str(actual.schema["d"]) == str(reference.schema["d"])
+        assert actual.to_dict(as_series=False) == reference.to_dict(as_series=False)

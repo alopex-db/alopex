@@ -9,9 +9,9 @@ use alopex_dataframe::{
     ConcatStrNullBehavior, DataFrame, DataFrameStream, Expr, LazyFrame, Series, StreamOptions,
 };
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray,
-    ListArray, ListBuilder, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray,
-    TimestampMillisecondArray, TimestampNanosecondArray, UInt64Array,
+    Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array,
+    LargeStringArray, ListArray, ListBuilder, NullArray, StringArray, StringBuilder,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, UInt64Array,
 };
 use arrow::datatypes::{DataType, TimeUnit};
 use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
@@ -31,6 +31,7 @@ enum ColumnKind {
     Int32,
     UInt64,
     Int64,
+    Date,
     Timestamp(TimeUnit, Option<Arc<str>>),
     ListUtf8,
 }
@@ -2003,6 +2004,7 @@ fn logical_dtype<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let name = match dtype {
         DataType::Null => "Null",
+        DataType::Date32 => "Date",
         DataType::Boolean => "Boolean",
         DataType::Int32 => "Int32",
         DataType::Int64 => "Int64",
@@ -2063,6 +2065,7 @@ fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
         "bool" | "boolean" => Ok(ColumnKind::Boolean),
         "utf8" | "str" | "string" => Ok(ColumnKind::Utf8),
         "int64" | "int" => Ok(ColumnKind::Int64),
+        "date" => Ok(ColumnKind::Date),
         "timestamp_micros" | "datetime" => Ok(ColumnKind::Timestamp(TimeUnit::Microsecond, None)),
         "list_utf8" | "list[str]" | "list" => Ok(ColumnKind::ListUtf8),
         "null" => Ok(ColumnKind::Null),
@@ -2140,6 +2143,9 @@ fn infer_kind(values: &Bound<'_, PyAny>) -> PyResult<ColumnKind> {
             };
             return Ok(ColumnKind::Timestamp(TimeUnit::Microsecond, zone));
         }
+        if item.is_instance(&item.py().import("datetime")?.getattr("date")?)? {
+            return Ok(ColumnKind::Date);
+        }
         return Ok(ColumnKind::Utf8);
     }
     Ok(ColumnKind::Null)
@@ -2155,6 +2161,15 @@ fn series_from_py(name: &str, values: &Bound<'_, PyAny>, kind: ColumnKind) -> Py
         }
         ColumnKind::Utf8 => Arc::new(StringArray::from(py_utf8_values(values)?)),
         ColumnKind::Int64 => Arc::new(Int64Array::from(py_i64_values(values)?)),
+        ColumnKind::Date => {
+            let days = values
+                .py()
+                .import("alopex._temporal")?
+                .getattr("date_days")?
+                .call1((values,))?
+                .extract::<Vec<Option<i32>>>()?;
+            Arc::new(Date32Array::from(days))
+        }
         ColumnKind::Timestamp(unit, zone) => {
             let ticks = values
                 .py()
@@ -2295,6 +2310,15 @@ fn array_to_py_list(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
         DataType::Int32 => int32_array_to_py(py, array),
         DataType::Int64 => int64_array_to_py(py, array),
         DataType::UInt64 => uint64_array_to_py(py, array),
+        DataType::Date32 => {
+            let days = downcast_array::<Date32Array>(array, "Date32Array")?;
+            Ok(py
+                .import("alopex._temporal")?
+                .getattr("date_values")?
+                .call1((PyList::new(py, days.iter())?,))?
+                .cast_into::<PyList>()?
+                .unbind())
+        }
         DataType::Timestamp(unit, zone) => timestamp_array_to_py(py, array, unit, zone.as_deref()),
         DataType::List(field) if field.data_type() == &DataType::Utf8 => {
             list_utf8_array_to_py(py, array)
