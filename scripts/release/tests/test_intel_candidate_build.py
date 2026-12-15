@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -96,6 +97,8 @@ class IntelCandidateBuildTests(unittest.TestCase):
             digest = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
             (bundle / 'qualification.json').write_text(json.dumps({'source': sha, 'version': '0.8.17',
                 'outcome': 'passed', 'artifacts': {'cli': digest, 'parser': digest, 'wheel': digest}}))
+            (bundle / 'fixture.tar.gz').write_bytes(b'archive')
+            (bundle / 'libalopex_sql_parser.a').write_bytes(b'abc')
             (bundle / 'debug.log').write_text('PRIVATE_SENTINEL')
             with self.assertRaisesRegex(ValueError, 'public_bundle_allowlist_mismatch'):
                 build.public_inventory(bundle, bundle / 'alopex-0.8.17-cp311-cp311-macosx_10_12_x86_64.whl')
@@ -106,7 +109,13 @@ class IntelCandidateBuildTests(unittest.TestCase):
             root = Path(directory)
             vendor = root / 'crates/alopex-sql/nim-sql-parser/vendor'
             vendor.mkdir(parents=True)
-            (vendor / 'parser-vendor-manifest.json').write_bytes(build.assets.canonical_json_bytes(self.primary))
+            # The resolver destination on the development candidate is still a historical v1 file.
+            tracked_vendor = Path('crates/alopex-sql/nim-sql-parser/vendor/parser-vendor-manifest.json')
+            (vendor / 'parser-vendor-manifest.json').write_bytes(tracked_vendor.read_bytes())
+            shutil.copytree(self.fixture.source, vendor.parent, dirs_exist_ok=True)
+            primary = root / 'scripts/release/parser-primary/parser-vendor-manifest-v0.8.17.json'
+            primary.parent.mkdir(parents=True)
+            primary.write_bytes(build.assets.canonical_json_bytes(self.primary))
             (root / 'Cargo.toml').write_text('[workspace.package]\nversion = "0.8.17"\n')
             (root / 'Cargo.lock').write_text('version = 3\n')
             (root / 'crates/alopex-sql/build_support.rs').write_text(
@@ -124,6 +133,20 @@ class IntelCandidateBuildTests(unittest.TestCase):
                 args = argparse.Namespace(source=sha, bundle=root / 'public',
                     parser_directory=self.archive.parent, native=root / 'native')
                 # Only the Intel record is selected from the real fixture archive directory.
+                primary_bytes = primary.read_bytes()
+                primary.unlink()
+                with self.assertRaisesRegex(ValueError, 'candidate_primary_missing'):
+                    build.stage(args)
+                primary.write_bytes(primary_bytes + b' ')
+                with self.assertRaisesRegex(ValueError, 'candidate_primary_changed'):
+                    build.stage(args)
+                primary.write_bytes(primary_bytes)
+                drift = vendor.parent / 'src' / 'new_parser_input.nim'
+                drift.write_text('discard')
+                with self.assertRaisesRegex(ValueError, 'candidate_primary_source_differs'):
+                    build.stage(args)
+                drift.unlink()
+                self.assertFalse(args.bundle.exists())
                 build.stage(args)
                 (args.bundle / 'alopex').write_bytes(b'abc')
                 wheel = args.bundle / 'alopex-0.8.17-cp311-cp311-macosx_10_12_x86_64.whl'
@@ -139,6 +162,13 @@ class IntelCandidateBuildTests(unittest.TestCase):
                 self.assertEqual(receipt['qualification'], 'native-functional-only')
                 self.assertEqual(receipt['files']['libalopex_sql_parser.dylib']['sha256'], self.record['library']['sha256'])
                 self.assertNotIn(str(root), (args.bundle / 'assets.json').read_text())
+                (args.bundle / 'assets.json').unlink()
+                static = args.bundle / 'libalopex_sql_parser.a'
+                original_static = static.read_bytes()
+                static.write_bytes(b'PRIVATE_SENTINEL')
+                with self.assertRaisesRegex(ValueError, 'parser_static_bytes_mismatch'):
+                    build.seal(args)
+                static.write_bytes(original_static)
                 (root / 'Cargo.lock').write_text('tampered')
                 with self.assertRaisesRegex(ValueError, 'build_source_changed'):
                     build.seal(args)
