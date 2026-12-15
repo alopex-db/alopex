@@ -40,6 +40,11 @@ pub enum Expr {
 /// Supported namespace expression functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprFunction {
+    /// Convert values to an Arrow logical type, optionally rejecting failed conversions.
+    Cast {
+        dtype: arrow::datatypes::DataType,
+        strict: bool,
+    },
     /// String namespace function.
     String(StringFunction),
     /// Datetime namespace function.
@@ -227,7 +232,13 @@ impl Expr {
     pub(crate) fn projection_binding(&self) -> Option<(&str, &Expr)> {
         match self {
             Self::Column(name) => Some((name, self)),
+            Self::Literal(_) => Some(("literal", self)),
             Self::Alias { name, expr } => Some((name, expr)),
+            Self::BinaryOp { left, .. } => Some((left.root_name()?, self)),
+            Self::Function {
+                input,
+                function: ExprFunction::Cast { .. },
+            } => Some((input.root_name()?, self)),
             Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
             _ => None,
         }

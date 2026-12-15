@@ -520,6 +520,45 @@ fn eval_binary(op: &crate::expr::Operator, lhs: &ArrayRef, rhs: &ArrayRef) -> Re
 
 fn eval_function(input: &ArrayRef, function: &ExprFunction) -> Result<ArrayRef> {
     match function {
+        ExprFunction::Cast { dtype, strict } => {
+            let options = arrow::compute::CastOptions {
+                safe: !strict,
+                ..Default::default()
+            };
+            // Arrow accepts padded numeric strings. Polars treats them as failed conversions.
+            let cleaned;
+            let input = if matches!(
+                input.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) && matches!(dtype, DataType::Int64 | DataType::Float64)
+            {
+                use arrow::array::AsArray;
+                let views = arrow::compute::cast(input, &DataType::Utf8View)
+                    .map_err(|source| DataFrameError::Arrow { source })?;
+                let invalid = BooleanArray::from_iter(
+                    views
+                        .as_string_view()
+                        .iter()
+                        .map(|value| value.map(|text| text.trim().len() != text.len())),
+                );
+                if *strict && invalid.true_count() > 0 {
+                    return Err(DataFrameError::invalid_operation(
+                        "cast failed on whitespace-padded numeric string",
+                    ));
+                }
+                if invalid.true_count() > 0 {
+                    cleaned = arrow::compute::nullif(input, &invalid)
+                        .map_err(|source| DataFrameError::Arrow { source })?;
+                    &cleaned
+                } else {
+                    input
+                }
+            } else {
+                input
+            };
+            arrow::compute::cast_with_options(input, dtype, &options)
+                .map_err(|source| DataFrameError::Arrow { source })
+        }
         ExprFunction::String(function) => eval_string_function(input, function),
         ExprFunction::Datetime(function) => eval_datetime_function(input, function),
         ExprFunction::List(function) => eval_list_function(input, function),
