@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use alopex_core::dataframe as core_df;
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray,
-    ListArray, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeListArray,
+    LargeStringArray, ListArray, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray,
+    UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{DataType, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -624,8 +624,85 @@ fn eval_datetime_function(input: &ArrayRef, function: &DatetimeFunction) -> Resu
 }
 
 fn eval_list_function(input: &ArrayRef, function: &ListFunction) -> Result<ArrayRef> {
+    if matches!(function, ListFunction::LenU32) {
+        let lengths = if let Some(array) = input.as_any().downcast_ref::<ListArray>() {
+            UInt32Array::from_iter(
+                (0..array.len())
+                    .map(|row| array.is_valid(row).then(|| array.value_length(row) as u32)),
+            )
+        } else if let Some(array) = input.as_any().downcast_ref::<LargeListArray>() {
+            let lengths = (0..array.len())
+                .map(|row| {
+                    array
+                        .is_valid(row)
+                        .then(|| u32::try_from(array.value_length(row)))
+                        .transpose()
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|_| DataFrameError::invalid_operation("list length exceeds UInt32"))?;
+            UInt32Array::from(lengths)
+        } else {
+            return Err(DataFrameError::type_mismatch(
+                None::<String>,
+                "List or LargeList",
+                input.data_type().to_string(),
+            ));
+        };
+        return Ok(Arc::new(lengths));
+    }
     let values = list_utf8_to_core(input)?;
     match function {
+        ListFunction::Get { index, null_on_oob } => {
+            let mut selected = Vec::with_capacity(values.len());
+            for list in values {
+                let Some(items) = list else {
+                    selected.push(None);
+                    continue;
+                };
+                let position = if *index < 0 {
+                    (items.len() as i64).checked_add(*index)
+                } else {
+                    Some(*index)
+                };
+                let item = position
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(|n| items.get(n));
+                if item.is_none() && !null_on_oob {
+                    return Err(DataFrameError::invalid_operation(
+                        "list index out of bounds",
+                    ));
+                }
+                selected.push(item.cloned().flatten());
+            }
+            Ok(utf8_from_core(selected))
+        }
+        ListFunction::JoinNonNull { separator } => Ok(utf8_from_core(
+            values
+                .iter()
+                .map(|list| {
+                    list.as_ref().map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Option::as_deref)
+                            .collect::<Vec<_>>()
+                            .join(separator)
+                    })
+                })
+                .collect(),
+        )),
+        ListFunction::ContainsNull { nulls_equal } => Ok(bool_from_core(
+            values
+                .iter()
+                .map(|list| {
+                    if *nulls_equal {
+                        list.as_ref().map(|items| items.iter().any(Option::is_none))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        )),
+        ListFunction::LenU32 => unreachable!("handled before converting list elements"),
         ListFunction::Join {
             separator,
             null_value,
@@ -681,58 +758,32 @@ fn timestamp_micros_to_core(input: &ArrayRef) -> Result<Vec<Option<i64>>> {
 }
 
 fn list_utf8_to_core(input: &ArrayRef) -> Result<Vec<Option<Vec<Option<String>>>>> {
-    let array = input.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
-        DataFrameError::type_mismatch(
-            None::<String>,
-            "List<Utf8>".to_string(),
-            input.data_type().to_string(),
-        )
-    })?;
-    let DataType::List(field) = input.data_type() else {
-        return Err(DataFrameError::type_mismatch(
-            None::<String>,
-            "List<Utf8>".to_string(),
-            input.data_type().to_string(),
-        ));
-    };
-    if field.data_type() != &DataType::Utf8 {
-        return Err(DataFrameError::type_mismatch(
-            None::<String>,
-            "List<Utf8>".to_string(),
-            input.data_type().to_string(),
-        ));
-    }
-
-    let mut out = Vec::with_capacity(array.len());
-    for row in 0..array.len() {
-        if array.is_null(row) {
-            out.push(None);
-            continue;
-        }
-        let values = array.value(row);
-        let values = values
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| {
-                DataFrameError::type_mismatch(
-                    None::<String>,
-                    "StringArray".to_string(),
-                    values.data_type().to_string(),
-                )
-            })?;
-        out.push(Some(
-            (0..values.len())
-                .map(|idx| {
-                    if values.is_null(idx) {
-                        None
-                    } else {
-                        Some(values.value(idx).to_string())
-                    }
+    fn read<O: arrow::array::OffsetSizeTrait>(
+        array: &arrow::array::GenericListArray<O>,
+    ) -> Result<Vec<Option<Vec<Option<String>>>>> {
+        let strings = StringColumn::try_from(array.values())?;
+        Ok((0..array.len())
+            .map(|row| {
+                array.is_valid(row).then(|| {
+                    let offsets = array.value_offsets();
+                    (offsets[row].as_usize()..offsets[row + 1].as_usize())
+                        .map(|index| strings.get(index).map(str::to_owned))
+                        .collect()
                 })
-                .collect(),
-        ));
+            })
+            .collect())
     }
-    Ok(out)
+    if let Some(array) = input.as_any().downcast_ref::<ListArray>() {
+        read(array)
+    } else if let Some(array) = input.as_any().downcast_ref::<LargeListArray>() {
+        read(array)
+    } else {
+        Err(DataFrameError::type_mismatch(
+            None::<String>,
+            "list of strings",
+            input.data_type().to_string(),
+        ))
+    }
 }
 
 fn utf8_from_core(values: Vec<Option<String>>) -> ArrayRef {

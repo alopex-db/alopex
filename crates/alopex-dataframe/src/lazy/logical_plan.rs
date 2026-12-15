@@ -378,6 +378,16 @@ fn fmt_expr(expr: &Expr) -> String {
                     } => format!("dt.convert_time_zone({from_offset:?}, {to_offset:?})"),
                 },
                 ExprFunction::List(function) => match function {
+                    ListFunction::Get { index, null_on_oob } => {
+                        format!("list.get({index}, null_on_oob={null_on_oob})")
+                    }
+                    ListFunction::JoinNonNull { separator } => {
+                        format!("list.join({separator:?}, ignore_nulls=true)")
+                    }
+                    ListFunction::ContainsNull { nulls_equal } => {
+                        format!("list.contains(null, nulls_equal={nulls_equal})")
+                    }
+                    ListFunction::LenU32 => "list.len_u32".to_string(),
                     ListFunction::Join {
                         separator,
                         null_value,
