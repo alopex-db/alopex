@@ -338,6 +338,7 @@ fn fmt_expr(expr: &Expr) -> String {
         }
         E::Function { input, function } => {
             let f = match function {
+                ExprFunction::Cast { dtype, strict } => format!("cast({dtype}, strict={strict})"),
                 ExprFunction::String(function) => match function {
                     StringFunction::ToLowercase => "str.to_lowercase".to_string(),
                     StringFunction::ToUppercase => "str.to_uppercase".to_string(),

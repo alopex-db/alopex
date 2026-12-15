@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use alopex_dataframe::expr::Scalar;
+use alopex_dataframe::expr::{ExprFunction, Operator, Scalar};
 use alopex_dataframe::{
     col, concat as dataframe_concat, concat_str as dataframe_concat_str, lit,
     ConcatStrNullBehavior, DataFrame, DataFrameStream, Expr, LazyFrame, Series, StreamOptions,
@@ -163,12 +163,7 @@ impl PyDataFrame {
     #[getter]
     fn schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.ensure_access()?;
-        let types = py.import("alopex.datatypes")?;
-        let schema = types.getattr("Schema")?.call0()?;
-        for field in self.inner.schema().fields() {
-            schema.set_item(field.name(), logical_dtype(&types, field.data_type())?)?;
-        }
-        Ok(schema)
+        python_schema(py, &self.inner.schema())
     }
 
     #[getter]
@@ -241,7 +236,7 @@ impl PyDataFrame {
         named_exprs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         self.ensure_access()?;
-        let expressions = expressions_from_args(exprs, named_exprs)?;
+        let expressions = projection_expressions_from_args(exprs, named_exprs)?;
         if expressions.is_empty() {
             return Ok(Self::with_control(DataFrame::empty(), self.control.clone()));
         }
@@ -259,7 +254,7 @@ impl PyDataFrame {
     ) -> PyResult<Self> {
         self.ensure_access()?;
         self.inner
-            .with_columns(expressions_from_args(exprs, named_exprs)?)
+            .with_columns(projection_expressions_from_args(exprs, named_exprs)?)
             .map(|frame| Self::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
     }
@@ -428,6 +423,30 @@ impl PyExpr {
 
 #[pymethods]
 impl PyExpr {
+    #[pyo3(signature = (dtype, *, strict=true))]
+    fn cast(&self, dtype: &Bound<'_, PyAny>, strict: bool) -> PyResult<Self> {
+        let input = Box::new(self.clone_inner()?);
+        let types = dtype.py().import("alopex.datatypes")?;
+        for (name, target) in [("Int64", DataType::Int64), ("Float64", DataType::Float64)] {
+            let class = types.getattr(name)?;
+            if dtype.is(&class) || dtype.is_instance(&class)? {
+                return Ok(Self {
+                    inner: Expr::Function {
+                        input,
+                        function: alopex_dataframe::expr::ExprFunction::Cast {
+                            dtype: target,
+                            strict,
+                        },
+                    },
+                    control: self.control.clone(),
+                });
+            }
+        }
+        Err(PyNotImplementedError::new_err(
+            "cast supports Int64 and Float64 targets",
+        ))
+    }
+
     fn alias(&self, name: String) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.alias(name),
@@ -592,7 +611,7 @@ impl PyLazyFrame {
         named_exprs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         self.control.ensure_open()?;
-        let exprs = expressions_from_args(exprs, named_exprs)?;
+        let exprs = projection_expressions_from_args(exprs, named_exprs)?;
         Ok(Self::with_control(
             self.inner.clone().select(exprs),
             self.control.clone(),
@@ -622,7 +641,7 @@ impl PyLazyFrame {
         named_exprs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         self.control.ensure_open()?;
-        let exprs = expressions_from_args(exprs, named_exprs)?;
+        let exprs = projection_expressions_from_args(exprs, named_exprs)?;
         Ok(Self::with_control(
             self.inner.clone().with_columns(exprs),
             self.control.clone(),
@@ -673,6 +692,12 @@ impl PyLazyFrame {
             .map_err(dataframe_err)
     }
 
+    fn collect_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.control.ensure_open()?;
+        let schema = self.inner.collect_schema().map_err(dataframe_err)?;
+        python_schema(py, &schema)
+    }
+
     #[pyo3(signature = (*, chunk_size = None, maintain_order = true, lazy = false, engine = "auto", optimizations = None))]
     fn collect_batches(
         &self,
@@ -721,9 +746,35 @@ pub(crate) fn py_lit(
     dtype: Option<&Bound<'_, PyAny>>,
     allow_object: bool,
 ) -> PyResult<PyExpr> {
-    reject_non_default(dtype.is_some(), "lit dtype")?;
     reject_non_default(allow_object, "allow_object=True")?;
-    Ok(PyExpr::new(lit(py_scalar(&value)?)))
+    let expr = PyExpr::new(lit(py_scalar(&value)?));
+    match dtype {
+        Some(target) => expr.cast(target, true),
+        None => Ok(expr),
+    }
+}
+
+/// Evaluate a scalar projection against one row with no input columns.
+#[pyfunction(name = "select")]
+#[pyo3(signature = (*exprs, **named_exprs))]
+pub(crate) fn py_select(
+    exprs: &Bound<'_, PyTuple>,
+    named_exprs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyDataFrame> {
+    use arrow::datatypes::Schema;
+    use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+
+    let expressions = projection_expressions_from_args(exprs, named_exprs)?;
+    if expressions.is_empty() {
+        return Ok(PyDataFrame::new(DataFrame::empty()));
+    }
+    let one_row = RecordBatchOptions::new().with_row_count(Some(1));
+    let input = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), Vec::new(), &one_row)
+        .map_err(|source| dataframe_err(alopex_dataframe::DataFrameError::Arrow { source }))?;
+    let frame = DataFrame::from_batches(vec![input])
+        .and_then(|input| input.select(expressions))
+        .map_err(dataframe_err)?;
+    Ok(PyDataFrame::new(frame))
 }
 
 /// Strict vertical eager concatenation using Phase 3's schema/null/row-order semantics.
@@ -873,6 +924,58 @@ fn expressions_from_args(
         }
     }
     Ok(expressions)
+}
+
+/// Projection outputs with Polars' materialized type for untyped Python integer literals.
+fn projection_expressions_from_args(
+    args: &Bound<'_, PyTuple>,
+    named: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Vec<Expr>> {
+    Ok(expressions_from_args(args, named)?
+        .into_iter()
+        .map(materialize_dynamic_integer)
+        .collect())
+}
+
+/// Polars keeps an untyped integer literal, and +, - and * over only such literals, dynamic
+/// until projection. The exact value then materializes as Int32 when it fits and as Int64
+/// otherwise. Python `lit(value)` without a dtype is the only binding that produces a bare
+/// Int64 literal; `lit(value, dtype=...)` wraps it in a cast, which keeps its explicit type.
+/// Expressions that reference columns keep the column-driven result type.
+fn materialize_dynamic_integer(expression: Expr) -> Expr {
+    fn fold(expression: &Expr) -> Option<i64> {
+        match expression {
+            Expr::Literal(Scalar::Int64(value)) => Some(*value),
+            Expr::Alias { expr, .. } => fold(expr),
+            Expr::BinaryOp { left, op, right } => {
+                let (left, right) = (fold(left)?, fold(right)?);
+                match op {
+                    Operator::Add => left.checked_add(right),
+                    Operator::Sub => left.checked_sub(right),
+                    Operator::Mul => left.checked_mul(right),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    if fold(&expression).is_none_or(|value| i32::try_from(value).is_err()) {
+        return expression;
+    }
+    let int32 = |expr: Expr| Expr::Function {
+        input: Box::new(expr),
+        function: ExprFunction::Cast {
+            dtype: DataType::Int32,
+            strict: true,
+        },
+    };
+    match expression {
+        Expr::Alias { expr, name } => Expr::Alias {
+            expr: Box::new(int32(*expr)),
+            name,
+        },
+        expression => int32(expression),
+    }
 }
 
 fn py_scalar(value: &Bound<'_, PyAny>) -> PyResult<Scalar> {
@@ -1573,6 +1676,18 @@ fn dataframe_from_py(
         series.push(series_from_py(&name, &values, kind)?);
     }
     DataFrame::new(series).map_err(dataframe_err)
+}
+
+fn python_schema<'py>(
+    py: Python<'py>,
+    arrow_schema: &arrow::datatypes::Schema,
+) -> PyResult<Bound<'py, PyAny>> {
+    let types = py.import("alopex.datatypes")?;
+    let schema = types.getattr("Schema")?.call0()?;
+    for field in arrow_schema.fields() {
+        schema.set_item(field.name(), logical_dtype(&types, field.data_type())?)?;
+    }
+    Ok(schema)
 }
 
 fn logical_dtype<'py>(
