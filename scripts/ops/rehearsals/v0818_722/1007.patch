@@ -1,0 +1,1331 @@
+diff --git a/crates/alopex-dataframe/src/expr/expr.rs b/crates/alopex-dataframe/src/expr/expr.rs
+index 89b8a534230175d39880c8a6455e16618875712b..616a2ee2cec9a7a4f22dfbdf66a2cee57c840378 100644
+--- a/crates/alopex-dataframe/src/expr/expr.rs
++++ b/crates/alopex-dataframe/src/expr/expr.rs
+@@ -67,12 +67,19 @@ pub enum StringFunction {
+         pattern: String,
+         replacement: String,
+     },
++    /// Replace the first regex match in each value.
++    ReplaceFirst {
++        pattern: String,
++        replacement: String,
++    },
+     /// Strip whitespace or the provided characters.
+     StripChars { chars: Option<String> },
+     /// Split by a literal separator.
+     Split { separator: String },
+     /// Count Unicode scalar values.
+     LenChars,
++    /// Count Unicode scalars using checked UInt32 offsets.
++    LenCharsU32,
+     /// Extract a regex capture group.
+     Extract {
+         pattern: String,
+@@ -125,6 +132,8 @@ pub enum Operator {
+     Mul,
+     /// Division.
+     Div,
++    /// Floating-point division of numeric operands.
++    TrueDiv,
+     /// Equality.
+     Eq,
+     /// Inequality.
+@@ -153,6 +162,8 @@ pub enum UnaryOperator {
+ /// Supported aggregation functions.
+ #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+ pub enum AggFunc {
++    /// Collect input rows into one list, including nulls.
++    Implode,
+     /// Sum of non-null values.
+     Sum,
+     /// Mean of non-null values.
+@@ -234,12 +245,20 @@ impl Expr {
+             Self::Column(name) => Some((name, self)),
+             Self::Literal(_) => Some(("literal", self)),
+             Self::Alias { name, expr } => Some((name, expr)),
+-            Self::BinaryOp { left, .. } => Some((left.root_name()?, self)),
++            Self::Agg { expr, .. } => Some((expr.root_name()?, self)),
++            Self::BinaryOp { left, .. } | Self::UnaryOp { expr: left, .. } => {
++                Some((left.root_name()?, self))
++            }
+             Self::Function {
+                 input,
+                 function: ExprFunction::Cast { .. },
+             } => Some((input.root_name()?, self)),
+             Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
++            Self::Function {
++                input,
++                function: ExprFunction::String(_),
++                ..
++            } => Some((input.root_name()?, self)),
+             _ => None,
+         }
+     }
+@@ -330,6 +349,15 @@ impl Expr {
+         }
+     }
+ 
++    /// Build a floating-point division expression.
++    pub fn true_div(self, rhs: Expr) -> Expr {
++        Expr::BinaryOp {
++            left: Box::new(self),
++            op: Operator::TrueDiv,
++            right: Box::new(rhs),
++        }
++    }
++
+     /// Build an equality predicate.
+     pub fn eq(self, rhs: Expr) -> Expr {
+         Expr::BinaryOp {
+@@ -442,6 +470,14 @@ impl Expr {
+         }
+     }
+ 
++    /// Collect values in input order into a single list.
++    pub fn implode(self) -> Expr {
++        Expr::Agg {
++            func: AggFunc::Implode,
++            expr: Box::new(self),
++        }
++    }
++
+     /// Build a `max` aggregation.
+     pub fn max(self) -> Expr {
+         Expr::Agg {
+@@ -514,6 +550,14 @@ impl StringExpr {
+         })
+     }
+ 
++    /// Replace the first match in each value.
++    pub fn replace_first(self, pattern: String, replacement: String) -> Expr {
++        self.function(StringFunction::ReplaceFirst {
++            pattern,
++            replacement,
++        })
++    }
++
+     /// Strip whitespace from both ends.
+     pub fn strip_chars(self, chars: Option<impl Into<String>>) -> Expr {
+         self.function(StringFunction::StripChars {
+@@ -533,6 +577,11 @@ impl StringExpr {
+         self.function(StringFunction::LenChars)
+     }
+ 
++    /// Count Unicode scalars and return UInt32.
++    pub fn len_chars_u32(self) -> Expr {
++        self.function(StringFunction::LenCharsU32)
++    }
++
+     /// Extract a regex capture group.
+     pub fn extract(self, pattern: impl Into<String>, capture_group: usize) -> Expr {
+         self.function(StringFunction::Extract {
+diff --git a/crates/alopex-py/python/alopex/__init__.py b/crates/alopex-py/python/alopex/__init__.py
+index a17a22c97dd30ba73204a61b972b76ec4e6d83a8..91b3daf86b5a7953b28032a7af2ed4b9f0aec46a 100644
+--- a/crates/alopex-py/python/alopex/__init__.py
++++ b/crates/alopex-py/python/alopex/__init__.py
+@@ -53,7 +53,7 @@ for _name in ("Catalog", "CatalogInfo", "NamespaceInfo", "TableInfo", "ColumnInf
+ from .datatypes import (  # noqa: E402
+     Boolean as Boolean, DataType as DataType, Date as Date, Datetime as Datetime, Float64 as Float64,
+     Int32 as Int32, Int64 as Int64, List as List, Null as Null, Schema as Schema,
+-    String as String, UInt64 as UInt64,
++    String as String, UInt32 as UInt32, UInt64 as UInt64,
+ )
+ from .protocols import DatabaseLike as DatabaseLike  # noqa: E402
+ from .protocols import TransactionLike as TransactionLike  # noqa: E402
+@@ -95,7 +95,7 @@ def connect(target=":memory:", **options):
+ 
+ for _name in (
+     "Boolean", "DataType", "Date", "Datetime", "Float64", "Int32", "Int64",
+-    "List", "Null", "Schema", "String", "UInt64",
++    "List", "Null", "Schema", "String", "UInt32", "UInt64",
+     "connect",
+     "RemoteDatabase",
+     "RemoteTransaction",
+diff --git a/crates/alopex-py/python/alopex/_alopex.pyi b/crates/alopex-py/python/alopex/_alopex.pyi
+index f0da7e13ce363f211722f89f462f2a9c103d1c1b..72b98b086f2ff4ac1905cacb91d0003935c1b0fe 100644
+--- a/crates/alopex-py/python/alopex/_alopex.pyi
++++ b/crates/alopex-py/python/alopex/_alopex.pyi
+@@ -222,6 +222,15 @@ class DataFrame:
+ 
+ 
+ class Series:
++    def sum(self) -> Optional[Union[int, float]]: ...
++    def mean(self) -> Optional[float]: ...
++    def fill_null(self, value: Any = None, strategy: Optional[str] = None, limit: Optional[int] = None) -> "Series": ...
++    def __add__(self, other: int) -> "Series": ...
++    def __sub__(self, other: int) -> "Series": ...
++    def __mul__(self, other: int) -> "Series": ...
++    def __truediv__(self, other: int) -> "Series": ...
++    def __gt__(self, other: int) -> "Series": ...
++    def __init__(self, name: Optional[Union[str, Iterable[Any], "Series"]] = None, values: Optional[Union[Iterable[Any], "Series"]] = None, dtype: Optional[Union[type[DataType], DataType]] = None, *, strict: bool = True, nan_to_null: bool = False) -> None: ...
+     @property
+     def dtype(self) -> DataType: ...
+     @property
+@@ -229,9 +238,40 @@ class Series:
+     def to_list(self) -> List[Any]: ...
+ 
+ 
++class ExprStringNamespace:
++    def replace(self, pattern: str, value: str) -> "Expr": ...
++    def split(self, by: str) -> "Expr": ...
++    def len_chars(self) -> "Expr": ...
++    def to_lowercase(self) -> "Expr": ...
++    def to_uppercase(self) -> "Expr": ...
++    def contains(self, pattern: str) -> "Expr": ...
++
++
+ class Expr:
+     def cast(self, dtype: object, *, strict: bool = True) -> "Expr": ...
+-    def alias(self, name: str) -> "Expr": ...
++    def __add__(self, other: Any) -> "Expr": ...
++    def __radd__(self, other: Any) -> "Expr": ...
++    def __sub__(self, other: Any) -> "Expr": ...
++    def __rsub__(self, other: Any) -> "Expr": ...
++    def __mul__(self, other: Any) -> "Expr": ...
++    def __rmul__(self, other: Any) -> "Expr": ...
++    def __truediv__(self, other: Any) -> "Expr": ...
++    def __rtruediv__(self, other: Any) -> "Expr": ...
++    def __eq__(self, other: Any) -> "Expr": ...  # type: ignore[override]
++    def __ne__(self, other: Any) -> "Expr": ...  # type: ignore[override]
++    def __gt__(self, other: Any) -> "Expr": ...
++    def __ge__(self, other: Any) -> "Expr": ...
++    def __lt__(self, other: Any) -> "Expr": ...
++    def __le__(self, other: Any) -> "Expr": ...
++    def __and__(self, other: Any) -> "Expr": ...
++    def __rand__(self, other: Any) -> "Expr": ...
++    def __or__(self, other: Any) -> "Expr": ...
++    def __ror__(self, other: Any) -> "Expr": ...
++    def __invert__(self) -> "Expr": ...
++    def __bool__(self) -> bool: ...
++    @property
++    def str(self) -> ExprStringNamespace: ...
++    def alias(self, name: _str) -> "Expr": ...
+     def add(self, other: Any) -> "Expr": ...
+     def sub(self, other: Any) -> "Expr": ...
+     def mul(self, other: Any) -> "Expr": ...
+@@ -244,6 +284,12 @@ class Expr:
+     def le(self, other: Any) -> "Expr": ...
+     def and_(self, *others: Any) -> "Expr": ...
+     def or_(self, *others: Any) -> "Expr": ...
++    def implode(self) -> "Expr": ...
++    def min(self) -> "Expr": ...
++    def max(self) -> "Expr": ...
++    def sum(self) -> "Expr": ...
++    def mean(self) -> "Expr": ...
++    def count(self) -> "Expr": ...
+     def not_(self) -> "Expr": ...
+ 
+ 
+diff --git a/crates/alopex-py/src/types/dataframe.rs b/crates/alopex-py/src/types/dataframe.rs
+index 096f906e84f6bd742f328f054f38f2aacf16003d..3231a13efde1fd12b98b5a6a5b313cb89bf95eeb 100644
+--- a/crates/alopex-py/src/types/dataframe.rs
++++ b/crates/alopex-py/src/types/dataframe.rs
+@@ -11,7 +11,7 @@ use alopex_dataframe::{
+ use arrow::array::{
+     Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array,
+     LargeStringArray, ListArray, ListBuilder, NullArray, StringArray, StringBuilder,
+-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, UInt64Array,
++    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array, UInt64Array,
+ };
+ use arrow::datatypes::{DataType, TimeUnit};
+ use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
+@@ -29,6 +29,7 @@ enum ColumnKind {
+     Null,
+     Float64,
+     Int32,
++    UInt32,
+     UInt64,
+     Int64,
+     Date,
+@@ -58,7 +59,7 @@ impl PyDataFrame {
+     }
+ }
+ 
+-/// Polars-compatible wrapper returned by ``DataFrame.to_dict(as_series=True)``.
++/// A named Python column backed by native Arrow chunks.
+ #[pyclass(name = "Series", frozen, skip_from_py_object)]
+ #[derive(Clone)]
+ pub struct PySeries {
+@@ -66,8 +67,303 @@ pub struct PySeries {
+     control: Arc<DatabaseControl>,
+ }
+ 
++#[derive(Clone, Copy)]
++enum SeriesScalarOp {
++    Add,
++    Subtract,
++    Multiply,
++    Divide,
++    Greater,
++}
++
++impl PySeries {
++    fn integer_scalar(&self, rhs: i64, op: SeriesScalarOp) -> PyResult<Self> {
++        use arrow::compute::kernels::{cmp, numeric};
++        self.control.ensure_open()?;
++        if self.inner.dtype() != DataType::Int64 {
++            return Err(PyTypeError::new_err(
++                "integer scalar operations require an Int64 Series",
++            ));
++        }
++        let scalar = Int64Array::new_scalar(rhs);
++        let mut result = Vec::new();
++        for array in self.inner.to_arrow() {
++            let chunk = match op {
++                SeriesScalarOp::Add => numeric::add_wrapping(&array, &scalar),
++                SeriesScalarOp::Subtract => numeric::sub_wrapping(&array, &scalar),
++                SeriesScalarOp::Multiply => numeric::mul_wrapping(&array, &scalar),
++                SeriesScalarOp::Greater => {
++                    cmp::gt(&array, &scalar).map(|a| Arc::new(a) as ArrayRef)
++                }
++                SeriesScalarOp::Divide => {
++                    let floats = arrow::compute::cast(&array, &DataType::Float64)
++                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
++                    // Polars scales by the reciprocal for scalar true division.
++                    numeric::mul(&floats, &Float64Array::new_scalar((rhs as f64).recip()))
++                }
++            }
++            .map_err(|e| PyValueError::new_err(e.to_string()))?;
++            result.push(chunk);
++        }
++        Ok(Self {
++            inner: Series::from_arrow(self.inner.name(), result).map_err(dataframe_err)?,
++            control: self.control.clone(),
++        })
++    }
++}
++
++fn sum_chunks<T: arrow::datatypes::ArrowNumericType>(chunks: &[ArrayRef]) -> PyResult<T::Native> {
++    use arrow::array::{ArrowNativeTypeOp, PrimitiveArray};
++    let mut total = T::Native::ZERO;
++    for chunk in chunks {
++        if let Some(value) =
++            arrow::compute::sum(downcast_array::<PrimitiveArray<T>>(chunk, "numeric")?)
++        {
++            total = total.add_wrapping(value);
++        }
++    }
++    Ok(total)
++}
++
++fn fill_scalar(
++    value: &Bound<'_, PyAny>,
++    source: DataType,
++) -> PyResult<(DataType, arrow::array::Scalar<ArrayRef>)> {
++    use pyo3::types::{PyBool, PyFloat};
++    let literal: ArrayRef = if value.is_instance_of::<PyBool>() {
++        Arc::new(BooleanArray::from(vec![value.extract::<bool>()?]))
++    } else if value.is_instance_of::<PyFloat>() {
++        Arc::new(Float64Array::from(vec![value.extract::<f64>()?]))
++    } else if let Ok(text) = value.extract::<String>() {
++        Arc::new(StringArray::from(vec![text]))
++    } else {
++        let n = value.extract::<i64>()?;
++        if let Ok(n) = i32::try_from(n) {
++            Arc::new(Int32Array::from(vec![n]))
++        } else {
++            Arc::new(Int64Array::from(vec![n]))
++        }
++    };
++    let target = match (&source, literal.data_type()) {
++        (DataType::Null, t) => t.clone(),
++        (t, u) if t == u => source,
++        (
++            DataType::Int32
++            | DataType::Int64
++            | DataType::UInt32
++            | DataType::UInt64
++            | DataType::Float64,
++            DataType::Float64,
++        ) => DataType::Float64,
++        (DataType::Int32, DataType::Int64) => DataType::Int64,
++        (DataType::Boolean, DataType::Int32 | DataType::Int64) => literal.data_type().clone(),
++        (
++            DataType::Int32
++            | DataType::Int64
++            | DataType::UInt32
++            | DataType::UInt64
++            | DataType::Float64,
++            DataType::Boolean | DataType::Int32 | DataType::Int64,
++        ) => source,
++        _ => {
++            return Err(PyNotImplementedError::new_err(
++                "unsupported Series and fill value types",
++            ))
++        }
++    };
++    let scalar = arrow::compute::cast(&literal, &target)
++        .map_err(|e| PyValueError::new_err(e.to_string()))?;
++    if scalar.null_count() != 0 {
++        return Err(PyValueError::new_err(
++            "fill value is outside the Series dtype range",
++        ));
++    }
++    Ok((target, arrow::array::Scalar::new(scalar)))
++}
++
+ #[pymethods]
+ impl PySeries {
++    #[new]
++    #[pyo3(signature = (name = None, values = None, dtype = None, *, strict = true, nan_to_null = false))]
++    fn py_new(
++        py: Python<'_>,
++        name: Option<&Bound<'_, PyAny>>,
++        values: Option<&Bound<'_, PyAny>>,
++        dtype: Option<&Bound<'_, PyAny>>,
++        strict: bool,
++        nan_to_null: bool,
++    ) -> PyResult<Self> {
++        reject_non_default(!strict, "strict=False")?;
++        reject_non_default(nan_to_null, "nan_to_null=True")?;
++        let (name, values) = match name {
++            Some(arg) => match arg.extract::<String>() {
++                Ok(name) => (Some(name), values),
++                Err(_) if values.is_none() => (None, Some(arg)),
++                Err(_) => return Err(PyTypeError::new_err("Series name must be a string")),
++            },
++            None => (None, values),
++        };
++        if let Some(source) = values.and_then(|v| v.extract::<PyRef<'_, PySeries>>().ok()) {
++            source.control.ensure_open()?;
++            let series_name = name.as_deref().unwrap_or(source.inner.name());
++            let inner =
++                Series::from_arrow(series_name, source.inner.to_arrow()).map_err(dataframe_err)?;
++            if let Some(dtype) = dtype {
++                let expected = column_kind(dtype, series_name)?;
++                let empty = PyList::empty(py);
++                if series_from_py(series_name, empty.as_any(), expected)?.dtype() != inner.dtype() {
++                    return Err(PyNotImplementedError::new_err(
++                        "casting existing Series is unsupported",
++                    ));
++                }
++            }
++            return Ok(Self {
++                inner,
++                control: source.control.clone(),
++            });
++        }
++        let name = name.as_deref().unwrap_or("");
++        let values = match values {
++            Some(values) if values.is_instance_of::<PyDict>() => {
++                return Err(PyTypeError::new_err("Series values cannot be a mapping"));
++            }
++            Some(values)
++                if values.is_instance_of::<PyList>() || values.is_instance_of::<PyTuple>() =>
++            {
++                values.clone()
++            }
++            Some(values) => {
++                PyList::new(py, values.try_iter()?.collect::<PyResult<Vec<_>>>()?)?.into_any()
++            }
++            None => PyList::empty(py).into_any(),
++        };
++        let kind = match dtype {
++            Some(dtype) => column_kind(dtype, name)?,
++            None => infer_kind(&values),
++        };
++        Ok(Self {
++            inner: series_from_py(name, &values, kind)?,
++            control: Arc::new(DatabaseControl::new(ThreadMode::Multi)),
++        })
++    }
++
++    fn __add__(&self, other: i64) -> PyResult<Self> {
++        self.integer_scalar(other, SeriesScalarOp::Add)
++    }
++
++    fn __sub__(&self, other: i64) -> PyResult<Self> {
++        self.integer_scalar(other, SeriesScalarOp::Subtract)
++    }
++
++    fn __mul__(&self, other: i64) -> PyResult<Self> {
++        self.integer_scalar(other, SeriesScalarOp::Multiply)
++    }
++
++    fn __truediv__(&self, other: i64) -> PyResult<Self> {
++        self.integer_scalar(other, SeriesScalarOp::Divide)
++    }
++
++    fn __gt__(&self, other: i64) -> PyResult<Self> {
++        self.integer_scalar(other, SeriesScalarOp::Greater)
++    }
++
++    fn sum(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
++        use arrow::datatypes::{Float64Type, Int32Type, Int64Type, UInt32Type, UInt64Type};
++        use pyo3::IntoPyObjectExt;
++        self.control.ensure_open()?;
++        let chunks = self.inner.to_arrow();
++        match self.inner.dtype() {
++            DataType::Null => Ok(py.None()),
++            DataType::Int64 => sum_chunks::<Int64Type>(&chunks)?.into_py_any(py),
++            DataType::Int32 => sum_chunks::<Int32Type>(&chunks)?.into_py_any(py),
++            DataType::UInt32 => sum_chunks::<UInt32Type>(&chunks)?.into_py_any(py),
++            DataType::UInt64 => sum_chunks::<UInt64Type>(&chunks)?.into_py_any(py),
++            DataType::Float64 => sum_chunks::<Float64Type>(&chunks)?.into_py_any(py),
++            DataType::Boolean => {
++                let mut count = 0;
++                for chunk in &chunks {
++                    count += downcast_array::<BooleanArray>(chunk, "Boolean")?.true_count();
++                }
++                count.into_py_any(py)
++            }
++            _ => Err(PyTypeError::new_err(
++                "sum requires a numeric or Boolean Series",
++            )),
++        }
++    }
++
++    fn mean(&self) -> PyResult<Option<f64>> {
++        self.control.ensure_open()?;
++        match self.inner.dtype() {
++            DataType::Null | DataType::Utf8 | DataType::LargeUtf8 | DataType::List(_) => {
++                return Ok(None)
++            }
++            DataType::Float64
++            | DataType::Int32
++            | DataType::Int64
++            | DataType::UInt32
++            | DataType::UInt64
++            | DataType::Boolean => {}
++            _ => {
++                return Err(PyNotImplementedError::new_err(
++                    "mean for this dtype is unsupported",
++                ))
++            }
++        }
++        let mut total = 0.0;
++        let mut count = 0;
++        for chunk in self.inner.to_arrow() {
++            let floats = arrow::compute::cast(&chunk, &DataType::Float64)
++                .map_err(|e| PyValueError::new_err(e.to_string()))?;
++            let values = downcast_array::<Float64Array>(&floats, "Float64")?;
++            total += arrow::compute::sum(values).unwrap_or_default();
++            count += values.len() - values.null_count();
++        }
++        if count == 0 {
++            return Ok(None);
++        }
++        Ok(Some(total / count as f64))
++    }
++
++    #[pyo3(signature = (value=None, strategy=None, limit=None))]
++    fn fill_null(
++        &self,
++        value: Option<&Bound<'_, PyAny>>,
++        strategy: Option<&str>,
++        limit: Option<usize>,
++    ) -> PyResult<Self> {
++        self.control.ensure_open()?;
++        if strategy.is_some() && value.is_some() {
++            return Err(PyValueError::new_err(
++                "cannot specify both value and strategy",
++            ));
++        }
++        if limit.is_some() && !matches!(strategy, Some("forward" | "backward")) {
++            return Err(PyValueError::new_err(
++                "limit requires forward or backward filling",
++            ));
++        }
++        reject_non_default(strategy.is_some(), "fill strategies")?;
++        let value =
++            value.ok_or_else(|| PyValueError::new_err("must specify a fill value or strategy"))?;
++        let (dtype, replacement) = fill_scalar(value, self.inner.dtype())?;
++        let mut chunks = Vec::new();
++        for chunk in self.inner.to_arrow() {
++            let cast = arrow::compute::cast(&chunk, &dtype)
++                .map_err(|e| PyValueError::new_err(e.to_string()))?;
++            let missing =
++                arrow::compute::is_null(&cast).map_err(|e| PyValueError::new_err(e.to_string()))?;
++            chunks.push(
++                arrow::compute::kernels::zip::zip(&missing, &replacement, &cast)
++                    .map_err(|e| PyValueError::new_err(e.to_string()))?,
++            );
++        }
++        Ok(Self {
++            inner: Series::from_arrow(self.inner.name(), chunks).map_err(dataframe_err)?,
++            control: self.control.clone(),
++        })
++    }
++
+     #[getter]
+     fn name(&self) -> PyResult<&str> {
+         self.control.ensure_open()?;
+@@ -479,6 +775,94 @@ impl PyExpr {
+         ))
+     }
+ 
++
++    fn __add__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, Expr::add)
++    }
++
++    fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, |right, left| left.add(right))
++    }
++
++    fn __sub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, Expr::sub)
++    }
++
++    fn __rsub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, |right, left| left.sub(right))
++    }
++
++    fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, Expr::mul)
++    }
++
++    fn __rmul__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, |right, left| left.mul(right))
++    }
++
++    fn __truediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, Expr::true_div)
++    }
++
++    fn __rtruediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, |right, left| left.true_div(right))
++    }
++
++    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, Expr::eq)
++    }
++
++    fn __ne__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, Expr::neq)
++    }
++
++    fn __gt__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, Expr::gt)
++    }
++
++    fn __ge__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, Expr::ge)
++    }
++
++    fn __lt__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, Expr::lt)
++    }
++
++    fn __le__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, Expr::le)
++    }
++
++    fn __and__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, Expr::and_)
++    }
++
++    fn __rand__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, |right, left| left.and_(right))
++    }
++
++    fn __or__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, Expr::or_)
++    }
++
++    fn __ror__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
++        self.binary(other, |right, left| left.or_(right))
++    }
++
++    fn __invert__(&self) -> PyResult<Self> {
++        self.not_()
++    }
++
++    fn __bool__(&self) -> PyResult<bool> {
++        Err(PyTypeError::new_err(
++            "the truth value of an Expr is ambiguous",
++        ))
++    }
++
++    #[getter]
++    fn str(&self) -> PyExprStringNamespace {
++        PyExprStringNamespace(self.clone())
++    }
++
+     fn alias(&self, name: String) -> PyResult<Self> {
+         Ok(Self {
+             inner: self.clone_inner()?.alias(name),
+@@ -536,6 +920,48 @@ impl PyExpr {
+         self.variadic_binary(others, Expr::or_)
+     }
+ 
++    fn implode(&self) -> PyResult<Self> {
++        Ok(Self {
++            inner: self.clone_inner()?.implode(),
++            control: self.control.clone(),
++        })
++    }
++
++    fn min(&self) -> PyResult<Self> {
++        Ok(Self {
++            inner: self.clone_inner()?.min(),
++            control: self.control.clone(),
++        })
++    }
++
++    fn max(&self) -> PyResult<Self> {
++        Ok(Self {
++            inner: self.clone_inner()?.max(),
++            control: self.control.clone(),
++        })
++    }
++
++    fn sum(&self) -> PyResult<Self> {
++        Ok(Self {
++            inner: self.clone_inner()?.sum(),
++            control: self.control.clone(),
++        })
++    }
++
++    fn mean(&self) -> PyResult<Self> {
++        Ok(Self {
++            inner: self.clone_inner()?.mean(),
++            control: self.control.clone(),
++        })
++    }
++
++    fn count(&self) -> PyResult<Self> {
++        Ok(Self {
++            inner: self.clone_inner()?.count(),
++            control: self.control.clone(),
++        })
++    }
++
+     fn not_(&self) -> PyResult<Self> {
+         Ok(Self {
+             inner: self.clone_inner()?.not_(),
+@@ -544,6 +970,46 @@ impl PyExpr {
+     }
+ }
+ 
++/// String operations on an expression in a lazy plan.
++#[pyclass(name = "ExprStringNamespace", frozen, skip_from_py_object)]
++pub struct PyExprStringNamespace(PyExpr);
++
++#[pymethods]
++impl PyExprStringNamespace {
++    fn replace(&self, pattern: String, value: String) -> PyResult<PyExpr> {
++        self.expression(|expr| expr.str().replace_first(pattern, value))
++    }
++
++    fn split(&self, by: String) -> PyResult<PyExpr> {
++        self.expression(|expr| expr.str().split(by))
++    }
++
++    fn len_chars(&self) -> PyResult<PyExpr> {
++        self.expression(|expr| expr.str().len_chars_u32())
++    }
++
++    fn to_lowercase(&self) -> PyResult<PyExpr> {
++        self.expression(|expr| expr.str().to_lowercase())
++    }
++
++    fn to_uppercase(&self) -> PyResult<PyExpr> {
++        self.expression(|expr| expr.str().to_uppercase())
++    }
++
++    fn contains(&self, pattern: String) -> PyResult<PyExpr> {
++        self.expression(|expr| expr.str().contains(pattern))
++    }
++}
++
++impl PyExprStringNamespace {
++    fn expression(&self, build: impl FnOnce(Expr) -> Expr) -> PyResult<PyExpr> {
++        Ok(PyExpr {
++            inner: build(self.0.clone_inner()?),
++            control: self.0.control.clone(),
++        })
++    }
++}
++
+ /// Python lazy DataFrame facade over Phase 3's compiler and batch sources.
+ #[pyclass(name = "LazyFrame", skip_from_py_object)]
+ #[derive(Clone)]
+@@ -1777,6 +2243,7 @@ fn logical_dtype<'py>(
+         DataType::Boolean => "Boolean",
+         DataType::Int32 => "Int32",
+         DataType::Int64 => "Int64",
++        DataType::UInt32 => "UInt32",
+         DataType::UInt64 => "UInt64",
+         DataType::Float64 => "Float64",
+         DataType::Utf8 | DataType::LargeUtf8 => "String",
+@@ -1805,6 +2272,10 @@ fn schema_kind(schema: Option<&Bound<'_, PyDict>>, name: &str) -> PyResult<Optio
+     let Some(value) = schema.get_item(name)? else {
+         return Ok(None);
+     };
++    column_kind(&value, name).map(Some)
++}
++
++fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
+     let value = if let Ok(name) = value.extract::<String>() {
+         name
+     } else {
+@@ -1827,18 +2298,17 @@ fn schema_kind(schema: Option<&Bound<'_, PyDict>>, name: &str) -> PyResult<Optio
+             .extract::<String>()?
+     };
+     match value.as_str() {
+-        "bool" | "boolean" => Ok(Some(ColumnKind::Boolean)),
+-        "utf8" | "str" | "string" => Ok(Some(ColumnKind::Utf8)),
+-        "int64" | "int" => Ok(Some(ColumnKind::Int64)),
+-        "date" => Ok(Some(ColumnKind::Date)),
+-        "timestamp_micros" | "datetime" => {
+-            Ok(Some(ColumnKind::Timestamp(TimeUnit::Microsecond, None)))
+-        }
+-        "list_utf8" | "list[str]" | "list" => Ok(Some(ColumnKind::ListUtf8)),
+-        "null" => Ok(Some(ColumnKind::Null)),
+-        "float64" => Ok(Some(ColumnKind::Float64)),
+-        "int32" => Ok(Some(ColumnKind::Int32)),
+-        "uint64" => Ok(Some(ColumnKind::UInt64)),
++        "bool" | "boolean" => Ok(ColumnKind::Boolean),
++        "utf8" | "str" | "string" => Ok(ColumnKind::Utf8),
++        "int64" | "int" => Ok(ColumnKind::Int64),
++        "timestamp_micros" | "datetime" => Ok(ColumnKind::Timestamp(TimeUnit::Microsecond, None)),
++        "list_utf8" | "list[str]" | "list" => Ok(ColumnKind::ListUtf8),
++        "null" => Ok(ColumnKind::Null),
++        "float64" => Ok(ColumnKind::Float64),
++        "int32" => Ok(ColumnKind::Int32),
++        "uint32" => Ok(ColumnKind::UInt32),
++        "uint64" => Ok(ColumnKind::UInt64),
++        "date" => Ok(ColumnKind::Date),
+         other => Err(PyValueError::new_err(format!(
+             "unsupported DataFrame schema for column '{name}': {other}"
+         ))),
+@@ -1968,6 +2438,7 @@ fn series_from_py(name: &str, values: &Bound<'_, PyAny>, kind: ColumnKind) -> Py
+             Arc::new(NullArray::new(len))
+         }
+         ColumnKind::Int32 => Arc::new(Int32Array::from(values.extract::<Vec<Option<i32>>>()?)),
++        ColumnKind::UInt32 => Arc::new(UInt32Array::from(values.extract::<Vec<Option<u32>>>()?)),
+         ColumnKind::UInt64 => Arc::new(UInt64Array::from(values.extract::<Vec<Option<u64>>>()?)),
+         ColumnKind::Float64 => Arc::new(Float64Array::from(values.extract::<Vec<Option<f64>>>()?)),
+         ColumnKind::ListUtf8 => list_utf8_from_py(values)?,
+@@ -2076,6 +2547,10 @@ fn array_to_py_list(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
+         DataType::Boolean => bool_array_to_py(py, array),
+         DataType::Int32 => int32_array_to_py(py, array),
+         DataType::Int64 => int64_array_to_py(py, array),
++        DataType::UInt32 => {
++            let values = downcast_array::<UInt32Array>(array, "UInt32Array")?;
++            Ok(PyList::new(py, values.iter())?.unbind())
++        }
+         DataType::UInt64 => uint64_array_to_py(py, array),
+         DataType::Date32 => {
+             let days = downcast_array::<Date32Array>(array, "Date32Array")?;
+@@ -2087,6 +2562,17 @@ fn array_to_py_list(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
+                 .unbind())
+         }
+         DataType::Timestamp(unit, zone) => timestamp_array_to_py(py, array, unit, zone.as_deref()),
++        DataType::LargeList(_) => {
++            let array = downcast_array::<arrow::array::LargeListArray>(array, "LargeListArray")?;
++            let values = PyList::empty(py);
++            for item in array.iter() {
++                match item {
++                    Some(child) => values.append(array_to_py_list(py, &child)?)?,
++                    None => values.append(py.None())?,
++                }
++            }
++            Ok(values.unbind())
++        }
+         DataType::List(field) if field.data_type() == &DataType::Utf8 => {
+             list_utf8_array_to_py(py, array)
+         }
+diff --git a/crates/alopex-py/tests/test_polars_1432_reference.py b/crates/alopex-py/tests/test_polars_1432_reference.py
+index f62529082859e949e3109fecf7296f8b6531c8b3..c59b612a2e7b6781ccef0202d5bf2eb8926cccdf 100644
+--- a/crates/alopex-py/tests/test_polars_1432_reference.py
++++ b/crates/alopex-py/tests/test_polars_1432_reference.py
+@@ -522,3 +522,93 @@ def test_diagonal_concat_string_offset_widths(tmp_path):
+         reference = pl.concat([refs[i] for i in order], how="diagonal")
+         assert result.to_dict(as_series=False) == reference.to_dict(as_series=False)
+         assert list(result.to_dict(as_series=False)) == reference.columns
++
++
++def test_direct_series_construction():
++    import alopex as ap
++    import polars as pl
++
++    assert _signature_shape(ap.Series) == _signature_shape(pl.Series)
++    for build in (
++        lambda p: p.Series(),
++        lambda p: p.Series([None, 1, 3]),
++        lambda p: p.Series("named", [1, None, 3]),
++        lambda p: p.Series(values=iter([1, 2, None])),
++        lambda p: p.Series("text", ["α", None, ""]),
++        lambda p: p.Series("lists", [["x"], [], None]),
++        lambda p: p.Series("float", [None, 1.5]),
++        lambda p: p.Series("empty", dtype=p.Int32),
++        lambda p: p.Series(p.Series("src", [1, None])),
++        lambda p: p.Series("renamed", p.Series("src", [1, None])),
++    ):
++        result, expected = build(ap), build(pl)
++        assert (result.name, str(result.dtype), result.to_list()) == (
++            expected.name, str(expected.dtype), expected.to_list()
++        )
++    for package in (ap, pl):
++        with pytest.raises(TypeError):
++            package.Series("x", {"not": "a column"})
++
++
++@pytest.mark.parametrize("frame_derived", [False, True])
++def test_series_int64_scalar_operations(frame_derived):
++    import math
++    import operator
++
++    import alopex as ap
++    import polars as pl
++
++    def column(package, values):
++        if frame_derived:
++            return package.DataFrame({"x": values}, schema={"x": package.Int64}).to_dict()["x"]
++        return package.Series("x", values, dtype=package.Int64)
++
++    for values in ([], [None, None], [-3, 0, None, 5], [2**63 - 1, -(2**63)]):
++        subject, reference = column(ap, values), column(pl, values)
++        for operation in (operator.add, operator.sub, operator.mul, operator.truediv, operator.gt):
++            for rhs in (0, 2, -1, 3, -5):
++                result, expected = operation(subject, rhs), operation(reference, rhs)
++                assert (result.name, str(result.dtype)) == (expected.name, str(expected.dtype))
++                actual_values, expected_values = result.to_list(), expected.to_list()
++                assert len(actual_values) == len(expected_values)
++                for actual, expected in zip(actual_values, expected_values):
++                    if isinstance(expected, float) and math.isnan(expected):
++                        assert math.isnan(actual)
++                    else:
++                        assert actual == expected
++        assert subject.to_list() == values
++        for series in (subject, reference):
++            with pytest.raises(TypeError):
++                operator.gt(series, "invalid")
++
++
++@pytest.mark.parametrize("frame_derived", [False, True])
++def test_series_reductions_and_scalar_fill(frame_derived):
++    import alopex as ap
++    import polars as pl
++
++    def build(package, dtype, values):
++        typ = getattr(package, dtype)
++        if frame_derived:
++            return package.DataFrame({"x": values}, schema={"x": typ}).to_dict()["x"]
++        return package.Series("x", values, dtype=typ)
++
++    for dtype, values, fill in (
++        ("Int64", [], 0), ("Int64", [None, None], 0), ("Int64", [1, None, 3], 0),
++        ("Int64", [2**63 - 1, None, 2**63 - 1], -1),
++        ("Int32", [2**31 - 1, None, 2**31 - 1], 2**40),
++        ("UInt64", [2**64 - 1, None, 2**64 - 1], 7),
++        ("Float64", [0.5, None, -2.0], 0), ("Null", [None, None], 1),
++        ("Int32", [None, 1], 0.5),
++    ):
++        left, right = build(ap, dtype, values), build(pl, dtype, values)
++        assert left.sum() == right.sum() and type(left.sum()) is type(right.sum())
++        assert left.mean() == right.mean()
++        a, b = left.fill_null(fill), right.fill_null(fill)
++        assert (a.name, str(a.dtype), a.to_list()) == (b.name, str(b.dtype), b.to_list())
++        assert left.to_list() == values
++    for pkg in (ap, pl):
++        series = build(pkg, "Int64", [None, 2])
++        for kwargs in ({}, {"value": 0, "strategy": "zero"}, {"value": 0, "limit": 2}):
++            with pytest.raises(ValueError):
++                series.fill_null(**kwargs)
+diff --git a/docs/parity/polars-v1.43.2.json b/docs/parity/polars-v1.43.2.json
+index a535fad50934fbea6994bc165aedafeaa30b6581..897378bee2c90756e7fe0429dd298b3c2d27a1a2 100644
+--- a/docs/parity/polars-v1.43.2.json
++++ b/docs/parity/polars-v1.43.2.json
+@@ -652,6 +652,149 @@
+       "issue": 722,
+       "evidence": "crates/alopex-py/tests/test_polars_frame_mapping.py#test_lazy_schema_and_empty_mapping",
+       "notes": "The eager mapping and empty-schema construction paths also initialize a lazy plan. Other input forms and performance qualification are pending."
++    },
++    {
++      "surface": "Series",
++      "api": "Series.__init__",
++      "status": "not-yet-implemented",
++      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_direct_series_construction",
++      "issue": 722,
++      "notes": "Named and unnamed iterables and existing Series support the default strict constructor for supported column types. Casting and non-default options remain incomplete."
++    },
++    {
++      "surface": "Series",
++      "api": "Series.sum",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
++      "notes": "Numeric and Boolean sums skip NULL values. Other dtype behavior remains partial."
++    },
++    {
++      "surface": "Series",
++      "api": "Series.mean",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
++      "notes": "Numeric and Boolean means skip NULL values. Temporal types remain partial."
++    },
++    {
++      "surface": "Series",
++      "api": "Series.fill_null",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
++      "notes": "Scalar filling is supported for numeric and selected same-type inputs. Strategy-based filling remains open."
++    },
++    {
++      "surface": "Expr",
++      "api": "Expr.str",
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
++      "issue": 722,
++      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
++    },
++    {
++      "surface": "Expr.str",
++      "api": "Expr.str.to_lowercase",
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
++      "issue": 722,
++      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
++    },
++    {
++      "surface": "Expr.str",
++      "api": "Expr.str.to_uppercase",
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
++      "issue": 722,
++      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
++    },
++    {
++      "surface": "Expr.str",
++      "api": "Expr.str.contains",
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
++      "issue": 722,
++      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
++    },
++    {
++      "surface": "Expr.str",
++      "api": "Expr.str.replace",
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
++      "issue": 722,
++      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
++    },
++    {
++      "surface": "Expr.str",
++      "api": "Expr.str.split",
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
++      "issue": 722,
++      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
++    },
++    {
++      "surface": "Expr.str",
++      "api": "Expr.str.len_chars",
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
++      "issue": 722,
++      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
++    },
++    {
++      "api": "Expr.sum",
++      "surface": "Expr",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
++      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
++    },
++    {
++      "api": "Expr.mean",
++      "surface": "Expr",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
++      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
++    },
++    {
++      "api": "Expr.count",
++      "surface": "Expr",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
++      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
++    },
++    {
++      "api": "Expr.min",
++      "surface": "Expr",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
++      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
++    },
++    {
++      "api": "Expr.max",
++      "surface": "Expr",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
++      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
++    },
++    {
++      "api": "Expr.implode",
++      "surface": "Expr",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_expr_implode.py#test_implode_projection",
++      "notes": "Whole-input materialized reduction-only select preserves order and nulls. Grouped, mixed projection and streaming coverage remains incomplete."
+     }
+   ],
+   "entries": [
+@@ -2028,11 +2171,12 @@
+       "issue": 305
+     },
+     {
+-      "surface": "Expr",
+       "api": "Expr.count",
++      "surface": "Expr",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
++      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
+     },
+     {
+       "surface": "Expr",
+@@ -2384,11 +2528,12 @@
+       "issue": 305
+     },
+     {
+-      "surface": "Expr",
+       "api": "Expr.implode",
++      "surface": "Expr",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_expr_implode.py#test_implode_projection",
++      "notes": "Whole-input materialized reduction-only select preserves order and nulls. Grouped, mixed projection and streaming coverage remains incomplete."
+     },
+     {
+       "surface": "Expr",
+@@ -2640,11 +2785,12 @@
+       "issue": 305
+     },
+     {
+-      "surface": "Expr",
+       "api": "Expr.max",
++      "surface": "Expr",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
++      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
+     },
+     {
+       "surface": "Expr",
+@@ -2654,11 +2800,12 @@
+       "issue": 305
+     },
+     {
+-      "surface": "Expr",
+       "api": "Expr.mean",
++      "surface": "Expr",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
++      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
+     },
+     {
+       "surface": "Expr",
+@@ -2675,11 +2822,12 @@
+       "issue": 305
+     },
+     {
+-      "surface": "Expr",
+       "api": "Expr.min",
++      "surface": "Expr",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
++      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
+     },
+     {
+       "surface": "Expr",
+@@ -3230,9 +3378,11 @@
+     {
+       "surface": "Expr",
+       "api": "Expr.str",
+-      "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
++      "issue": 722,
++      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+     },
+     {
+       "surface": "Expr",
+@@ -3258,11 +3408,12 @@
+       ]
+     },
+     {
+-      "surface": "Expr",
+       "api": "Expr.sum",
++      "surface": "Expr",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
++      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
+     },
+     {
+       "surface": "Expr",
+@@ -4009,9 +4160,11 @@
+     {
+       "surface": "Expr.str",
+       "api": "Expr.str.contains",
+-      "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
++      "issue": 722,
++      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+     },
+     {
+       "surface": "Expr.str",
+@@ -4142,9 +4295,11 @@
+     {
+       "surface": "Expr.str",
+       "api": "Expr.str.len_chars",
+-      "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
++      "issue": 722,
++      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
+     },
+     {
+       "surface": "Expr.str",
+@@ -4170,9 +4325,11 @@
+     {
+       "surface": "Expr.str",
+       "api": "Expr.str.replace",
+-      "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
++      "issue": 722,
++      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
+     },
+     {
+       "surface": "Expr.str",
+@@ -4205,9 +4362,11 @@
+     {
+       "surface": "Expr.str",
+       "api": "Expr.str.split",
+-      "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
++      "issue": 722,
++      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
+     },
+     {
+       "surface": "Expr.str",
+@@ -4310,9 +4469,11 @@
+     {
+       "surface": "Expr.str",
+       "api": "Expr.str.to_lowercase",
+-      "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
++      "issue": 722,
++      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+     },
+     {
+       "surface": "Expr.str",
+@@ -4331,9 +4492,11 @@
+     {
+       "surface": "Expr.str",
+       "api": "Expr.str.to_uppercase",
+-      "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "status": "known-divergence",
++      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
++      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
++      "issue": 722,
++      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+     },
+     {
+       "surface": "Expr.str",
+@@ -5055,8 +5218,9 @@
+       "surface": "Series",
+       "api": "Series.__init__",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_direct_series_construction",
++      "issue": 722,
++      "notes": "Named and unnamed iterables and existing Series support the default strict constructor for supported column types. Casting and non-default options remain incomplete."
+     },
+     {
+       "surface": "Series",
+@@ -5588,8 +5752,9 @@
+       "surface": "Series",
+       "api": "Series.fill_null",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
++      "notes": "Scalar filling is supported for numeric and selected same-type inputs. Strategy-based filling remains open."
+     },
+     {
+       "surface": "Series",
+@@ -5938,8 +6103,9 @@
+       "surface": "Series",
+       "api": "Series.mean",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
++      "notes": "Numeric and Boolean means skip NULL values. Temporal types remain partial."
+     },
+     {
+       "surface": "Series",
+@@ -6498,8 +6664,9 @@
+       "surface": "Series",
+       "api": "Series.sum",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
++      "notes": "Numeric and Boolean sums skip NULL values. Other dtype behavior remains partial."
+     },
+     {
+       "surface": "Series",

@@ -1,0 +1,302 @@
+diff --git a/crates/alopex-dataframe/src/expr/expr.rs b/crates/alopex-dataframe/src/expr/expr.rs
+index c7914addf23802883bc50d206c9c1eefe1e31fb1..948542454f000c58a763ca0d14ebd7ed52070950 100644
+--- a/crates/alopex-dataframe/src/expr/expr.rs
++++ b/crates/alopex-dataframe/src/expr/expr.rs
+@@ -62,6 +62,8 @@ pub enum ExprFunction {
+ /// Supported `str.*` functions.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum StringFunction {
++    /// Parse ISO calendar text into naive microsecond timestamps.
++    ParseDatetime,
+     /// Convert UTF-8 strings to lowercase.
+     ToLowercase,
+     /// Convert UTF-8 strings to uppercase.
+@@ -96,6 +98,12 @@ pub enum StringFunction {
+ /// Supported `dt.*` functions.
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum DatetimeFunction {
++    /// Format a timestamp in its logical time zone.
++    Format(String),
++    /// Preserve instants while converting the display time zone.
++    InTimeZone(String),
++    /// Read the year in the logical time zone.
++    CalendarYear,
+     /// Extract UTC year.
+     Year,
+     /// Extract UTC month.
+@@ -329,7 +337,12 @@ impl Expr {
+                     ExprFunction::String(_)
+                     | ExprFunction::PartitionSum(_)
+                     | ExprFunction::Shift(_)
+-                    | ExprFunction::RollingMean { .. },
++                    | ExprFunction::RollingMean { .. }
++                    | ExprFunction::Datetime(
++                        DatetimeFunction::Format(_)
++                        | DatetimeFunction::InTimeZone(_)
++                        | DatetimeFunction::CalendarYear,
++                    ),
+                 ..
+             } => Some((input.root_name()?, self)),
+             _ => None,
+@@ -599,6 +612,11 @@ pub struct StringExpr {
+ }
+ 
+ impl StringExpr {
++    /// Parse naive ISO date/time strings.
++    pub fn to_datetime(self) -> Expr {
++        self.function(StringFunction::ParseDatetime)
++    }
++
+     fn function(self, function: StringFunction) -> Expr {
+         Expr::Function {
+             input: Box::new(self.input),
+@@ -679,6 +697,21 @@ pub struct DatetimeExpr {
+ }
+ 
+ impl DatetimeExpr {
++    /// Read the year in the logical time zone.
++    pub fn calendar_year(self) -> Expr {
++        self.function(DatetimeFunction::CalendarYear)
++    }
++
++    /// Format a timestamp using a strftime pattern.
++    pub fn format(self, pattern: String) -> Expr {
++        self.function(DatetimeFunction::Format(pattern))
++    }
++
++    /// Preserve instants and select a named output time zone.
++    pub fn in_time_zone(self, zone: String) -> Expr {
++        self.function(DatetimeFunction::InTimeZone(zone))
++    }
++
+     fn function(self, function: DatetimeFunction) -> Expr {
+         Expr::Function {
+             input: Box::new(self.input),
+diff --git a/crates/alopex-py/python/alopex/_alopex.pyi b/crates/alopex-py/python/alopex/_alopex.pyi
+index 7f83c023c1629acd6c1bd8fec2fa6afb92527e44..4bfabb9b668dcbbc9f49c5e1aad3ee47bb7763b8 100644
+--- a/crates/alopex-py/python/alopex/_alopex.pyi
++++ b/crates/alopex-py/python/alopex/_alopex.pyi
+@@ -239,10 +239,16 @@ class Series:
+     def to_list(self) -> List[Any]: ...
+ 
+ 
++class ExprDatetimeNamespace:
++    def year(self) -> Expr: ...
++    def to_string(self, format: str) -> Expr: ...
++    def convert_time_zone(self, time_zone: str) -> Expr: ...
++
+ class ExprStringNamespace:
+     def replace(self, pattern: str, value: str) -> "Expr": ...
+     def split(self, by: str) -> "Expr": ...
+     def len_chars(self) -> "Expr": ...
++    def to_datetime(self) -> Expr: ...
+     def to_lowercase(self) -> "Expr": ...
+     def to_uppercase(self) -> "Expr": ...
+     def contains(self, pattern: str) -> "Expr": ...
+@@ -272,6 +278,8 @@ class Expr:
+     def __bool__(self) -> bool: ...
+     @property
+     def str(self) -> ExprStringNamespace: ...
++    @property
++    def dt(self) -> ExprDatetimeNamespace: ...
+     def alias(self, name: _str) -> "Expr": ...
+     def add(self, other: Any) -> "Expr": ...
+     def sub(self, other: Any) -> "Expr": ...
+diff --git a/crates/alopex-py/src/types/dataframe.rs b/crates/alopex-py/src/types/dataframe.rs
+index 8bba07d5e04af948e30479161c3aeb5c51c73812..3205bd485288eddf0d7e1770871301b0a9c63b3f 100644
+--- a/crates/alopex-py/src/types/dataframe.rs
++++ b/crates/alopex-py/src/types/dataframe.rs
+@@ -11,7 +11,8 @@ use alopex_dataframe::{
+ use arrow::array::{
+     Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array,
+     LargeStringArray, ListArray, ListBuilder, NullArray, StringArray, StringBuilder,
+-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array, UInt64Array,
++    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array,
++    UInt64Array,
+ };
+ use arrow::datatypes::{DataType, TimeUnit};
+ use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
+@@ -239,7 +240,7 @@ impl PySeries {
+         };
+         let kind = match dtype {
+             Some(dtype) => column_kind(dtype, name)?,
+-            None => infer_kind(&values),
++            None => infer_kind(&values)?,
+         };
+         Ok(Self {
+             inner: series_from_py(name, &values, kind)?,
+@@ -800,7 +801,6 @@ impl PyExpr {
+         ))
+     }
+ 
+-
+     fn __add__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+         self.binary(other, Expr::add)
+     }
+@@ -883,6 +883,11 @@ impl PyExpr {
+         ))
+     }
+ 
++    #[getter]
++    fn dt(&self) -> PyExprDatetimeNamespace {
++        PyExprDatetimeNamespace(self.clone())
++    }
++
+     #[getter]
+     fn str(&self) -> PyExprStringNamespace {
+         PyExprStringNamespace(self.clone())
+@@ -1043,6 +1048,32 @@ impl PyExpr {
+     }
+ }
+ 
++#[pyclass(name = "ExprDatetimeNamespace", frozen, skip_from_py_object)]
++pub struct PyExprDatetimeNamespace(PyExpr);
++
++#[pymethods]
++impl PyExprDatetimeNamespace {
++    fn year(&self) -> PyResult<PyExpr> {
++        self.0.temporal_expression(|e| e.dt().calendar_year())
++    }
++    fn to_string(&self, format: String) -> PyResult<PyExpr> {
++        self.0.temporal_expression(|e| e.dt().format(format))
++    }
++    fn convert_time_zone(&self, time_zone: String) -> PyResult<PyExpr> {
++        self.0
++            .temporal_expression(|e| e.dt().in_time_zone(time_zone))
++    }
++}
++
++impl PyExpr {
++    fn temporal_expression(&self, build: impl FnOnce(Expr) -> Expr) -> PyResult<PyExpr> {
++        Ok(PyExpr {
++            inner: build(self.clone_inner()?),
++            control: self.control.clone(),
++        })
++    }
++}
++
+ /// String operations on an expression in a lazy plan.
+ #[pyclass(name = "ExprStringNamespace", frozen, skip_from_py_object)]
+ pub struct PyExprStringNamespace(PyExpr);
+@@ -1061,6 +1092,10 @@ impl PyExprStringNamespace {
+         self.expression(|expr| expr.str().len_chars_u32())
+     }
+ 
++    fn to_datetime(&self) -> PyResult<PyExpr> {
++        self.expression(|e| e.str().to_datetime())
++    }
++
+     fn to_lowercase(&self) -> PyResult<PyExpr> {
+         self.expression(|expr| expr.str().to_lowercase())
+     }
+diff --git a/docs/parity/polars-v1.43.2.json b/docs/parity/polars-v1.43.2.json
+index 2ba6570df918843b3d6c4bb55e95fcf1229cbf24..9b2ac631cc26730b0d54fe32edfe3df69fc1167f 100644
+--- a/docs/parity/polars-v1.43.2.json
++++ b/docs/parity/polars-v1.43.2.json
+@@ -835,6 +835,46 @@
+       "issue": 722,
+       "evidence": "crates/alopex-py/tests/test_polars_partition_sum.py#test_partition_sum_preserves_input_rows",
+       "notes": "Materialized sum over one named partition is covered. Other expressions, options and performance remain unqualified."
++    },
++    {
++      "surface": "Expr",
++      "api": "Expr.dt",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
++      "notes": "The lazy expression namespace supports year, explicit strftime patterns and named-zone conversion."
++    },
++    {
++      "surface": "Expr.dt",
++      "api": "Expr.dt.year",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
++      "notes": "Extracts a timestamp year in the logical time zone."
++    },
++    {
++      "surface": "Expr.dt",
++      "api": "Expr.dt.convert_time_zone",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
++      "notes": "Named-zone conversion preserves timestamp units and instants."
++    },
++    {
++      "surface": "Expr.dt",
++      "api": "Expr.dt.to_string",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
++      "notes": "Formats timestamps with an explicit strftime pattern."
++    },
++    {
++      "surface": "Expr.str",
++      "api": "Expr.str.to_datetime",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_parse_naive_dates_and_year",
++      "notes": "Supports timezone-naive ISO calendar dates and timestamps at microsecond precision. Format inference beyond this subset and optional parameters are pending."
+     }
+   ],
+   "entries": [
+@@ -2314,8 +2354,9 @@
+       "surface": "Expr",
+       "api": "Expr.dt",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
++      "notes": "The lazy expression namespace supports year, explicit strftime patterns and named-zone conversion."
+     },
+     {
+       "surface": "Expr",
+@@ -3604,8 +3645,9 @@
+       "surface": "Expr.dt",
+       "api": "Expr.dt.convert_time_zone",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
++      "notes": "Named-zone conversion preserves timestamp units and instants."
+     },
+     {
+       "surface": "Expr.dt",
+@@ -3807,8 +3849,9 @@
+       "surface": "Expr.dt",
+       "api": "Expr.dt.to_string",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
++      "notes": "Formats timestamps with an explicit strftime pattern."
+     },
+     {
+       "surface": "Expr.dt",
+@@ -3891,8 +3934,9 @@
+       "surface": "Expr.dt",
+       "api": "Expr.dt.year",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
++      "notes": "Extracts a timestamp year in the logical time zone."
+     },
+     {
+       "surface": "Expr.list",
+@@ -4494,8 +4538,9 @@
+       "surface": "Expr.str",
+       "api": "Expr.str.to_datetime",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_parse_naive_dates_and_year",
++      "notes": "Supports timezone-naive ISO calendar dates and timestamps at microsecond precision. Format inference beyond this subset and optional parameters are pending."
+     },
+     {
+       "surface": "Expr.str",

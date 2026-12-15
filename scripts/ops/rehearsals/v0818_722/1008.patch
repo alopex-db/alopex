@@ -1,0 +1,525 @@
+diff --git a/crates/alopex-dataframe/src/expr/expr.rs b/crates/alopex-dataframe/src/expr/expr.rs
+index 616a2ee2cec9a7a4f22dfbdf66a2cee57c840378..c7914addf23802883bc50d206c9c1eefe1e31fb1 100644
+--- a/crates/alopex-dataframe/src/expr/expr.rs
++++ b/crates/alopex-dataframe/src/expr/expr.rs
+@@ -45,6 +45,12 @@ pub enum ExprFunction {
+         dtype: arrow::datatypes::DataType,
+         strict: bool,
+     },
++    /// Broadcast a sum to each row sharing one named partition key.
++    PartitionSum(String),
++    /// Shift rows across the complete input, padding with nulls.
++    Shift(i64),
++    /// Trailing integer mean with a minimum number of non-null observations.
++    RollingMean { window: usize, min_samples: usize },
+     /// String namespace function.
+     String(StringFunction),
+     /// Datetime namespace function.
+@@ -170,6 +176,8 @@ pub enum AggFunc {
+     Mean,
+     /// Count of non-null values.
+     Count,
++    /// Count of null values.
++    NullCount,
+     /// Minimum of non-null values.
+     Min,
+     /// Maximum of non-null values.
+@@ -239,6 +247,67 @@ impl From<&str> for Scalar {
+ }
+ 
+ impl Expr {
++    pub(crate) fn needs_row_context(&self) -> bool {
++        match self {
++            Self::Function {
++                function:
++                    ExprFunction::PartitionSum(_)
++                    | ExprFunction::Shift(_)
++                    | ExprFunction::RollingMean { .. },
++                ..
++            } => true,
++            Self::Function { input, .. }
++            | Self::Alias { expr: input, .. }
++            | Self::UnaryOp { expr: input, .. }
++            | Self::Agg { expr: input, .. } => input.needs_row_context(),
++            Self::BinaryOp { left, right, .. } => {
++                left.needs_row_context() || right.needs_row_context()
++            }
++            Self::ConcatStr { inputs, .. } => inputs.iter().any(Self::needs_row_context),
++            Self::Column(_) | Self::Literal(_) | Self::Wildcard => false,
++        }
++    }
++
++    /// Broadcast a sum over a named partition to its original rows.
++    pub fn over(self, key: String) -> Result<Self> {
++        match self {
++            Self::Agg {
++                func: AggFunc::Sum,
++                expr,
++            } => Ok(Self::Function {
++                input: expr,
++                function: ExprFunction::PartitionSum(key),
++            }),
++            _ => Err(DataFrameError::invalid_operation(
++                "over currently requires a sum expression",
++            )),
++        }
++    }
++
++    /// Shift a column by a signed row offset.
++    pub fn shift(self, n: i64) -> Self {
++        Self::Function {
++            input: Box::new(self),
++            function: ExprFunction::Shift(n),
++        }
++    }
++
++    /// Build a trailing rolling mean for integer inputs.
++    pub fn rolling_mean(self, window: usize, min_samples: usize) -> Result<Self> {
++        if window == 0 || min_samples > window {
++            return Err(DataFrameError::invalid_operation(
++                "rolling mean requires a positive window and min_samples <= window_size",
++            ));
++        }
++        Ok(Self::Function {
++            input: Box::new(self),
++            function: ExprFunction::RollingMean {
++                window,
++                min_samples,
++            },
++        })
++    }
++
+     /// Name and value used by select and with_columns for named expressions.
+     pub(crate) fn projection_binding(&self) -> Option<(&str, &Expr)> {
+         match self {
+@@ -256,7 +325,11 @@ impl Expr {
+             Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
+             Self::Function {
+                 input,
+-                function: ExprFunction::String(_),
++                function:
++                    ExprFunction::String(_)
++                    | ExprFunction::PartitionSum(_)
++                    | ExprFunction::Shift(_)
++                    | ExprFunction::RollingMean { .. },
+                 ..
+             } => Some((input.root_name()?, self)),
+             _ => None,
+@@ -462,6 +535,14 @@ impl Expr {
+         }
+     }
+ 
++    /// Count logically null values in the input expression.
++    pub fn null_count(self) -> Expr {
++        Expr::Agg {
++            func: AggFunc::NullCount,
++            expr: Box::new(self),
++        }
++    }
++
+     /// Build a `min` aggregation.
+     pub fn min(self) -> Expr {
+         Expr::Agg {
+diff --git a/crates/alopex-dataframe/src/lazy/logical_plan.rs b/crates/alopex-dataframe/src/lazy/logical_plan.rs
+index 4114e5cbb252a7e790d6fd2d192f4749bb053a98..920d2a0e96ea0ce5cb97fc6f843b02e56e582efb 100644
+--- a/crates/alopex-dataframe/src/lazy/logical_plan.rs
++++ b/crates/alopex-dataframe/src/lazy/logical_plan.rs
+@@ -333,6 +333,7 @@ fn fmt_expr(expr: &Expr) -> String {
+                 AggFunc::Mean => "mean",
+                 AggFunc::Count => "count",
+                 AggFunc::Implode => "implode",
++                AggFunc::NullCount => "null_count",
+                 AggFunc::Min => "min",
+                 AggFunc::Max => "max",
+             };
+@@ -368,6 +369,12 @@ fn fmt_expr(expr: &Expr) -> String {
+                         capture_group,
+                     } => format!("str.extract({pattern:?}, {capture_group})"),
+                 },
++                ExprFunction::PartitionSum(key) => format!("sum.over({key:?})"),
++                ExprFunction::Shift(n) => format!("shift({n})"),
++                ExprFunction::RollingMean {
++                    window,
++                    min_samples,
++                } => format!("rolling_mean({window}, {min_samples})"),
+                 ExprFunction::Datetime(function) => match function {
+                     DatetimeFunction::Year => "dt.year".to_string(),
+                     DatetimeFunction::Month => "dt.month".to_string(),
+diff --git a/crates/alopex-dataframe/src/physical/expr_eval.rs b/crates/alopex-dataframe/src/physical/expr_eval.rs
+index 729ab043fd9284340a426cee254f4f8b3a9f9256..f9743788a864e03f78426645b4ead93f848a59b3 100644
+--- a/crates/alopex-dataframe/src/physical/expr_eval.rs
++++ b/crates/alopex-dataframe/src/physical/expr_eval.rs
+@@ -164,7 +164,7 @@ impl<'a> BatchExprEvaluator<'a> {
+             }
+             E::Function { input, function } => {
+                 let input = self.evaluate(input)?;
+-                eval_function(&input, function)
++                eval_function(&input, function, self.batch)
+             }
+             E::ConcatStr {
+                 inputs,
+@@ -534,7 +534,11 @@ fn eval_binary(op: &crate::expr::Operator, lhs: &ArrayRef, rhs: &ArrayRef) -> Re
+     }
+ }
+ 
+-fn eval_function(input: &ArrayRef, function: &ExprFunction) -> Result<ArrayRef> {
++fn eval_function(
++    input: &ArrayRef,
++    function: &ExprFunction,
++    batch: &RecordBatch,
++) -> Result<ArrayRef> {
+     match function {
+         ExprFunction::Cast { dtype, strict } => {
+             let options = arrow::compute::CastOptions {
+@@ -575,12 +579,57 @@ fn eval_function(input: &ArrayRef, function: &ExprFunction) -> Result<ArrayRef>
+             arrow::compute::cast_with_options(input, dtype, &options)
+                 .map_err(|source| DataFrameError::Arrow { source })
+         }
++        ExprFunction::PartitionSum(key) => {
++            let key = batch
++                .column_by_name(key)
++                .ok_or_else(|| DataFrameError::column_not_found(key.clone()))?;
++            super::operators::partition_sum(input, key)
++        }
++        ExprFunction::Shift(n) => arrow::compute::shift(input.as_ref(), *n)
++            .map_err(|source| DataFrameError::Arrow { source }),
++        ExprFunction::RollingMean {
++            window,
++            min_samples,
++        } => rolling_integer_mean(input, *window, *min_samples),
+         ExprFunction::String(function) => eval_string_function(input, function),
+         ExprFunction::Datetime(function) => eval_datetime_function(input, function),
+         ExprFunction::List(function) => eval_list_function(input, function),
+     }
+ }
+ 
++fn rolling_integer_mean(input: &ArrayRef, window: usize, min_samples: usize) -> Result<ArrayRef> {
++    // Widen before addition so an Int64 window sum cannot wrap or lose integer precision.
++    let values = match input.data_type() {
++        DataType::Int64 | DataType::Int32 | DataType::UInt32 | DataType::Null => {
++            arrow::compute::cast(input, &DataType::Int64)
++                .map_err(|source| DataFrameError::Arrow { source })?
++        }
++        other => {
++            return Err(DataFrameError::invalid_operation(format!(
++                "rolling_mean unsupported for {other}"
++            )))
++        }
++    };
++    let values = values
++        .as_any()
++        .downcast_ref::<Int64Array>()
++        .expect("cast to Int64");
++    let mut sum = 0i128;
++    let mut count = 0usize;
++    let result = (0..values.len()).map(|row| {
++        if row >= window && values.is_valid(row - window) {
++            sum -= i128::from(values.value(row - window));
++            count -= 1;
++        }
++        if values.is_valid(row) {
++            sum += i128::from(values.value(row));
++            count += 1;
++        }
++        (count > 0 && count >= min_samples).then(|| sum as f64 / count as f64)
++    });
++    Ok(Arc::new(Float64Array::from_iter(result)))
++}
++
+ fn eval_string_function(input: &ArrayRef, function: &StringFunction) -> Result<ArrayRef> {
+     let values = utf8_to_core(input)?;
+     match function {
+diff --git a/crates/alopex-dataframe/src/physical/operators.rs b/crates/alopex-dataframe/src/physical/operators.rs
+index 6a1bbbbe00d7f619b676e9df633f9c47d9b26283..2b459f322c467a86a00ba455a3b0648fb4bfbac0 100644
+--- a/crates/alopex-dataframe/src/physical/operators.rs
++++ b/crates/alopex-dataframe/src/physical/operators.rs
+@@ -59,6 +59,7 @@ pub fn scan_dataframe(df: &DataFrame) -> Vec<RecordBatch> {
+ 
+ /// Filter record batches using the provided boolean predicate expression.
+ pub fn filter_batches(batches: Vec<RecordBatch>, predicate: &Expr) -> Result<Vec<RecordBatch>> {
++    let batches = row_context_batches(batches, std::slice::from_ref(predicate))?;
+     let mut out = Vec::with_capacity(batches.len());
+     for batch in batches {
+         let pred = ExprEval::evaluate(predicate, &batch)?;
+@@ -93,6 +94,7 @@ pub fn project_batches(
+     exprs: &[Expr],
+     kind: ProjectionKind,
+ ) -> Result<Vec<RecordBatch>> {
++    let batches = row_context_batches(batches, exprs)?;
+     if matches!(kind, ProjectionKind::Select) && super::reduction::is_reduction_projection(exprs) {
+         return Ok(vec![super::reduction::reduce_projection(&batches, exprs)?]);
+     }
+@@ -106,6 +108,15 @@ pub fn project_batches(
+     Ok(out)
+ }
+ 
++fn row_context_batches(batches: Vec<RecordBatch>, exprs: &[Expr]) -> Result<Vec<RecordBatch>> {
++    if batches.len() > 1 && exprs.iter().any(Expr::needs_row_context) {
++        let whole = arrow::compute::concat_batches(&batches[0].schema(), &batches)
++            .map_err(|source| DataFrameError::Arrow { source })?;
++        return Ok(vec![whole]);
++    }
++    Ok(batches)
++}
++
+ fn project_one_batch(batch: &RecordBatch, exprs: &[Expr]) -> Result<RecordBatch> {
+     let expanded = expand_projection_exprs(exprs, batch.schema().as_ref())?;
+     let mut arrays = Vec::with_capacity(expanded.len());
+@@ -202,6 +213,49 @@ fn expand_projection_exprs(exprs: &[Expr], schema: &Schema) -> Result<Vec<(Strin
+     Ok(out)
+ }
+ 
++/// Compute each partition once and gather its scalar back in input row order.
++pub(super) fn partition_sum(values: &ArrayRef, keys: &ArrayRef) -> Result<ArrayRef> {
++    use super::reduction::reduce;
++    use crate::expr::AggFunc;
++    use arrow::array::UInt64Array;
++
++    let arrow_error = |source| DataFrameError::Arrow { source };
++    let mut indices = HashMap::new();
++    let mut groups: Vec<Vec<u64>> = Vec::new();
++    let mut membership = Vec::with_capacity(keys.len());
++    for row in 0..keys.len() {
++        let key = key_value_from_array(keys.as_ref(), row)?;
++        let key = match key {
++            // All NaNs form one group, as do both representations of zero.
++            KeyValue::Float64(bits) if f64::from_bits(bits).is_nan() => {
++                KeyValue::Float64(f64::NAN.to_bits())
++            }
++            KeyValue::Float64(bits) if f64::from_bits(bits) == 0.0 => KeyValue::Float64(0),
++            other => other,
++        };
++        let group = *indices.entry(key).or_insert_with(|| {
++            groups.push(Vec::new());
++            groups.len() - 1
++        });
++        groups[group].push(row as u64);
++        membership.push(group as u64);
++    }
++    if groups.is_empty() {
++        return Ok(reduce(AggFunc::Sum, std::slice::from_ref(values))?.slice(0, 0));
++    }
++    let sums = groups
++        .into_iter()
++        .map(|rows| {
++            let members = arrow::compute::take(values, &UInt64Array::from(rows), None)
++                .map_err(arrow_error)?;
++            reduce(AggFunc::Sum, &[members])
++        })
++        .collect::<Result<Vec<_>>>()?;
++    let sums = sums.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
++    let totals = arrow::compute::concat(&sums).map_err(arrow_error)?;
++    arrow::compute::take(&totals, &UInt64Array::from(membership), None).map_err(arrow_error)
++}
++
+ /// Aggregate record batches using group keys and aggregation expressions.
+ pub fn aggregate_batches(
+     input: Vec<RecordBatch>,
+@@ -597,6 +651,14 @@ fn key_value_from_array(array: &dyn arrow::array::Array, row: usize) -> Result<K
+                 .value(row)
+                 .to_bits(),
+         )),
++        LargeUtf8 => Ok(KeyValue::Utf8(
++            array
++                .as_any()
++                .downcast_ref::<arrow::array::LargeStringArray>()
++                .ok_or_else(|| DataFrameError::invalid_operation("bad LargeStringArray downcast"))?
++                .value(row)
++                .to_owned(),
++        )),
+         Utf8 => Ok(KeyValue::Utf8(
+             array
+                 .as_any()
+@@ -745,6 +807,7 @@ enum AggState {
+     Min { v: f64, seen: bool },
+     Max { v: f64, seen: bool },
+     Count { count: i64 },
++    NullCount { count: u32 },
+     Mean { sum: f64, count: i64 },
+ }
+ 
+@@ -756,6 +819,7 @@ impl AggState {
+                 "grouped implode is unsupported",
+             )),
+             AggFunc::Count => Ok(AggState::Count { count: 0 }),
++            AggFunc::NullCount => Ok(AggState::NullCount { count: 0 }),
+             AggFunc::Mean => Ok(AggState::Mean { sum: 0.0, count: 0 }),
+             AggFunc::Sum => {
+                 numeric_kind(&spec.dtype)?;
+@@ -784,6 +848,16 @@ impl AggState {
+             AggFunc::Implode => Err(DataFrameError::invalid_operation(
+                 "grouped implode is unsupported",
+             )),
++            AggFunc::NullCount => {
++                if let AggState::NullCount { count } = self {
++                    if matches!(v, Scalar::Null) {
++                        *count = count.checked_add(1).ok_or_else(|| {
++                            DataFrameError::invalid_operation("null count exceeds UInt32")
++                        })?;
++                    }
++                }
++                Ok(())
++            }
+             AggFunc::Count => {
+                 if !matches!(v, Scalar::Null) {
+                     if let AggState::Count { count } = self {
+@@ -1005,6 +1079,7 @@ fn build_grouped_batch(
+                 ))
+             }
+             crate::expr::AggFunc::Count => DataType::Int64,
++            crate::expr::AggFunc::NullCount => DataType::UInt32,
+             crate::expr::AggFunc::Mean => DataType::Float64,
+             crate::expr::AggFunc::Sum | crate::expr::AggFunc::Min | crate::expr::AggFunc::Max => {
+                 a.dtype.clone()
+@@ -1227,6 +1302,7 @@ fn build_agg_array(
+             groups
+                 .iter()
+                 .map(|g| match &g.aggs[agg_idx] {
++                    AggState::NullCount { count } => Some(*count),
+                     AggState::Sum { sum, count } => (*count > 0).then_some(*sum as u32),
+                     AggState::Min { v, seen } => (*seen).then_some(*v as u32),
+                     AggState::Max { v, seen } => (*seen).then_some(*v as u32),
+diff --git a/crates/alopex-py/src/types/dataframe.rs b/crates/alopex-py/src/types/dataframe.rs
+index 7f2a9e21eefc5b2335ff7496a87f7f6b6b96a351..8bba07d5e04af948e30479161c3aeb5c51c73812 100644
+--- a/crates/alopex-py/src/types/dataframe.rs
++++ b/crates/alopex-py/src/types/dataframe.rs
+@@ -2363,7 +2363,7 @@ fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
+                 .getattr("time_zone")?
+                 .extract::<Option<String>>()?
+                 .map(Arc::from);
+-            return Ok(Some(ColumnKind::Timestamp(unit, zone)));
++            return Ok(ColumnKind::Timestamp(unit, zone));
+         }
+         types
+             .getattr("_constructor_kind")?
+diff --git a/docs/parity/polars-v1.43.2.json b/docs/parity/polars-v1.43.2.json
+index 897378bee2c90756e7fe0429dd298b3c2d27a1a2..2ba6570df918843b3d6c4bb55e95fcf1229cbf24 100644
+--- a/docs/parity/polars-v1.43.2.json
++++ b/docs/parity/polars-v1.43.2.json
+@@ -795,6 +795,46 @@
+       "issue": 722,
+       "evidence": "crates/alopex-py/tests/test_polars_expr_implode.py#test_implode_projection",
+       "notes": "Whole-input materialized reduction-only select preserves order and nulls. Grouped, mixed projection and streaming coverage remains incomplete."
++    },
++    {
++      "api": "DataFrame.null_count",
++      "surface": "DataFrame",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
++      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
++    },
++    {
++      "api": "Expr.null_count",
++      "surface": "Expr",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
++      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
++    },
++    {
++      "api": "Expr.shift",
++      "surface": "Expr",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
++      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
++    },
++    {
++      "api": "Expr.rolling_mean",
++      "surface": "Expr",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
++      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
++    },
++    {
++      "api": "Expr.over",
++      "surface": "Expr",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_partition_sum.py#test_partition_sum_preserves_input_rows",
++      "notes": "Materialized sum over one named partition is covered. Other expressions, options and performance remain unqualified."
+     }
+   ],
+   "entries": [
+@@ -1312,11 +1352,12 @@
+       "issue": 305
+     },
+     {
+-      "surface": "DataFrame",
+       "api": "DataFrame.null_count",
++      "surface": "DataFrame",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
++      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
+     },
+     {
+       "surface": "DataFrame",
+@@ -2933,11 +2974,12 @@
+       ]
+     },
+     {
+-      "surface": "Expr",
+       "api": "Expr.null_count",
++      "surface": "Expr",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
++      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
+     },
+     {
+       "surface": "Expr",
+@@ -2956,11 +2998,12 @@
+       ]
+     },
+     {
+-      "surface": "Expr",
+       "api": "Expr.over",
++      "surface": "Expr",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_partition_sum.py#test_partition_sum_preserves_input_rows",
++      "notes": "Materialized sum over one named partition is covered. Other expressions, options and performance remain unqualified."
+     },
+     {
+       "surface": "Expr",
+@@ -3138,11 +3181,12 @@
+       "issue": 305
+     },
+     {
+-      "surface": "Expr",
+       "api": "Expr.rolling_mean",
++      "surface": "Expr",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
++      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
+     },
+     {
+       "surface": "Expr",
+@@ -3292,11 +3336,12 @@
+       "issue": 305
+     },
+     {
+-      "surface": "Expr",
+       "api": "Expr.shift",
++      "surface": "Expr",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
++      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
+     },
+     {
+       "surface": "Expr",

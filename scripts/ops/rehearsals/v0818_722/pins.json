@@ -1,0 +1,117 @@
+{
+  "candidate": "4ccd04f7d23bda2942d5fd24f4bc29c9ddaa79d2",
+  "steps": [
+    {
+      "pr": 970,
+      "head": "11648b62f80cbe43bb3ee059bdf02541d8c6550d",
+      "conflicts": [],
+      "baseline": "885a7f33024f81493dbe7def205953ef4f92d9b7",
+      "tree": "885a7f33024f81493dbe7def205953ef4f92d9b7",
+      "patch": null
+    },
+    {
+      "pr": 973,
+      "head": "bac0b457aa5dc0bd22630afa2dc86d286fb61840",
+      "conflicts": [],
+      "baseline": "d50e01201da7f008a0eab100441d32708327fa76",
+      "tree": "d50e01201da7f008a0eab100441d32708327fa76",
+      "patch": null
+    },
+    {
+      "pr": 1000,
+      "head": "e297f20e73e7adac7e996d237348076b07b5b9e0",
+      "conflicts": [],
+      "baseline": "52739cadc6fb32bafc12f2a093d52d218a21ad74",
+      "tree": "52739cadc6fb32bafc12f2a093d52d218a21ad74",
+      "patch": null
+    },
+    {
+      "pr": 1004,
+      "head": "cdf206c482e6b0212ffd21c0146dcc79e84cf92b",
+      "conflicts": [],
+      "baseline": "587440f0fa98cbf59493958a12814a8d1ddc153b",
+      "tree": "587440f0fa98cbf59493958a12814a8d1ddc153b",
+      "patch": null
+    },
+    {
+      "pr": 991,
+      "head": "f1e8e502d7f7c14f901518b5d6780d49f5a39f66",
+      "conflicts": [],
+      "baseline": "e312eb024971ea39a89871193a731775c6fa3d6e",
+      "tree": "e312eb024971ea39a89871193a731775c6fa3d6e",
+      "patch": null
+    },
+    {
+      "pr": 1005,
+      "head": "3993c04be0eb7222280ce6eae9fe7e6850566d4a",
+      "conflicts": [],
+      "baseline": "488dd0e400d8afaa2494dc6fb315eccfff293a9c",
+      "tree": "488dd0e400d8afaa2494dc6fb315eccfff293a9c",
+      "patch": null
+    },
+    {
+      "pr": 1006,
+      "head": "bf98b5904d5a83bf403d9e34d229ae666da3d959",
+      "conflicts": [
+        "docs/parity/polars-v1.43.2.json"
+      ],
+      "baseline": "07cd867a4a4285c0e6cb83c227bdd6dda3b5a150",
+      "tree": "151e4dbfc804be5a952cb12d745ee09ebe53f3fa",
+      "patch": "1006.patch",
+      "sha256": "05dd51093b5f76caab1478bd833850c7e876a5afb41abee309513cdf50b09336"
+    },
+    {
+      "pr": 1007,
+      "head": "281648d6e2418888f5a6e3b9399d150218e96cf4",
+      "conflicts": [
+        "crates/alopex-dataframe/src/expr/expr.rs",
+        "crates/alopex-py/python/alopex/__init__.py",
+        "crates/alopex-py/python/alopex/_alopex.pyi",
+        "crates/alopex-py/src/types/dataframe.rs",
+        "crates/alopex-py/tests/test_polars_1432_reference.py",
+        "docs/parity/polars-v1.43.2.json"
+      ],
+      "baseline": "51a3292a36bc1f39077b0cc7d4977d97dcbd21e4",
+      "tree": "8f416a95197db31234bf7bacade4da228ce79230",
+      "patch": "1007.patch",
+      "sha256": "102c3e0b843221f6a71003c485f2bdf207978bb1ad8087ee736a11b12cccd23f"
+    },
+    {
+      "pr": 1008,
+      "head": "da67e7d47af084478eed0437f3092e416372a1fd",
+      "conflicts": [
+        "crates/alopex-dataframe/src/expr/expr.rs",
+        "crates/alopex-dataframe/src/lazy/logical_plan.rs",
+        "crates/alopex-dataframe/src/physical/expr_eval.rs",
+        "crates/alopex-dataframe/src/physical/operators.rs",
+        "docs/parity/polars-v1.43.2.json"
+      ],
+      "baseline": "91aa28ebd4b5ef410f3229fdb5ecff01ef69a879",
+      "tree": "b3e805a8d829c84bd0af34b85bfef2662810712b",
+      "patch": "1008.patch",
+      "sha256": "0a1bc4a592f827dd16c207281f4c0be7850a6768063f537274583a5b00d71278"
+    },
+    {
+      "pr": 1009,
+      "head": "dc155c0b77c00977d9bb11cdfa04301d19da7bc4",
+      "conflicts": [
+        "crates/alopex-dataframe/src/expr/expr.rs",
+        "crates/alopex-py/python/alopex/_alopex.pyi",
+        "crates/alopex-py/src/types/dataframe.rs",
+        "docs/parity/polars-v1.43.2.json"
+      ],
+      "baseline": "4896ec7b05e5eaab154231ac78a55120120a9937",
+      "tree": "54b481babade3b4974be15f322f2362572b55831",
+      "patch": "1009.patch",
+      "sha256": "f0186608ace937dce0c8fcc9e2509f12fff38c36b8167cecaece3c034845ff67"
+    }
+  ],
+  "supplement": {
+    "from_commit": "e7e2e98479fd0ba4a1d55a7fe9d24385b6673f63",
+    "from_tree": "54b481babade3b4974be15f322f2362572b55831",
+    "to_commit": "d81dc272b90ef0a34a6e69b6d96a9062948361e9",
+    "to_tree": "629ebfca2d8a9307dc833e59a15f8be3f7a43f08",
+    "patch": "supplement.patch",
+    "sha256": "f63391115d638f1178822b0c499b0d352ecc20da4616ccced447f9218e17c294"
+  }
+}

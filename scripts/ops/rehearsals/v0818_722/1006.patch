@@ -1,0 +1,35 @@
+diff --git a/docs/parity/polars-v1.43.2.json b/docs/parity/polars-v1.43.2.json
+index 9e2f78dc79bf2f164f6baf6a9ec5aeef397bfce3..a535fad50934fbea6994bc165aedafeaa30b6581 100644
+--- a/docs/parity/polars-v1.43.2.json
++++ b/docs/parity/polars-v1.43.2.json
+@@ -644,6 +644,14 @@
+       "issue": 722,
+       "evidence": "crates/alopex-py/tests/test_polars_scalar_projection.py#test_typed_literals_match_polars",
+       "notes": "Scalar expression projection covers explicit Int64 and Float64 literal targets. Untyped integer literals and their +, - and * combinations materialize as Int32 or Int64 by exact value (crates/alopex-py/tests/test_polars_dynamic_integer_literal.py). Literals outside Int64 (Polars UInt64/Int128), integer-float operands, aggregations of literals, additional expression inputs and performance qualification remain open."
++    },
++    {
++      "api": "LazyFrame.__init__",
++      "surface": "LazyFrame",
++      "status": "not-yet-implemented",
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_frame_mapping.py#test_lazy_schema_and_empty_mapping",
++      "notes": "The eager mapping and empty-schema construction paths also initialize a lazy plan. Other input forms and performance qualification are pending."
+     }
+   ],
+   "entries": [
+@@ -4335,11 +4343,12 @@
+       "issue": 305
+     },
+     {
+-      "surface": "LazyFrame",
+       "api": "LazyFrame.__init__",
++      "surface": "LazyFrame",
+       "status": "not-yet-implemented",
+-      "evidence": "docs/parity/README.md",
+-      "issue": 305
++      "issue": 722,
++      "evidence": "crates/alopex-py/tests/test_polars_frame_mapping.py#test_lazy_schema_and_empty_mapping",
++      "notes": "The eager mapping and empty-schema construction paths also initialize a lazy plan. Other input forms and performance qualification are pending."
+     },
+     {
+       "surface": "LazyFrame",

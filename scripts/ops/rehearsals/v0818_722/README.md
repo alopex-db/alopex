@@ -1,0 +1,5 @@
+# Replay the v0.8.18 integration rehearsal
+
+Run `python3 scripts/ops/rehearsals/v0818_722/replay.py .` with Git supporting `merge-tree --write-tree --name-only -z`. The input repository must have the candidate and ten exact PR head objects in pins.json, their ancestry, and the trees and blobs used in the merges. A full clone of alopex-db/alopex with the ten pull refs fetched provides these inputs while the pinned SHAs remain reachable. Verify the SHAs before disconnecting.
+
+Replay uses a temporary index and creates unreferenced Git objects. It leaves the active index, branch and worktree in place. A changed baseline, changed conflict path set, incorrect patch digest or unexpected tree ends the run with an error. The final printed tree is the source tree of the previously measured local composition. To materialize files after replay use `git archive 629ebfca2d8a9307dc833e59a15f8be3f7a43f08` in that repository. Matrix evidence and execution requirements are tracked separately on #690 and #722.
