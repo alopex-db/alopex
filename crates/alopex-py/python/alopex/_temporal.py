@@ -1,5 +1,5 @@
 """Convert between Arrow timestamp ticks and Python datetime values without floats."""
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 
 def _zone(name):
@@ -46,3 +46,14 @@ def timestamp_ticks(values, unit):
                 value *= 1000
         result.append(value)
     return result
+
+
+_EPOCH_ORDINAL = date(1970, 1, 1).toordinal()
+
+
+def date_days(values):
+    return [None if value is None else value.toordinal() - _EPOCH_ORDINAL for value in values]
+
+
+def date_values(days):
+    return [None if day is None else date.fromordinal(_EPOCH_ORDINAL + day) for day in days]
