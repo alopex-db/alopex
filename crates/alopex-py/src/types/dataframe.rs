@@ -11,7 +11,8 @@ use alopex_dataframe::{
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array,
     LargeStringArray, ListArray, ListBuilder, NullArray, StringArray, StringBuilder,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array, UInt64Array,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array,
+    UInt64Array,
 };
 use arrow::datatypes::{DataType, TimeUnit};
 use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
@@ -239,7 +240,7 @@ impl PySeries {
         };
         let kind = match dtype {
             Some(dtype) => column_kind(dtype, name)?,
-            None => infer_kind(&values),
+            None => infer_kind(&values)?,
         };
         Ok(Self {
             inner: series_from_py(name, &values, kind)?,
@@ -800,7 +801,6 @@ impl PyExpr {
         ))
     }
 
-
     fn __add__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         self.binary(other, Expr::add)
     }
@@ -881,6 +881,11 @@ impl PyExpr {
         Err(PyTypeError::new_err(
             "the truth value of an Expr is ambiguous",
         ))
+    }
+
+    #[getter]
+    fn dt(&self) -> PyExprDatetimeNamespace {
+        PyExprDatetimeNamespace(self.clone())
     }
 
     #[getter]
@@ -1043,6 +1048,32 @@ impl PyExpr {
     }
 }
 
+#[pyclass(name = "ExprDatetimeNamespace", frozen, skip_from_py_object)]
+pub struct PyExprDatetimeNamespace(PyExpr);
+
+#[pymethods]
+impl PyExprDatetimeNamespace {
+    fn year(&self) -> PyResult<PyExpr> {
+        self.0.temporal_expression(|e| e.dt().calendar_year())
+    }
+    fn to_string(&self, format: String) -> PyResult<PyExpr> {
+        self.0.temporal_expression(|e| e.dt().format(format))
+    }
+    fn convert_time_zone(&self, time_zone: String) -> PyResult<PyExpr> {
+        self.0
+            .temporal_expression(|e| e.dt().in_time_zone(time_zone))
+    }
+}
+
+impl PyExpr {
+    fn temporal_expression(&self, build: impl FnOnce(Expr) -> Expr) -> PyResult<PyExpr> {
+        Ok(PyExpr {
+            inner: build(self.clone_inner()?),
+            control: self.control.clone(),
+        })
+    }
+}
+
 /// String operations on an expression in a lazy plan.
 #[pyclass(name = "ExprStringNamespace", frozen, skip_from_py_object)]
 pub struct PyExprStringNamespace(PyExpr);
@@ -1059,6 +1090,10 @@ impl PyExprStringNamespace {
 
     fn len_chars(&self) -> PyResult<PyExpr> {
         self.expression(|expr| expr.str().len_chars_u32())
+    }
+
+    fn to_datetime(&self) -> PyResult<PyExpr> {
+        self.expression(|e| e.str().to_datetime())
     }
 
     fn to_lowercase(&self) -> PyResult<PyExpr> {
