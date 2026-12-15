@@ -164,7 +164,7 @@ impl<'a> BatchExprEvaluator<'a> {
             }
             E::Function { input, function } => {
                 let input = self.evaluate(input)?;
-                eval_function(&input, function)
+                eval_function(&input, function, self.batch)
             }
             E::ConcatStr {
                 inputs,
@@ -534,8 +534,18 @@ fn eval_binary(op: &crate::expr::Operator, lhs: &ArrayRef, rhs: &ArrayRef) -> Re
     }
 }
 
-fn eval_function(input: &ArrayRef, function: &ExprFunction) -> Result<ArrayRef> {
+fn eval_function(
+    input: &ArrayRef,
+    function: &ExprFunction,
+    batch: &RecordBatch,
+) -> Result<ArrayRef> {
     match function {
+        ExprFunction::PartitionSum(key) => {
+            let key = batch
+                .column_by_name(key)
+                .ok_or_else(|| DataFrameError::column_not_found(key.clone()))?;
+            super::operators::partition_sum(input, key)
+        }
         ExprFunction::Shift(n) => arrow::compute::shift(input.as_ref(), *n)
             .map_err(|source| DataFrameError::Arrow { source }),
         ExprFunction::RollingMean {

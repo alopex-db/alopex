@@ -954,6 +954,16 @@ impl PyExpr {
         })
     }
 
+    fn over(&self, partition_by: String) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .clone_inner()?
+                .over(partition_by)
+                .map_err(dataframe_err)?,
+            control: self.control.clone(),
+        })
+    }
+
     fn count(&self) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.count(),

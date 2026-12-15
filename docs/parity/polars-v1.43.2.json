@@ -795,6 +795,14 @@
       "issue": 722,
       "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
       "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
+    },
+    {
+      "api": "Expr.over",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_partition_sum.py#test_partition_sum_preserves_input_rows",
+      "notes": "Materialized sum over one named partition is covered. Other expressions, options and performance remain unqualified."
     }
   ],
   "entries": [
@@ -2956,11 +2964,12 @@
       ]
     },
     {
-      "surface": "Expr",
       "api": "Expr.over",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_partition_sum.py#test_partition_sum_preserves_input_rows",
+      "notes": "Materialized sum over one named partition is covered. Other expressions, options and performance remain unqualified."
     },
     {
       "surface": "Expr",
