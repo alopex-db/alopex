@@ -398,3 +398,8 @@ print(lazy_frame.collect())
 plan for a single local file using the default reader options. Pass a string
 or a path-like object and call `collect()` or `collect_batches()` to read the
 data. Both functions use the same readers as the static methods on `LazyFrame`.
+
+String expressions support Unicode case conversion with
+`col("text").str.to_lowercase()` and `to_uppercase()`, and regular-expression
+matching with `col("text").str.contains(pattern)` for a string pattern.
+These operations preserve nulls and the input column name in lazy projections.

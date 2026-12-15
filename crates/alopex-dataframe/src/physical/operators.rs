@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use alopex_core::dataframe as core_df;
@@ -124,7 +124,28 @@ fn project_one_batch(batch: &RecordBatch, exprs: &[Expr]) -> Result<RecordBatch>
         .map_err(|e| DataFrameError::schema_mismatch(format!("failed to build RecordBatch: {e}")))
 }
 
+pub(super) fn unique_projection_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<()> {
+    let mut seen = HashSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            return Err(DataFrameError::schema_mismatch(format!(
+                "duplicate output name '{name}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn unique_assignment_names(expressions: &[Expr]) -> Result<()> {
+    unique_projection_names(
+        expressions
+            .iter()
+            .filter_map(|expr| expr.projection_binding().map(|(name, _)| name)),
+    )
+}
+
 fn with_columns_one_batch(batch: &RecordBatch, exprs: &[Expr]) -> Result<RecordBatch> {
+    unique_assignment_names(exprs)?;
     let mut arrays = batch.columns().to_vec();
     let mut fields = batch.schema().fields().to_vec();
     let expressions = exprs
@@ -137,22 +158,17 @@ fn with_columns_one_batch(batch: &RecordBatch, exprs: &[Expr]) -> Result<RecordB
     let mut evaluator = ExprEval::for_expressions(batch, &expressions);
 
     for expr in exprs {
-        let (name, inner) = match expr {
-            E::Alias { expr, name } => (name.clone(), expr.as_ref().clone()),
-            E::Column(name) => (name.clone(), expr.clone()),
-            _ => {
-                return Err(DataFrameError::invalid_operation(
-                    "with_columns requires alias for non-column expressions",
-                ))
-            }
-        };
-
-        let a = evaluator.evaluate(&inner)?;
-        if let Some(idx) = fields.iter().position(|f| f.name() == &name) {
-            fields[idx] = Arc::new(Field::new(&name, a.data_type().clone(), true));
+        let (name, inner) = expr.projection_binding().ok_or_else(|| {
+            DataFrameError::invalid_operation(
+                "with_columns requires alias for non-column expressions",
+            )
+        })?;
+        let a = evaluator.evaluate(inner)?;
+        if let Some(idx) = fields.iter().position(|f| f.name() == name) {
+            fields[idx] = Arc::new(Field::new(name, a.data_type().clone(), true));
             arrays[idx] = a;
         } else {
-            fields.push(Arc::new(Field::new(&name, a.data_type().clone(), true)));
+            fields.push(Arc::new(Field::new(name, a.data_type().clone(), true)));
             arrays.push(a);
         }
     }
@@ -176,11 +192,10 @@ fn expand_projection_exprs(exprs: &[Expr], schema: &Schema) -> Result<Vec<(Strin
                     out.push((f.name().to_string(), E::Column(f.name().to_string())));
                 }
             }
-            E::Alias { name, .. } => out.push((name.clone(), expr.clone())),
-            E::Column(name) => out.push((name.clone(), expr.clone())),
-            other => out.push((format!("{other:?}"), other.clone())),
+            other => out.push((other.select_name(), other.clone())),
         }
     }
+    unique_projection_names(out.iter().map(|(name, _)| name.as_str()))?;
     Ok(out)
 }
 
