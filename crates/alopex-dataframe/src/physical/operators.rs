@@ -752,11 +752,9 @@ impl AggState {
     fn new(spec: &AggSpec) -> Result<Self> {
         use crate::expr::AggFunc;
         match spec.func {
-            crate::expr::AggFunc::Implode => {
-                return Err(DataFrameError::invalid_operation(
-                    "grouped implode is unsupported",
-                ))
-            }
+            AggFunc::Implode => Err(DataFrameError::invalid_operation(
+                "grouped implode is unsupported",
+            )),
             AggFunc::Count => Ok(AggState::Count { count: 0 }),
             AggFunc::Mean => Ok(AggState::Mean { sum: 0.0, count: 0 }),
             AggFunc::Sum => {
@@ -783,11 +781,9 @@ impl AggState {
     fn update(&mut self, func: &crate::expr::AggFunc, v: &Scalar, dtype: &DataType) -> Result<()> {
         use crate::expr::AggFunc;
         match func {
-            crate::expr::AggFunc::Implode => {
-                return Err(DataFrameError::invalid_operation(
-                    "grouped implode is unsupported",
-                ))
-            }
+            AggFunc::Implode => Err(DataFrameError::invalid_operation(
+                "grouped implode is unsupported",
+            )),
             AggFunc::Count => {
                 if !matches!(v, Scalar::Null) {
                     if let AggState::Count { count } = self {
