@@ -51,6 +51,8 @@ pub enum ExprFunction {
 /// Supported `str.*` functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StringFunction {
+    /// Parse ISO calendar text into naive microsecond timestamps.
+    ParseDatetime,
     /// Convert UTF-8 strings to lowercase.
     ToLowercase,
     /// Convert UTF-8 strings to uppercase.
@@ -78,6 +80,12 @@ pub enum StringFunction {
 /// Supported `dt.*` functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DatetimeFunction {
+    /// Format a timestamp in its logical time zone.
+    Format(String),
+    /// Preserve instants while converting the display time zone.
+    InTimeZone(String),
+    /// Read the year in the logical time zone.
+    CalendarYear,
     /// Extract UTC year.
     Year,
     /// Extract UTC month.
@@ -231,7 +239,13 @@ impl Expr {
             Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
             Self::Function {
                 input,
-                function: ExprFunction::String(_),
+                function:
+                    ExprFunction::String(_)
+                    | ExprFunction::Datetime(
+                        DatetimeFunction::Format(_)
+                        | DatetimeFunction::InTimeZone(_)
+                        | DatetimeFunction::CalendarYear,
+                    ),
                 ..
             } => Some((input.root_name()?, self)),
             _ => None,
@@ -476,6 +490,11 @@ pub struct StringExpr {
 }
 
 impl StringExpr {
+    /// Parse naive ISO date/time strings.
+    pub fn to_datetime(self) -> Expr {
+        self.function(StringFunction::ParseDatetime)
+    }
+
     fn function(self, function: StringFunction) -> Expr {
         Expr::Function {
             input: Box::new(self.input),
@@ -543,6 +562,21 @@ pub struct DatetimeExpr {
 }
 
 impl DatetimeExpr {
+    /// Read the year in the logical time zone.
+    pub fn calendar_year(self) -> Expr {
+        self.function(DatetimeFunction::CalendarYear)
+    }
+
+    /// Format a timestamp using a strftime pattern.
+    pub fn format(self, pattern: String) -> Expr {
+        self.function(DatetimeFunction::Format(pattern))
+    }
+
+    /// Preserve instants and select a named output time zone.
+    pub fn in_time_zone(self, zone: String) -> Expr {
+        self.function(DatetimeFunction::InTimeZone(zone))
+    }
+
     fn function(self, function: DatetimeFunction) -> Expr {
         Expr::Function {
             input: Box::new(self.input),

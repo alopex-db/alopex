@@ -229,7 +229,7 @@ impl PySeries {
         };
         let kind = match dtype {
             Some(dtype) => column_kind(dtype, name)?,
-            None => infer_kind(&values),
+            None => infer_kind(&values)?,
         };
         Ok(Self {
             inner: series_from_py(name, &values, kind)?,
@@ -745,6 +745,11 @@ impl PyExpr {
 #[pymethods]
 impl PyExpr {
     #[getter]
+    fn dt(&self) -> PyExprDatetimeNamespace {
+        PyExprDatetimeNamespace(self.clone())
+    }
+
+    #[getter]
     fn str(&self) -> PyExprStringNamespace {
         PyExprStringNamespace(self.clone())
     }
@@ -814,12 +819,42 @@ impl PyExpr {
     }
 }
 
+#[pyclass(name = "ExprDatetimeNamespace", frozen, skip_from_py_object)]
+pub struct PyExprDatetimeNamespace(PyExpr);
+
+#[pymethods]
+impl PyExprDatetimeNamespace {
+    fn year(&self) -> PyResult<PyExpr> {
+        self.0.temporal_expression(|e| e.dt().calendar_year())
+    }
+    fn to_string(&self, format: String) -> PyResult<PyExpr> {
+        self.0.temporal_expression(|e| e.dt().format(format))
+    }
+    fn convert_time_zone(&self, time_zone: String) -> PyResult<PyExpr> {
+        self.0
+            .temporal_expression(|e| e.dt().in_time_zone(time_zone))
+    }
+}
+
+impl PyExpr {
+    fn temporal_expression(&self, build: impl FnOnce(Expr) -> Expr) -> PyResult<PyExpr> {
+        Ok(PyExpr {
+            inner: build(self.clone_inner()?),
+            control: self.control.clone(),
+        })
+    }
+}
+
 /// String operations on an expression in a lazy plan.
 #[pyclass(name = "ExprStringNamespace", frozen, skip_from_py_object)]
 pub struct PyExprStringNamespace(PyExpr);
 
 #[pymethods]
 impl PyExprStringNamespace {
+    fn to_datetime(&self) -> PyResult<PyExpr> {
+        self.expression(|e| e.str().to_datetime())
+    }
+
     fn to_lowercase(&self) -> PyResult<PyExpr> {
         self.expression(|expr| expr.str().to_lowercase())
     }
@@ -2017,7 +2052,7 @@ fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
                 .getattr("time_zone")?
                 .extract::<Option<String>>()?
                 .map(Arc::from);
-            return Ok(Some(ColumnKind::Timestamp(unit, zone)));
+            return Ok(ColumnKind::Timestamp(unit, zone));
         }
         types
             .getattr("_constructor_kind")?
@@ -2025,17 +2060,15 @@ fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
             .extract::<String>()?
     };
     match value.as_str() {
-        "bool" | "boolean" => Ok(Some(ColumnKind::Boolean)),
-        "utf8" | "str" | "string" => Ok(Some(ColumnKind::Utf8)),
-        "int64" | "int" => Ok(Some(ColumnKind::Int64)),
-        "timestamp_micros" | "datetime" => {
-            Ok(Some(ColumnKind::Timestamp(TimeUnit::Microsecond, None)))
-        }
-        "list_utf8" | "list[str]" | "list" => Ok(Some(ColumnKind::ListUtf8)),
-        "null" => Ok(Some(ColumnKind::Null)),
-        "float64" => Ok(Some(ColumnKind::Float64)),
-        "int32" => Ok(Some(ColumnKind::Int32)),
-        "uint64" => Ok(Some(ColumnKind::UInt64)),
+        "bool" | "boolean" => Ok(ColumnKind::Boolean),
+        "utf8" | "str" | "string" => Ok(ColumnKind::Utf8),
+        "int64" | "int" => Ok(ColumnKind::Int64),
+        "timestamp_micros" | "datetime" => Ok(ColumnKind::Timestamp(TimeUnit::Microsecond, None)),
+        "list_utf8" | "list[str]" | "list" => Ok(ColumnKind::ListUtf8),
+        "null" => Ok(ColumnKind::Null),
+        "float64" => Ok(ColumnKind::Float64),
+        "int32" => Ok(ColumnKind::Int32),
+        "uint64" => Ok(ColumnKind::UInt64),
         other => Err(PyValueError::new_err(format!(
             "unsupported DataFrame schema for column '{name}': {other}"
         ))),

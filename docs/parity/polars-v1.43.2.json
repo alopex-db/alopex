@@ -696,6 +696,46 @@
       "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
       "issue": 722,
       "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr",
+      "api": "Expr.dt",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "The lazy expression namespace supports year, explicit strftime patterns and named-zone conversion."
+    },
+    {
+      "surface": "Expr.dt",
+      "api": "Expr.dt.year",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "Extracts a timestamp year in the logical time zone."
+    },
+    {
+      "surface": "Expr.dt",
+      "api": "Expr.dt.convert_time_zone",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "Named-zone conversion preserves timestamp units and instants."
+    },
+    {
+      "surface": "Expr.dt",
+      "api": "Expr.dt.to_string",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "Formats timestamps with an explicit strftime pattern."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.to_datetime",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_parse_naive_dates_and_year",
+      "notes": "Supports timezone-naive ISO calendar dates and timestamps at microsecond precision. Format inference beyond this subset and optional parameters are pending."
     }
   ],
   "entries": [
@@ -2172,8 +2212,9 @@
       "surface": "Expr",
       "api": "Expr.dt",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "The lazy expression namespace supports year, explicit strftime patterns and named-zone conversion."
     },
     {
       "surface": "Expr",
@@ -3453,8 +3494,9 @@
       "surface": "Expr.dt",
       "api": "Expr.dt.convert_time_zone",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "Named-zone conversion preserves timestamp units and instants."
     },
     {
       "surface": "Expr.dt",
@@ -3656,8 +3698,9 @@
       "surface": "Expr.dt",
       "api": "Expr.dt.to_string",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "Formats timestamps with an explicit strftime pattern."
     },
     {
       "surface": "Expr.dt",
@@ -3740,8 +3783,9 @@
       "surface": "Expr.dt",
       "api": "Expr.dt.year",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "Extracts a timestamp year in the logical time zone."
     },
     {
       "surface": "Expr.list",
@@ -4337,8 +4381,9 @@
       "surface": "Expr.str",
       "api": "Expr.str.to_datetime",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_parse_naive_dates_and_year",
+      "notes": "Supports timezone-naive ISO calendar dates and timestamps at microsecond precision. Format inference beyond this subset and optional parameters are pending."
     },
     {
       "surface": "Expr.str",

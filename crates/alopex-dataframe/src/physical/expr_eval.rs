@@ -529,6 +529,34 @@ fn eval_function(input: &ArrayRef, function: &ExprFunction) -> Result<ArrayRef> 
 fn eval_string_function(input: &ArrayRef, function: &StringFunction) -> Result<ArrayRef> {
     let values = utf8_to_core(input)?;
     match function {
+        StringFunction::ParseDatetime => {
+            use chrono::{NaiveDate, NaiveDateTime};
+            let ticks = values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_ref()
+                        .map(|text| {
+                            NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
+                                .or_else(|_| {
+                                    NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
+                                })
+                                .or_else(|_| {
+                                    NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                                        .map(|d| d.and_time(chrono::NaiveTime::MIN))
+                                })
+                                .map(|dt| dt.and_utc().timestamp_micros())
+                                .map_err(|_| {
+                                    DataFrameError::invalid_operation(
+                                        "expected a naive ISO date or timestamp",
+                                    )
+                                })
+                        })
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(TimestampMicrosecondArray::from(ticks)))
+        }
         StringFunction::ToLowercase => Ok(utf8_from_core(core_df::str_to_lowercase(&values))),
         StringFunction::ToUppercase => Ok(utf8_from_core(core_df::str_to_uppercase(&values))),
         StringFunction::Contains { pattern } => Ok(bool_from_core(core_to_df_result(
@@ -561,34 +589,89 @@ fn eval_string_function(input: &ArrayRef, function: &StringFunction) -> Result<A
     }
 }
 
+fn format_timestamp(input: &ArrayRef, pattern: &str) -> Result<ArrayRef> {
+    use arrow::util::display::{ArrayFormatter, FormatOptions};
+    if chrono::format::StrftimeItems::new(pattern).any(|i| i == chrono::format::Item::Error) {
+        return Err(DataFrameError::invalid_operation(
+            "invalid timestamp format",
+        ));
+    }
+    let options = FormatOptions::default()
+        .with_timestamp_format(Some(pattern))
+        .with_timestamp_tz_format(Some(pattern));
+    let formatter = ArrayFormatter::try_new(input.as_ref(), &options)
+        .map_err(|source| DataFrameError::Arrow { source })?;
+    let mut builder = StringBuilder::new();
+    for i in 0..input.len() {
+        if input.is_null(i) {
+            builder.append_null();
+        } else {
+            let mut value = String::new();
+            formatter
+                .value(i)
+                .write(&mut value)
+                .map_err(|source| DataFrameError::Arrow { source })?;
+            builder.append_value(value);
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
 fn eval_datetime_function(input: &ArrayRef, function: &DatetimeFunction) -> Result<ArrayRef> {
-    let values = timestamp_micros_to_core(input)?;
+    let DataType::Timestamp(unit, _) = input.data_type() else {
+        return Err(DataFrameError::invalid_operation("expected a timestamp"));
+    };
     match function {
-        DatetimeFunction::Year => Ok(int32_from_core(core_df::dt_year(&values))),
+        DatetimeFunction::Format(pattern) => format_timestamp(input, pattern),
+        DatetimeFunction::InTimeZone(zone) => {
+            zone.parse::<arrow::array::timezone::Tz>()
+                .map_err(|source| DataFrameError::Arrow { source })?;
+            let dtype = DataType::Timestamp(*unit, Some(zone.as_str().into()));
+            let data = input
+                .to_data()
+                .into_builder()
+                .data_type(dtype)
+                .build()
+                .map_err(|source| DataFrameError::Arrow { source })?;
+            Ok(arrow::array::make_array(data))
+        }
+        DatetimeFunction::CalendarYear => Ok(Arc::new(
+            arrow::compute::date_part(input.as_ref(), arrow::compute::DatePart::Year)
+                .map_err(|source| DataFrameError::Arrow { source })?,
+        )),
+        DatetimeFunction::Year => Ok(int32_from_core(core_df::dt_year(
+            &timestamp_micros_to_core(input)?,
+        ))),
         DatetimeFunction::Month => Ok(uint_from_core(
-            core_df::dt_month(&values)
+            core_df::dt_month(&timestamp_micros_to_core(input)?)
                 .into_iter()
                 .map(|v| v.map(|v| v as usize))
                 .collect(),
         )),
         DatetimeFunction::Day => Ok(uint_from_core(
-            core_df::dt_day(&values)
+            core_df::dt_day(&timestamp_micros_to_core(input)?)
                 .into_iter()
                 .map(|v| v.map(|v| v as usize))
                 .collect(),
         )),
         DatetimeFunction::Weekday => Ok(uint_from_core(
-            core_df::dt_weekday(&values)
+            core_df::dt_weekday(&timestamp_micros_to_core(input)?)
                 .into_iter()
                 .map(|v| v.map(|v| v as usize))
                 .collect(),
         )),
-        DatetimeFunction::ToString => Ok(utf8_from_core(core_df::dt_to_string(&values))),
+        DatetimeFunction::ToString => Ok(utf8_from_core(core_df::dt_to_string(
+            &timestamp_micros_to_core(input)?,
+        ))),
         DatetimeFunction::ConvertTimeZone {
             from_offset,
             to_offset,
         } => Ok(timestamp_micros_from_core(core_to_df_result(
-            core_df::dt_convert_time_zone(&values, from_offset, to_offset),
+            core_df::dt_convert_time_zone(
+                &timestamp_micros_to_core(input)?,
+                from_offset,
+                to_offset,
+            ),
         )?)),
     }
 }
