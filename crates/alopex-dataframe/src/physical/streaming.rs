@@ -404,7 +404,7 @@ impl BatchSource for FrameBatchSource {
     }
 }
 
-fn preflight_streaming_schema(
+pub(crate) fn preflight_streaming_schema(
     plan: &StreamingPhysicalPlan,
     context: &BatchOpenContext,
 ) -> Result<SchemaRef> {
@@ -562,6 +562,16 @@ fn infer_expression_dtype(expression: &Expr, schema: &SchemaRef) -> Result<DataT
                         ));
                     }
                     Ok(DataType::Boolean)
+                }
+                Operator::TrueDiv => {
+                    if !is_numeric_dtype(&left) || !is_numeric_dtype(&right) {
+                        return Err(DataFrameError::type_mismatch(
+                            None::<String>,
+                            "numeric operands",
+                            format!("{left} and {right}"),
+                        ));
+                    }
+                    Ok(DataType::Float64)
                 }
                 Operator::Add | Operator::Sub | Operator::Mul | Operator::Div => {
                     if left != right || !is_numeric_dtype(&left) {
@@ -787,6 +797,10 @@ fn expression_upper_bound(expression: &Expr, batch: &RecordBatch) -> Result<u64>
                 | Operator::Lt
                 | Operator::Ge
                 | Operator::Le => fixed_width_upper_bound(&DataType::Boolean, rows),
+                // The two converted operands may coexist with the result.
+                Operator::TrueDiv => {
+                    fixed_width_upper_bound(&DataType::Float64, rows).saturating_mul(3)
+                }
                 Operator::Add | Operator::Sub | Operator::Mul | Operator::Div => {
                     fixed_width_upper_bound(&dtype, rows)
                 }
