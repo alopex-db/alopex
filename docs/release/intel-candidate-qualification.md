@@ -50,6 +50,18 @@ The source's actual workspace version is used. During v0.8.18 development the
 checkout may still declare 0.8.17: do not relabel these artifacts 0.8.18. Repeat
 qualification on the final versioned candidate before accepting the release.
 
+The candidate checkout supplies the three primary targets in
+`scripts/release/parser-primary/parser-vendor-manifest-v<VERSION>.json`.
+Check in the canonical v2 manifest from the primary parser build for that
+workspace version. Stage compares its bytes to the selected Git commit, checks
+the three-target set, and recomputes the parser source tree before using it.
+The 0.8.17 input comes from the [v0.8.17 primary parser manifest](https://github.com/alopex-db/alopex/releases/download/v0.8.17/parser-vendor-manifest-v0.8.17.json)
+(SHA256 `3d7159a2849a888a1d6a51ed935f6e2bfb6cbe5d4e64ebd417c903085d06a9bc`).
+During the version change, add the new primary manifest produced by that
+candidate's three primary parser builders. Missing inputs stop staging. The
+existing vendor manifest path remains the resolver's destination. The receipt
+records its original digest separately from the source-bound primary digest.
+
 The producer builds the pinned parser source, verifies its target record/archive,
 and generates a candidate-only vendor manifest adding that Intel record. The
 strict resolver's manifest pin and Python native sidecars are staged accordingly;

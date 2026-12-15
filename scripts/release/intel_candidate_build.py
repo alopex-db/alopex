@@ -47,11 +47,31 @@ def merged_manifest(primary, record):
     return result
 
 
+def candidate_primary(identity, parser_root):
+    path = Path('scripts/release/parser-primary') / f"parser-vendor-manifest-v{identity['version']}.json"
+    if not path.is_file() or path.is_symlink():
+        raise ValueError('candidate_primary_missing')
+    committed = subprocess.run(['git', 'show', f"{identity['source']}:{path.as_posix()}"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    content = assets.read_regular_file(path, 'candidate primary', max_bytes=assets.MAX_CANONICAL_JSON_BYTES)
+    if committed.returncode or committed.stdout != content:
+        raise ValueError('candidate_primary_changed')
+    primary = assets.parse_json_bytes(content, 'candidate primary parser manifest')
+    if not isinstance(primary, dict) or assets.canonical_json_bytes(primary) != content:
+        raise ValueError('candidate_primary_changed')
+    assets.validate_manifest_shape(primary)
+    if {row['target'] for row in primary['assets']} != assets.REQUIRED_TARGETS:
+        raise ValueError('candidate_primary_targets_differ')
+    if primary['parser_source'] != assets.tree_identity(parser_root, 'candidate parser source', assets.source_path_ignored):
+        raise ValueError('candidate_primary_source_differs')
+    return primary, assets.sha256_bytes(content)
+
+
 def stage(args):
     identity = source_identity(args.source)
     vendor = Path('crates/alopex-sql/nim-sql-parser/vendor')
     manifest = retarget.select_vendor_manifest(vendor)
-    primary = assets.load_canonical_json(manifest, 'candidate parser manifest')
+    primary, primary_digest = candidate_primary(identity, vendor.parent)
     records = list(args.parser_directory.glob('*' + TARGET + '.json'))
     if len(records) != 1:
         raise ValueError('one_intel_record_required')
@@ -70,7 +90,7 @@ def stage(args):
     (args.native / 'CONTRACT_VERSION').write_text(record['contract_version'] + '\n')
     (args.native / 'SHA256SUMS').write_text(''.join(
         f"{record[f]['sha256']}  {Path(record[f]['path']).name}\n" for f in ('library', 'static_library')))
-    identity.update(primary_manifest_sha256=digest(manifest), derived_manifest_sha256=digest(derived),
+    identity.update(primary_manifest_sha256=primary_digest, original_vendor_manifest_sha256=digest(manifest), derived_manifest_sha256=digest(derived),
                     parser_record_sha256=digest(records[0]), parser_archive_sha256=digest(archive))
     identity['build_support_before_sha256'] = digest(Path('crates/alopex-sql/build_support.rs'))
     retarget.retarget(derived, manifest, Path('crates/alopex-sql/build_support.rs'))
@@ -143,7 +163,8 @@ def main():
     try:
         (stage if args.command == 'stage' else seal)(args)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
-        known = {'source_sha_required', 'source_checkout_mismatch', 'intel_record_required',
+        known = {'candidate_primary_missing', 'candidate_primary_changed', 'candidate_primary_targets_differ',
+                 'candidate_primary_source_differs', 'source_sha_required', 'source_checkout_mismatch', 'intel_record_required',
                  'parser_source_identity_mismatch', 'intel_record_already_present',
                  'one_intel_record_required', 'build_source_changed', 'unexpected_product_source_change',
                  'staged_parser_inputs_changed', 'one_wheel_required', 'qualification_identity_mismatch',

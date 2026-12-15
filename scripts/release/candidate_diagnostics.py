@@ -14,7 +14,8 @@ REASONS = {'source_sha_required', 'source_checkout_mismatch', 'intel_record_requ
            'staged_parser_inputs_changed', 'one_wheel_required', 'qualification_identity_mismatch',
            'public_bundle_allowlist_mismatch', 'parser_asset_contract_failed',
            'input_io_failed', 'candidate_stage_failed', 'one_parser_archive_required',
-           'parser_static_bytes_mismatch'}
+           'parser_static_bytes_mismatch', 'candidate_primary_missing', 'candidate_primary_changed',
+           'candidate_primary_targets_differ', 'candidate_primary_source_differs'}
 
 
 def execute(source, stage, debug, public, command):
