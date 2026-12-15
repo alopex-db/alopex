@@ -232,6 +232,7 @@ impl Expr {
     pub(crate) fn projection_binding(&self) -> Option<(&str, &Expr)> {
         match self {
             Self::Column(name) => Some((name, self)),
+            Self::Literal(_) => Some(("literal", self)),
             Self::Alias { name, expr } => Some((name, expr)),
             Self::BinaryOp { left, .. } => Some((left.root_name()?, self)),
             Self::Function {
