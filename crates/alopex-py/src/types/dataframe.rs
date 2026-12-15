@@ -495,6 +495,35 @@ impl PyDataFrame {
         ))
     }
 
+    #[pyo3(signature = (subset=None))]
+    fn drop_nulls(&self, subset: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        self.ensure_access()?;
+        let columns = subset
+            .map(|value| {
+                if let Ok(name) = value.extract::<String>() {
+                    Ok(vec![name])
+                } else {
+                    value.extract::<Vec<String>>()
+                }
+            })
+            .transpose()?;
+        if let Some(names) = &columns {
+            let schema = self.inner.schema();
+            for name in names {
+                schema
+                    .field_with_name(name)
+                    .map_err(|_| PyValueError::new_err(format!("column not found: {name}")))?;
+            }
+            if names.is_empty() {
+                return Ok(self.clone());
+            }
+        }
+        self.inner
+            .drop_nulls(columns)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
     /// Return the row and column counts in Polars order.
     #[getter]
     fn shape(&self) -> PyResult<(usize, usize)> {

@@ -167,6 +167,7 @@ class ListNamespace:
 
 
 class DataFrame:
+    def drop_nulls(self, subset: str | list[str] | tuple[str, ...] | None = None) -> "DataFrame": ...
     def __init__(
         self,
         data: Optional[Dict[str, List[Any]]] = None,

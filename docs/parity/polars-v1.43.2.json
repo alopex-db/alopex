@@ -848,6 +848,14 @@
       "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
       "issue": 722,
       "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
+    },
+    {
+      "api": "DataFrame.drop_nulls",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_frame_drop_nulls.py#test_drop_nulls_preserves_order_and_schema",
+      "notes": "Eager column-name subsets are covered. Selector expressions and performance qualification remain pending."
     }
   ],
   "entries": [
@@ -966,11 +974,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.drop_nulls",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_frame_drop_nulls.py#test_drop_nulls_preserves_order_and_schema",
+      "notes": "Eager column-name subsets are covered. Selector expressions and performance qualification remain pending."
     },
     {
       "surface": "DataFrame",
