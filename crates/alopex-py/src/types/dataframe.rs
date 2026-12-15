@@ -529,6 +529,31 @@ impl PyDataFrame {
             .map_err(dataframe_err)
     }
 
+    fn null_count(&self) -> PyResult<Self> {
+        self.ensure_access()?;
+        if self.inner.width() == 0 {
+            use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+            let options = RecordBatchOptions::new().with_row_count(Some(1));
+            let batch = RecordBatch::try_new_with_options(self.inner.schema(), vec![], &options)
+                .map_err(|source| {
+                    dataframe_err(alopex_dataframe::DataFrameError::Arrow { source })
+                })?;
+            let result = DataFrame::from_batches(vec![batch]).map_err(dataframe_err)?;
+            return Ok(Self::with_control(result, self.control.clone()));
+        }
+        let expressions = self
+            .inner
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| col(field.name()).null_count())
+            .collect();
+        self.inner
+            .select(expressions)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
     #[pyo3(signature = (*exprs, **named_exprs))]
     fn select(
         &self,
@@ -951,6 +976,54 @@ impl PyExpr {
     fn mean(&self) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.mean(),
+            control: self.control.clone(),
+        })
+    }
+
+    fn null_count(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.null_count(),
+            control: self.control.clone(),
+        })
+    }
+
+    #[pyo3(signature = (n=1, *, fill_value=None))]
+    fn shift(&self, n: i64, fill_value: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        reject_non_default(fill_value.is_some(), "shift fill_value")?;
+        Ok(Self {
+            inner: self.clone_inner()?.shift(n),
+            control: self.control.clone(),
+        })
+    }
+
+    #[pyo3(signature = (window_size, weights=None, *, min_samples=None, center=false))]
+    fn rolling_mean(
+        &self,
+        window_size: usize,
+        weights: Option<&Bound<'_, PyAny>>,
+        min_samples: Option<usize>,
+        center: bool,
+    ) -> PyResult<Self> {
+        reject_non_default(
+            weights.is_some() || center,
+            "weighted or centered rolling_mean",
+        )?;
+        let inner = self
+            .clone_inner()?
+            .rolling_mean(window_size, min_samples.unwrap_or(window_size))
+            .map_err(dataframe_err)?;
+        Ok(Self {
+            inner,
+            control: self.control.clone(),
+        })
+    }
+
+    fn over(&self, partition_by: String) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .clone_inner()?
+                .over(partition_by)
+                .map_err(dataframe_err)?,
             control: self.control.clone(),
         })
     }
@@ -2290,7 +2363,7 @@ fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
                 .getattr("time_zone")?
                 .extract::<Option<String>>()?
                 .map(Arc::from);
-            return Ok(Some(ColumnKind::Timestamp(unit, zone)));
+            return Ok(ColumnKind::Timestamp(unit, zone));
         }
         types
             .getattr("_constructor_kind")?

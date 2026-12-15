@@ -164,7 +164,7 @@ impl<'a> BatchExprEvaluator<'a> {
             }
             E::Function { input, function } => {
                 let input = self.evaluate(input)?;
-                eval_function(&input, function)
+                eval_function(&input, function, self.batch)
             }
             E::ConcatStr {
                 inputs,
@@ -534,7 +534,11 @@ fn eval_binary(op: &crate::expr::Operator, lhs: &ArrayRef, rhs: &ArrayRef) -> Re
     }
 }
 
-fn eval_function(input: &ArrayRef, function: &ExprFunction) -> Result<ArrayRef> {
+fn eval_function(
+    input: &ArrayRef,
+    function: &ExprFunction,
+    batch: &RecordBatch,
+) -> Result<ArrayRef> {
     match function {
         ExprFunction::Cast { dtype, strict } => {
             let options = arrow::compute::CastOptions {
@@ -575,10 +579,55 @@ fn eval_function(input: &ArrayRef, function: &ExprFunction) -> Result<ArrayRef> 
             arrow::compute::cast_with_options(input, dtype, &options)
                 .map_err(|source| DataFrameError::Arrow { source })
         }
+        ExprFunction::PartitionSum(key) => {
+            let key = batch
+                .column_by_name(key)
+                .ok_or_else(|| DataFrameError::column_not_found(key.clone()))?;
+            super::operators::partition_sum(input, key)
+        }
+        ExprFunction::Shift(n) => arrow::compute::shift(input.as_ref(), *n)
+            .map_err(|source| DataFrameError::Arrow { source }),
+        ExprFunction::RollingMean {
+            window,
+            min_samples,
+        } => rolling_integer_mean(input, *window, *min_samples),
         ExprFunction::String(function) => eval_string_function(input, function),
         ExprFunction::Datetime(function) => eval_datetime_function(input, function),
         ExprFunction::List(function) => eval_list_function(input, function),
     }
+}
+
+fn rolling_integer_mean(input: &ArrayRef, window: usize, min_samples: usize) -> Result<ArrayRef> {
+    // Widen before addition so an Int64 window sum cannot wrap or lose integer precision.
+    let values = match input.data_type() {
+        DataType::Int64 | DataType::Int32 | DataType::UInt32 | DataType::Null => {
+            arrow::compute::cast(input, &DataType::Int64)
+                .map_err(|source| DataFrameError::Arrow { source })?
+        }
+        other => {
+            return Err(DataFrameError::invalid_operation(format!(
+                "rolling_mean unsupported for {other}"
+            )))
+        }
+    };
+    let values = values
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("cast to Int64");
+    let mut sum = 0i128;
+    let mut count = 0usize;
+    let result = (0..values.len()).map(|row| {
+        if row >= window && values.is_valid(row - window) {
+            sum -= i128::from(values.value(row - window));
+            count -= 1;
+        }
+        if values.is_valid(row) {
+            sum += i128::from(values.value(row));
+            count += 1;
+        }
+        (count > 0 && count >= min_samples).then(|| sum as f64 / count as f64)
+    });
+    Ok(Arc::new(Float64Array::from_iter(result)))
 }
 
 fn eval_string_function(input: &ArrayRef, function: &StringFunction) -> Result<ArrayRef> {

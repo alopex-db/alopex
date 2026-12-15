@@ -127,7 +127,7 @@ fn extreme(dtype: &DataType, chunks: &[ArrayRef], func: AggFunc) -> Result<Array
     })
 }
 
-fn reduce(func: AggFunc, chunks: &[ArrayRef]) -> Result<ArrayRef> {
+pub(super) fn reduce(func: AggFunc, chunks: &[ArrayRef]) -> Result<ArrayRef> {
     let dtype = chunks
         .first()
         .ok_or_else(|| DataFrameError::invalid_operation("reduction requires input schema"))?
@@ -150,6 +150,12 @@ fn reduce(func: AggFunc, chunks: &[ArrayRef]) -> Result<ArrayRef> {
     }
     if matches!(func, AggFunc::Min | AggFunc::Max) {
         return extreme(dtype, chunks, func);
+    }
+    if func == AggFunc::NullCount {
+        let nulls: usize = chunks.iter().map(|a| a.logical_null_count()).sum();
+        let count = u32::try_from(nulls)
+            .map_err(|_| DataFrameError::invalid_operation("null count exceeds UInt32"))?;
+        return Ok(Arc::new(UInt32Array::from(vec![count])));
     }
     let count: usize = chunks
         .iter()
