@@ -763,6 +763,14 @@
       "issue": 722,
       "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
       "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
+    },
+    {
+      "api": "Expr.implode",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_implode.py#test_implode_projection",
+      "notes": "Whole-input materialized reduction-only select preserves order and nulls. Grouped, mixed projection and streaming coverage remains incomplete."
     }
   ],
   "entries": [
@@ -2495,11 +2503,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.implode",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_implode.py#test_implode_projection",
+      "notes": "Whole-input materialized reduction-only select preserves order and nulls. Grouped, mixed projection and streaming coverage remains incomplete."
     },
     {
       "surface": "Expr",
