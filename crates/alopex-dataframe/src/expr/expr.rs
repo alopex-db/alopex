@@ -67,12 +67,19 @@ pub enum StringFunction {
         pattern: String,
         replacement: String,
     },
+    /// Replace the first regex match in each value.
+    ReplaceFirst {
+        pattern: String,
+        replacement: String,
+    },
     /// Strip whitespace or the provided characters.
     StripChars { chars: Option<String> },
     /// Split by a literal separator.
     Split { separator: String },
     /// Count Unicode scalar values.
     LenChars,
+    /// Count Unicode scalars using checked UInt32 offsets.
+    LenCharsU32,
     /// Extract a regex capture group.
     Extract {
         pattern: String,
@@ -125,6 +132,8 @@ pub enum Operator {
     Mul,
     /// Division.
     Div,
+    /// Floating-point division of numeric operands.
+    TrueDiv,
     /// Equality.
     Eq,
     /// Inequality.
@@ -153,6 +162,8 @@ pub enum UnaryOperator {
 /// Supported aggregation functions.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum AggFunc {
+    /// Collect input rows into one list, including nulls.
+    Implode,
     /// Sum of non-null values.
     Sum,
     /// Mean of non-null values.
@@ -234,12 +245,20 @@ impl Expr {
             Self::Column(name) => Some((name, self)),
             Self::Literal(_) => Some(("literal", self)),
             Self::Alias { name, expr } => Some((name, expr)),
-            Self::BinaryOp { left, .. } => Some((left.root_name()?, self)),
+            Self::Agg { expr, .. } => Some((expr.root_name()?, self)),
+            Self::BinaryOp { left, .. } | Self::UnaryOp { expr: left, .. } => {
+                Some((left.root_name()?, self))
+            }
             Self::Function {
                 input,
                 function: ExprFunction::Cast { .. },
             } => Some((input.root_name()?, self)),
             Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
+            Self::Function {
+                input,
+                function: ExprFunction::String(_),
+                ..
+            } => Some((input.root_name()?, self)),
             _ => None,
         }
     }
@@ -326,6 +345,15 @@ impl Expr {
         Expr::BinaryOp {
             left: Box::new(self),
             op: Operator::Div,
+            right: Box::new(rhs),
+        }
+    }
+
+    /// Build a floating-point division expression.
+    pub fn true_div(self, rhs: Expr) -> Expr {
+        Expr::BinaryOp {
+            left: Box::new(self),
+            op: Operator::TrueDiv,
             right: Box::new(rhs),
         }
     }
@@ -442,6 +470,14 @@ impl Expr {
         }
     }
 
+    /// Collect values in input order into a single list.
+    pub fn implode(self) -> Expr {
+        Expr::Agg {
+            func: AggFunc::Implode,
+            expr: Box::new(self),
+        }
+    }
+
     /// Build a `max` aggregation.
     pub fn max(self) -> Expr {
         Expr::Agg {
@@ -514,6 +550,14 @@ impl StringExpr {
         })
     }
 
+    /// Replace the first match in each value.
+    pub fn replace_first(self, pattern: String, replacement: String) -> Expr {
+        self.function(StringFunction::ReplaceFirst {
+            pattern,
+            replacement,
+        })
+    }
+
     /// Strip whitespace from both ends.
     pub fn strip_chars(self, chars: Option<impl Into<String>>) -> Expr {
         self.function(StringFunction::StripChars {
@@ -531,6 +575,11 @@ impl StringExpr {
     /// Count Unicode scalar values.
     pub fn len_chars(self) -> Expr {
         self.function(StringFunction::LenChars)
+    }
+
+    /// Count Unicode scalars and return UInt32.
+    pub fn len_chars_u32(self) -> Expr {
+        self.function(StringFunction::LenCharsU32)
     }
 
     /// Extract a regex capture group.

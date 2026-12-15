@@ -93,6 +93,9 @@ pub fn project_batches(
     exprs: &[Expr],
     kind: ProjectionKind,
 ) -> Result<Vec<RecordBatch>> {
+    if matches!(kind, ProjectionKind::Select) && super::reduction::is_reduction_projection(exprs) {
+        return Ok(vec![super::reduction::reduce_projection(&batches, exprs)?]);
+    }
     let mut out = Vec::with_capacity(batches.len());
     for batch in batches {
         match kind {
@@ -749,6 +752,9 @@ impl AggState {
     fn new(spec: &AggSpec) -> Result<Self> {
         use crate::expr::AggFunc;
         match spec.func {
+            AggFunc::Implode => Err(DataFrameError::invalid_operation(
+                "grouped implode is unsupported",
+            )),
             AggFunc::Count => Ok(AggState::Count { count: 0 }),
             AggFunc::Mean => Ok(AggState::Mean { sum: 0.0, count: 0 }),
             AggFunc::Sum => {
@@ -775,6 +781,9 @@ impl AggState {
     fn update(&mut self, func: &crate::expr::AggFunc, v: &Scalar, dtype: &DataType) -> Result<()> {
         use crate::expr::AggFunc;
         match func {
+            AggFunc::Implode => Err(DataFrameError::invalid_operation(
+                "grouped implode is unsupported",
+            )),
             AggFunc::Count => {
                 if !matches!(v, Scalar::Null) {
                     if let AggState::Count { count } = self {
@@ -990,6 +999,11 @@ fn build_grouped_batch(
 
     for (agg_idx, a) in aggs.iter().enumerate() {
         let out_dtype = match a.func {
+            crate::expr::AggFunc::Implode => {
+                return Err(DataFrameError::invalid_operation(
+                    "grouped implode is unsupported",
+                ))
+            }
             crate::expr::AggFunc::Count => DataType::Int64,
             crate::expr::AggFunc::Mean => DataType::Float64,
             crate::expr::AggFunc::Sum | crate::expr::AggFunc::Min | crate::expr::AggFunc::Max => {
