@@ -50,25 +50,21 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(preflight.route("refs/heads/main", before, after), "published-reuse")
         self.assertIn("check_published_main_reuse.py", called.call_args.args[0][1])
         evidence.stdout = f"reuse=true\nsource_sha={'c' * 40}\n"
-        with mock.patch.object(preflight.subprocess, "run", side_effect=[evidence,
-                mock.Mock(returncode=0, stdout="production=true\n")]):
+        with mock.patch.object(preflight.subprocess, "run", return_value=evidence):
             self.assertEqual(preflight.route("refs/heads/main", before, after), "product")
         self.assertFalse(preflight.valid_receipt({"reuse": "true", "source_sha": after}, after))
 
     def test_topic_branch_never_uses_release_tag_as_reuse_proof(self):
         before, after = "a" * 40, "b" * 40
-        with mock.patch.object(preflight, "git", return_value=before), \
-             mock.patch.object(preflight.subprocess, "run", return_value=mock.Mock(
-                 returncode=0, stdout="production=true\n")) as called:
+        with mock.patch.object(preflight.subprocess, "run") as called:
             self.assertEqual(preflight.route("refs/heads/topic", before, after), "product")
-        self.assertEqual(called.call_args.args[0][0], "bash")
+        called.assert_not_called()
 
-    def test_process_main_push_keeps_contract_checks(self):
+    def test_unproved_main_push_keeps_product_preflight(self):
         before, after = "a" * 40, "b" * 40
-        with mock.patch.object(preflight.subprocess, "run", side_effect=[
-                mock.Mock(returncode=0, stdout="reuse=false\n"),
-                mock.Mock(returncode=0, stdout="production=false\n")]):
-            self.assertEqual(preflight.route("refs/heads/main", before, after), "process")
+        with mock.patch.object(preflight.subprocess, "run", return_value=mock.Mock(
+                returncode=0, stdout="reuse=false\n")):
+            self.assertEqual(preflight.route("refs/heads/main", before, after), "product")
 
 
 if __name__ == "__main__":

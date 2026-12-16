@@ -4,10 +4,11 @@ Use case fixed on 2026-12-16 before implementation changes.
 
 | ID | Actor and purpose | Trigger and inputs | Expected result | Boundary | Failure behavior | Acceptance |
 | --- | --- | --- | --- | --- | --- | --- |
-| UC-1019-A | Maintainer integrates an already published release into protected main without repeating its product matrix | Actual single merge push `before` and `after`, newly incorporated annotated stable tag, official GitHub Release, public scenario report, complete source-bound CI run, and compared product/build-input trees | Focused process and security checks run; duplicate product jobs skip with an exact-source receipt | All main push workflows | Any missing, ambiguous, stale, or mismatched evidence selects normal product CI | Local positive and negative Git fixtures, workflow contract tests, actual main job inventory on the next eligible release |
+| UC-1019-A | Maintainer integrates an already published release into protected main without repeating its product matrix | Actual single merge push `before` and `after`, newly incorporated annotated stable tag, official GitHub Release, public scenario report, complete source-bound CI run, and compared product/build-input trees | Focused process and security checks run; duplicate product jobs skip with an exact-source receipt | All main push workflows | Missing, ambiguous, stale, or mismatched product evidence selects normal product CI; changes outside product/build inputs retain their own domain checks | Local positive and negative Git fixtures, workflow contract tests, actual main job inventory on the next eligible release |
 | UC-1019-B | Maintainer pushes ordinary product or mixed work | Actual `before` and `after` or PR base/head | Existing product verification runs | PR and main Actions | Release-like names, labels, or tags without complete proof cannot skip work | Fault cases and exact aggregate contract |
 | UC-1019-C | Maintainer pushes workflow or contract changes without using hosted CI as a trial run (added 2026-12-16 before preflight implementation) | Exact local commit, repository pre-push hook, and local or configured SSH toolchain | Run the same deterministic contract command as PR CI before allowing the push | Local checkout or an existing trusted SSH host; hosted CI remains the official record | Missing tools, unreachable host, failed tests, or changed workflow command blocks the push | Local hook failure/success fixtures and a complete contract suite on a capable SSH host |
 | UC-1019-D | Maintainer pushes an already published release merge to main without rerunning product preflight (added 2026-12-16 before local routing implementation) | Actual main target ref, remote `before`, checked-out merge `after`, and existing stable release tag with complete public evidence | Use the same release proof as hosted CI; retain contract checks but skip local product checks only on verified reuse | Repository pre-push hook, not PR topic branches | A tag name alone, stale base, failed remote proof, or changed product input selects ordinary product preflight | Positive and negative route fixtures; actual historical release merge proof; ordinary PR remains product route |
+| UC-1019-F | Maintainer integrates a release with changed files inside a published package (added 2026-12-16 before package-boundary correction) | Stable tag, merge result, and files actually included by a released crate or wheel | Reject verification reuse even if the changed file is a test or example inside the package; continue the owning domain's checks | Release-reuse proof and local pre-push decision | A previous path exemption must not hide changed package bytes | Cargo package list for the historical v0.8.17 merge plus positive/negative Git fixtures |
 
 The existing `vX.Y.Z` tag identifies the qualified source. A second tag on the
 main merge would appear after its push and cannot justify skipping jobs that the
@@ -34,12 +35,12 @@ The release reuse decision requires all of the following:
    and report identity. The aggregate accepts skipped product jobs only when
    the release route was proven for its exact source SHA.
 
-The product/build-input comparison is deliberately conservative. It compares
-the Git mode and blob of root Cargo files and lockfile, toolchain inputs,
-shipped crate sources, vendor and plugin trees, the Nim build script, and its
-toolchain action. Differences from the release tag are accepted only on named
-documentation, workflow, CI, release-process, performance, compatibility,
-parity, example, and test surfaces. Unknown overlay paths select product CI.
+The product/build-input comparison includes every file under publishable crate
+roots, including tests, examples and README files when Cargo packages them.
+It also compares root Cargo files and lockfile, toolchain inputs, vendor and
+plugin trees, the Nim build script, parser asset manifest and toolchain action.
+Changes outside those product/build domains do not become product changes only
+because their paths are new. Their owning workflow contracts still run.
 
 For a verified release merge, main CI retains source classifier fixtures,
 process contracts and security audit. CLI, Python, native compatibility and
@@ -75,7 +76,9 @@ The hook passes the real remote `before` and target ref to the local route. Only
 an actual `main` merge that passes `check_published_main_reuse.py` uses
 `published-reuse`; that route still runs the contract suite and skips the
 local Rustfmt product check. A topic PR, a bare tag, or a failed proof takes
-the ordinary product route when the change classifier reports product inputs.
+the ordinary pre-push route. Domain-specific PR selection is tracked in #965
+and #554; this local release proof does not infer a process category from an
+unlisted path.
 The Rustfmt step uses the same `run-verification.sh fmt` command as PR CI.
 Other product CI jobs remain on their platform-specific GitHub runners.
 
@@ -87,9 +90,13 @@ jobs start on its actual push SHA.
 
 The published v0.8.17 tag peels to `62e890258a775a33f1e7d1fb823a6ac621938a88`.
 The actual post-release merge `ba60238903c579723e809cfbba6188dbcc80f970`
-has first parent `dfcdf0d7623624f7371a553cc262981151319c90`. Running the
-new decision script in a disposable checkout of that merge returned
-`reuse=true`, source SHA `ba602389`, tag `v0.8.17`, complete CI run
-`48931931328`, and public report `run-48962549653-1.json`. The checkout was
-removed. This establishes compatibility with an actual historical release
-merge, but the new workflow's hosted job selection awaits a future release.
+has first parent `dfcdf0d7623624f7371a553cc262981151319c90`. An earlier
+rehearsal incorrectly returned `reuse=true`: it ignored changes to
+`crates/alopex-core/tests/perf_deterministic_regression.rs` and other crate
+tests. `cargo package --list -p alopex-core` on the merged tree confirms that
+file is included in the released crate. The corrected proof must return
+`reuse=false` for this historical merge. Its published tag, full CI run
+`48931931328`, and public report `run-48962549653-1.json` remain valid
+publication evidence, but do not authorize reusing checks for different
+package contents. The first eligible new merge is still needed for the positive
+hosted case.

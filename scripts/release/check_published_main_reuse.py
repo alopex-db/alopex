@@ -14,23 +14,16 @@ from scripts.ci.check_qualification import qualified
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 STABLE = re.compile(r"v(\d+)\.(\d+)\.(\d+)\Z")
-SAFE_PREFIXES = (
-    ".codex/", ".github/workflows/", ".github/ops/",
-    ".github/actions/cargo-deny/", "docs/", "formal/", "scripts/ci/",
-    "scripts/release/", "scripts/performance/", "scripts/compatibility/",
-    "scripts/demo/", "scripts/parity/", "scripts/reference_tests/",
-)
-SAFE_FILES = {"README.md", "RELEASING.md", ".gitignore"}
 BUILD_FILES = {
     "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml",
     "pyproject.toml", "build.rs", ".gitattributes", ".gitmodules",
     "scripts/build-nim-parser.sh",
+    "scripts/release/parser_asset_manifest.py",
 }
 BUILD_PREFIXES = (
     ".cargo/", ".github/actions/setup-nim-parser-toolchain/", "plugins/",
     "vendor/",
 )
-CRATE_NON_BUILD = {"tests", "benches", "examples", "fuzz"}
 
 
 def command(*args: str) -> str:
@@ -66,21 +59,7 @@ def build_input(path: str) -> bool:
         return True
     if path.startswith("crates/"):
         parts = path.split("/")
-        if len(parts) < 3 or parts[1] == "alopex-tools":
-            return False
-        return not (parts[2] in CRATE_NON_BUILD or path.endswith(".md"))
-    return False
-
-
-def safe_overlay(path: str) -> bool:
-    if path in SAFE_FILES or path.startswith(SAFE_PREFIXES):
-        return True
-    if path.startswith("crates/"):
-        parts = path.split("/")
-        return (
-            len(parts) >= 3
-            and (parts[1] == "alopex-tools" or parts[2] in CRATE_NON_BUILD or path.endswith(".md"))
-        )
+        return len(parts) < 3 or parts[1] != "alopex-tools"
     return False
 
 
@@ -90,7 +69,7 @@ def matching_inputs(tag_sha: str, after: str) -> bool:
     for path in released.keys() | merged.keys():
         if released.get(path) == merged.get(path):
             continue
-        if build_input(path) or not safe_overlay(path):
+        if build_input(path):
             return False
     return True
 

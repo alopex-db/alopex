@@ -74,8 +74,10 @@ class PublishedMainReuseTests(unittest.TestCase):
         with chdir(self.repo):
             for path in (
                 "Cargo.toml", "Cargo.lock", "crates/alopex-core/src/lib.rs",
+                "crates/alopex-core/tests/contract.rs", "crates/alopex-core/README.md",
                 "scripts/build-nim-parser.sh", ".github/actions/setup-nim-parser-toolchain/action.yml",
                 "plugins/alopex-py/build.py", "vendor/dependency/src/lib.rs", ".gitattributes",
+                "scripts/release/parser_asset_manifest.py",
             ):
                 with self.subTest(path=path):
                     self.write(path, "not released\n")
@@ -83,11 +85,11 @@ class PublishedMainReuseTests(unittest.TestCase):
                     self.assertFalse(reuse.matching_inputs(self.tag_sha, changed))
                     self.git("reset", "-q", "--hard", self.after)
 
-    def test_unknown_overlay_and_extra_commit_reject_reuse(self):
+    def test_unowned_non_package_overlay_does_not_impersonate_product(self):
         with chdir(self.repo):
             self.write("unknown/driver.sh", "new input\n")
             changed = self.commit("unknown")
-            self.assertFalse(reuse.matching_inputs(self.tag_sha, changed))
+            self.assertTrue(reuse.matching_inputs(self.tag_sha, changed))
             with self.assertRaisesRegex(ValueError, "single release merge"):
                 reuse.incoming_release(self.before, changed)
 

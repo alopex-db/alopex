@@ -136,18 +136,6 @@ def route(target_ref, before, sha):
             fields = dict(line.split("=", 1) for line in proof.stdout.splitlines() if "=" in line)
             if proof.returncode == 0 and valid_receipt(fields, sha):
                 return "published-reuse"
-        base = before
-    else:
-        try:
-            base = git("merge-base", "origin/main", sha)
-        except subprocess.CalledProcessError:
-            return "product"
-    if not re.fullmatch(r"[0-9a-f]{40}", base or "") or base == "0" * 40:
-        return "product"
-    scope = subprocess.run(["bash", "scripts/ci/classify-change-scope.sh", base, sha],
-                           text=True, capture_output=True, check=False)
-    if scope.returncode == 0 and "production=false" in scope.stdout.splitlines():
-        return "process"
     return "product"
 
 
