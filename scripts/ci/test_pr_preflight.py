@@ -20,6 +20,7 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(workflow.count(f"run: {preflight.COMMAND}"), 1)
         self.assertIn("python3 -B -m unittest discover -s scripts/release/tests", shared)
         self.assertIn("python3 scripts/ci/pr-preflight.py --sha", hook)
+        self.assertIn("if [[ ! -f scripts/ci/pr-preflight.py ]]", hook)
         self.assertIn("$local_sha", hook)
 
     def test_unavailable_explicit_host_blocks(self):

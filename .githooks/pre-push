@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
+# Alopex PR contract preflight hook
 set -euo pipefail
+
+# Older worktrees do not contain the gate yet. Leave their existing workflow
+# alone; new branches from main carry this file after integration.
+if [[ ! -f scripts/ci/pr-preflight.py ]]; then
+  exit 0
+fi
 
 head_sha="$(git rev-parse HEAD)"
 tested=false
