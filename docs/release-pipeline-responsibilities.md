@@ -94,6 +94,7 @@ original run/attempt and verifier identity.
 | `ci.yml:build` | Development CI | exact-SHA cross-platform build result |
 | `ci.yml:v08-release-gate` | Development CI | exact-SHA implementation-surface result |
 | `ci.yml:ci-success` | Development CI | required status-only join |
+| `compatibility.yml:domain-scope` | Compatibility | exact-source product domain selection for main push |
 | `main-merge-scope.yml:main-merge-scope` | Development CI | PR-to-main product change scope result (RELEASING.md) |
 | `compatibility.yml:historical-parser` | Extended Verification | historical parser matrix result |
 | `compatibility.yml:historical-contract` | Extended Verification | historical API matrix result |

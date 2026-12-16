@@ -60,10 +60,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Verify change scope classifier
+      - name: Verify domain selection
         run: |
-          bash scripts/ci/test_classify_change_scope.sh
-          python3 -m unittest scripts.ci.test_classify_change_scope
           python3 -m unittest scripts.ci.test_select_verification_domains scripts.ci.test_affected_consumers
           python3 -m unittest scripts.ci.test_check_parser_wire_contract scripts.ci.test_pinned_tool_download scripts.ci.test_candidate_macos_runner_contract scripts.ci.test_verification_stages
       - name: Verify parser source contract guard
@@ -120,26 +118,31 @@ jobs:
           print('security=' + str(value['security']).lower())
           print('production=false')
           print('raw_production=false')
-          print('hnsw_contract=false')
+          print('hnsw_contract=' + str(value['hnsw_contract']).lower())
           PY
             python3 scripts/ci/check_process_intent.py "${EVENT_NAME}" "${PROCESS_LABEL}" "$(SELECTION="${selection}" python3 -c 'import json,os; print(str(json.loads(os.environ["SELECTION"])["product"]).lower())')"
             exit 0
           fi
           printf 'pr_product=false\npr_process=false\npackages=[]\ndomains=[]\n' >> "${GITHUB_OUTPUT}"
-          scope="$(bash scripts/ci/classify-change-scope.sh "${base_sha}" "${GITHUB_SHA}")"
-          production="$(sed -n 's/^production=//p' <<< "${scope}")"
-          python3 scripts/ci/check_process_intent.py "${EVENT_NAME}" "${PROCESS_LABEL}" "${production}"
-          printf 'raw_production=%s\n' "${production}" >> "${GITHUB_OUTPUT}"
-          if [[ "${EVENT_NAME}" == 'push' && "${GITHUB_REF}" == 'refs/heads/main' &&
-                "${production}" == 'true' && "${RELEASE_REUSE}" == 'true' &&
-                "${RELEASE_SOURCE_SHA}" == "${GITHUB_SHA}" ]]; then
-            printf 'production=false\nsecurity=true\nhnsw_contract=false\n' >> "${GITHUB_OUTPUT}"
+          if [[ "${EVENT_NAME}" == 'push' && "${GITHUB_REF}" == 'refs/heads/main' ]]; then
+            if [[ "${RELEASE_REUSE}" == 'true' && "${RELEASE_SOURCE_SHA}" == "${GITHUB_SHA}" ]]; then
+              printf 'raw_production=true\nproduction=false\nsecurity=true\nhnsw_contract=false\n' >> "${GITHUB_OUTPUT}"
+            else
+              selection="$(python3 scripts/ci/select_verification_domains.py "${base_sha}" "${GITHUB_SHA}")"
+              SELECTION="${selection}" python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+          import json
+          import os
+          value = json.loads(os.environ['SELECTION'])
+          product = value['product']
+          print('raw_production=' + str(product).lower())
+          print('production=' + str(product).lower())
+          print('security=' + str(value['security'] or product).lower())
+          print('hnsw_contract=' + str(value['hnsw_contract']).lower())
+          PY
+            fi
           else
-            printf '%s\n' "${scope}" >> "${GITHUB_OUTPUT}"
-          fi
-          # Explicit qualification also covers candidates with process-only last changes.
-          if [[ "${EVENT_NAME}" == 'workflow_dispatch' ]]; then
-            printf 'production=true\nsecurity=true\n' >> "${GITHUB_OUTPUT}"
+            # Candidate and manual qualification must verify the composed source.
+            printf 'raw_production=true\nproduction=true\nsecurity=true\nhnsw_contract=true\n' >> "${GITHUB_OUTPUT}"
           fi
           if [[ "${base_sha}" =~ ^[0-9a-f]{40}$ ]]; then
             python3 scripts/ci/check_parser_wire_contract.py "${base_sha}" "${GITHUB_SHA}"

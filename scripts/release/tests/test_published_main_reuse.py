@@ -182,7 +182,7 @@ class WorkflowRoutingTests(unittest.TestCase):
         self.assertIn("echo 'production=false'", advisory)
         ci = self.job(self.workflow('ci.yml'), 'scope')
         self.assertIn('RELEASE_SOURCE_SHA', ci)
-        self.assertIn("printf 'production=false\\nsecurity=true\\nhnsw_contract=false\\n'", ci)
+        self.assertIn("raw_production=true\\nproduction=false\\nsecurity=true\\nhnsw_contract=false", ci)
 
     def test_contract_only_workflows_remain_active(self):
         for name in ('parity-harness.yml', 'test-env.yml'):

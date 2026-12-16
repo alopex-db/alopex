@@ -220,11 +220,19 @@ class CiWorkflowContractTests(unittest.TestCase):
 
     def trusted_audit_python(self, step_name: str) -> str:
         workflow = self.workflow("trusted-security-audit.yml")
-        step = workflow.split(f"- name: {step_name}\n", maxsplit=1)[1]
-        block = step.split("python3 - <<'PY'\n", maxsplit=1)[1].split(
+        step = workflow.split(f"- name: {step_name}\n", maxsplit=1)[1].split("\n      - name:", maxsplit=1)[0]
+        block = step.rsplit("python3 - <<'PY'\n", maxsplit=1)[1].split(
             "\n          PY", maxsplit=1
         )[0]
         return textwrap.dedent(block)
+
+    def test_trusted_audit_runs_only_for_declared_security_owner(self) -> None:
+        workflow = self.workflow("trusted-security-audit.yml")
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", workflow)
+        self.assertIn("from scripts.ci.select_verification_domains import changed_paths, owners", workflow)
+        self.assertIn("print(str('security' in domains).lower())", workflow)
+        self.assertIn("[[ \"${security}\" == 'true' ]] || exit 0", workflow)
+        self.assertEqual(workflow.count("if: steps.scope.outputs.security == 'true'"), 6)
 
     def run_trusted_audit_python(
         self, step_name: str, directory: Path, head: str
@@ -600,12 +608,11 @@ class CiWorkflowContractTests(unittest.TestCase):
             "formal/release-report/**",
         ):
             self.assertIn(path, process)
-            self.assertIn(path, compatibility)
-        scope = (REPOSITORY_ROOT / "scripts/ci/classify_change_scope.py").read_text()
-        self.assertIn("bash scripts/ci/classify-change-scope.sh", ci)
-        for path in (".github/workflows/", "scripts/parity/runner/"):
+        scope = (REPOSITORY_ROOT / "scripts/ci/select_verification_domains.py").read_text()
+        self.assertIn("scripts/ci/select_verification_domains.py", ci)
+        for path in (".github/workflows/", "scripts/parity/"):
             self.assertIn(path, scope)
-        self.assertNotIn('"scripts/release/",', scope)
+        self.assertIn('"scripts/release/"', scope)
         self.assertIn("name: Change scope", ci)
         self.assertIn("needs: [scope]", ci)
         self.assertIn("needs.scope.outputs.production == 'true'", ci)
@@ -616,18 +623,10 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertEqual(scoped["process-checks"], "success")
         self.assertTrue(all(value == "skipped" for name, value in scoped.items() if name not in {"release-reuse", "scope", "process-checks"}))
         self.assertIn("python3 scripts/ci/check_process_docs.py", ci)
-        from scripts.ci.classify_change_scope import HNSW_FILES, PROCESS_FILES, is_process_path
-        for path in PROCESS_FILES | HNSW_FILES:
-            if path.startswith((".github/workflows/", "scripts/release/", "scripts/parity/")):
-                continue
-            self.assertGreaterEqual(compatibility.count(f"'{path}'"), 1, path)
-        for pattern in ("scripts/performance/issue681_*", "scripts/performance/tests/test_issue681_*"):
-            self.assertGreaterEqual(compatibility.count(f"'{pattern}'"), 1, pattern)
         self.assertNotIn(".github/workflows/alopex-cli.yml", self.workflow("alopex-cli.yml"))
         self.assertNotIn(".github/workflows/alopex-py.yml", self.workflow("alopex-py.yml"))
-        self.assertFalse(is_process_path(".github/workflows/release-process.yml"))
-        self.assertFalse(is_process_path(".github/workflows/release.yml"))
-        self.assertIn("paths-ignore:", compatibility)
+        self.assertNotIn("paths-ignore:", compatibility)
+        self.assertIn("needs.domain-scope.outputs.product == 'true'", compatibility)
         self.assertIn("bash scripts/ci/run-verification.sh contracts", process)
         shared = (REPOSITORY_ROOT / "scripts/ci/run-verification.sh").read_text()
         self.assertIn("python3 -B -m unittest discover -s scripts/release/tests", shared)
@@ -638,15 +637,14 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("cargo test", process)
         self.assertNotIn("pull_request:", stress)
         self.assertNotIn("release-process-contract:", ci)
-        self.assertIn('"scripts/parity/runner/"', scope)
-        self.assertGreaterEqual(compatibility.count("scripts/parity/**"), 1)
+        self.assertIn('"scripts/parity/"', scope)
         self.assertGreaterEqual(parity.count("scripts/parity/**"), 2)
         self.assertIn("scripts.parity.test_compat_fixture_contract", parity)
         self.assertNotIn("cargo test", parity)
 
     def test_hnsw_harness_contract_is_scoped_and_joined_without_raw_logs(self) -> None:
         workflow = self.workflow("ci.yml")
-        scope = (REPOSITORY_ROOT / "scripts/ci/classify_change_scope.py").read_text()
+        scope = (REPOSITORY_ROOT / "scripts/ci/select_verification_domains.py").read_text()
         job = workflow.split("  hnsw-contract:", maxsplit=1)[1].split(
             "\n  fmt:", maxsplit=1
         )[0]
@@ -675,15 +673,14 @@ class CiWorkflowContractTests(unittest.TestCase):
         persist = advisory.split("  persist:", 1)[1].split("\n  persist-public-record:", 1)[0]
         public = advisory.split("  persist-public-record:", 1)[1]
         self.assertIn("github.event.before", scope)
-        self.assertIn("scripts/ci/classify-change-scope.sh", scope)
+        self.assertIn("scripts/ci/select_verification_domains.py", scope)
         self.assertIn("refs/heads/main", scope)
         self.assertIn("needs: scope", measure)
         self.assertIn("needs.scope.outputs.production == 'true'", measure)
         for job in (persist, public):
             self.assertIn("needs: [scope, measure]", job)
             self.assertIn("needs.scope.outputs.production == 'true'", job)
-        from scripts.ci.classify_change_scope import is_process_path
-        self.assertTrue(is_process_path(".github/workflows/alopex-py-advisory.yml"))
+        self.assertIn("scripts/ci/select_verification_domains.py", scope)
 
     def test_workflows_do_not_clone_an_unpinned_chirps_checkout(self) -> None:
         for workflow_path in WORKFLOW_DIR.glob("*.yml"):

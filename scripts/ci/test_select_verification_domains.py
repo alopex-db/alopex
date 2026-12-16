@@ -40,7 +40,7 @@ class DomainSelectionTests(unittest.TestCase):
         head = self.commit("change package", "crate:example")
         self.assertEqual(select(self.repo, self.base, head), {
             "domains": ["crate:example"], "packages": ["example"],
-            "product": True, "security": False,
+            "product": True, "security": False, "hnsw_contract": False,
         })
 
     def test_unpublished_package_and_docs_have_separate_owners(self):
@@ -84,6 +84,24 @@ class DomainSelectionTests(unittest.TestCase):
         head = self.commit("docs without declaration", "")
         with self.assertRaisesRegex(ValueError, "trailer is required"):
             select(self.repo, self.base, head)
+
+    def test_main_merge_reads_declaration_from_second_parent(self):
+        main_branch = self.git("branch", "--show-current")
+        self.git("checkout", "-qb", "feature")
+        self.put("docs/guide.md", "Merged guide\n")
+        self.commit("document change", "docs")
+        self.git("checkout", "-q", main_branch)
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "merge", "--no-ff", "-qm", "merge feature", "feature")
+        merge = self.git("rev-parse", "HEAD")
+        self.assertEqual(select(self.repo, self.base, merge)["domains"], ["docs"])
+
+    def test_hnsw_harness_selects_bounded_contract_without_product(self):
+        self.put("scripts/performance/phase_rss.py", "print('sample')\n")
+        head = self.commit("harness", "harness")
+        result = select(self.repo, self.base, head)
+        self.assertTrue(result["hnsw_contract"])
+        self.assertFalse(result["product"])
 
 
 if __name__ == "__main__":

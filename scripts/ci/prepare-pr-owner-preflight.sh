@@ -4,6 +4,11 @@ set -euo pipefail
 preflight_temp="${1:?temporary directory required}"
 preflight_python="${2:?Python 3.11 required}"
 export PATH="${HOME}/.nimble/bin:${PATH}"
+# choosenim's shim reads HOME; the exact compiler must also work when the
+# official action isolates HOME while building its pinned Nimble binary.
+if [[ -x "${HOME}/.choosenim/toolchains/nim-2.2.10/bin/nim" ]]; then
+  export PATH="${HOME}/.choosenim/toolchains/nim-2.2.10/bin:${PATH}"
+fi
 if [[ "$(nim --version | sed -n 's/.*Version \([0-9][0-9.]*\).*/\1/p' | head -1)" != '2.2.10' ]]; then
   echo 'Nim 2.2.10 is required for package preflight' >&2
   exit 2

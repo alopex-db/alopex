@@ -135,14 +135,22 @@ class StageTests(unittest.TestCase):
             with self.subTest(owner=owner):
                 ordinary = {'release-reuse': {'result': 'success', 'outputs': {'reuse': 'false'}}}
                 ordinary.update({name: {'result': 'success'} for name in names})
+                if owner == 'compatibility':
+                    ordinary['domain-scope'] = {'result': 'success', 'outputs': {'product': 'true', 'source_sha': SHA}}
                 self.assertTrue(validate_reused_jobs(ordinary, owner, SHA))
-                pr = copy.deepcopy(ordinary)
-                pr['release-reuse'] = {'result': 'success', 'outputs': {'reuse': 'false'}}
-                self.assertTrue(validate_reused_jobs(pr, owner, SHA, 'pull_request', 'refs/pull/1/merge'))
-                self.assertTrue(validate_reused_jobs(pr, owner, SHA))
+                if owner != 'compatibility':
+                    pr = copy.deepcopy(ordinary)
+                    self.assertTrue(validate_reused_jobs(pr, owner, SHA, 'pull_request', 'refs/pull/1/merge'))
+                self.assertTrue(validate_reused_jobs(ordinary, owner, SHA))
                 released = {'release-reuse': {'result': 'success', 'outputs': receipt}}
                 released.update({name: {'result': 'skipped'} for name in names})
+                if owner == 'compatibility':
+                    released['domain-scope'] = {'result': 'success', 'outputs': {'product': 'false', 'source_sha': SHA}}
                 self.assertTrue(validate_reused_jobs(released, owner, SHA))
+                if owner == 'compatibility':
+                    process = copy.deepcopy(released)
+                    process['release-reuse']['outputs'] = {'reuse': 'false'}
+                    self.assertTrue(validate_reused_jobs(process, owner, SHA))
                 for name in names:
                     changed = copy.deepcopy(released)
                     changed[name]['result'] = 'success'
@@ -159,10 +167,10 @@ class StageTests(unittest.TestCase):
         jobs = dict(re.findall(r'\n  ([a-z][a-z0-9-]*):\n(.*?)(?=\n  [a-z][a-z0-9-]*:\n|\Z)', source, re.S))
         for name in HEAVY:
             self.assertIn("if: needs.scope.outputs.production == 'true' && github.event_name != 'pull_request'", jobs[name])
-        self.assertIn("printf 'production=true\\nsecurity=true\\n'", jobs['scope'])
+        self.assertIn("raw_production=true\\nproduction=true\\nsecurity=true", jobs['scope'])
         self.assertIn("types: [opened, synchronize, reopened, labeled, unlabeled]", source)
         self.assertIn("contains(github.event.pull_request.labels.*.name, 'development-process')", jobs['scope'])
-        self.assertIn('scripts/ci/check_process_intent.py "${EVENT_NAME}" "${PROCESS_LABEL}" "${production}"', jobs['scope'])
+        self.assertIn('scripts/ci/check_process_intent.py "${EVENT_NAME}" "${PROCESS_LABEL}"', jobs['scope'])
         self.assertIn("EVENT_NAME}\" == 'workflow_dispatch'", jobs['scope'])
         self.assertIn('CI_NEEDS: ${{ toJSON(needs) }}', jobs['ci-success'])
         self.assertIn('uses: ./.github/workflows/published-main-reuse.yml', jobs['release-reuse'])
@@ -171,6 +179,7 @@ class StageTests(unittest.TestCase):
         self.assertIn("github.event_name == 'pull_request' && needs.scope.outputs.pr_product == 'true'", jobs['pr-owner'])
         self.assertIn("needs.scope.outputs.production == 'true' && github.event_name != 'pull_request'", jobs['build'])
         self.assertIn('scripts/ci/select_verification_domains.py', jobs['scope'])
+        self.assertNotIn('scripts/ci/classify-change-scope.sh "${base_sha}"', jobs['scope'])
         shared = (ROOT / 'scripts/ci/run-verification.sh').read_text()
         for literal in ('cargo test --workspace --features lane_ci --timings',
                         'cargo llvm-cov --workspace --features lane_ci --lcov --output-path lcov.info -- --skip e2e_',

@@ -82,13 +82,11 @@ class BuildResponsibilityContractTests(unittest.TestCase):
             "CARGO_TARGET_DIR: ${{ github.workspace }}/target/historical-${{ matrix.gate }}",
             compatibility,
         )
-        regular_event_guard = (
-            "(github.event_name == 'push' || github.event_name == 'pull_request')"
-        )
         native = compatibility.split("  native:\n", 1)[1].split("\n  wasm:", 1)[0]
         wasm = compatibility.split("  wasm:\n", 1)[1]
-        self.assertIn(regular_event_guard, native)
-        self.assertIn(regular_event_guard, wasm)
+        for job in (native, wasm):
+            self.assertIn("github.event_name == 'push'", job)
+            self.assertIn("needs.domain-scope.outputs.product == 'true'", job)
         windows_full = compatibility.split("  current-windows-full:\n", 1)[1].split(
             "\n  native:", 1
         )[0]

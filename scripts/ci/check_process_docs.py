@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check formatting and local links in the process documentation allowlist."""
+"""Check formatting and local links in development process documents."""
 
 import re
 import sys
@@ -7,11 +7,14 @@ from pathlib import Path
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
-from scripts.ci.classify_change_scope import PROCESS_FILES
-
-
-DOCS = sorted(path for path in PROCESS_FILES if path.endswith(".md"))
+DOCS = (
+    "docs/ci-build-responsibility.md",
+    "docs/operations/issue1014-process-routing.md",
+    "docs/operations/issue1019-published-main-reuse.md",
+    "docs/operations/issue965-domain-verification.md",
+    "docs/reference-compatibility-development-policy.md",
+    "docs/release-pipeline-responsibilities.md",
+)
 LINK = re.compile(r"(?<!!)\[[^]]+\]\(([^)]+)\)")
 
 

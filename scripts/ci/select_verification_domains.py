@@ -21,6 +21,7 @@ DOC_ROOT = {"README.md", "RELEASING.md", "LICENSE", "CHANGELOG.md"}
 RELEASE_WORKFLOWS = {"release.yml", "alopex-py-release.yml",
                      "published-main-reuse.yml", "public-release-verification.yml",
                      "public-release-embedded-recheck.yml", "publish-public-report.yml"}
+HNSW_PATHS = {"scripts/performance/phase_rss.py", "scripts/performance/tests/test_phase_rss.py"}
 HARNESS_SCRIPTS = {
     "scripts/bench_v074_scalar_compare.sh", "scripts/container-ci.sh",
     "scripts/host_resources.py", "scripts/local-ci.sh", "scripts/output_budget.py",
@@ -159,7 +160,12 @@ def select(repo: Path, base: str, head: str) -> dict[str, object]:
     packages = sorted(domain.removeprefix("crate:") for domain in observed if domain.startswith("crate:"))
     return {"domains": sorted(observed), "packages": packages,
             "product": bool(packages or "build" in observed),
-            "security": "security" in observed}
+            "security": "security" in observed,
+            "hnsw_contract": any(path in HNSW_PATHS or
+                                 path.startswith(("scripts/performance/issue681_",
+                                                  "scripts/performance/tests/test_issue681_",
+                                                  ".github/workflows/issue681-"))
+                                 for path in paths)}
 
 
 def main() -> int:
