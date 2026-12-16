@@ -6,8 +6,8 @@ mod catalog;
 pub(crate) mod cluster;
 mod config;
 mod dataframe;
-mod dataframe_unpivot;
 mod dataframe_fill;
+mod dataframe_unpivot;
 mod results;
 
 pub use catalog::{PyCatalogInfo, PyColumnInfo, PyNamespaceInfo, PyTableInfo};
