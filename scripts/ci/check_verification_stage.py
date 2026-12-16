@@ -18,7 +18,7 @@ def expected_results(event, production, security, hnsw, ref='refs/heads/main'):
     if event == 'workflow_dispatch' and production != 'true':
         raise ValueError('composition must run full verification')
     result = dict.fromkeys(JOBS, 'skipped')
-    result['release-reuse'] = 'success' if event == 'push' and ref == 'refs/heads/main' else 'skipped'
+    result['release-reuse'] = 'success'
     result['scope'] = 'success'
     result['process-checks'] = 'success' if production == 'false' else 'skipped'
     result['hnsw-contract'] = 'success' if hnsw == 'true' else 'skipped'
@@ -37,15 +37,15 @@ def validate(needs, event, source_sha=None, ref='refs/heads/main'):
         if source_sha is not None and scope['source_sha'] != source_sha:
             return False
         release_job = needs['release-reuse']
-        expected_release = 'success' if event == 'push' and ref == 'refs/heads/main' else 'skipped'
+        expected_release = 'success'
         if release_job['result'] != expected_release:
             return False
         reuse = release_job.get('outputs', {})
-        if expected_release == 'success' and reuse.get('reuse') not in ('true', 'false'):
+        if reuse.get('reuse') not in ('true', 'false'):
             return False
         if reuse.get('reuse') == 'true':
             if (
-                expected_release != 'success' or event != 'push' or scope['production'] != 'false'
+                event != 'push' or ref != 'refs/heads/main' or scope['production'] != 'false'
                 or scope['raw_production'] != 'true'
                 or scope['security'] != 'true' or scope['hnsw_contract'] != 'false'
                 or reuse['source_sha'] != scope['source_sha']

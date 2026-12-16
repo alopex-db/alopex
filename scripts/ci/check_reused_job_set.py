@@ -19,22 +19,22 @@ def validate(needs, owner, source_sha, event='push', ref='refs/heads/main'):
         if set(needs) != {"release-reuse", *expected}:
             return False
         release = needs["release-reuse"]
-        expected_release = "success" if event == "push" and ref == "refs/heads/main" else "skipped"
+        expected_release = "success"
         if release["result"] != expected_release:
             return False
         proof = release.get("outputs", {})
-        if expected_release == "success" and proof.get("reuse") not in {"true", "false"}:
+        if proof.get("reuse") not in {"true", "false"}:
             return False
         if proof.get("reuse") == "true":
             return (
-                expected_release == "success" and proof["source_sha"] == source_sha
+                event == "push" and ref == "refs/heads/main" and proof["source_sha"] == source_sha
                 and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", proof["release_tag"]) is not None
                 and re.fullmatch(r"[0-9a-f]{40}", proof["release_sha"]) is not None
                 and re.fullmatch(r"[1-9][0-9]*", proof["qualification_run"]) is not None
                 and re.fullmatch(r"run-[0-9]+-[0-9]+\.json", proof["report"]) is not None
                 and all(needs[name]["result"] == "skipped" for name in expected)
             )
-        return (expected_release == "skipped" or proof["reuse"] == "false") and all(
+        return proof["reuse"] == "false" and all(
             needs[name]["result"] == "success" for name in expected
         )
     except (KeyError, TypeError):

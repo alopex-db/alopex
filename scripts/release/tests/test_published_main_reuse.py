@@ -151,6 +151,8 @@ class WorkflowRoutingTests(unittest.TestCase):
                 source = self.workflow(name)
                 owner = self.job(source, 'release-reuse')
                 self.assertIn('uses: ./.github/workflows/published-main-reuse.yml', owner)
+                self.assertNotIn('    if:', owner)
+                self.assertIn("enabled: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}", owner)
                 self.assertIn("github.ref == 'refs/heads/main'", owner)
                 self.assertIn('before: ${{ github.event.before }}', owner)
                 self.assertIn('after: ${{ github.sha }}', owner)

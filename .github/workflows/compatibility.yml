@@ -91,13 +91,12 @@ env:
 
 jobs:
   release-reuse:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     uses: ./.github/workflows/published-main-reuse.yml
     permissions:
       contents: read
       actions: read
     with:
-      enabled: true
+      enabled: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       before: ${{ github.event.before }}
       after: ${{ github.sha }}
 

@@ -83,7 +83,7 @@ class BuildResponsibilityContractTests(unittest.TestCase):
             compatibility,
         )
         regular_event_guard = (
-            "if: github.event_name == 'push' || github.event_name == 'pull_request'"
+            "(github.event_name == 'push' || github.event_name == 'pull_request')"
         )
         native = compatibility.split("  native:\n", 1)[1].split("\n  wasm:", 1)[0]
         wasm = compatibility.split("  wasm:\n", 1)[1]

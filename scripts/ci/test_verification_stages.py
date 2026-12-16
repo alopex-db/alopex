@@ -33,12 +33,12 @@ class StageTests(unittest.TestCase):
     def test_literal_stage_owners(self):
         pr = expected_results('pull_request', 'true', 'true', 'false')
         self.assertEqual({name for name, value in pr.items() if value == 'skipped'},
-                         {'release-reuse', 'process-checks', 'hnsw-contract', 'clippy-beta', 'test', 'coverage', 'v08-release-gate'})
+                         {'process-checks', 'hnsw-contract', 'clippy-beta', 'test', 'coverage', 'v08-release-gate'})
         full = expected_results('push', 'true', 'true', 'true')
         self.assertEqual({name for name, value in full.items() if value == 'skipped'}, {'process-checks'})
         with self.assertRaises(ValueError):
             expected_results('workflow_dispatch', 'false', 'true', 'false')
-        self.assertEqual(expected_results('push', 'true', 'true', 'false', 'refs/heads/integration/v0.8.18-candidate')['release-reuse'], 'skipped')
+        self.assertEqual(expected_results('push', 'true', 'true', 'false', 'refs/heads/integration/v0.8.18-candidate')['release-reuse'], 'success')
 
     def test_every_dependency_failure_skip_and_omission_is_rejected(self):
         for event, product in (('push', 'true'), ('push', 'false'), ('workflow_dispatch', 'true'), ('pull_request', 'true'), ('pull_request', 'false')):
@@ -109,9 +109,9 @@ class StageTests(unittest.TestCase):
                 ordinary.update({name: {'result': 'success'} for name in names})
                 self.assertTrue(validate_reused_jobs(ordinary, owner, SHA))
                 pr = copy.deepcopy(ordinary)
-                pr['release-reuse'] = {'result': 'skipped'}
+                pr['release-reuse'] = {'result': 'success', 'outputs': {'reuse': 'false'}}
                 self.assertTrue(validate_reused_jobs(pr, owner, SHA, 'pull_request', 'refs/pull/1/merge'))
-                self.assertFalse(validate_reused_jobs(pr, owner, SHA))
+                self.assertTrue(validate_reused_jobs(pr, owner, SHA))
                 released = {'release-reuse': {'result': 'success', 'outputs': receipt}}
                 released.update({name: {'result': 'skipped'} for name in names})
                 self.assertTrue(validate_reused_jobs(released, owner, SHA))
