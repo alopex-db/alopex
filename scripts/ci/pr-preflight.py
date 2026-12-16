@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Run the committed PR contract command before a hosted CI push."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+
+COMMAND = "bash scripts/ci/run-verification.sh contracts"
+PROBE = r'''set -eu
+command -v bash >/dev/null
+command -v git >/dev/null
+command -v tar >/dev/null
+command -v ruby >/dev/null
+command -v cargo >/dev/null
+py="$(command -v python3 || true)"
+if ! { test -n "$py" && "$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; }; then
+  uv="$(command -v uv || true)"
+  for candidate in /opt/homebrew/bin/uv /usr/local/bin/uv; do
+    if test -z "$uv" && test -x "$candidate"; then uv="$candidate"; fi
+  done
+  test -n "$uv"
+  py="$("$uv" python find --no-python-downloads 3.11)"
+fi
+"$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))'
+printf '%s\n' "$py"
+'''
+RUN = r'''set -eu
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/alopex-pr-preflight.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/repo" "$tmp/bin"
+tar -xf - -C "$tmp/repo"
+ln -s "$1" "$tmp/bin/python"
+ln -s "$1" "$tmp/bin/python3"
+export PATH="$tmp/bin:$PATH"
+cd "$tmp/repo"
+git init -q
+git add -A
+git -c user.name=Preflight -c user.email=preflight@localhost \
+  -c core.hooksPath=/dev/null commit -qm snapshot
+test "$(git show HEAD:.github/workflows/release-process.yml | grep -Fc 'run: bash scripts/ci/run-verification.sh contracts')" -eq 1
+bash scripts/ci/run-verification.sh contracts
+'''
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True).strip()
+
+
+def ssh_hosts():
+    config = Path.home() / ".ssh/config"
+    if not config.is_file():
+        return []
+    hosts = []
+    for line in config.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"\s*Host\s+(.+)", line, re.IGNORECASE)
+        if match:
+            for host in match.group(1).split():
+                if not any(char in host for char in "*?!") and host not in hosts:
+                    hosts.append(host)
+    return hosts
+
+
+def probe(prefix):
+    try:
+        command = [*prefix, f"sh -c {shlex.quote(PROBE)}"] if prefix else ["sh", "-c", PROBE]
+        result = subprocess.run(command, text=True, errors="replace",
+                                capture_output=True, timeout=10, check=True)
+        return result.stdout.strip().splitlines()[-1]
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, IndexError):
+        return None
+
+
+def choose_runner(explicit):
+    local = probe([])
+    if local and not explicit:
+        return [], local
+    configured = explicit or os.environ.get("ALOPEX_PR_PREFLIGHT_SSH") or \
+        subprocess.run(["git", "config", "--get", "alopex.preflightHost"],
+                       text=True, capture_output=True).stdout.strip()
+    candidates = [configured] if configured else ssh_hosts()
+    for host in candidates:
+        if not host or host.startswith("-"):
+            continue
+        prefix = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+                  "-o", "StrictHostKeyChecking=yes", host]
+        py = probe(prefix)
+        if py:
+            return prefix, py
+    raise RuntimeError("no local or configured SSH host has Python 3.11+, Ruby and Cargo")
+
+
+def check_workflow(sha):
+    workflow = git("show", f"{sha}:.github/workflows/release-process.yml")
+    if workflow.count(f"run: {COMMAND}") != 1:
+        raise RuntimeError("release contract workflow no longer calls the shared command")
+    git("cat-file", "-e", f"{sha}:scripts/ci/run-verification.sh")
+
+
+def run(sha, runner, python):
+    common = Path(git("rev-parse", "--git-common-dir")).resolve()
+    logdir = common / "preflight-logs"
+    logdir.mkdir(mode=0o700, exist_ok=True)
+    log = logdir / f"{sha}.log"
+    archive = subprocess.Popen(["git", "archive", "--format=tar", sha],
+                               stdout=subprocess.PIPE)
+    command = ([*runner, f"sh -c {shlex.quote(RUN)} preflight {shlex.quote(python)}"]
+               if runner else ["sh", "-c", RUN, "preflight", python])
+    try:
+        with log.open("wb") as output:
+            result = subprocess.run(command, stdin=archive.stdout, stdout=output,
+                                    stderr=subprocess.STDOUT, check=False)
+    finally:
+        archive.stdout.close()
+    archive_status = archive.wait()
+    if archive_status or result.returncode:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+        print("\n".join(lines[-35:]), file=sys.stderr)
+        raise RuntimeError(f"preflight failed (archive={archive_status}, test={result.returncode}); log: {log}")
+    print(f"PR contract preflight passed for {sha}; log: {log}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sha", default="HEAD", help="exact commit to test")
+    parser.add_argument("--ssh", help="use this trusted SSH alias")
+    args = parser.parse_args()
+    try:
+        sha = git("rev-parse", "--verify", f"{args.sha}^{{commit}}")
+        check_workflow(sha)
+        runner, python = choose_runner(args.ssh)
+        run(sha, runner, python)
+    except (OSError, subprocess.CalledProcessError, RuntimeError) as error:
+        print(f"PR contract preflight blocked: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

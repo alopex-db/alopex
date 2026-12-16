@@ -6,6 +6,7 @@ Use case fixed on 2026-12-16 before implementation changes.
 | --- | --- | --- | --- | --- | --- | --- |
 | UC-1019-A | Maintainer integrates an already published release into protected main without repeating its product matrix | Actual single merge push `before` and `after`, newly incorporated annotated stable tag, official GitHub Release, public scenario report, complete source-bound CI run, and compared product/build-input trees | Focused process and security checks run; duplicate product jobs skip with an exact-source receipt | All main push workflows | Any missing, ambiguous, stale, or mismatched evidence selects normal product CI | Local positive and negative Git fixtures, workflow contract tests, actual main job inventory on the next eligible release |
 | UC-1019-B | Maintainer pushes ordinary product or mixed work | Actual `before` and `after` or PR base/head | Existing product verification runs | PR and main Actions | Release-like names, labels, or tags without complete proof cannot skip work | Fault cases and exact aggregate contract |
+| UC-1019-C | Maintainer pushes workflow or contract changes without using hosted CI as a trial run (added 2026-12-16 before preflight implementation) | Exact local commit, repository pre-push hook, and local or configured SSH toolchain | Run the same deterministic contract command as PR CI before allowing the push | Local checkout or an existing trusted SSH host; hosted CI remains the official record | Missing tools, unreachable host, failed tests, or changed workflow command blocks the push | Local hook failure/success fixtures and a complete contract suite on a capable SSH host |
 
 The existing `vX.Y.Z` tag identifies the qualified source. A second tag on the
 main merge would appear after its push and cannot justify skipping jobs that the
@@ -57,6 +58,17 @@ output permits product jobs to run and prevents a green aggregate; an ordinary
    consumer contracts. Parse all workflow YAML and check the committed diff.
 3. Hosted PR CI for the implementation. After the next eligible public release
    merge, enumerate all exact main push runs and jobs before closing #1019.
+
+For contract and workflow changes, install the repository's pre-push hook with
+`bash scripts/ci/install-prepush-hook.sh`. It runs the same
+`scripts/ci/run-verification.sh contracts` command as the Release Process
+Contract PR job against a clean archive of the commit being pushed. The gate
+requires Python 3.11+, Ruby and Cargo locally or on a reachable SSH alias in
+the user's SSH configuration. It discovers a capable alias automatically; the
+optional `alopex.preflightHost` Git setting pins one. Missing capability, a
+changed workflow command, or a failed test blocks the push and keeps a local
+log. The GitHub runner remains the source of official CI evidence and runs its
+platform-specific product jobs independently.
 
 Rollback uses a protected-main PR reverting the routing change. Missing proof
 always restores the prior product CI job set, so a rollback must confirm those

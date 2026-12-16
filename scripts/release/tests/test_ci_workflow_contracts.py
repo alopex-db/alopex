@@ -627,7 +627,13 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertFalse(is_process_path(".github/workflows/release-process.yml"))
         self.assertFalse(is_process_path(".github/workflows/release.yml"))
         self.assertIn("paths-ignore:", compatibility)
-        self.assertIn("python -m unittest discover -s scripts/release/tests", process)
+        self.assertIn("bash scripts/ci/run-verification.sh contracts", process)
+        shared = (REPOSITORY_ROOT / "scripts/ci/run-verification.sh").read_text()
+        self.assertIn("python3 -B -m unittest discover -s scripts/release/tests", shared)
+        for script in ("test_safe_tag.sh", "test_prepare_python_release.sh",
+                       "test_verify_release_reporting.sh", "test_verify_release_rootless_mount.sh",
+                       "test_verify_release_join.sh"):
+            self.assertIn(f"bash scripts/release/tests/{script}", shared)
         self.assertNotIn("cargo test", process)
         self.assertNotIn("pull_request:", stress)
         self.assertNotIn("release-process-contract:", ci)

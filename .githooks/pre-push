@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+head_sha="$(git rev-parse HEAD)"
+tested=false
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [[ "$local_ref" == refs/heads/* ]] || continue
+  [[ "$local_sha" != 0000000000000000000000000000000000000000 ]] || continue
+  if [[ "$local_sha" != "$head_sha" ]]; then
+    echo "PR preflight requires pushing the checked-out HEAD ($head_sha)" >&2
+    exit 1
+  fi
+  if [[ "$tested" == false ]]; then
+    python3 scripts/ci/pr-preflight.py --sha "$local_sha"
+    tested=true
+  fi
+done

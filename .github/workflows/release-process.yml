@@ -77,13 +77,7 @@ jobs:
           python3 scripts/release/classify_parser_changes.py \
             "${base_sha}" "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
       - name: Verify workflow and report contracts
-        run: |
-          python -m unittest discover -s scripts/release/tests -p 'test_*.py'
-          bash scripts/release/tests/test_safe_tag.sh
-          bash scripts/release/tests/test_prepare_python_release.sh
-          bash scripts/release/tests/test_verify_release_reporting.sh
-          bash scripts/release/tests/test_verify_release_rootless_mount.sh
-          bash scripts/release/tests/test_verify_release_join.sh
+        run: bash scripts/ci/run-verification.sh contracts
 
   parser-host:
     name: Parser asset host contract (${{ matrix.os }})

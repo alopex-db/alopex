@@ -8,7 +8,13 @@ case "${profile}" in
   contracts)
     bash scripts/ci/test_classify_change_scope.sh
     python3 -B -m unittest scripts.ci.test_check_parser_wire_contract scripts.ci.test_pinned_tool_download scripts.ci.test_candidate_macos_runner_contract scripts.ci.test_verification_stages
+    python3 -B -m unittest scripts.ci.test_pr_preflight
     python3 -B -m unittest discover -s scripts/release/tests -p 'test_*.py'
+    bash scripts/release/tests/test_safe_tag.sh
+    bash scripts/release/tests/test_prepare_python_release.sh
+    bash scripts/release/tests/test_verify_release_reporting.sh
+    bash scripts/release/tests/test_verify_release_rootless_mount.sh
+    bash scripts/release/tests/test_verify_release_join.sh
     ;;
   clippy) exec cargo clippy --all-targets --all-features -- -D warnings ;;
   workspace) exec cargo test --workspace --features lane_ci --timings ;;
