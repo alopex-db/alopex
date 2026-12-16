@@ -628,6 +628,32 @@ impl PyDataFrame {
             .map_err(dataframe_err)
     }
 
+    #[pyo3(signature = (subset=None, *, keep="any", maintain_order=false))]
+    fn unique(
+        &self,
+        subset: Option<&Bound<'_, PyAny>>,
+        keep: &str,
+        maintain_order: bool,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        reject_non_default(!matches!(keep, "first" | "any"), "unique keep policy")?;
+        // First-seen order also satisfies the unspecified-order contract.
+        let _ = maintain_order;
+        let subset = subset
+            .map(|value| {
+                if let Ok(name) = value.extract::<String>() {
+                    Ok(vec![name])
+                } else {
+                    value.extract::<Vec<String>>()
+                }
+            })
+            .transpose()?;
+        self.inner
+            .unique(subset)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
     fn null_count(&self) -> PyResult<Self> {
         self.ensure_access()?;
         if self.inner.width() == 0 {
@@ -1098,6 +1124,13 @@ impl PyExpr {
     fn null_count(&self) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.null_count(),
+            control: self.control.clone(),
+        })
+    }
+
+    fn n_unique(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.n_unique(),
             control: self.control.clone(),
         })
     }

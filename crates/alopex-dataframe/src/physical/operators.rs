@@ -874,6 +874,9 @@ impl AggState {
         use crate::expr::AggFunc;
         match spec.func {
             AggFunc::Count => Ok(AggState::Count { count: 0 }),
+            AggFunc::NUnique => Err(DataFrameError::invalid_operation(
+                "n_unique requires typed reductions",
+            )),
             AggFunc::NullCount => Ok(AggState::NullCount { count: 0 }),
             AggFunc::Mean => Ok(AggState::Mean { sum: 0.0, count: 0 }),
             AggFunc::Sum => {
@@ -900,6 +903,9 @@ impl AggState {
     fn update(&mut self, func: &crate::expr::AggFunc, v: &Scalar, dtype: &DataType) -> Result<()> {
         use crate::expr::AggFunc;
         match func {
+            AggFunc::NUnique => Err(DataFrameError::invalid_operation(
+                "n_unique requires typed reductions",
+            )),
             AggFunc::NullCount => {
                 if let AggState::NullCount { count } = self {
                     if matches!(v, Scalar::Null) {
@@ -1126,7 +1132,7 @@ fn build_grouped_batch(
     for (agg_idx, a) in aggs.iter().enumerate() {
         let out_dtype = match a.func {
             crate::expr::AggFunc::Count => DataType::Int64,
-            crate::expr::AggFunc::NullCount => DataType::UInt32,
+            crate::expr::AggFunc::NUnique | crate::expr::AggFunc::NullCount => DataType::UInt32,
             crate::expr::AggFunc::Mean => DataType::Float64,
             crate::expr::AggFunc::Sum | crate::expr::AggFunc::Min | crate::expr::AggFunc::Max => {
                 a.dtype.clone()

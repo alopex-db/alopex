@@ -845,6 +845,22 @@
       "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
     },
     {
+      "api": "Expr.n_unique",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_distinct_keys.py#test_distinct_keys",
+      "notes": "Scalar distinct counts and first-seen primitive row keys are verified. Other input types, keep policies and performance qualification are pending."
+    },
+    {
+      "api": "DataFrame.unique",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_distinct_keys.py#test_distinct_keys",
+      "notes": "Scalar distinct counts and first-seen primitive row keys are verified. Other input types, keep policies and performance qualification are pending."
+    },
+    {
       "api": "DataFrame.group_by",
       "surface": "DataFrame",
       "status": "not-yet-implemented",
@@ -1870,11 +1886,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.unique",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_distinct_keys.py#test_distinct_keys",
+      "notes": "Scalar distinct counts and first-seen primitive row keys are verified. Other input types, keep policies and performance qualification are pending."
     },
     {
       "surface": "DataFrame",
@@ -3083,11 +3100,12 @@
       ]
     },
     {
-      "surface": "Expr",
       "api": "Expr.n_unique",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_distinct_keys.py#test_distinct_keys",
+      "notes": "Scalar distinct counts and first-seen primitive row keys are verified. Other input types, keep policies and performance qualification are pending."
     },
     {
       "surface": "Expr",
