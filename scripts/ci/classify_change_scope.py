@@ -25,6 +25,7 @@ PROCESS_FILES = {
     "docs/release-pipeline-responsibilities.md",
     "scripts/ci/classify-change-scope.sh",
     "scripts/ci/classify_change_scope.py",
+    "scripts/ci/check_process_intent.py",
     "scripts/ci/test_classify_change_scope.sh",
     "scripts/ci/test_classify_change_scope.py",
     "scripts/ci/check_process_docs.py",

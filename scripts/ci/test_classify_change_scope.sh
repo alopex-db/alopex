@@ -10,12 +10,18 @@ git -C "${fixture}" config user.name CI
 mkdir -p "${fixture}/scripts/ci" "${fixture}/scripts/parity/runner" "${fixture}/scripts/performance" "${fixture}/scripts/release" "${fixture}/docs" "${fixture}/.github/workflows" "${fixture}/.github/actions/cargo-deny" "${fixture}/crates/alopex-core"
 cp "${repo_root}/scripts/ci/classify-change-scope.sh" "${fixture}/scripts/ci/"
 cp "${repo_root}/scripts/ci/classify_change_scope.py" "${fixture}/scripts/ci/"
+cp "${repo_root}/scripts/ci/check_process_intent.py" "${fixture}/scripts/ci/"
 printf 'base\n' > "${fixture}/README.md"
 git -C "${fixture}" add .
 git -C "${fixture}" commit --quiet -m base
 base="$(git -C "${fixture}" rev-parse HEAD)"
 
 classify() { (cd "${fixture}" && bash scripts/ci/classify-change-scope.sh "$1" "$2"); }
+process_intent() {
+  local production
+  production="$(classify "$1" "$2" | sed -n 's/^production=//p')"
+  (cd "${fixture}" && python3 scripts/ci/check_process_intent.py pull_request true "${production}")
+}
 commit() { git -C "${fixture}" add -A && git -C "${fixture}" commit --quiet -m "$1" && git -C "${fixture}" rev-parse HEAD; }
 expect() {
   local actual
@@ -42,12 +48,25 @@ expect "${advisory}" "${procedure}" false false false
 printf 'harness\n' > "${fixture}/scripts/parity/runner/report.py"
 harness="$(commit harness)"
 expect "${procedure}" "${harness}" false false false
+process_intent "${procedure}" "${harness}"
 
 printf 'pub fn changed() {}\n' > "${fixture}/crates/alopex-core/lib.rs"
 product="$(commit 'development performance process, PR #902 regression')"
 expect "${harness}" "${product}" true true false
 expect "${base}" "${product}" true true false
 PROCESS_LABEL=development-process expect "${harness}" "${product}" true true false
+if process_intent "${harness}" "${product}"; then
+  printf 'process-labeled product change was admitted\n' >&2
+  exit 1
+fi
+if process_intent "${base}" "${product}"; then
+  printf 'process-labeled mixed change was admitted\n' >&2
+  exit 1
+fi
+if process_intent invalid "${product}"; then
+  printf 'process-labeled malformed diff was admitted\n' >&2
+  exit 1
+fi
 
 git -C "${fixture}" mv .github/workflows/ci.yml .github/workflows/alopex-cli.yml
 renamed="$(commit process-rename)"
