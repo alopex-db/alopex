@@ -11,7 +11,8 @@ use alopex_dataframe::{
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array,
     LargeStringArray, ListArray, ListBuilder, NullArray, StringArray, StringBuilder,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, UInt64Array,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array,
+    UInt64Array,
 };
 use arrow::datatypes::{DataType, TimeUnit};
 use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
@@ -29,6 +30,7 @@ enum ColumnKind {
     Null,
     Float64,
     Int32,
+    UInt32,
     UInt64,
     Int64,
     Date,
@@ -147,13 +149,21 @@ fn fill_scalar(
         (DataType::Null, t) => t.clone(),
         (t, u) if t == u => source,
         (
-            DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float64,
+            DataType::Int32
+            | DataType::Int64
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float64,
             DataType::Float64,
         ) => DataType::Float64,
         (DataType::Int32, DataType::Int64) => DataType::Int64,
         (DataType::Boolean, DataType::Int32 | DataType::Int64) => literal.data_type().clone(),
         (
-            DataType::Int32 | DataType::Int64 | DataType::UInt64 | DataType::Float64,
+            DataType::Int32
+            | DataType::Int64
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float64,
             DataType::Boolean | DataType::Int32 | DataType::Int64,
         ) => source,
         _ => {
@@ -259,7 +269,7 @@ impl PySeries {
     }
 
     fn sum(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        use arrow::datatypes::{Float64Type, Int32Type, Int64Type, UInt64Type};
+        use arrow::datatypes::{Float64Type, Int32Type, Int64Type, UInt32Type, UInt64Type};
         use pyo3::IntoPyObjectExt;
         self.control.ensure_open()?;
         let chunks = self.inner.to_arrow();
@@ -267,6 +277,7 @@ impl PySeries {
             DataType::Null => Ok(py.None()),
             DataType::Int64 => sum_chunks::<Int64Type>(&chunks)?.into_py_any(py),
             DataType::Int32 => sum_chunks::<Int32Type>(&chunks)?.into_py_any(py),
+            DataType::UInt32 => sum_chunks::<UInt32Type>(&chunks)?.into_py_any(py),
             DataType::UInt64 => sum_chunks::<UInt64Type>(&chunks)?.into_py_any(py),
             DataType::Float64 => sum_chunks::<Float64Type>(&chunks)?.into_py_any(py),
             DataType::Boolean => {
@@ -291,6 +302,7 @@ impl PySeries {
             DataType::Float64
             | DataType::Int32
             | DataType::Int64
+            | DataType::UInt32
             | DataType::UInt64
             | DataType::Boolean => {}
             _ => {
@@ -436,6 +448,87 @@ impl PyDataFrame {
         Ok(self.inner.width())
     }
 
+    fn write_csv(&self, file: PathBuf) -> PyResult<()> {
+        self.ensure_access()?;
+        alopex_dataframe::write_csv(file, &self.inner).map_err(dataframe_err)
+    }
+
+    fn write_parquet(&self, file: PathBuf) -> PyResult<()> {
+        self.ensure_access()?;
+        alopex_dataframe::write_parquet(file, &self.inner).map_err(dataframe_err)
+    }
+
+    #[pyo3(signature = (n=5))]
+    fn head(&self, #[pyo3(from_py_with = take_argument)] n: i128) -> PyResult<Self> {
+        self.ensure_access()?;
+        let length = take_rows(self.inner.height(), n)?;
+        Ok(Self::with_control(
+            self.inner.slice(0, length),
+            self.control.clone(),
+        ))
+    }
+
+    #[pyo3(signature = (n=5))]
+    fn tail(&self, #[pyo3(from_py_with = take_argument)] n: i128) -> PyResult<Self> {
+        self.ensure_access()?;
+        let height = self.inner.height();
+        let length = take_rows(height, n)?;
+        Ok(Self::with_control(
+            self.inner.slice(height - length, length),
+            self.control.clone(),
+        ))
+    }
+
+    #[pyo3(signature = (offset, length=None))]
+    fn slice(&self, offset: i64, length: Option<i128>) -> PyResult<Self> {
+        self.ensure_access()?;
+        let height = self.inner.height() as i128;
+        let offset = i128::from(offset);
+        let start = if offset < 0 { height + offset } else { offset };
+        // Polars computes a negative length from the original signed offset,
+        // then intersects the resulting interval with the available rows.
+        let length = match length {
+            Some(n) if n < 0 => row_count((height - offset).saturating_add(n))?,
+            Some(n) => row_count(n)?,
+            None => usize::MAX,
+        };
+        let end = (start + length as i128).clamp(0, height);
+        let start = start.clamp(0, height);
+        Ok(Self::with_control(
+            self.inner.slice(start as usize, (end - start) as usize),
+            self.control.clone(),
+        ))
+    }
+
+    #[pyo3(signature = (subset=None))]
+    fn drop_nulls(&self, subset: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        self.ensure_access()?;
+        let columns = subset
+            .map(|value| {
+                if let Ok(name) = value.extract::<String>() {
+                    Ok(vec![name])
+                } else {
+                    value.extract::<Vec<String>>()
+                }
+            })
+            .transpose()?;
+        if let Some(names) = &columns {
+            let schema = self.inner.schema();
+            for name in names {
+                schema
+                    .field_with_name(name)
+                    .map_err(|_| PyValueError::new_err(format!("column not found: {name}")))?;
+            }
+            if names.is_empty() {
+                return Ok(self.clone());
+            }
+        }
+        self.inner
+            .drop_nulls(columns)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
     /// Return the row and column counts in Polars order.
     #[getter]
     fn shape(&self) -> PyResult<(usize, usize)> {
@@ -452,12 +545,7 @@ impl PyDataFrame {
     #[getter]
     fn schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         self.ensure_access()?;
-        let types = py.import("alopex.datatypes")?;
-        let schema = types.getattr("Schema")?.call0()?;
-        for field in self.inner.schema().fields() {
-            schema.set_item(field.name(), logical_dtype(&types, field.data_type())?)?;
-        }
-        Ok(schema)
+        python_schema(py, &self.inner.schema())
     }
 
     #[getter]
@@ -745,6 +833,93 @@ impl PyExpr {
 
 #[pymethods]
 impl PyExpr {
+    fn __add__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::add)
+    }
+
+    fn __radd__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.add(right))
+    }
+
+    fn __sub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::sub)
+    }
+
+    fn __rsub__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.sub(right))
+    }
+
+    fn __mul__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::mul)
+    }
+
+    fn __rmul__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.mul(right))
+    }
+
+    fn __truediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::true_div)
+    }
+
+    fn __rtruediv__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.true_div(right))
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::eq)
+    }
+
+    fn __ne__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::neq)
+    }
+
+    fn __gt__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::gt)
+    }
+
+    fn __ge__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::ge)
+    }
+
+    fn __lt__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::lt)
+    }
+
+    fn __le__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::le)
+    }
+
+    fn __and__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::and_)
+    }
+
+    fn __rand__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.and_(right))
+    }
+
+    fn __or__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, Expr::or_)
+    }
+
+    fn __ror__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.binary(other, |right, left| left.or_(right))
+    }
+
+    fn __invert__(&self) -> PyResult<Self> {
+        self.not_()
+    }
+
+    fn __bool__(&self) -> PyResult<bool> {
+        Err(PyTypeError::new_err(
+            "the truth value of an Expr is ambiguous",
+        ))
+    }
+
+    #[getter]
+    fn list(&self) -> PyExprListNamespace {
+        PyExprListNamespace(self.clone())
+    }
+
     #[getter]
     fn dt(&self) -> PyExprDatetimeNamespace {
         PyExprDatetimeNamespace(self.clone())
@@ -812,6 +987,27 @@ impl PyExpr {
         self.variadic_binary(others, Expr::or_)
     }
 
+    fn sum(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.sum(),
+            control: self.control.clone(),
+        })
+    }
+
+    fn mean(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.mean(),
+            control: self.control.clone(),
+        })
+    }
+
+    fn count(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.count(),
+            control: self.control.clone(),
+        })
+    }
+
     fn not_(&self) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.not_(),
@@ -826,23 +1022,42 @@ pub struct PyExprDatetimeNamespace(PyExpr);
 #[pymethods]
 impl PyExprDatetimeNamespace {
     fn year(&self) -> PyResult<PyExpr> {
-        self.0.temporal_expression(|e| e.dt().calendar_year())
+        self.0.map_expression(|e| e.dt().calendar_year())
     }
     fn to_string(&self, format: String) -> PyResult<PyExpr> {
-        self.0.temporal_expression(|e| e.dt().format(format))
+        self.0.map_expression(|e| e.dt().format(format))
     }
     fn convert_time_zone(&self, time_zone: String) -> PyResult<PyExpr> {
-        self.0
-            .temporal_expression(|e| e.dt().in_time_zone(time_zone))
+        self.0.map_expression(|e| e.dt().in_time_zone(time_zone))
     }
 }
 
-impl PyExpr {
-    fn temporal_expression(&self, build: impl FnOnce(Expr) -> Expr) -> PyResult<PyExpr> {
-        Ok(PyExpr {
-            inner: build(self.clone_inner()?),
-            control: self.control.clone(),
-        })
+/// List operations on a string-list expression.
+#[pyclass(name = "ExprListNamespace", frozen, skip_from_py_object)]
+pub struct PyExprListNamespace(PyExpr);
+
+#[pymethods]
+impl PyExprListNamespace {
+    fn len(&self) -> PyResult<PyExpr> {
+        self.0.map_expression(|expr| expr.list().len_u32())
+    }
+
+    #[pyo3(signature = (item, *, nulls_equal=true))]
+    fn contains(&self, item: Option<String>, nulls_equal: bool) -> PyResult<PyExpr> {
+        self.0
+            .map_expression(|expr| expr.list().contains_nullable(item, nulls_equal))
+    }
+
+    #[pyo3(signature = (separator, *, ignore_nulls=true))]
+    fn join(&self, separator: String, ignore_nulls: bool) -> PyResult<PyExpr> {
+        self.0
+            .map_expression(|expr| expr.list().join_nullable(separator, ignore_nulls))
+    }
+
+    #[pyo3(signature = (index, *, null_on_oob=false))]
+    fn get(&self, index: i64, null_on_oob: bool) -> PyResult<PyExpr> {
+        self.0
+            .map_expression(|expr| expr.list().get(index, null_on_oob))
     }
 }
 
@@ -853,27 +1068,40 @@ pub struct PyExprStringNamespace(PyExpr);
 #[pymethods]
 impl PyExprStringNamespace {
     fn to_datetime(&self) -> PyResult<PyExpr> {
-        self.expression(|e| e.str().to_datetime())
+        self.0.map_expression(|e| e.str().to_datetime())
+    }
+
+    fn replace(&self, pattern: String, value: String) -> PyResult<PyExpr> {
+        self.0
+            .map_expression(|expr| expr.str().replace_first(pattern, value))
+    }
+
+    fn split(&self, by: String) -> PyResult<PyExpr> {
+        self.0.map_expression(|expr| expr.str().split(by))
+    }
+
+    fn len_chars(&self) -> PyResult<PyExpr> {
+        self.0.map_expression(|expr| expr.str().len_chars_u32())
     }
 
     fn to_lowercase(&self) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().to_lowercase())
+        self.0.map_expression(|expr| expr.str().to_lowercase())
     }
 
     fn to_uppercase(&self) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().to_uppercase())
+        self.0.map_expression(|expr| expr.str().to_uppercase())
     }
 
     fn contains(&self, pattern: String) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().contains(pattern))
+        self.0.map_expression(|expr| expr.str().contains(pattern))
     }
 }
 
-impl PyExprStringNamespace {
-    fn expression(&self, build: impl FnOnce(Expr) -> Expr) -> PyResult<PyExpr> {
+impl PyExpr {
+    fn map_expression(&self, build: impl FnOnce(Expr) -> Expr) -> PyResult<PyExpr> {
         Ok(PyExpr {
-            inner: build(self.0.clone_inner()?),
-            control: self.0.control.clone(),
+            inner: build(self.clone_inner()?),
+            control: self.control.clone(),
         })
     }
 }
@@ -1095,6 +1323,12 @@ impl PyLazyFrame {
             .map_err(dataframe_err)
     }
 
+    fn collect_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.control.ensure_open()?;
+        let schema = self.inner.collect_schema().map_err(dataframe_err)?;
+        python_schema(py, &schema)
+    }
+
     #[pyo3(signature = (*, chunk_size = None, maintain_order = true, lazy = false, engine = "auto", optimizations = None))]
     fn collect_batches(
         &self,
@@ -1118,6 +1352,55 @@ impl PyLazyFrame {
 }
 
 /// Lazily scan a single local CSV path using the default reader options.
+#[pyfunction(name = "read_csv", signature = (source, *, separator=",", null_values=None, schema_overrides=None))]
+pub(crate) fn py_read_csv(
+    source: PathBuf,
+    separator: &str,
+    null_values: Option<&Bound<'_, PyAny>>,
+    schema_overrides: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyDataFrame> {
+    let [delimiter] = separator.as_bytes() else {
+        return Err(PyValueError::new_err("separator must be a single byte"));
+    };
+    let mut options = alopex_dataframe::io::CsvReadOptions::default().with_delimiter(*delimiter);
+    if let Some(values) = null_values {
+        let tokens = match values.extract::<String>() {
+            Ok(value) => vec![value],
+            Err(_) => values.extract::<Vec<String>>()?,
+        };
+        options = options.with_null_values(tokens);
+    }
+    let mut overrides = std::collections::HashMap::new();
+    if let Some(schema) = schema_overrides {
+        for (name, dtype) in schema.iter() {
+            let name = name.extract::<String>()?;
+            let kind = column_kind(&dtype, &name)?;
+            let empty = PyList::empty(schema.py());
+            overrides.insert(
+                name.clone(),
+                series_from_py(&name, empty.as_any(), kind)?.dtype(),
+            );
+        }
+    }
+    alopex_dataframe::io::read_csv_with_schema_overrides(source, &options, &overrides)
+        .map(PyDataFrame::new)
+        .map_err(dataframe_err)
+}
+
+#[pyfunction(name = "read_parquet", signature = (source, *, columns=None))]
+pub(crate) fn py_read_parquet(
+    source: PathBuf,
+    columns: Option<Vec<String>>,
+) -> PyResult<PyDataFrame> {
+    let options = alopex_dataframe::io::ParquetReadOptions {
+        columns,
+        ..Default::default()
+    };
+    alopex_dataframe::io::read_parquet_with_options(source, &options)
+        .map(PyDataFrame::new)
+        .map_err(dataframe_err)
+}
+
 #[pyfunction(name = "scan_csv")]
 pub(crate) fn py_scan_csv(source: PathBuf) -> PyResult<PyLazyFrame> {
     PyLazyFrame::scan_csv(source)
@@ -1235,6 +1518,29 @@ fn expression_from_operand(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
     } else {
         py_scalar(value).map(lit)
     }
+}
+
+fn take_argument(value: &Bound<'_, PyAny>) -> PyResult<i128> {
+    match value.extract::<i128>() {
+        Err(error)
+            if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(value.py())
+                && value.lt(0)? =>
+        {
+            Ok(i128::MIN)
+        }
+        result => result,
+    }
+}
+
+fn row_count(n: i128) -> PyResult<usize> {
+    usize::try_from(n).map_err(|e| pyo3::exceptions::PyOverflowError::new_err(e.to_string()))
+}
+
+fn take_rows(height: usize, n: i128) -> PyResult<usize> {
+    if n < 0 {
+        return Ok((height as i128 + n).max(0) as usize);
+    }
+    Ok(row_count(n)?.min(height))
 }
 
 fn reject_non_default(condition: bool, option: &str) -> PyResult<()> {
@@ -1998,6 +2304,18 @@ fn dataframe_from_py(
     DataFrame::new(series).map_err(dataframe_err)
 }
 
+fn python_schema<'py>(
+    py: Python<'py>,
+    arrow_schema: &arrow::datatypes::Schema,
+) -> PyResult<Bound<'py, PyAny>> {
+    let types = py.import("alopex.datatypes")?;
+    let schema = types.getattr("Schema")?.call0()?;
+    for field in arrow_schema.fields() {
+        schema.set_item(field.name(), logical_dtype(&types, field.data_type())?)?;
+    }
+    Ok(schema)
+}
+
 fn logical_dtype<'py>(
     types: &Bound<'py, PyModule>,
     dtype: &DataType,
@@ -2008,6 +2326,7 @@ fn logical_dtype<'py>(
         DataType::Boolean => "Boolean",
         DataType::Int32 => "Int32",
         DataType::Int64 => "Int64",
+        DataType::UInt32 => "UInt32",
         DataType::UInt64 => "UInt64",
         DataType::Float64 => "Float64",
         DataType::Utf8 | DataType::LargeUtf8 => "String",
@@ -2071,6 +2390,7 @@ fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
         "null" => Ok(ColumnKind::Null),
         "float64" => Ok(ColumnKind::Float64),
         "int32" => Ok(ColumnKind::Int32),
+        "uint32" => Ok(ColumnKind::UInt32),
         "uint64" => Ok(ColumnKind::UInt64),
         other => Err(PyValueError::new_err(format!(
             "unsupported DataFrame schema for column '{name}': {other}"
@@ -2201,6 +2521,7 @@ fn series_from_py(name: &str, values: &Bound<'_, PyAny>, kind: ColumnKind) -> Py
             Arc::new(NullArray::new(len))
         }
         ColumnKind::Int32 => Arc::new(Int32Array::from(values.extract::<Vec<Option<i32>>>()?)),
+        ColumnKind::UInt32 => Arc::new(UInt32Array::from(values.extract::<Vec<Option<u32>>>()?)),
         ColumnKind::UInt64 => Arc::new(UInt64Array::from(values.extract::<Vec<Option<u64>>>()?)),
         ColumnKind::Float64 => Arc::new(Float64Array::from(values.extract::<Vec<Option<f64>>>()?)),
         ColumnKind::ListUtf8 => list_utf8_from_py(values)?,
@@ -2309,6 +2630,10 @@ fn array_to_py_list(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
         DataType::Boolean => bool_array_to_py(py, array),
         DataType::Int32 => int32_array_to_py(py, array),
         DataType::Int64 => int64_array_to_py(py, array),
+        DataType::UInt32 => {
+            let values = downcast_array::<UInt32Array>(array, "UInt32Array")?;
+            Ok(PyList::new(py, values.iter())?.unbind())
+        }
         DataType::UInt64 => uint64_array_to_py(py, array),
         DataType::Date32 => {
             let days = downcast_array::<Date32Array>(array, "Date32Array")?;
@@ -2546,8 +2871,11 @@ mod tests {
             let selected = frame.select(&names, None).unwrap();
             let added = frame.with_columns(&empty, None).unwrap();
             let filtered = frame.filter(&empty, None).unwrap();
+            let first = frame.head(1).unwrap();
+            let last = frame.tail(1).unwrap();
+            let range = frame.slice(0, Some(1)).unwrap();
             control.begin_close().unwrap();
-            for result in [selected, added, filtered] {
+            for result in [selected, added, filtered, first, last, range] {
                 assert!(result.height().is_err());
             }
             assert!(frame.select(&empty, None).is_err());

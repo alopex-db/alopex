@@ -343,18 +343,73 @@ fn open_scan_source(source: ScanSource, context: BatchOpenContext) -> Result<Box
             let factory = crate::io::ParquetBatchSourceFactory::from_scan(path, None, projection);
             factory.open(context)
         }
-        ScanSource::DataFrame(_) => Err(DataFrameError::streaming_unsupported(
-            "dataframe_scan",
-            "legacy_materialized_source",
-        )),
+        ScanSource::DataFrame(df) => {
+            let schema = df.schema();
+            let batches = df.into_batches();
+            let bytes =
+                batches
+                    .iter()
+                    .fold(std::mem::size_of_val(&*batches) as u64, |total, batch| {
+                        total
+                            .saturating_add(std::mem::size_of_val(batch.columns()) as u64)
+                            .saturating_add(record_batch_memory_size(batch))
+                    });
+            let retained = context.budget.reserve(ResourceScope::Source, bytes)?;
+            Ok(Box::new(FrameBatchSource {
+                schema,
+                batches,
+                index: 0,
+                offset: 0,
+                context,
+                _retained: retained,
+            }))
+        }
     }
 }
 
-fn preflight_streaming_schema(
+/// Arrow slices share the eager input buffers. Charge those buffers through termination.
+struct FrameBatchSource {
+    schema: SchemaRef,
+    batches: Arc<[RecordBatch]>,
+    index: usize,
+    offset: usize,
+    context: BatchOpenContext,
+    _retained: ResourceReservation,
+}
+
+impl BatchSource for FrameBatchSource {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+
+    fn next_batch(&mut self) -> Result<Option<StreamBatch>> {
+        while let Some(batch) = self.batches.get(self.index) {
+            let remaining = batch.num_rows() - self.offset;
+            if remaining == 0 {
+                self.index += 1;
+                self.offset = 0;
+                continue;
+            }
+            let rows = remaining.min(self.context.options.batch_rows.get());
+            // A retained output slice can keep its full parent buffers alive.
+            let reservation = self
+                .context
+                .budget
+                .reserve_batch(ResourceScope::Output, record_batch_memory_size(batch))?;
+            let slice = batch.slice(self.offset, rows);
+            self.offset += rows;
+            return Ok(Some(StreamBatch::new(slice, reservation)));
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) fn preflight_streaming_schema(
     plan: &StreamingPhysicalPlan,
     context: &BatchOpenContext,
 ) -> Result<SchemaRef> {
     let source_schema = match &plan.source {
+        StreamingSource::Scan(ScanSource::DataFrame(df)) => df.schema(),
         StreamingSource::Scan(source) => {
             let mut source = open_scan_source(source.clone(), context.clone())?;
             let schema = source.schema();
@@ -507,6 +562,16 @@ fn infer_expression_dtype(expression: &Expr, schema: &SchemaRef) -> Result<DataT
                         ));
                     }
                     Ok(DataType::Boolean)
+                }
+                Operator::TrueDiv => {
+                    if !is_numeric_dtype(&left) || !is_numeric_dtype(&right) {
+                        return Err(DataFrameError::type_mismatch(
+                            None::<String>,
+                            "numeric operands",
+                            format!("{left} and {right}"),
+                        ));
+                    }
+                    Ok(DataType::Float64)
                 }
                 Operator::Add | Operator::Sub | Operator::Mul | Operator::Div => {
                     if left != right || !is_numeric_dtype(&left) {
@@ -732,6 +797,10 @@ fn expression_upper_bound(expression: &Expr, batch: &RecordBatch) -> Result<u64>
                 | Operator::Lt
                 | Operator::Ge
                 | Operator::Le => fixed_width_upper_bound(&DataType::Boolean, rows),
+                // The two converted operands may coexist with the result.
+                Operator::TrueDiv => {
+                    fixed_width_upper_bound(&DataType::Float64, rows).saturating_mul(3)
+                }
                 Operator::Add | Operator::Sub | Operator::Mul | Operator::Div => {
                     fixed_width_upper_bound(&dtype, rows)
                 }
