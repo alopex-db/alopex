@@ -4,7 +4,6 @@ on:
   push:
     branches: [main, 'integration/**', 'release/**']
     paths:
-      - ".github/workflows/alopex-py.yml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/release/verify_macos_wheel_linkedit.py"
@@ -25,7 +24,6 @@ on:
       - "crates/alopex-cluster/**"
   pull_request:
     paths:
-      - ".github/workflows/alopex-py.yml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/release/verify_macos_wheel_linkedit.py"

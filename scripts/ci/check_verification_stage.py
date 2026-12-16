@@ -6,7 +6,7 @@ import sys
 
 HEAVY = ('clippy-beta', 'test', 'coverage', 'v08-release-gate')
 PRODUCT = ('fmt', 'formal', 'clippy', 'build')
-JOBS = ('scope', 'hnsw-contract', 'security-audit') + PRODUCT + HEAVY
+JOBS = ('scope', 'process-checks', 'hnsw-contract', 'security-audit') + PRODUCT + HEAVY
 
 
 def expected_results(event, production, security, hnsw):
@@ -18,6 +18,7 @@ def expected_results(event, production, security, hnsw):
         raise ValueError('composition must run full verification')
     result = dict.fromkeys(JOBS, 'skipped')
     result['scope'] = 'success'
+    result['process-checks'] = 'success' if production == 'false' else 'skipped'
     result['hnsw-contract'] = 'success' if hnsw == 'true' else 'skipped'
     result['security-audit'] = 'success' if security == 'true' else 'skipped'
     if production == 'true':
@@ -28,9 +29,11 @@ def expected_results(event, production, security, hnsw):
     return result
 
 
-def validate(needs, event):
+def validate(needs, event, source_sha=None):
     try:
         scope = needs['scope']['outputs']
+        if source_sha is not None and scope['source_sha'] != source_sha:
+            return False
         expected = expected_results(event, scope['production'], scope['security'], scope['hnsw_contract'])
         return set(needs) == set(expected) and all(needs[job]['result'] == result for job, result in expected.items())
     except (KeyError, TypeError, ValueError):
@@ -39,7 +42,7 @@ def validate(needs, event):
 
 def main():
     try:
-        passed = validate(json.loads(os.environ['CI_NEEDS']), os.environ['CI_EVENT'])
+        passed = validate(json.loads(os.environ['CI_NEEDS']), os.environ['CI_EVENT'], os.environ['CI_SOURCE_SHA'])
     except (KeyError, ValueError, TypeError):
         passed = False
     print('Verification stage passed' if passed else 'Verification stage incomplete or failed')
