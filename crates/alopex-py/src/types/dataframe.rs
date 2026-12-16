@@ -1500,16 +1500,28 @@ impl PyLazyFrame {
         reject_non_default(!cluster_with_columns, "cluster_with_columns=False")?;
         reject_non_default(!collapse_joins, "collapse_joins=False")?;
         reject_non_default(no_optimization, "no_optimization=True")?;
-        reject_non_default(engine != "auto", "non-default collect engine")?;
+        reject_non_default(!matches!(engine, "auto" | "streaming"), "collect engine")?;
         reject_non_default(background, "background=True")?;
         reject_non_default(optimizations.is_some(), "optimizations")?;
         reject_non_default(
             _kwargs.is_some_and(|kwargs| !kwargs.is_empty()),
             "collect keyword",
         )?;
-        self.inner
-            .clone()
-            .collect()
+        let plan = self.inner.clone();
+        let result = if engine == "streaming" {
+            // Materialization retains earlier batches while the next batch is produced.
+            // The shared byte budget bounds both retained output and active operators.
+            let options = StreamOptions::default();
+            let batch_slots = options.memory_limit_bytes as usize
+                / std::mem::size_of::<arrow::record_batch::RecordBatch>();
+            plan.collect_with_options(StreamOptions {
+                max_in_flight_batches: NonZeroUsize::new(batch_slots).unwrap_or(NonZeroUsize::MIN),
+                ..options
+            })
+        } else {
+            plan.collect()
+        };
+        result
             .map(|frame| PyDataFrame::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
     }
