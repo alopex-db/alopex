@@ -6,12 +6,18 @@ import subprocess
 import sys
 
 
-PROCESS_PREFIXES = (".github/workflows/", "scripts/parity/runner/")
+PROCESS_PREFIXES = ("scripts/parity/runner/",)
 HNSW_FILES = {
     "scripts/performance/phase_rss.py",
     "scripts/performance/tests/test_phase_rss.py",
 }
 PROCESS_FILES = {
+    ".github/workflows/alopex-cli.yml",
+    ".github/workflows/alopex-py.yml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/compatibility.yml",
+    ".github/workflows/parity-harness.yml",
+    ".github/workflows/trusted-security-audit.yml",
     "docs/ci-build-responsibility.md",
     "docs/operations/issue1014-process-routing.md",
     "docs/reference-compatibility-development-policy.md",
@@ -38,8 +44,6 @@ def git(*args):
 
 
 def is_process_path(path):
-    if path == ".github/workflows/release-process.yml":
-        return False  # This workflow is a native parser build input.
     return (
         path in PROCESS_FILES
         or path in HNSW_FILES

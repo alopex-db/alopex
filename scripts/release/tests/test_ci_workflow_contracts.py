@@ -615,16 +615,17 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertEqual(scoped["process-checks"], "success")
         self.assertTrue(all(value == "skipped" for name, value in scoped.items() if name not in {"scope", "process-checks"}))
         self.assertIn("python3 scripts/ci/check_process_docs.py", ci)
-        from scripts.ci.classify_change_scope import HNSW_FILES, PROCESS_FILES
+        from scripts.ci.classify_change_scope import HNSW_FILES, PROCESS_FILES, is_process_path
         for path in PROCESS_FILES | HNSW_FILES:
-            if path.startswith(("scripts/release/", "scripts/parity/")):
+            if path.startswith((".github/workflows/", "scripts/release/", "scripts/parity/")):
                 continue
             self.assertGreaterEqual(compatibility.count(f"'{path}'"), 2, path)
         for pattern in ("scripts/performance/issue681_*", "scripts/performance/tests/test_issue681_*"):
             self.assertGreaterEqual(compatibility.count(f"'{pattern}'"), 2, pattern)
         self.assertNotIn(".github/workflows/alopex-cli.yml", self.workflow("alopex-cli.yml"))
         self.assertNotIn(".github/workflows/alopex-py.yml", self.workflow("alopex-py.yml"))
-        self.assertIn('path == ".github/workflows/release-process.yml"', scope)
+        self.assertFalse(is_process_path(".github/workflows/release-process.yml"))
+        self.assertFalse(is_process_path(".github/workflows/release.yml"))
         self.assertIn("paths-ignore:", compatibility)
         self.assertIn("python -m unittest discover -s scripts/release/tests", process)
         self.assertNotIn("cargo test", process)

@@ -12,7 +12,7 @@ Before closing the issue, record the exact main SHA and all push workflow jobs f
 
 ## Routing contract
 
-`scripts/ci/classify_change_scope.py` accepts only the named development documents, CI controller and contract files, workflow definitions, and parity runner files. The native parser workflow is a product build input and is excluded. Every other path, both sides of a cross-boundary rename, an unexpected status, a missing base, an invalid SHA, a non-ancestor base, and an empty diff select product verification. Labels, titles, branch names, and commit messages are not inputs. A push compares its actual `before` and `after` commits; a PR compares its base SHA and checked-out merge SHA.
+`scripts/ci/classify_change_scope.py` accepts only the named development documents, CI controller and contract files, selected development workflow definitions, and parity runner files. Release and publication workflows are product inputs and are excluded. Every other path, both sides of a cross-boundary rename, an unexpected status, a missing base, an invalid SHA, a non-ancestor base, and an empty diff select product verification. Labels, titles, branch names, and commit messages are not inputs. A push compares its actual `before` and `after` commits; a PR compares its base SHA and checked-out merge SHA.
 
 On a verified process diff, `CI Success` requires `Change scope` and `Process contract` to pass and all product jobs to be skipped. On a product diff, it requires `Process contract` to be skipped and all product jobs to pass. It checks that classification ran on the source SHA. The process job checks document formatting and local links, workflow routing, and parity harness contracts. The separate Release Process Contract workflow retains its workflow and report checks.
 
@@ -23,6 +23,7 @@ On a verified process diff, `CI Success` requires `Change scope` and `Process co
 - On current main, the synthetic classifier fixture, 18 focused tests (including the exact stage aggregate), and the process document checker passed.
 - All 20 workflow YAML files parsed; `git diff --check` passed. Branch protection currently requires `CI Success` and `Trusted Security Audit`; neither check name is changed.
 - The complete workflow contract suite has 22 tests. Three existing tests require Ruby, which is unavailable on this local host; the other 19 passed. The prior 15-test suite passed on the original base. A reverse patch check against the committed routing change passed as a rollback rehearsal.
+- PR #1016 at `d9c39a0484cf541b72b2407aa125107a0d3f54f5`: [CI run 49705992133](https://github.com/alopex-db/alopex/actions/runs/49705992133) and [Release Process Contract run 49705992166](https://github.com/alopex-db/alopex/actions/runs/49705992166) succeeded. `Change scope`, `Process contract`, `Security Audit`, and `CI Success` passed; product matrix jobs were skipped. No Compatibility run was reported for this PR SHA. Both required checks passed. This is PR evidence, not yet main-push evidence.
 
 ## Main verification and rollback
 
