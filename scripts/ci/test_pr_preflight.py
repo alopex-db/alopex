@@ -15,11 +15,14 @@ spec.loader.exec_module(preflight)
 class PreflightTests(unittest.TestCase):
     def test_pr_workflow_and_local_gate_use_one_committed_command(self):
         workflow = (ROOT / ".github/workflows/release-process.yml").read_text()
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
         shared = (ROOT / "scripts/ci/run-verification.sh").read_text()
         hook = (ROOT / ".githooks/pre-push").read_text()
         self.assertEqual(workflow.count(f"run: {preflight.COMMAND}"), 1)
+        self.assertEqual(ci.count("run: bash scripts/ci/run-verification.sh fmt"), 1)
         self.assertIn("python3 -B -m unittest discover -s scripts/release/tests", shared)
         self.assertIn("python3 scripts/ci/pr-preflight.py --sha", hook)
+        self.assertIn('--before "$remote_sha" --target-ref "$remote_ref"', hook)
         self.assertIn("if [[ ! -f scripts/ci/pr-preflight.py ]]", hook)
         self.assertIn("$local_sha", hook)
 
@@ -36,6 +39,35 @@ class PreflightTests(unittest.TestCase):
             runner, python = preflight.choose_runner(None)
         self.assertEqual(runner[-1], "capable")
         self.assertEqual(python, "/python3.11")
+
+    def test_main_release_reuses_only_complete_source_bound_proof(self):
+        before, after = "a" * 40, "b" * 40
+        evidence = mock.Mock(returncode=0, stdout=(
+            f"reuse=true\nsource_sha={after}\nrelease_tag=v0.8.17\n"
+            f"release_sha={'c' * 40}\nqualification_run=123\nreport=run-456-1.json\n"))
+        with mock.patch.object(preflight.subprocess, "run", return_value=evidence) as called:
+            self.assertEqual(preflight.route("refs/heads/main", before, after), "published-reuse")
+        self.assertIn("check_published_main_reuse.py", called.call_args.args[0][1])
+        evidence.stdout = f"reuse=true\nsource_sha={'c' * 40}\n"
+        with mock.patch.object(preflight.subprocess, "run", side_effect=[evidence,
+                mock.Mock(returncode=0, stdout="production=true\n")]):
+            self.assertEqual(preflight.route("refs/heads/main", before, after), "product")
+        self.assertFalse(preflight.valid_receipt({"reuse": "true", "source_sha": after}, after))
+
+    def test_topic_branch_never_uses_release_tag_as_reuse_proof(self):
+        before, after = "a" * 40, "b" * 40
+        with mock.patch.object(preflight, "git", return_value=before), \
+             mock.patch.object(preflight.subprocess, "run", return_value=mock.Mock(
+                 returncode=0, stdout="production=true\n")) as called:
+            self.assertEqual(preflight.route("refs/heads/topic", before, after), "product")
+        self.assertEqual(called.call_args.args[0][0], "bash")
+
+    def test_process_main_push_keeps_contract_checks(self):
+        before, after = "a" * 40, "b" * 40
+        with mock.patch.object(preflight.subprocess, "run", side_effect=[
+                mock.Mock(returncode=0, stdout="reuse=false\n"),
+                mock.Mock(returncode=0, stdout="production=false\n")]):
+            self.assertEqual(preflight.route("refs/heads/main", before, after), "process")
 
 
 if __name__ == "__main__":

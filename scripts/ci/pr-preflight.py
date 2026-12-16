@@ -21,6 +21,7 @@ command -v git >/dev/null
 command -v tar >/dev/null
 command -v ruby >/dev/null
 command -v cargo >/dev/null
+cargo fmt --version >/dev/null
 printf 'P\n' | grep -P 'P' >/dev/null
 stat -c %a /dev/null >/dev/null
 py="$(command -v python3 || true)"
@@ -54,6 +55,10 @@ git -c user.name=Preflight -c user.email=preflight@localhost \
   -c core.hooksPath=/dev/null commit -qm snapshot
 test "$(git show HEAD:.github/workflows/release-process.yml | grep -Fc 'run: bash scripts/ci/run-verification.sh contracts')" -eq 1
 bash scripts/ci/run-verification.sh contracts
+if test "$2" = product; then
+  test "$(git show HEAD:.github/workflows/ci.yml | grep -Fc 'run: bash scripts/ci/run-verification.sh fmt')" -eq 1
+  bash scripts/ci/run-verification.sh fmt
+fi
 '''
 
 
@@ -111,15 +116,50 @@ def check_workflow(sha):
     git("cat-file", "-e", f"{sha}:scripts/ci/run-verification.sh")
 
 
-def run(sha, runner, python):
+def valid_receipt(fields, sha):
+    return (
+        fields.get("reuse") == "true" and fields.get("source_sha") == sha
+        and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", fields.get("release_tag", "")) is not None
+        and re.fullmatch(r"[0-9a-f]{40}", fields.get("release_sha", "")) is not None
+        and re.fullmatch(r"[1-9][0-9]*", fields.get("qualification_run", "")) is not None
+        and re.fullmatch(r"run-[0-9]+-[0-9]+\.json", fields.get("report", "")) is not None
+    )
+
+
+def route(target_ref, before, sha):
+    if target_ref == "refs/heads/main":
+        if re.fullmatch(r"[0-9a-f]{40}", before or "") and before != "0" * 40:
+            proof = subprocess.run(
+                [sys.executable, "scripts/release/check_published_main_reuse.py", before, sha],
+                text=True, capture_output=True, check=False,
+            )
+            fields = dict(line.split("=", 1) for line in proof.stdout.splitlines() if "=" in line)
+            if proof.returncode == 0 and valid_receipt(fields, sha):
+                return "published-reuse"
+        base = before
+    else:
+        try:
+            base = git("merge-base", "origin/main", sha)
+        except subprocess.CalledProcessError:
+            return "product"
+    if not re.fullmatch(r"[0-9a-f]{40}", base or "") or base == "0" * 40:
+        return "product"
+    scope = subprocess.run(["bash", "scripts/ci/classify-change-scope.sh", base, sha],
+                           text=True, capture_output=True, check=False)
+    if scope.returncode == 0 and "production=false" in scope.stdout.splitlines():
+        return "process"
+    return "product"
+
+
+def run(sha, runner, python, selected_route):
     common = Path(git("rev-parse", "--git-common-dir")).resolve()
     logdir = common / "preflight-logs"
     logdir.mkdir(mode=0o700, exist_ok=True)
     log = logdir / f"{sha}.log"
     archive = subprocess.Popen(["git", "archive", "--format=tar", sha],
                                stdout=subprocess.PIPE)
-    command = ([*runner, f"sh -c {shlex.quote(RUN)} preflight {shlex.quote(python)}"]
-               if runner else ["sh", "-c", RUN, "preflight", python])
+    command = ([*runner, f"sh -c {shlex.quote(RUN)} preflight {shlex.quote(python)} {shlex.quote(selected_route)}"]
+               if runner else ["sh", "-c", RUN, "preflight", python, selected_route])
     try:
         with log.open("wb") as output:
             result = subprocess.run(command, stdin=archive.stdout, stdout=output,
@@ -131,19 +171,22 @@ def run(sha, runner, python):
         lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
         print("\n".join(lines[-35:]), file=sys.stderr)
         raise RuntimeError(f"preflight failed (archive={archive_status}, test={result.returncode}); log: {log}")
-    print(f"PR contract preflight passed for {sha}; log: {log}")
+    print(f"PR preflight passed for {sha} (route={selected_route}); log: {log}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sha", default="HEAD", help="exact commit to test")
     parser.add_argument("--ssh", help="use this trusted SSH alias")
+    parser.add_argument("--before", help="remote SHA before this push")
+    parser.add_argument("--target-ref", help="remote branch ref being updated")
     args = parser.parse_args()
     try:
         sha = git("rev-parse", "--verify", f"{args.sha}^{{commit}}")
         check_workflow(sha)
+        selected_route = route(args.target_ref, args.before, sha)
         runner, python = choose_runner(args.ssh)
-        run(sha, runner, python)
+        run(sha, runner, python, selected_route)
     except (OSError, subprocess.CalledProcessError, RuntimeError) as error:
         print(f"PR contract preflight blocked: {error}", file=sys.stderr)
         return 1

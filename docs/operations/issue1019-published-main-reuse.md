@@ -7,6 +7,7 @@ Use case fixed on 2026-12-16 before implementation changes.
 | UC-1019-A | Maintainer integrates an already published release into protected main without repeating its product matrix | Actual single merge push `before` and `after`, newly incorporated annotated stable tag, official GitHub Release, public scenario report, complete source-bound CI run, and compared product/build-input trees | Focused process and security checks run; duplicate product jobs skip with an exact-source receipt | All main push workflows | Any missing, ambiguous, stale, or mismatched evidence selects normal product CI | Local positive and negative Git fixtures, workflow contract tests, actual main job inventory on the next eligible release |
 | UC-1019-B | Maintainer pushes ordinary product or mixed work | Actual `before` and `after` or PR base/head | Existing product verification runs | PR and main Actions | Release-like names, labels, or tags without complete proof cannot skip work | Fault cases and exact aggregate contract |
 | UC-1019-C | Maintainer pushes workflow or contract changes without using hosted CI as a trial run (added 2026-12-16 before preflight implementation) | Exact local commit, repository pre-push hook, and local or configured SSH toolchain | Run the same deterministic contract command as PR CI before allowing the push | Local checkout or an existing trusted SSH host; hosted CI remains the official record | Missing tools, unreachable host, failed tests, or changed workflow command blocks the push | Local hook failure/success fixtures and a complete contract suite on a capable SSH host |
+| UC-1019-D | Maintainer pushes an already published release merge to main without rerunning product preflight (added 2026-12-16 before local routing implementation) | Actual main target ref, remote `before`, checked-out merge `after`, and existing stable release tag with complete public evidence | Use the same release proof as hosted CI; retain contract checks but skip local product checks only on verified reuse | Repository pre-push hook, not PR topic branches | A tag name alone, stale base, failed remote proof, or changed product input selects ordinary product preflight | Positive and negative route fixtures; actual historical release merge proof; ordinary PR remains product route |
 
 The existing `vX.Y.Z` tag identifies the qualified source. A second tag on the
 main merge would appear after its push and cannot justify skipping jobs that the
@@ -69,6 +70,14 @@ optional `alopex.preflightHost` Git setting pins one. Missing capability, a
 changed workflow command, or a failed test blocks the push and keeps a local
 log. The GitHub runner remains the source of official CI evidence and runs its
 platform-specific product jobs independently.
+
+The hook passes the real remote `before` and target ref to the local route. Only
+an actual `main` merge that passes `check_published_main_reuse.py` uses
+`published-reuse`; that route still runs the contract suite and skips the
+local Rustfmt product check. A topic PR, a bare tag, or a failed proof takes
+the ordinary product route when the change classifier reports product inputs.
+The Rustfmt step uses the same `run-verification.sh fmt` command as PR CI.
+Other product CI jobs remain on their platform-specific GitHub runners.
 
 Rollback uses a protected-main PR reverting the routing change. Missing proof
 always restores the prior product CI job set, so a rollback must confirm those

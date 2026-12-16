@@ -18,7 +18,8 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     exit 1
   fi
   if [[ "$tested" == false ]]; then
-    python3 scripts/ci/pr-preflight.py --sha "$local_sha"
+    python3 scripts/ci/pr-preflight.py --sha "$local_sha" \
+      --before "$remote_sha" --target-ref "$remote_ref"
     tested=true
   fi
 done

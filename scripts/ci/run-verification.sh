@@ -16,6 +16,7 @@ case "${profile}" in
     bash scripts/release/tests/test_verify_release_rootless_mount.sh
     bash scripts/release/tests/test_verify_release_join.sh
     ;;
+  fmt) exec cargo fmt --all -- --check ;;
   clippy) exec cargo clippy --all-targets --all-features -- -D warnings ;;
   workspace) exec cargo test --workspace --features lane_ci --timings ;;
   isolated-python) exec cargo nextest run -p alopex-py --features lane_ci --no-fail-fast ;;
