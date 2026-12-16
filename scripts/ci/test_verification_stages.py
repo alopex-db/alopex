@@ -76,6 +76,9 @@ class StageTests(unittest.TestCase):
         for name in HEAVY:
             self.assertIn("if: needs.scope.outputs.production == 'true' && github.event_name != 'pull_request'", jobs[name])
         self.assertIn("printf 'production=true\\nsecurity=true\\n'", jobs['scope'])
+        self.assertIn("types: [opened, synchronize, reopened, labeled, unlabeled]", source)
+        self.assertIn("contains(github.event.pull_request.labels.*.name, 'development-process')", jobs['scope'])
+        self.assertIn('scripts/ci/check_process_intent.py "${EVENT_NAME}" "${PROCESS_LABEL}" "${production}"', jobs['scope'])
         self.assertIn("EVENT_NAME}\" == 'workflow_dispatch'", jobs['scope'])
         self.assertIn('CI_NEEDS: ${{ toJSON(needs) }}', jobs['ci-success'])
         self.assertIn('CI_SOURCE_SHA: ${{ github.sha }}', jobs['ci-success'])

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, 'integration/**', 'release/**']
   pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
 # Supersede PRs and unprotected development branch pushes. Preserve other
@@ -72,6 +73,7 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PROCESS_LABEL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'development-process') }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -85,7 +87,10 @@ jobs:
           fi
           [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
           echo "source_sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
-          bash scripts/ci/classify-change-scope.sh "${base_sha}" "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          scope="$(bash scripts/ci/classify-change-scope.sh "${base_sha}" "${GITHUB_SHA}")"
+          production="$(sed -n 's/^production=//p' <<< "${scope}")"
+          python3 scripts/ci/check_process_intent.py "${EVENT_NAME}" "${PROCESS_LABEL}" "${production}"
+          printf '%s\n' "${scope}" >> "${GITHUB_OUTPUT}"
           # Explicit qualification also covers candidates with process-only last changes.
           if [[ "${EVENT_NAME}" == 'workflow_dispatch' ]]; then
             printf 'production=true\nsecurity=true\n' >> "${GITHUB_OUTPUT}"
