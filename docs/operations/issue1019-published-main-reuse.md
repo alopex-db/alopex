@@ -63,7 +63,7 @@ For contract and workflow changes, install the repository's pre-push hook with
 `bash scripts/ci/install-prepush-hook.sh`. It runs the same
 `scripts/ci/run-verification.sh contracts` command as the Release Process
 Contract PR job against a clean archive of the commit being pushed. The gate
-requires Python 3.11+, Ruby and Cargo locally or on a reachable SSH alias in
+requires Python 3.11+, Ruby, Cargo and GNU `grep`/`stat` locally or on a reachable SSH alias in
 the user's SSH configuration. It discovers a capable alias automatically; the
 optional `alopex.preflightHost` Git setting pins one. Missing capability, a
 changed workflow command, or a failed test blocks the push and keeps a local

@@ -12,11 +12,17 @@ import sys
 
 COMMAND = "bash scripts/ci/run-verification.sh contracts"
 PROBE = r'''set -eu
+for directory in /opt/homebrew/opt/grep/libexec/gnubin /opt/homebrew/opt/coreutils/libexec/gnubin; do
+  if test -d "$directory"; then PATH="$directory:$PATH"; fi
+done
+export PATH
 command -v bash >/dev/null
 command -v git >/dev/null
 command -v tar >/dev/null
 command -v ruby >/dev/null
 command -v cargo >/dev/null
+printf 'P\n' | grep -P 'P' >/dev/null
+stat -c %a /dev/null >/dev/null
 py="$(command -v python3 || true)"
 if ! { test -n "$py" && "$py" -c 'import sys; sys.exit(sys.version_info < (3, 11))'; }; then
   uv="$(command -v uv || true)"
@@ -30,6 +36,10 @@ fi
 printf '%s\n' "$py"
 '''
 RUN = r'''set -eu
+for directory in /opt/homebrew/opt/grep/libexec/gnubin /opt/homebrew/opt/coreutils/libexec/gnubin; do
+  if test -d "$directory"; then PATH="$directory:$PATH"; fi
+done
+export PATH
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/alopex-pr-preflight.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/repo" "$tmp/bin"
