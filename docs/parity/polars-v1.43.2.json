@@ -813,6 +813,62 @@
       "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
     },
     {
+      "api": "Expr.min",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
+      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
+    },
+    {
+      "api": "Expr.max",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
+      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
+    },
+    {
+      "api": "DataFrame.null_count",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
+      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
+    },
+    {
+      "api": "Expr.null_count",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
+      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
+    },
+    {
+      "api": "Expr.shift",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
+      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
+    },
+    {
+      "api": "Expr.rolling_mean",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
+      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
+    },
+    {
+      "api": "Expr.over",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_partition_sum.py#test_partition_sum_preserves_input_rows",
+      "notes": "Materialized sum over one named partition is covered. Other expressions, options and performance remain unqualified."
+    },
+    {
       "api": "DataFrame.head",
       "surface": "DataFrame",
       "status": "not-yet-implemented",
@@ -1440,11 +1496,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.null_count",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
+      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
     },
     {
       "surface": "DataFrame",
@@ -2919,11 +2976,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.max",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
+      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -2955,11 +3013,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.min",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
+      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -3065,11 +3124,12 @@
       ]
     },
     {
-      "surface": "Expr",
       "api": "Expr.null_count",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
+      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
     },
     {
       "surface": "Expr",
@@ -3088,11 +3148,12 @@
       ]
     },
     {
-      "surface": "Expr",
       "api": "Expr.over",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_partition_sum.py#test_partition_sum_preserves_input_rows",
+      "notes": "Materialized sum over one named partition is covered. Other expressions, options and performance remain unqualified."
     },
     {
       "surface": "Expr",
@@ -3270,11 +3331,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.rolling_mean",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
+      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -3424,11 +3486,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.shift",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
+      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
     },
     {
       "surface": "Expr",
