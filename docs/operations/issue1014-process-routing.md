@@ -1,5 +1,10 @@
 # Issue 1014: main push routing
 
+Historical record: the path allowlist described below was replaced by the
+source-bound domain declaration in [Issue 965](issue965-domain-verification.md).
+Unknown paths now block admission until they have an owner. Product packages
+are derived from publishable manifests; main and PR checks use declared domains.
+
 Use case recorded 2026-12-16T02:34:29Z, before implementation edits.
 
 | ID | Actor and purpose | Trigger and inputs | Expected result | Exposure boundary | Failure behavior | Acceptance check |

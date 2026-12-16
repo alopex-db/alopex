@@ -1,0 +1,68 @@
+name: Published Main Reuse Decision
+
+on:
+  workflow_call:
+    inputs:
+      enabled:
+        required: true
+        type: boolean
+      before:
+        required: false
+        type: string
+      after:
+        required: true
+        type: string
+    outputs:
+      reuse:
+        value: ${{ jobs.proof.outputs.reuse }}
+      source_sha:
+        value: ${{ jobs.proof.outputs.source_sha }}
+      release_tag:
+        value: ${{ jobs.proof.outputs.release_tag }}
+      release_sha:
+        value: ${{ jobs.proof.outputs.release_sha }}
+      qualification_run:
+        value: ${{ jobs.proof.outputs.qualification_run }}
+      report:
+        value: ${{ jobs.proof.outputs.report }}
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  proof:
+    name: Verify published main merge
+    runs-on: ubuntu-latest
+    outputs:
+      reuse: ${{ steps.decide.outputs.reuse }}
+      source_sha: ${{ steps.decide.outputs.source_sha }}
+      release_tag: ${{ steps.decide.outputs.release_tag }}
+      release_sha: ${{ steps.decide.outputs.release_sha }}
+      qualification_run: ${{ steps.decide.outputs.qualification_run }}
+      report: ${{ steps.decide.outputs.report }}
+    steps:
+      - uses: actions/checkout@v4
+        if: inputs.enabled
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check exact release source and evidence
+        id: decide
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENABLED: ${{ inputs.enabled }}
+          BEFORE_SHA: ${{ inputs.before }}
+          AFTER_SHA: ${{ inputs.after }}
+        run: |
+          set -euo pipefail
+          if [[ "${ENABLED}" == 'true' ]]; then
+            if proof="$(python3 scripts/release/check_published_main_reuse.py "${BEFORE_SHA}" "${AFTER_SHA}")"; then
+              printf '%s\n' "${proof}" >> "${GITHUB_OUTPUT}"
+            else
+              echo 'reuse=false' >> "${GITHUB_OUTPUT}"
+            fi
+          else
+            echo 'reuse=false' >> "${GITHUB_OUTPUT}"
+          fi
