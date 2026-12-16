@@ -21,6 +21,8 @@ use pyo3::{PyErr, Python};
 /// Raises:
 ///     AlopexError: Raised when an operation fails with a generic error.
 create_exception!(crate::error, PyAlopexError, PyException);
+create_exception!(crate::error, ShapeError, PyAlopexError);
+create_exception!(crate::error, ColumnNotFoundError, PyAlopexError);
 create_exception!(crate::error, InvalidOperationError, PyAlopexError);
 
 pub(crate) fn invalid_operation_err(err: alopex_dataframe::DataFrameError) -> PyErr {
@@ -109,7 +111,7 @@ pub const ERROR_CODES: &[&str] = &[
     "ALOPEX-PY999",
 ];
 
-const GENERIC_ERROR_CODE: &str = "ALOPEX-PY999";
+pub(crate) const GENERIC_ERROR_CODE: &str = "ALOPEX-PY999";
 
 /// Internal error enum for Alopex Python bindings.
 ///

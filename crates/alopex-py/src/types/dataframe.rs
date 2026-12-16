@@ -571,6 +571,15 @@ impl PyDataFrame {
         }
     }
 
+    /// Return a named column as a Series sharing this frame's access policy.
+    fn __getitem__(&self, name: &str) -> PyResult<PySeries> {
+        self.ensure_access()?;
+        Ok(PySeries {
+            inner: self.inner.column(name).map_err(dataframe_err)?,
+            control: self.control.clone(),
+        })
+    }
+
     fn str(&self, column: &str) -> PyResult<PyStringNamespace> {
         self.ensure_access()?;
         Ok(PyStringNamespace {
@@ -764,6 +773,20 @@ impl PyDataFrame {
             .implode()
             .map(|frame| Self::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
+    }
+
+    #[pyo3(signature = (*by, maintain_order=false, **named_by))]
+    fn group_by(
+        &self,
+        by: &Bound<'_, PyTuple>,
+        maintain_order: bool,
+        named_by: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyGroupBy> {
+        Ok(PyGroupBy(self.lazy()?.group_by(
+            by,
+            maintain_order,
+            named_by,
+        )?))
     }
 
     #[pyo3(signature = (other, on, how="inner", *, nulls_equal=false, maintain_order=None))]
@@ -1269,6 +1292,22 @@ impl PyLazyFrame {
 
 #[pymethods]
 impl PyLazyFrame {
+    #[pyo3(signature = (*by, maintain_order=false, **named_by))]
+    fn group_by(
+        &self,
+        by: &Bound<'_, PyTuple>,
+        maintain_order: bool,
+        named_by: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyLazyGroupBy> {
+        // First-seen order also satisfies the unspecified-order contract.
+        let _ = maintain_order;
+        self.control.ensure_open()?;
+        Ok(PyLazyGroupBy {
+            frame: self.clone(),
+            keys: expressions_from_args(by, named_by)?,
+        })
+    }
+
     #[new]
     #[pyo3(signature = (data = None, schema = None, *, schema_overrides = None, strict = true, orient = None, infer_schema_length = 100, nan_to_null = false, height = None))]
     #[allow(clippy::too_many_arguments)] // Mirrors the Polars 1.43.2 constructor.
@@ -1563,9 +1602,58 @@ pub(crate) fn py_lit(
     dtype: Option<&Bound<'_, PyAny>>,
     allow_object: bool,
 ) -> PyResult<PyExpr> {
-    reject_non_default(dtype.is_some(), "lit dtype")?;
     reject_non_default(allow_object, "allow_object=True")?;
-    Ok(PyExpr::new(lit(py_scalar(&value)?)))
+    let expr = PyExpr::new(lit(py_scalar(&value)?));
+    match dtype {
+        Some(target) => expr.cast(target, true),
+        None => Ok(expr),
+    }
+}
+
+/// Evaluate a scalar projection against one row with no input columns.
+#[pyfunction(name = "select")]
+#[pyo3(signature = (*exprs, **named_exprs))]
+pub(crate) fn py_select(
+    exprs: &Bound<'_, PyTuple>,
+    named_exprs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyDataFrame> {
+    use arrow::datatypes::Schema;
+    use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+
+    // A standalone materialized Series already determines the result height.
+    let named_count = named_exprs.map_or(0, |names| names.len());
+    if exprs.len() + named_count == 1 {
+        let (arg, name) = if exprs.len() == 1 {
+            (exprs.get_item(0)?, None)
+        } else {
+            let (key, value) = named_exprs
+                .and_then(|names| names.iter().next())
+                .ok_or_else(|| PyTypeError::new_err("expected a named expression"))?;
+            (value, Some(key.extract::<String>()?))
+        };
+        if let Ok(series) = arg.extract::<PyRef<'_, PySeries>>() {
+            series.control.ensure_open()?;
+            let column = match name {
+                Some(name) => {
+                    Series::from_arrow(&name, series.inner.to_arrow()).map_err(dataframe_err)?
+                }
+                None => series.inner.clone(),
+            };
+            let frame = DataFrame::new(vec![column]).map_err(dataframe_err)?;
+            return Ok(PyDataFrame::with_control(frame, series.control.clone()));
+        }
+    }
+    let expressions = expressions_from_args(exprs, named_exprs)?;
+    if expressions.is_empty() {
+        return Ok(PyDataFrame::new(DataFrame::empty()));
+    }
+    let one_row = RecordBatchOptions::new().with_row_count(Some(1));
+    let input = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), Vec::new(), &one_row)
+        .map_err(|source| dataframe_err(alopex_dataframe::DataFrameError::Arrow { source }))?;
+    let frame = DataFrame::from_batches(vec![input])
+        .and_then(|input| input.select(expressions))
+        .map_err(dataframe_err)?;
+    Ok(PyDataFrame::new(frame))
 }
 
 /// Strict vertical eager concatenation using Phase 3's schema/null/row-order semantics.
@@ -1637,6 +1725,46 @@ pub(crate) fn py_concat_str(
     dataframe_concat_str(expressions, separator, null_behavior)
         .map(|inner| PyExpr { inner, control })
         .map_err(dataframe_err)
+}
+
+#[pyclass(name = "LazyGroupBy", frozen)]
+pub struct PyLazyGroupBy {
+    frame: PyLazyFrame,
+    keys: Vec<Expr>,
+}
+
+#[pymethods]
+impl PyLazyGroupBy {
+    #[pyo3(signature = (*aggs, **named_aggs))]
+    fn agg(
+        &self,
+        aggs: &Bound<'_, PyTuple>,
+        named_aggs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyLazyFrame> {
+        let plan = self
+            .frame
+            .clone_inner()?
+            .group_by(self.keys.clone())
+            .agg_reductions(expressions_from_args(aggs, named_aggs)?);
+        Ok(PyLazyFrame::with_control(plan, self.frame.control.clone()))
+    }
+}
+
+#[pyclass(name = "GroupBy", frozen)]
+pub struct PyGroupBy(PyLazyGroupBy);
+
+#[pymethods]
+impl PyGroupBy {
+    #[pyo3(signature = (*aggs, **named_aggs))]
+    fn agg(
+        &self,
+        aggs: &Bound<'_, PyTuple>,
+        named_aggs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyDataFrame> {
+        let plan = self.0.agg(aggs, named_aggs)?;
+        let result = plan.inner.collect().map_err(dataframe_err)?;
+        Ok(PyDataFrame::with_control(result, plan.control))
+    }
 }
 
 fn expression_from_any(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
@@ -2425,7 +2553,7 @@ fn dataframe_from_py(
     schema: Option<&Bound<'_, PyDict>>,
     strict: bool,
 ) -> PyResult<DataFrame> {
-    let mut series = Vec::with_capacity(columns.len());
+    let mut series: Vec<Series> = Vec::with_capacity(columns.len());
     for (name, values) in columns.iter() {
         let name = name.extract::<String>()?;
         let kind = if strict {
@@ -2436,7 +2564,20 @@ fn dataframe_from_py(
         } else {
             nonstrict_numeric_kind(&values)?
         };
-        series.push(series_from_py(&name, &values, kind)?);
+        let column = series_from_py(&name, &values, kind)?;
+        if let Some(first) = series.first() {
+            if first.len() != column.len() {
+                return Err(error::with_code(
+                    error::ShapeError::new_err(format!(
+                        "column '{name}' has length {}, expected {}",
+                        column.len(),
+                        first.len()
+                    )),
+                    error::GENERIC_ERROR_CODE,
+                ));
+            }
+        }
+        series.push(column);
     }
     DataFrame::new(series).map_err(dataframe_err)
 }
@@ -2920,6 +3061,10 @@ fn downcast_array<'a, T: 'static>(array: &'a ArrayRef, expected: &str) -> PyResu
 
 fn dataframe_err(err: alopex_dataframe::DataFrameError) -> PyErr {
     match err {
+        alopex_dataframe::DataFrameError::ColumnNotFound { .. } => error::with_code(
+            error::ColumnNotFoundError::new_err(err.to_string()),
+            error::GENERIC_ERROR_CODE,
+        ),
         alopex_dataframe::DataFrameError::InvalidOperation { .. } => {
             error::invalid_operation_err(err)
         }

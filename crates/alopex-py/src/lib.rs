@@ -43,6 +43,11 @@ fn _alopex(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         "InvalidOperationError",
         py.get_type::<error::InvalidOperationError>(),
     )?;
+    m.add("ShapeError", py.get_type::<error::ShapeError>())?;
+    m.add(
+        "ColumnNotFoundError",
+        py.get_type::<error::ColumnNotFoundError>(),
+    )?;
     m.add("InvalidCursor", py.get_type::<error::InvalidCursor>())?;
     m.add("ALOPEX_ERROR_CODES", error::ERROR_CODES.to_vec())?;
     m.add_class::<catalog::PyCatalog>()?;

@@ -38,6 +38,8 @@ pub fn register(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<dataframe::PyExprDatetimeNamespace>()?;
     m.add_class::<dataframe::PyExprListNamespace>()?;
     m.add_class::<PyLazyFrame>()?;
+    m.add_class::<dataframe::PyGroupBy>()?;
+    m.add_class::<dataframe::PyLazyGroupBy>()?;
     m.add_class::<PyDataFrameStream>()?;
     m.add_class::<PyStringNamespace>()?;
     m.add_class::<PyDatetimeNamespace>()?;
@@ -62,6 +64,7 @@ pub fn register(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dataframe::py_col, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_all, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_lit, m)?)?;
+    m.add_function(wrap_pyfunction!(dataframe::py_select, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_concat, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_concat_str, m)?)?;
     Ok(())
