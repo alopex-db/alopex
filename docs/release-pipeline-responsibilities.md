@@ -76,6 +76,7 @@ original run/attempt and verifier identity.
 | `alopex-py.yml:benchmarks` | Development CI | fast exact-SHA benchmark policy result |
 | `alopex-py.yml:ci-success` | Development CI | status-only owner join |
 | `ci.yml:scope` | Development CI | exact-SHA change classification |
+| `ci.yml:process-checks` | Development CI | exact-SHA process format, link, workflow, and harness contracts |
 | `ci.yml:hnsw-contract` | Development CI | exact-SHA bounded HNSW public harness contract tests |
 | `ci.yml:fmt` | Development CI | exact-SHA formatting result |
 | `ci.yml:formal` | Development CI | exact-SHA bounded model result |
