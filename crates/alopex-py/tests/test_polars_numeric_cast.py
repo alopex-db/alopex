@@ -25,5 +25,7 @@ def test_strict_rejects_invalid_integer():
     import alopex as ap
 
     expr = ap.col("x").cast(ap.Int64())
-    with pytest.raises(Exception, match="bad"):
+    with pytest.raises(ap.InvalidOperationError, match="bad") as failure:
         ap.DataFrame({"x": ["bad"]}).lazy().select(expr).collect()
+    assert isinstance(failure.value, ap.AlopexError)
+    assert failure.value.code == "ALOPEX-PY999"

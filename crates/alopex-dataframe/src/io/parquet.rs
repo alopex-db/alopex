@@ -98,11 +98,11 @@ pub fn read_parquet_with_options(
 
     if let Some(predicate) = options.predicate.clone() {
         df = df.filter(predicate)?;
-        if let Some(columns) = options.columns.as_deref() {
-            df = df.select(columns.iter().map(|name| col(name)).collect())?;
-        }
     }
-
+    // The physical projection mask uses file order; restore the caller's column order.
+    if let Some(columns) = options.columns.as_deref() {
+        df = df.select(columns.iter().map(|name| col(name)).collect())?;
+    }
     Ok(df)
 }
 
@@ -125,7 +125,12 @@ fn collect_referenced_columns(expr: &Expr, out: &mut HashSet<String>) {
             collect_referenced_columns(right, out);
         }
         E::Agg { expr, .. } => collect_referenced_columns(expr, out),
-        E::Function { input, .. } => collect_referenced_columns(input, out),
+        E::Function { input, function } => {
+            collect_referenced_columns(input, out);
+            if let crate::expr::ExprFunction::PartitionSum(key) = function {
+                out.insert(key.clone());
+            }
+        }
         E::ConcatStr { inputs, .. } => {
             for input in inputs {
                 collect_referenced_columns(input, out);
