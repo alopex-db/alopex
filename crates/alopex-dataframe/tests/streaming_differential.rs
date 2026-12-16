@@ -6,7 +6,7 @@ use alopex_dataframe::{
     col, concat_str, lit, write_parquet, ConcatStrNullBehavior, DataFrame, DataFrameStream,
     LazyFrame, Series, StreamOptions,
 };
-use arrow::array::{Array, ArrayRef, Int64Array, StringArray};
+use arrow::array::{Array, ArrayRef, Int64Array, LargeStringArray, StringArray};
 
 fn stream_options(batch_rows: usize) -> StreamOptions {
     StreamOptions::new(
@@ -122,7 +122,7 @@ fn parquet_normal_bounded_and_incremental_modes_match_for_the_same_expression_co
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("input.parquet");
     let a: ArrayRef = Arc::new(Int64Array::from(vec![1_i64, 2, 3]));
-    let left: ArrayRef = Arc::new(StringArray::from(vec!["first", "second", "third"]));
+    let left: ArrayRef = Arc::new(LargeStringArray::from(vec!["first", "second", "third"]));
     let right: ArrayRef = Arc::new(StringArray::from(vec!["one", "two", "three"]));
     let frame = DataFrame::new(vec![
         Series::from_arrow("a", vec![a]).unwrap(),

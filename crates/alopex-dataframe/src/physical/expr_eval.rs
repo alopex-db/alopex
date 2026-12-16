@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use alopex_core::dataframe as core_df;
 use arrow::array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, ListArray, NullArray,
-    StringArray, StringBuilder, TimestampMicrosecondArray, UInt64Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, LargeStringArray,
+    ListArray, NullArray, StringArray, StringBuilder, TimestampMicrosecondArray, UInt64Array,
 };
 use arrow::datatypes::{DataType, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -194,52 +194,119 @@ impl<'a> BatchExprEvaluator<'a> {
             .collect::<Result<Vec<_>>>()?;
         let strings = arrays
             .iter()
-            .map(|array| {
-                array.as_any().downcast_ref::<StringArray>().ok_or_else(|| {
-                    DataFrameError::type_mismatch(
-                        None::<String>,
-                        DataType::Utf8.to_string(),
-                        array.data_type().to_string(),
-                    )
-                })
-            })
+            .map(StringColumn::try_from)
             .collect::<Result<Vec<_>>>()?;
 
-        let mut builder = StringBuilder::new();
-        // Arrow copies each appended value, so retain capacity only for this batch.
-        let mut output = String::new();
-        for row in 0..self.batch.num_rows() {
-            output.clear();
-            let mut included = 0usize;
-            let mut propagate_null = false;
-
-            for input in &strings {
-                let value = if input.is_null(row) {
-                    match null_behavior {
-                        ConcatStrNullBehavior::Propagate => {
-                            propagate_null = true;
-                            break;
-                        }
-                        ConcatStrNullBehavior::Ignore => continue,
-                        ConcatStrNullBehavior::Replace(value) => value.as_str(),
-                    }
+        let rows = self.batch.num_rows();
+        // Match the retained Arrow capacities to this batch. The default builder
+        // reserves 1,024 offsets, and geometric value growth can exceed the
+        // preflight reservation even for a few rows with a long separator.
+        let bytes = if arrays.iter().all(|array| array.null_count() == 0) {
+            let separators = rows
+                .saturating_mul(strings.len() - 1)
+                .saturating_mul(separator.len());
+            strings.iter().fold(separators, |total, array| {
+                total.saturating_add(array.byte_len(rows))
+            })
+        } else {
+            (0..rows).fold(0usize, |total, row| {
+                let mut bytes = 0usize;
+                if concat_row_parts(&strings, row, separator, null_behavior, |part| {
+                    bytes = bytes.saturating_add(part.len());
+                }) {
+                    total.saturating_add(bytes)
                 } else {
-                    input.value(row)
-                };
-                if included > 0 {
-                    output.push_str(separator);
+                    total
                 }
-                output.push_str(value);
-                included += 1;
-            }
-
-            if propagate_null || included == 0 {
-                builder.append_null();
-            } else {
+            })
+        };
+        if bytes > i32::MAX as usize {
+            return Err(DataFrameError::invalid_operation(
+                "concat_str result exceeds UTF-8 offset limit",
+            ));
+        }
+        let mut builder = StringBuilder::with_capacity(rows, bytes);
+        let mut output = String::new();
+        for row in 0..rows {
+            output.clear();
+            if concat_row_parts(&strings, row, separator, null_behavior, |part| {
+                output.push_str(part)
+            }) {
                 builder.append_value(&output);
+            } else {
+                builder.append_null();
             }
         }
         Ok(Arc::new(builder.finish()))
+    }
+}
+
+fn concat_row_parts(
+    inputs: &[StringColumn<'_>],
+    row: usize,
+    separator: &str,
+    null_behavior: &ConcatStrNullBehavior,
+    mut append: impl FnMut(&str),
+) -> bool {
+    let mut included = false;
+    for input in inputs {
+        let value = if let Some(value) = input.get(row) {
+            value
+        } else {
+            match null_behavior {
+                ConcatStrNullBehavior::Propagate => return false,
+                ConcatStrNullBehavior::Ignore => continue,
+                ConcatStrNullBehavior::Replace(value) => value.as_str(),
+            }
+        };
+        if included {
+            append(separator);
+        }
+        append(value);
+        included = true;
+    }
+    included
+}
+
+/// Borrow either Arrow string offset width without copying the input buffers.
+pub(super) enum StringColumn<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+}
+
+impl<'a> TryFrom<&'a ArrayRef> for StringColumn<'a> {
+    type Error = DataFrameError;
+
+    fn try_from(array: &'a ArrayRef) -> Result<Self> {
+        if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
+            Ok(Self::Utf8(values))
+        } else if let Some(values) = array.as_any().downcast_ref::<LargeStringArray>() {
+            Ok(Self::LargeUtf8(values))
+        } else {
+            Err(DataFrameError::type_mismatch(
+                None::<String>,
+                "Utf8 or LargeUtf8",
+                array.data_type().to_string(),
+            ))
+        }
+    }
+}
+
+impl<'a> StringColumn<'a> {
+    fn byte_len(&self, rows: usize) -> usize {
+        match self {
+            Self::Utf8(array) => (array.value_offsets()[rows] - array.value_offsets()[0]) as usize,
+            Self::LargeUtf8(array) => {
+                (array.value_offsets()[rows] - array.value_offsets()[0]) as usize
+            }
+        }
+    }
+
+    pub(super) fn get(&self, row: usize) -> Option<&'a str> {
+        match self {
+            Self::Utf8(values) => values.is_valid(row).then(|| values.value(row)),
+            Self::LargeUtf8(values) => values.is_valid(row).then(|| values.value(row)),
+        }
     }
 }
 
@@ -462,6 +529,34 @@ fn eval_function(input: &ArrayRef, function: &ExprFunction) -> Result<ArrayRef> 
 fn eval_string_function(input: &ArrayRef, function: &StringFunction) -> Result<ArrayRef> {
     let values = utf8_to_core(input)?;
     match function {
+        StringFunction::ParseDatetime => {
+            use chrono::{NaiveDate, NaiveDateTime};
+            let ticks = values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_ref()
+                        .map(|text| {
+                            NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")
+                                .or_else(|_| {
+                                    NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
+                                })
+                                .or_else(|_| {
+                                    NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                                        .map(|d| d.and_time(chrono::NaiveTime::MIN))
+                                })
+                                .map(|dt| dt.and_utc().timestamp_micros())
+                                .map_err(|_| {
+                                    DataFrameError::invalid_operation(
+                                        "expected a naive ISO date or timestamp",
+                                    )
+                                })
+                        })
+                        .transpose()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(TimestampMicrosecondArray::from(ticks)))
+        }
         StringFunction::ToLowercase => Ok(utf8_from_core(core_df::str_to_lowercase(&values))),
         StringFunction::ToUppercase => Ok(utf8_from_core(core_df::str_to_uppercase(&values))),
         StringFunction::Contains { pattern } => Ok(bool_from_core(core_to_df_result(
@@ -494,34 +589,89 @@ fn eval_string_function(input: &ArrayRef, function: &StringFunction) -> Result<A
     }
 }
 
+fn format_timestamp(input: &ArrayRef, pattern: &str) -> Result<ArrayRef> {
+    use arrow::util::display::{ArrayFormatter, FormatOptions};
+    if chrono::format::StrftimeItems::new(pattern).any(|i| i == chrono::format::Item::Error) {
+        return Err(DataFrameError::invalid_operation(
+            "invalid timestamp format",
+        ));
+    }
+    let options = FormatOptions::default()
+        .with_timestamp_format(Some(pattern))
+        .with_timestamp_tz_format(Some(pattern));
+    let formatter = ArrayFormatter::try_new(input.as_ref(), &options)
+        .map_err(|source| DataFrameError::Arrow { source })?;
+    let mut builder = StringBuilder::new();
+    for i in 0..input.len() {
+        if input.is_null(i) {
+            builder.append_null();
+        } else {
+            let mut value = String::new();
+            formatter
+                .value(i)
+                .write(&mut value)
+                .map_err(|source| DataFrameError::Arrow { source })?;
+            builder.append_value(value);
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
 fn eval_datetime_function(input: &ArrayRef, function: &DatetimeFunction) -> Result<ArrayRef> {
-    let values = timestamp_micros_to_core(input)?;
+    let DataType::Timestamp(unit, _) = input.data_type() else {
+        return Err(DataFrameError::invalid_operation("expected a timestamp"));
+    };
     match function {
-        DatetimeFunction::Year => Ok(int32_from_core(core_df::dt_year(&values))),
+        DatetimeFunction::Format(pattern) => format_timestamp(input, pattern),
+        DatetimeFunction::InTimeZone(zone) => {
+            zone.parse::<arrow::array::timezone::Tz>()
+                .map_err(|source| DataFrameError::Arrow { source })?;
+            let dtype = DataType::Timestamp(*unit, Some(zone.as_str().into()));
+            let data = input
+                .to_data()
+                .into_builder()
+                .data_type(dtype)
+                .build()
+                .map_err(|source| DataFrameError::Arrow { source })?;
+            Ok(arrow::array::make_array(data))
+        }
+        DatetimeFunction::CalendarYear => Ok(Arc::new(
+            arrow::compute::date_part(input.as_ref(), arrow::compute::DatePart::Year)
+                .map_err(|source| DataFrameError::Arrow { source })?,
+        )),
+        DatetimeFunction::Year => Ok(int32_from_core(core_df::dt_year(
+            &timestamp_micros_to_core(input)?,
+        ))),
         DatetimeFunction::Month => Ok(uint_from_core(
-            core_df::dt_month(&values)
+            core_df::dt_month(&timestamp_micros_to_core(input)?)
                 .into_iter()
                 .map(|v| v.map(|v| v as usize))
                 .collect(),
         )),
         DatetimeFunction::Day => Ok(uint_from_core(
-            core_df::dt_day(&values)
+            core_df::dt_day(&timestamp_micros_to_core(input)?)
                 .into_iter()
                 .map(|v| v.map(|v| v as usize))
                 .collect(),
         )),
         DatetimeFunction::Weekday => Ok(uint_from_core(
-            core_df::dt_weekday(&values)
+            core_df::dt_weekday(&timestamp_micros_to_core(input)?)
                 .into_iter()
                 .map(|v| v.map(|v| v as usize))
                 .collect(),
         )),
-        DatetimeFunction::ToString => Ok(utf8_from_core(core_df::dt_to_string(&values))),
+        DatetimeFunction::ToString => Ok(utf8_from_core(core_df::dt_to_string(
+            &timestamp_micros_to_core(input)?,
+        ))),
         DatetimeFunction::ConvertTimeZone {
             from_offset,
             to_offset,
         } => Ok(timestamp_micros_from_core(core_to_df_result(
-            core_df::dt_convert_time_zone(&values, from_offset, to_offset),
+            core_df::dt_convert_time_zone(
+                &timestamp_micros_to_core(input)?,
+                from_offset,
+                to_offset,
+            ),
         )?)),
     }
 }
@@ -545,24 +695,9 @@ fn eval_list_function(input: &ArrayRef, function: &ListFunction) -> Result<Array
 }
 
 fn utf8_to_core(input: &ArrayRef) -> Result<Vec<Option<String>>> {
-    let array = input
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| {
-            DataFrameError::type_mismatch(
-                None::<String>,
-                DataType::Utf8.to_string(),
-                input.data_type().to_string(),
-            )
-        })?;
-    Ok((0..array.len())
-        .map(|idx| {
-            if array.is_null(idx) {
-                None
-            } else {
-                Some(array.value(idx).to_string())
-            }
-        })
+    let column = StringColumn::try_from(input)?;
+    Ok((0..input.len())
+        .map(|row| column.get(row).map(str::to_owned))
         .collect())
 }
 

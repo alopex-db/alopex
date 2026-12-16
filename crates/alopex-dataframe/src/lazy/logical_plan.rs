@@ -339,6 +339,7 @@ fn fmt_expr(expr: &Expr) -> String {
         E::Function { input, function } => {
             let f = match function {
                 ExprFunction::String(function) => match function {
+                    StringFunction::ParseDatetime => "str.to_datetime".into(),
                     StringFunction::ToLowercase => "str.to_lowercase".to_string(),
                     StringFunction::ToUppercase => "str.to_uppercase".to_string(),
                     StringFunction::Contains { pattern } => {
@@ -361,6 +362,9 @@ fn fmt_expr(expr: &Expr) -> String {
                     } => format!("str.extract({pattern:?}, {capture_group})"),
                 },
                 ExprFunction::Datetime(function) => match function {
+                    DatetimeFunction::Format(pattern) => format!("dt.to_string({pattern:?})"),
+                    DatetimeFunction::InTimeZone(zone) => format!("dt.convert_time_zone({zone:?})"),
+                    DatetimeFunction::CalendarYear => "dt.year".into(),
                     DatetimeFunction::Year => "dt.year".to_string(),
                     DatetimeFunction::Month => "dt.month".to_string(),
                     DatetimeFunction::Day => "dt.day".to_string(),

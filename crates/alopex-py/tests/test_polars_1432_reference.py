@@ -189,6 +189,124 @@ def test_module_scan_default_local_path(tmp_path, format, as_string):
     assert actual.collect().to_dict(as_series=False) == reference.collect().to_dict(as_series=False)
 
 
+@pytest.mark.parametrize("first", ["column", "literal", "alias", "nested"])
+@pytest.mark.parametrize("alias", [None, "label"])
+def test_polars_1432_concat_str_output_name(first, alias, tmp_path):
+    import alopex
+    import polars as pl
+
+    path = tmp_path / "strings.csv"
+    path.write_text("left,right\nx,y\n,z\n")
+
+    def project(module, frame):
+        inputs = {
+            "column": module.col("right"),
+            "literal": module.lit("!"),
+            "alias": module.col("left").alias("renamed"),
+            "nested": module.concat_str("right", "left", separator=":"),
+        }
+        expr = module.concat_str(inputs[first], "left", separator="-")
+        if alias is not None:
+            expr = expr.alias(alias)
+        return frame.select(expr)
+
+    reference = project(pl, pl.scan_csv(path)).collect().to_dict(as_series=False)
+    result = project(alopex, alopex.LazyFrame.scan_csv(str(path)))
+    assert result.collect().to_dict(as_series=False) == reference
+    (name,) = reference
+    batches = [
+        batch.to_dict(as_series=False) for batch in result.collect_batches(chunk_size=1)
+    ]
+    assert all(list(batch) == [name] for batch in batches)
+    assert [value for batch in batches for value in batch[name]] == reference[name]
+
+
+@pytest.mark.parametrize("operation", ["select", "with_columns"])
+def test_polars_1432_concat_str_name_collision_requires_alias(operation, tmp_path):
+    import alopex
+    import polars as pl
+
+    path = tmp_path / "strings.csv"
+    path.write_text("a,b\na,b\n")
+    reference_error = (
+        pl.exceptions.DuplicateError
+        if operation == "select"
+        else pl.exceptions.ComputeError
+    )
+    for module, frame, error in (
+        (alopex, alopex.LazyFrame.scan_csv(str(path)), AlopexError),
+        (pl, pl.scan_csv(path), reference_error),
+    ):
+        plan = getattr(frame, operation)(module.col("a"), module.concat_str("a", "b"))
+        with pytest.raises(error, match="duplicate"):
+            plan.collect()
+
+
+def test_polars_1432_streamed_concat_str_long_separator(tmp_path):
+    import alopex
+    import polars as pl
+
+    path = tmp_path / "strings.csv"
+    path.write_text("a,b\n" + "a,b\n" * 5)
+    separator = "x" * 20_000
+    expected = (
+        pl.scan_csv(path).select(pl.concat_str("a", "b", separator=separator)).collect()
+    )
+    plan = alopex.LazyFrame.scan_csv(str(path)).select(
+        alopex.concat_str("a", "b", separator=separator)
+    )
+    result = [
+        v
+        for batch in plan.collect_batches(chunk_size=5)
+        for v in batch.to_dict(as_series=False)["a"]
+    ]
+    assert result == expected.to_dict(as_series=False)["a"]
+
+
+def test_polars_1432_concat_str_filter_observes_computed_name():
+    import alopex
+    import polars as pl
+
+    def run(module):
+        frame = module.DataFrame({"left": ["a", "b"], "right": ["1", "2"]}).lazy()
+        expr = module.concat_str("left", "right", separator="-")
+        outputs = []
+        for name, projected in [("left", expr), ("label", expr.alias("label"))]:
+            selected = frame.select(projected).filter(
+                module.col(name).eq(module.lit("b-2"))
+            )
+            outputs.append(selected.collect().to_dict(as_series=False))
+        return outputs
+
+    assert run(alopex) == run(pl)
+
+
+def test_polars_1432_scanned_concat_str_preserves_unrelated_columns(tmp_path):
+    import alopex
+    import polars as pl
+
+    path = tmp_path / "names.csv"
+    path.write_text("left,right,keep\na,x,1\nb,y,2\n")
+
+    def run(module, frame):
+        expr = module.concat_str("left", "right", separator="-")
+        combined = frame.with_columns(expr)
+        filtered = combined.filter(module.col("left").eq(module.lit("b-y")))
+        renamed = frame.with_columns(expr.alias("label")).select("label")
+        return combined, filtered, renamed
+
+    actual_plans = run(alopex, alopex.LazyFrame.scan_csv(str(path)))
+    reference_plans = run(pl, pl.scan_csv(path))
+    for actual, reference in zip(actual_plans, reference_plans):
+        expected = reference.collect().to_dict(as_series=False)
+        collected = actual.collect().to_dict(as_series=False)
+        assert list(collected) == list(expected)
+        assert collected == expected
+        batches = [batch.to_dict(as_series=False) for batch in actual.collect_batches()]
+        assert all(list(batch) == list(expected) for batch in batches)
+        assert {key: [v for batch in batches for v in batch[key]] for key in expected} == expected
+
+
 def test_polars_1432_expr_scalar_variadic_and_module_default_values():
     import polars as pl
 
@@ -305,6 +423,30 @@ def test_polars_1432_dataframe_lazy_and_error_contracts():
         pl.DataFrame(columns).lazy().select("missing").collect()
 
 
+@pytest.mark.parametrize("rows", [0, 5])
+def test_parquet_string_concat_matches_polars_across_batches(tmp_path, rows):
+    import polars as pl
+
+    path = tmp_path / "offsets.parquet"
+    source = pl.DataFrame({"id": [1, 2, 3, 4, 5], "text": ["猫", None, "", "naïve", "🙂"]})
+    source.head(rows).write_parquet(path, row_group_size=2)
+    expected = pl.scan_parquet(path).select(
+        "id", pl.concat_str("text", pl.lit("!")).alias("label")
+    ).collect().to_dict(as_series=False)
+    lazy = LazyFrame.scan_parquet(str(path)).select(
+        col("id"), concat_str("text", lit("!")).alias("label")
+    )
+    assert lazy.collect().to_dict(as_series=False) == expected
+    actual = {"id": [], "label": []}
+    with lazy.collect_batches(chunk_size=2) as batches:
+        for batch in batches:
+            values = batch.to_dict(as_series=False)
+            assert list(values) == list(expected)
+            for name in actual:
+                actual[name].extend(values[name])
+    assert actual == expected
+
+
 def test_polars_1432_csv_parquet_and_streaming_contracts(tmp_path):
     import polars as pl
 
@@ -361,3 +503,94 @@ def test_dataframe_explicit_boolean_schema(values):
     expected = pl.DataFrame({"flag": values}, schema={"flag": pl.Boolean})
     actual = DataFrame({"flag": values}, schema={"flag": "bool"})
     assert actual.to_dict(as_series=False) == expected.to_dict(as_series=False)
+
+
+
+def test_direct_series_construction():
+    import alopex as ap
+    import polars as pl
+
+    assert _signature_shape(ap.Series) == _signature_shape(pl.Series)
+    for build in (
+        lambda p: p.Series(),
+        lambda p: p.Series([None, 1, 3]),
+        lambda p: p.Series("named", [1, None, 3]),
+        lambda p: p.Series(values=iter([1, 2, None])),
+        lambda p: p.Series("text", ["α", None, ""]),
+        lambda p: p.Series("lists", [["x"], [], None]),
+        lambda p: p.Series("float", [None, 1.5]),
+        lambda p: p.Series("empty", dtype=p.Int32),
+        lambda p: p.Series(p.Series("src", [1, None])),
+        lambda p: p.Series("renamed", p.Series("src", [1, None])),
+    ):
+        result, expected = build(ap), build(pl)
+        assert (result.name, str(result.dtype), result.to_list()) == (
+            expected.name, str(expected.dtype), expected.to_list()
+        )
+    for package in (ap, pl):
+        with pytest.raises(TypeError):
+            package.Series("x", {"not": "a column"})
+
+
+@pytest.mark.parametrize("frame_derived", [False, True])
+def test_series_int64_scalar_operations(frame_derived):
+    import math
+    import operator
+
+    import alopex as ap
+    import polars as pl
+
+    def column(package, values):
+        if frame_derived:
+            return package.DataFrame({"x": values}, schema={"x": package.Int64}).to_dict()["x"]
+        return package.Series("x", values, dtype=package.Int64)
+
+    for values in ([], [None, None], [-3, 0, None, 5], [2**63 - 1, -(2**63)]):
+        subject, reference = column(ap, values), column(pl, values)
+        for operation in (operator.add, operator.sub, operator.mul, operator.truediv, operator.gt):
+            for rhs in (0, 2, -1, 3, -5):
+                result, expected = operation(subject, rhs), operation(reference, rhs)
+                assert (result.name, str(result.dtype)) == (expected.name, str(expected.dtype))
+                actual_values, expected_values = result.to_list(), expected.to_list()
+                assert len(actual_values) == len(expected_values)
+                for actual, expected in zip(actual_values, expected_values):
+                    if isinstance(expected, float) and math.isnan(expected):
+                        assert math.isnan(actual)
+                    else:
+                        assert actual == expected
+        assert subject.to_list() == values
+        for series in (subject, reference):
+            with pytest.raises(TypeError):
+                operator.gt(series, "invalid")
+
+
+@pytest.mark.parametrize("frame_derived", [False, True])
+def test_series_reductions_and_scalar_fill(frame_derived):
+    import alopex as ap
+    import polars as pl
+
+    def build(package, dtype, values):
+        typ = getattr(package, dtype)
+        if frame_derived:
+            return package.DataFrame({"x": values}, schema={"x": typ}).to_dict()["x"]
+        return package.Series("x", values, dtype=typ)
+
+    for dtype, values, fill in (
+        ("Int64", [], 0), ("Int64", [None, None], 0), ("Int64", [1, None, 3], 0),
+        ("Int64", [2**63 - 1, None, 2**63 - 1], -1),
+        ("Int32", [2**31 - 1, None, 2**31 - 1], 2**40),
+        ("UInt64", [2**64 - 1, None, 2**64 - 1], 7),
+        ("Float64", [0.5, None, -2.0], 0), ("Null", [None, None], 1),
+        ("Int32", [None, 1], 0.5),
+    ):
+        left, right = build(ap, dtype, values), build(pl, dtype, values)
+        assert left.sum() == right.sum() and type(left.sum()) is type(right.sum())
+        assert left.mean() == right.mean()
+        a, b = left.fill_null(fill), right.fill_null(fill)
+        assert (a.name, str(a.dtype), a.to_list()) == (b.name, str(b.dtype), b.to_list())
+        assert left.to_list() == values
+    for pkg in (ap, pl):
+        series = build(pkg, "Int64", [None, 2])
+        for kwargs in ({}, {"value": 0, "strategy": "zero"}, {"value": 0, "limit": 2}):
+            with pytest.raises(ValueError):
+                series.fill_null(**kwargs)

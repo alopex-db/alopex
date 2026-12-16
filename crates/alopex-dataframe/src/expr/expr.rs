@@ -51,6 +51,8 @@ pub enum ExprFunction {
 /// Supported `str.*` functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StringFunction {
+    /// Parse ISO calendar text into naive microsecond timestamps.
+    ParseDatetime,
     /// Convert UTF-8 strings to lowercase.
     ToLowercase,
     /// Convert UTF-8 strings to uppercase.
@@ -78,6 +80,12 @@ pub enum StringFunction {
 /// Supported `dt.*` functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DatetimeFunction {
+    /// Format a timestamp in its logical time zone.
+    Format(String),
+    /// Preserve instants while converting the display time zone.
+    InTimeZone(String),
+    /// Read the year in the logical time zone.
+    CalendarYear,
     /// Extract UTC year.
     Year,
     /// Extract UTC month.
@@ -223,6 +231,44 @@ impl From<&str> for Scalar {
 }
 
 impl Expr {
+    /// Name and value used by select and with_columns for named expressions.
+    pub(crate) fn projection_binding(&self) -> Option<(&str, &Expr)> {
+        match self {
+            Self::Column(name) => Some((name, self)),
+            Self::Alias { name, expr } => Some((name, expr)),
+            Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
+            Self::Function {
+                input,
+                function:
+                    ExprFunction::String(_)
+                    | ExprFunction::Datetime(
+                        DatetimeFunction::Format(_)
+                        | DatetimeFunction::InTimeZone(_)
+                        | DatetimeFunction::CalendarYear,
+                    ),
+                ..
+            } => Some((input.root_name()?, self)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn select_name(&self) -> String {
+        self.projection_binding()
+            .map_or_else(|| format!("{self:?}"), |(name, _)| name.to_owned())
+    }
+
+    fn root_name(&self) -> Option<&str> {
+        match self {
+            Self::Column(name) | Self::Alias { name, .. } => Some(name),
+            Self::Literal(_) => Some("literal"),
+            Self::BinaryOp { left, .. } => left.root_name(),
+            Self::UnaryOp { expr, .. } | Self::Agg { expr, .. } => expr.root_name(),
+            Self::Function { input, .. } => input.root_name(),
+            Self::ConcatStr { inputs, .. } => inputs.first()?.root_name(),
+            Self::Wildcard => None,
+        }
+    }
+
     /// Construct a `concat_str` expression from two or more UTF-8 expressions.
     ///
     /// Input arity is validated while the expression is built. Input type validation is performed
@@ -444,6 +490,11 @@ pub struct StringExpr {
 }
 
 impl StringExpr {
+    /// Parse naive ISO date/time strings.
+    pub fn to_datetime(self) -> Expr {
+        self.function(StringFunction::ParseDatetime)
+    }
+
     fn function(self, function: StringFunction) -> Expr {
         Expr::Function {
             input: Box::new(self.input),
@@ -511,6 +562,21 @@ pub struct DatetimeExpr {
 }
 
 impl DatetimeExpr {
+    /// Read the year in the logical time zone.
+    pub fn calendar_year(self) -> Expr {
+        self.function(DatetimeFunction::CalendarYear)
+    }
+
+    /// Format a timestamp using a strftime pattern.
+    pub fn format(self, pattern: String) -> Expr {
+        self.function(DatetimeFunction::Format(pattern))
+    }
+
+    /// Preserve instants and select a named output time zone.
+    pub fn in_time_zone(self, zone: String) -> Expr {
+        self.function(DatetimeFunction::InTimeZone(zone))
+    }
+
     fn function(self, function: DatetimeFunction) -> Expr {
         Expr::Function {
             input: Box::new(self.input),
