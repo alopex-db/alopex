@@ -11,7 +11,7 @@ fi
 head_sha="$(git rev-parse HEAD)"
 tested=false
 while read -r local_ref local_sha remote_ref remote_sha; do
-  [[ "$local_ref" == refs/heads/* ]] || continue
+  [[ "$remote_ref" == refs/heads/* ]] || continue
   [[ "$local_sha" != 0000000000000000000000000000000000000000 ]] || continue
   if [[ "$local_sha" != "$head_sha" ]]; then
     echo "PR preflight requires pushing the checked-out HEAD ($head_sha)" >&2

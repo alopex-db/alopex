@@ -23,6 +23,7 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("python3 -B -m unittest discover -s scripts/release/tests", shared)
         self.assertIn("python3 scripts/ci/pr-preflight.py --sha", hook)
         self.assertIn('--before "$remote_sha" --target-ref "$remote_ref"', hook)
+        self.assertIn('[[ "$remote_ref" == refs/heads/* ]]', hook)
         self.assertIn("if [[ ! -f scripts/ci/pr-preflight.py ]]", hook)
         self.assertIn("$local_sha", hook)
 
