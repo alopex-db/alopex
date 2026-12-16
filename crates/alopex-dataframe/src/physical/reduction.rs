@@ -127,7 +127,7 @@ fn extreme(dtype: &DataType, chunks: &[ArrayRef], func: AggFunc) -> Result<Array
     })
 }
 
-fn reduce(func: AggFunc, chunks: &[ArrayRef]) -> Result<ArrayRef> {
+pub(super) fn reduce(func: AggFunc, chunks: &[ArrayRef]) -> Result<ArrayRef> {
     let dtype = chunks
         .first()
         .ok_or_else(|| DataFrameError::invalid_operation("reduction requires input schema"))?

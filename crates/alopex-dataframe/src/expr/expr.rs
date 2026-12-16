@@ -40,6 +40,17 @@ pub enum Expr {
 /// Supported namespace expression functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprFunction {
+    /// Broadcast a sum to each row sharing one named partition key.
+    PartitionSum(String),
+    /// Shift rows across the complete input, padding with nulls.
+    Shift(i64),
+    /// Trailing integer mean with a minimum number of non-null observations.
+    RollingMean { window: usize, min_samples: usize },
+    /// Convert values to an Arrow logical type, optionally rejecting failed conversions.
+    Cast {
+        dtype: arrow::datatypes::DataType,
+        strict: bool,
+    },
     /// String namespace function.
     String(StringFunction),
     /// Datetime namespace function.
@@ -51,6 +62,8 @@ pub enum ExprFunction {
 /// Supported `str.*` functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StringFunction {
+    /// Parse ISO calendar text into naive microsecond timestamps.
+    ParseDatetime,
     /// Convert UTF-8 strings to lowercase.
     ToLowercase,
     /// Convert UTF-8 strings to uppercase.
@@ -85,6 +98,12 @@ pub enum StringFunction {
 /// Supported `dt.*` functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DatetimeFunction {
+    /// Format a timestamp in its logical time zone.
+    Format(String),
+    /// Preserve instants while converting the display time zone.
+    InTimeZone(String),
+    /// Read the year in the logical time zone.
+    CalendarYear,
     /// Extract UTC year.
     Year,
     /// Extract UTC month.
@@ -105,6 +124,14 @@ pub enum DatetimeFunction {
 /// Supported `list.*` functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListFunction {
+    /// Join non-null string elements.
+    JoinNonNull { separator: String },
+    /// Checked UInt32 list lengths.
+    LenU32,
+    /// Test membership of a null item.
+    ContainsNull { nulls_equal: bool },
+    /// Select a string element by signed index.
+    Get { index: i64, null_on_oob: bool },
     /// Join string list elements.
     Join {
         separator: String,
@@ -236,6 +263,67 @@ impl From<&str> for Scalar {
 }
 
 impl Expr {
+    pub(crate) fn needs_row_context(&self) -> bool {
+        match self {
+            Self::Function {
+                function:
+                    ExprFunction::PartitionSum(_)
+                    | ExprFunction::Shift(_)
+                    | ExprFunction::RollingMean { .. },
+                ..
+            } => true,
+            Self::Function { input, .. }
+            | Self::Alias { expr: input, .. }
+            | Self::UnaryOp { expr: input, .. }
+            | Self::Agg { expr: input, .. } => input.needs_row_context(),
+            Self::BinaryOp { left, right, .. } => {
+                left.needs_row_context() || right.needs_row_context()
+            }
+            Self::ConcatStr { inputs, .. } => inputs.iter().any(Self::needs_row_context),
+            Self::Column(_) | Self::Literal(_) | Self::Wildcard => false,
+        }
+    }
+
+    /// Broadcast a sum over a named partition to its original rows.
+    pub fn over(self, key: String) -> Result<Self> {
+        match self {
+            Self::Agg {
+                func: AggFunc::Sum,
+                expr,
+            } => Ok(Self::Function {
+                input: expr,
+                function: ExprFunction::PartitionSum(key),
+            }),
+            _ => Err(DataFrameError::invalid_operation(
+                "over currently requires a sum expression",
+            )),
+        }
+    }
+
+    /// Shift a column by a signed row offset.
+    pub fn shift(self, n: i64) -> Self {
+        Self::Function {
+            input: Box::new(self),
+            function: ExprFunction::Shift(n),
+        }
+    }
+
+    /// Build a trailing rolling mean for integer inputs.
+    pub fn rolling_mean(self, window: usize, min_samples: usize) -> Result<Self> {
+        if window == 0 || min_samples > window {
+            return Err(DataFrameError::invalid_operation(
+                "rolling mean requires a positive window and min_samples <= window_size",
+            ));
+        }
+        Ok(Self::Function {
+            input: Box::new(self),
+            function: ExprFunction::RollingMean {
+                window,
+                min_samples,
+            },
+        })
+    }
+
     /// Name and value used by select and with_columns for named expressions.
     pub(crate) fn projection_binding(&self) -> Option<(&str, &Expr)> {
         match self {
@@ -248,7 +336,18 @@ impl Expr {
             Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
             Self::Function {
                 input,
-                function: ExprFunction::String(_),
+                function:
+                    ExprFunction::String(_)
+                    | ExprFunction::List(_)
+                    | ExprFunction::Cast { .. }
+                    | ExprFunction::Datetime(
+                        DatetimeFunction::Format(_)
+                        | DatetimeFunction::InTimeZone(_)
+                        | DatetimeFunction::CalendarYear,
+                    )
+                    | ExprFunction::PartitionSum(_)
+                    | ExprFunction::Shift(_)
+                    | ExprFunction::RollingMean { .. },
                 ..
             } => Some((input.root_name()?, self)),
             _ => None,
@@ -518,6 +617,11 @@ pub struct StringExpr {
 }
 
 impl StringExpr {
+    /// Parse naive ISO date/time strings.
+    pub fn to_datetime(self) -> Expr {
+        self.function(StringFunction::ParseDatetime)
+    }
+
     fn function(self, function: StringFunction) -> Expr {
         Expr::Function {
             input: Box::new(self.input),
@@ -598,6 +702,21 @@ pub struct DatetimeExpr {
 }
 
 impl DatetimeExpr {
+    /// Read the year in the logical time zone.
+    pub fn calendar_year(self) -> Expr {
+        self.function(DatetimeFunction::CalendarYear)
+    }
+
+    /// Format a timestamp using a strftime pattern.
+    pub fn format(self, pattern: String) -> Expr {
+        self.function(DatetimeFunction::Format(pattern))
+    }
+
+    /// Preserve instants and select a named output time zone.
+    pub fn in_time_zone(self, zone: String) -> Expr {
+        self.function(DatetimeFunction::InTimeZone(zone))
+    }
+
     fn function(self, function: DatetimeFunction) -> Expr {
         Expr::Function {
             input: Box::new(self.input),
@@ -656,6 +775,33 @@ impl ListExpr {
             input: Box::new(self.input),
             function: ExprFunction::List(function),
         }
+    }
+
+    /// Join string elements, optionally ignoring missing elements.
+    pub fn join_nullable(self, separator: String, ignore_nulls: bool) -> Expr {
+        if ignore_nulls {
+            self.function(ListFunction::JoinNonNull { separator })
+        } else {
+            self.join(separator, None::<String>)
+        }
+    }
+
+    /// Return UInt32 lengths including null elements.
+    pub fn len_u32(self) -> Expr {
+        self.function(ListFunction::LenU32)
+    }
+
+    /// Match a string or null item.
+    pub fn contains_nullable(self, item: Option<String>, nulls_equal: bool) -> Expr {
+        match item {
+            Some(value) => self.contains(value),
+            None => self.function(ListFunction::ContainsNull { nulls_equal }),
+        }
+    }
+
+    /// Select by signed index and choose the out-of-bounds behavior.
+    pub fn get(self, index: i64, null_on_oob: bool) -> Expr {
+        self.function(ListFunction::Get { index, null_on_oob })
     }
 
     /// Join string list elements with a separator.
