@@ -315,6 +315,7 @@ fn fmt_expr(expr: &Expr) -> String {
                 Operator::Sub => "-",
                 Operator::Mul => "*",
                 Operator::Div => "/",
+                Operator::TrueDiv => "true_div",
                 Operator::Eq => "==",
                 Operator::Neq => "!=",
                 Operator::Gt => ">",
@@ -331,6 +332,7 @@ fn fmt_expr(expr: &Expr) -> String {
                 AggFunc::Sum => "sum",
                 AggFunc::Mean => "mean",
                 AggFunc::Count => "count",
+                AggFunc::NullCount => "null_count",
                 AggFunc::Min => "min",
                 AggFunc::Max => "max",
             };
@@ -338,7 +340,9 @@ fn fmt_expr(expr: &Expr) -> String {
         }
         E::Function { input, function } => {
             let f = match function {
+                ExprFunction::Cast { dtype, strict } => format!("cast({dtype}, strict={strict})"),
                 ExprFunction::String(function) => match function {
+                    StringFunction::ParseDatetime => "str.to_datetime".into(),
                     StringFunction::ToLowercase => "str.to_lowercase".to_string(),
                     StringFunction::ToUppercase => "str.to_uppercase".to_string(),
                     StringFunction::Contains { pattern } => {
@@ -348,6 +352,11 @@ fn fmt_expr(expr: &Expr) -> String {
                         pattern,
                         replacement,
                     } => format!("str.replace({pattern:?}, {replacement:?})"),
+                    StringFunction::ReplaceFirst {
+                        pattern,
+                        replacement,
+                    } => format!("str.replace_first({pattern:?}, {replacement:?})"),
+                    StringFunction::LenCharsU32 => "str.len_chars_u32".to_string(),
                     StringFunction::StripChars { chars } => {
                         format!("str.strip_chars({chars:?})")
                     }
@@ -360,7 +369,16 @@ fn fmt_expr(expr: &Expr) -> String {
                         capture_group,
                     } => format!("str.extract({pattern:?}, {capture_group})"),
                 },
+                ExprFunction::PartitionSum(key) => format!("sum.over({key:?})"),
+                ExprFunction::Shift(n) => format!("shift({n})"),
+                ExprFunction::RollingMean {
+                    window,
+                    min_samples,
+                } => format!("rolling_mean({window}, {min_samples})"),
                 ExprFunction::Datetime(function) => match function {
+                    DatetimeFunction::Format(pattern) => format!("dt.to_string({pattern:?})"),
+                    DatetimeFunction::InTimeZone(zone) => format!("dt.convert_time_zone({zone:?})"),
+                    DatetimeFunction::CalendarYear => "dt.year".into(),
                     DatetimeFunction::Year => "dt.year".to_string(),
                     DatetimeFunction::Month => "dt.month".to_string(),
                     DatetimeFunction::Day => "dt.day".to_string(),
@@ -372,6 +390,16 @@ fn fmt_expr(expr: &Expr) -> String {
                     } => format!("dt.convert_time_zone({from_offset:?}, {to_offset:?})"),
                 },
                 ExprFunction::List(function) => match function {
+                    ListFunction::Get { index, null_on_oob } => {
+                        format!("list.get({index}, null_on_oob={null_on_oob})")
+                    }
+                    ListFunction::JoinNonNull { separator } => {
+                        format!("list.join({separator:?}, ignore_nulls=true)")
+                    }
+                    ListFunction::ContainsNull { nulls_equal } => {
+                        format!("list.contains(null, nulls_equal={nulls_equal})")
+                    }
+                    ListFunction::LenU32 => "list.len_u32".to_string(),
                     ListFunction::Join {
                         separator,
                         null_value,
