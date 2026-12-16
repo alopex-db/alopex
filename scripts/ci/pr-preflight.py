@@ -23,9 +23,6 @@ export PATH
 command -v bash >/dev/null
 command -v git >/dev/null
 command -v tar >/dev/null
-command -v ruby >/dev/null
-command -v cargo >/dev/null
-cargo fmt --version >/dev/null
 printf 'P\n' | grep -P 'P' >/dev/null
 stat -c %a /dev/null >/dev/null
 py="$(command -v python3 || true)"
@@ -53,16 +50,35 @@ ln -s "$1" "$tmp/bin/python"
 ln -s "$1" "$tmp/bin/python3"
 export PATH="$tmp/bin:$PATH"
 cd "$tmp/repo"
+# Git exports repository variables to hooks. The archive must become an
+# independent snapshot before its committed verification commands run.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR
+unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
 git init -q
 git add -A
 git -c user.name=Preflight -c user.email=preflight@localhost \
   -c core.hooksPath=/dev/null commit -qm snapshot
 test "$(git show HEAD:.github/workflows/release-process.yml | grep -Fc 'run: bash scripts/ci/run-verification.sh contracts')" -eq 1
-bash scripts/ci/run-verification.sh contracts
-if test "$2" = product; then
+if [[ "$4" == *'"release"'* || "$4" == *'"ci"'* ]]; then
+  bash scripts/ci/run-verification.sh contracts
+fi
+if [[ "$4" == *'"docs"'* || "$4" == *'"harness"'* ||
+      "$4" == *'"release"'* || "$4" == *'"ci"'* ||
+      "$4" == *'"security"'* ]]; then
+  python3 scripts/ci/check_process_docs.py
+  python3 -m unittest scripts.ci.test_check_process_docs \
+    scripts.parity.runner.test_report scripts.parity.runner.test_surfaces \
+    scripts.parity.test_compat_fixture_contract
+fi
+if test "$2" = owner || [[ "$4" == *':nim-parser"'* ]]; then
+  source scripts/ci/prepare-pr-owner-preflight.sh "$tmp" "$1" "$3" "$4"
+fi
+if test "$2" = owner; then
   test "$(git show HEAD:.github/workflows/ci.yml | grep -Fc 'run: bash scripts/ci/run-pr-owner.sh')" -eq 1
-  source scripts/ci/prepare-pr-owner-preflight.sh "$tmp" "$1"
   bash scripts/ci/run-pr-owner.sh "$3" "$4"
+fi
+if [[ "$4" == *':nim-parser"'* ]]; then
+  bash scripts/test-nim-parser.sh --backend host
 fi
 '''
 
@@ -85,9 +101,10 @@ def ssh_hosts():
     return hosts
 
 
-def probe(prefix):
+def probe(prefix, required=()):
     try:
-        command = [*prefix, f"sh -c {shlex.quote(PROBE)}"] if prefix else ["sh", "-c", PROBE]
+        script = PROBE + "\n" + "\n".join(f"command -v {tool} >/dev/null" for tool in required)
+        command = [*prefix, f"sh -c {shlex.quote(script)}"] if prefix else ["sh", "-c", script]
         result = subprocess.run(command, text=True, errors="replace",
                                 capture_output=True, timeout=10, check=True)
         return result.stdout.strip().splitlines()[-1]
@@ -95,8 +112,8 @@ def probe(prefix):
         return None
 
 
-def choose_runner(explicit):
-    local = probe([])
+def choose_runner(explicit, required=()):
+    local = probe([], required)
     if local and not explicit:
         return [], local
     configured = explicit or os.environ.get("ALOPEX_PR_PREFLIGHT_SSH") or \
@@ -108,10 +125,22 @@ def choose_runner(explicit):
             continue
         prefix = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
                   "-o", "StrictHostKeyChecking=yes", host]
-        py = probe(prefix)
+        py = probe(prefix, required)
         if py:
             return prefix, py
-    raise RuntimeError("no local or configured SSH host has Python 3.11+, Ruby and Cargo")
+    raise RuntimeError(f"no local or configured SSH host has Python 3.11+ and {', '.join(required) or 'base tools'}")
+
+
+def required_tools(ownership):
+    domains = set(ownership["domains"])
+    required = set()
+    if domains & {"release", "ci"}:
+        required.add("ruby")
+    if ownership["rust_owner"] or ownership["python_owner"]:
+        required.add("cargo")
+    if ownership["nim_owner"] or ownership["rust_owner"] or ownership["python_owner"]:
+        required.update({"nim", "nimble"})
+    return tuple(sorted(required))
 
 
 def check_workflow(sha):
@@ -180,13 +209,14 @@ def main():
         sha = git("rev-parse", "--verify", f"{args.sha}^{{commit}}")
         check_workflow(sha)
         selected_route = route(args.target_ref, args.before, sha)
-        ownership = {"packages": [], "domains": []}
+        ownership = {"packages": [], "domains": [], "owner": False,
+                     "rust_owner": False, "python_owner": False, "nim_owner": False}
         if selected_route != "published-reuse":
             base = git("merge-base", "refs/remotes/origin/main", sha)
             ownership = select(Path.cwd(), base, sha)
-            selected_route = "product" if ownership["product"] else "process"
+            selected_route = "owner" if ownership["owner"] else "process"
             print(f"Verified domains: {', '.join(ownership['domains'])}")
-        runner, python = choose_runner(args.ssh)
+        runner, python = choose_runner(args.ssh, required_tools(ownership))
         run(sha, runner, python, selected_route, ownership["packages"], ownership["domains"])
     except (OSError, ValueError, subprocess.CalledProcessError, RuntimeError) as error:
         print(f"PR contract preflight blocked: {error}", file=sys.stderr)

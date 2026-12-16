@@ -13,6 +13,17 @@ spec.loader.exec_module(preflight)
 
 
 class PreflightTests(unittest.TestCase):
+    def test_required_tools_follow_component_ownership(self):
+        process = {"domains": ["docs"], "rust_owner": False,
+                   "python_owner": False, "nim_owner": False}
+        self.assertEqual(preflight.required_tools(process), ())
+        release = dict(process, domains=["release", "test:release"])
+        self.assertEqual(preflight.required_tools(release), ("ruby",))
+        nim = dict(process, domains=["crate:alopex-sql", "test:nim-parser"], nim_owner=True)
+        self.assertEqual(preflight.required_tools(nim), ("nim", "nimble"))
+        python = dict(process, domains=["crate:alopex-py", "test:alopex-py"], python_owner=True)
+        self.assertEqual(preflight.required_tools(python), ("cargo", "nim", "nimble"))
+
     def test_pr_workflow_and_local_gate_use_one_committed_command(self):
         workflow = (ROOT / ".github/workflows/release-process.yml").read_text()
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
@@ -26,6 +37,9 @@ class PreflightTests(unittest.TestCase):
         self.assertIn('[[ "$remote_ref" == refs/heads/* ]]', hook)
         self.assertIn("if [[ ! -f scripts/ci/pr-preflight.py ]]", hook)
         self.assertIn("$local_sha", hook)
+        self.assertIn("scripts/ci/check_process_docs.py", preflight.RUN)
+        self.assertIn("scripts.parity.runner.test_report", preflight.RUN)
+        self.assertLess(preflight.RUN.index("unset GIT_DIR"), preflight.RUN.index("git init -q"))
 
     def test_unavailable_explicit_host_blocks(self):
         with mock.patch.object(preflight, "probe", return_value=None):

@@ -25,25 +25,28 @@ SHA = 'a' * 40
 class StageTests(unittest.TestCase):
     def needs(self, event, product='true', security='true', hnsw='false'):
         production = 'false' if event == 'pull_request' else product
-        pr_product = product if event == 'pull_request' else 'false'
-        pr_process = 'true' if event == 'pull_request' else 'false'
+        owner = 'true' if event in {'pull_request', 'push'} and product == 'true' else 'false'
+        process = 'true' if event == 'pull_request' or event == 'push' and product == 'false' else 'false'
         result = {name: {'result': value} for name, value in expected_results(
-            event, production, security, hnsw, pr_product=pr_product, pr_process=pr_process).items()}
+            event, production, security, hnsw, owner=owner, process=process).items()}
         result['release-reuse']['outputs'] = {'reuse': 'false'} if result['release-reuse']['result'] == 'success' else {}
-        domains = (['ci', 'security'] if security == 'true' else ['docs']) if event == 'pull_request' else []
+        domains = (['ci', 'security'] if security == 'true' else ['docs']) if event == 'pull_request' else (['product:alopex-core', 'crate:alopex-core'] if product == 'true' else ['docs']) if event == 'push' else []
         packages = []
         if event == 'pull_request' and product == 'true':
-            domains.append('crate:alopex-core')
+            domains.extend(['crate:alopex-core', 'product:alopex-core'])
+            packages.append('alopex-core')
+        if event == 'push' and product == 'true':
             packages.append('alopex-core')
         result['scope']['outputs'] = {'production': production, 'raw_production': production,
+                                      'event_name': event,
                                       'security': security, 'hnsw_contract': hnsw,
-                                      'pr_product': pr_product, 'pr_process': pr_process,
+                                      'owner': owner, 'process': process,
                                       'domains': json.dumps(domains), 'packages': json.dumps(packages)}
         result['scope']['outputs']['source_sha'] = SHA
         return result
 
     def test_literal_stage_owners(self):
-        pr = expected_results('pull_request', 'false', 'true', 'false', pr_product='true')
+        pr = expected_results('pull_request', 'false', 'true', 'false', owner='true')
         self.assertEqual({name for name, value in pr.items() if value == 'skipped'},
                          {'hnsw-contract', 'fmt', 'formal', 'clippy', 'clippy-beta', 'test',
                           'coverage', 'build', 'v08-release-gate'})
@@ -54,6 +57,21 @@ class StageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             expected_results('pull_request', 'true', 'true', 'false')
         self.assertEqual(expected_results('push', 'true', 'true', 'false', 'refs/heads/integration/v0.8.18-candidate')['release-reuse'], 'success')
+
+    def test_test_only_main_pushes_keep_their_language_owner_without_full_rust_matrix(self):
+        python_case = expected_results('push', 'false', 'false', 'false',
+                                       owner='true', process='false')
+        self.assertEqual(python_case['pr-owner'], 'success')
+        self.assertEqual(python_case['test'], 'skipped')
+        self.assertEqual(python_case['build'], 'skipped')
+        nim_case = expected_results('push', 'false', 'false', 'false',
+                                    owner='false', process='false')
+        self.assertEqual(nim_case['pr-owner'], 'skipped')
+        self.assertEqual(nim_case['build'], 'skipped')
+        mixed = expected_results('push', 'true', 'true', 'false',
+                                 owner='true', process='true')
+        self.assertEqual(mixed['process-checks'], 'success')
+        self.assertEqual(mixed['test'], 'success')
 
     def test_every_dependency_failure_skip_and_omission_is_rejected(self):
         for event, product in (('push', 'true'), ('push', 'false'), ('workflow_dispatch', 'true'), ('pull_request', 'true'), ('pull_request', 'false')):
@@ -91,6 +109,7 @@ class StageTests(unittest.TestCase):
     def test_release_route_requires_complete_source_bound_receipt(self):
         release = self.needs('push', product='false', security='true')
         release['scope']['outputs']['raw_production'] = 'true'
+        release['scope']['outputs']['domains'] = '[]'
         release['release-reuse']['outputs'] = {
             'reuse': 'true', 'source_sha': SHA, 'release_tag': 'v0.8.18',
             'release_sha': 'b' * 40, 'qualification_run': '123',
@@ -116,7 +135,7 @@ class StageTests(unittest.TestCase):
         focused = self.needs('pull_request', product='true', security='false')
         self.assertTrue(validate(focused, 'pull_request', SHA, 'refs/pull/3/merge'))
         for field, value in (
-            ('pr_product', 'false'), ('packages', '[]'),
+            ('owner', 'false'), ('packages', '[]'),
             ('security', 'true'), ('domains', '["docs", "crate:alopex-core", "security"]'),
         ):
             changed = copy.deepcopy(focused)
@@ -135,8 +154,8 @@ class StageTests(unittest.TestCase):
             with self.subTest(owner=owner):
                 ordinary = {'release-reuse': {'result': 'success', 'outputs': {'reuse': 'false'}}}
                 ordinary.update({name: {'result': 'success'} for name in names})
-                if owner == 'compatibility':
-                    ordinary['domain-scope'] = {'result': 'success', 'outputs': {'product': 'true', 'source_sha': SHA}}
+                key = 'product' if owner == 'compatibility' else 'native'
+                ordinary['domain-scope'] = {'result': 'success', 'outputs': {key: 'true', 'source_sha': SHA}}
                 self.assertTrue(validate_reused_jobs(ordinary, owner, SHA))
                 if owner != 'compatibility':
                     pr = copy.deepcopy(ordinary)
@@ -144,13 +163,11 @@ class StageTests(unittest.TestCase):
                 self.assertTrue(validate_reused_jobs(ordinary, owner, SHA))
                 released = {'release-reuse': {'result': 'success', 'outputs': receipt}}
                 released.update({name: {'result': 'skipped'} for name in names})
-                if owner == 'compatibility':
-                    released['domain-scope'] = {'result': 'success', 'outputs': {'product': 'false', 'source_sha': SHA}}
+                released['domain-scope'] = {'result': 'success', 'outputs': {key: 'false', 'source_sha': SHA}}
                 self.assertTrue(validate_reused_jobs(released, owner, SHA))
-                if owner == 'compatibility':
-                    process = copy.deepcopy(released)
-                    process['release-reuse']['outputs'] = {'reuse': 'false'}
-                    self.assertTrue(validate_reused_jobs(process, owner, SHA))
+                process = copy.deepcopy(released)
+                process['release-reuse']['outputs'] = {'reuse': 'false'}
+                self.assertTrue(validate_reused_jobs(process, owner, SHA))
                 for name in names:
                     changed = copy.deepcopy(released)
                     changed[name]['result'] = 'success'
@@ -176,7 +193,7 @@ class StageTests(unittest.TestCase):
         self.assertIn('uses: ./.github/workflows/published-main-reuse.yml', jobs['release-reuse'])
         self.assertIn('CI_SOURCE_SHA: ${{ github.sha }}', jobs['ci-success'])
         self.assertIn('scripts/ci/check_verification_stage.py', jobs['ci-success'])
-        self.assertIn("github.event_name == 'pull_request' && needs.scope.outputs.pr_product == 'true'", jobs['pr-owner'])
+        self.assertIn("needs.scope.outputs.owner == 'true'", jobs['pr-owner'])
         self.assertIn("needs.scope.outputs.production == 'true' && github.event_name != 'pull_request'", jobs['build'])
         self.assertIn('scripts/ci/select_verification_domains.py', jobs['scope'])
         self.assertNotIn('scripts/ci/classify-change-scope.sh "${base_sha}"', jobs['scope'])

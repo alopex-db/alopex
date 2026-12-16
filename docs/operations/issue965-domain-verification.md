@@ -89,6 +89,18 @@ another component's product matrix. Component-specific `build:*` replaces the
 ambiguous generic `build` tag. The consumer graph connects the Nim parser to
 Rust SQL and Python wheels, and shared Rust crates to CLI and Python bindings;
 the plan tests those consumers without redefining them as the producer.
+Nim `tests/support` and `tests/fixtures` are harness inputs. Python
+`tests/support/test_*.py` are test cases; the other support modules and
+fixtures are harness inputs.
+
+The CI package-owner job runs affected Rust crates and Python binding tests.
+The Release Process Contract workflow owns Nim parser tests on PRs and main;
+the package-owner job does not repeat them. The Python and CLI native matrices
+select their own target-sensitive producer inputs on main. Nim source and
+native build inputs select both consumers; Python extension or wheel inputs
+select the Python matrix. Pure Python modules and tests run the Python owner
+tests on Linux; test-only edits do not select a native OS build. Candidate
+branches still qualify the complete composed source across supported targets.
 
 The 2026-12-16 correction retires these earlier decisions: `crate:*` alone
 implying product code, generic `build` selecting every product build, a single

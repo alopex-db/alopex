@@ -45,13 +45,37 @@ jobs:
       before: ${{ github.event.before }}
       after: ${{ github.sha }}
 
+  domain-scope:
+    name: CLI native matrix scope
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.select.outputs.native }}
+      source_sha: ${{ steps.select.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select CLI native inputs
+        id: select
+        env:
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          echo "source_sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          if [[ "${GITHUB_REF}" == 'refs/heads/main' ]]; then
+            python3 scripts/ci/select_native_matrix.py cli "${PUSH_BEFORE_SHA}" "${GITHUB_SHA}" \
+              --ref "${GITHUB_REF}" >> "${GITHUB_OUTPUT}"
+          else
+            echo 'native=true' >> "${GITHUB_OUTPUT}"
+          fi
+
   # ============================================================================
   # Basic checks for alopex-cli
   # ============================================================================
   cli-check:
     name: CLI Checks (fmt, clippy, test)
-    needs: [release-reuse]
-    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' }}
+    needs: [release-reuse, domain-scope]
+    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' && needs.domain-scope.outputs.native == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -378,7 +402,7 @@ jobs:
   # ============================================================================
   cli-success:
     name: CLI Tests Success
-    needs: [release-reuse, cli-check, functional-tests, streaming-fallback-test, signal-handling-test, s3-compatibility-test]
+    needs: [release-reuse, domain-scope, cli-check, functional-tests, streaming-fallback-test, signal-handling-test, s3-compatibility-test]
     runs-on: ubuntu-latest
     if: ${{ !cancelled() }}
     steps:
