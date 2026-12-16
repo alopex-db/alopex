@@ -28,6 +28,10 @@ class Null(DataType):
     pass
 
 
+class Date(DataType):
+    pass
+
+
 class Boolean(DataType):
     pass
 
@@ -37,6 +41,10 @@ class Int32(DataType):
 
 
 class Int64(DataType):
+    pass
+
+
+class UInt32(DataType):
     pass
 
 

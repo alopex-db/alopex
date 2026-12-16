@@ -1,3 +1,5 @@
+from datetime import datetime
+
 import pytest
 from alopex import AlopexError, DataFrame, LazyFrame
 
@@ -83,7 +85,7 @@ def test_python_datetime_namespace_operations():
         "2024-01-01T00:00:00.123Z",
         None,
     ]
-    assert out["tokyo"] == [32_400_000_000, 1_704_099_600_123_000, None]
+    assert out["tokyo"] == [datetime(1970, 1, 1, 9), datetime(2024, 1, 1, 9, 0, 0, 123000), None]
 
 
 def test_python_list_namespace_and_explode_implode_parity():

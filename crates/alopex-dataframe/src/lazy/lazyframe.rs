@@ -242,6 +242,23 @@ impl LazyFrame {
 
     /// Resolve the output schema for a supported streaming plan without consuming rows.
     pub fn collect_schema(&self) -> Result<arrow::datatypes::SchemaRef> {
+        if let LogicalPlan::Projection {
+            input,
+            exprs,
+            kind: ProjectionKind::Select,
+        } = &self.plan
+        {
+            if crate::physical::reduction::is_reduction_projection(exprs) {
+                let input = Self {
+                    plan: (**input).clone(),
+                }
+                .collect_schema()?;
+                let empty = arrow::record_batch::RecordBatch::new_empty(input);
+                return Ok(
+                    crate::physical::reduction::reduce_projection(&[empty], exprs)?.schema(),
+                );
+            }
+        }
         let options = StreamOptions::default();
         let optimized = Optimizer::optimize(&self.plan);
         let physical = crate::physical::compile(&optimized)?;

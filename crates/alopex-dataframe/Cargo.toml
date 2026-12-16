@@ -14,7 +14,8 @@ lane_fuzz = []
 
 [dependencies]
 alopex-core.workspace = true
-arrow = "60.1"
+arrow = { version = "60.1", features = ["chrono-tz"] }
+chrono = "0.4"
 arrow-csv = "60.1"
 memchr = "2"
 parquet.workspace = true
