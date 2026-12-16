@@ -861,6 +861,22 @@
       "notes": "Scalar distinct counts and first-seen primitive row keys are verified. Other input types, keep policies and performance qualification are pending."
     },
     {
+      "api": "DataFrame.group_by",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_group_reductions.py#test_grouped_reductions",
+      "notes": "Scalar grouped reductions over column keys are verified. Other aggregations and performance qualification remain pending."
+    },
+    {
+      "api": "LazyFrame.group_by",
+      "surface": "LazyFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_group_reductions.py#test_grouped_reductions",
+      "notes": "Scalar grouped reductions over column keys are verified. Other aggregations and performance qualification remain pending."
+    },
+    {
       "api": "Expr.shift",
       "surface": "Expr",
       "status": "not-yet-implemented",
@@ -1242,11 +1258,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.group_by",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_group_reductions.py#test_grouped_reductions",
+      "notes": "Scalar grouped reductions over column keys are verified. Other aggregations and performance qualification remain pending."
     },
     {
       "surface": "DataFrame",
@@ -4975,11 +4992,12 @@
       "issue": 305
     },
     {
-      "surface": "LazyFrame",
       "api": "LazyFrame.group_by",
+      "surface": "LazyFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_group_reductions.py#test_grouped_reductions",
+      "notes": "Scalar grouped reductions over column keys are verified. Other aggregations and performance qualification remain pending."
     },
     {
       "surface": "LazyFrame",

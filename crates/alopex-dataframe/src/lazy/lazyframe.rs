@@ -332,8 +332,18 @@ pub struct LazyGroupBy {
 impl LazyGroupBy {
     /// Add an aggregate node to the logical plan.
     pub fn agg(self, aggs: Vec<Expr>) -> LazyFrame {
+        self.aggregate(aggs, false)
+    }
+
+    /// Reduce each group using the same types and names as whole-input projections.
+    pub fn agg_reductions(self, aggs: Vec<Expr>) -> LazyFrame {
+        self.aggregate(aggs, true)
+    }
+
+    fn aggregate(self, aggs: Vec<Expr>, typed_reductions: bool) -> LazyFrame {
         LazyFrame {
             plan: LogicalPlan::Aggregate {
+                typed_reductions,
                 input: Box::new(self.plan),
                 group_by: self.by,
                 aggs,

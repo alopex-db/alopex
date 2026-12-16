@@ -792,6 +792,20 @@ impl PyDataFrame {
             .map_err(dataframe_err)
     }
 
+    #[pyo3(signature = (*by, maintain_order=false, **named_by))]
+    fn group_by(
+        &self,
+        by: &Bound<'_, PyTuple>,
+        maintain_order: bool,
+        named_by: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyGroupBy> {
+        Ok(PyGroupBy(self.lazy()?.group_by(
+            by,
+            maintain_order,
+            named_by,
+        )?))
+    }
+
     #[pyo3(signature = (other, on, how="inner", *, nulls_equal=false, maintain_order=None))]
     fn join(
         &self,
@@ -1302,6 +1316,22 @@ impl PyLazyFrame {
 
 #[pymethods]
 impl PyLazyFrame {
+    #[pyo3(signature = (*by, maintain_order=false, **named_by))]
+    fn group_by(
+        &self,
+        by: &Bound<'_, PyTuple>,
+        maintain_order: bool,
+        named_by: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyLazyGroupBy> {
+        // First-seen order also satisfies the unspecified-order contract.
+        let _ = maintain_order;
+        self.control.ensure_open()?;
+        Ok(PyLazyGroupBy {
+            frame: self.clone(),
+            keys: expressions_from_args(by, named_by)?,
+        })
+    }
+
     #[new]
     #[pyo3(signature = (data = None, schema = None, *, schema_overrides = None, strict = true, orient = None, infer_schema_length = 100, nan_to_null = false, height = None))]
     #[allow(clippy::too_many_arguments)] // Mirrors the Polars 1.43.2 constructor.
@@ -1652,6 +1682,46 @@ pub(crate) fn py_concat_str(
     dataframe_concat_str(expressions, separator, null_behavior)
         .map(|inner| PyExpr { inner, control })
         .map_err(dataframe_err)
+}
+
+#[pyclass(name = "LazyGroupBy", frozen)]
+pub struct PyLazyGroupBy {
+    frame: PyLazyFrame,
+    keys: Vec<Expr>,
+}
+
+#[pymethods]
+impl PyLazyGroupBy {
+    #[pyo3(signature = (*aggs, **named_aggs))]
+    fn agg(
+        &self,
+        aggs: &Bound<'_, PyTuple>,
+        named_aggs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyLazyFrame> {
+        let plan = self
+            .frame
+            .clone_inner()?
+            .group_by(self.keys.clone())
+            .agg_reductions(expressions_from_args(aggs, named_aggs)?);
+        Ok(PyLazyFrame::with_control(plan, self.frame.control.clone()))
+    }
+}
+
+#[pyclass(name = "GroupBy", frozen)]
+pub struct PyGroupBy(PyLazyGroupBy);
+
+#[pymethods]
+impl PyGroupBy {
+    #[pyo3(signature = (*aggs, **named_aggs))]
+    fn agg(
+        &self,
+        aggs: &Bound<'_, PyTuple>,
+        named_aggs: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PyDataFrame> {
+        let plan = self.0.agg(aggs, named_aggs)?;
+        let result = plan.inner.collect().map_err(dataframe_err)?;
+        Ok(PyDataFrame::with_control(result, plan.control))
+    }
 }
 
 fn expression_from_any(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
@@ -2440,7 +2510,7 @@ fn dataframe_from_py(
     schema: Option<&Bound<'_, PyDict>>,
     strict: bool,
 ) -> PyResult<DataFrame> {
-    let mut series = Vec::with_capacity(columns.len());
+    let mut series: Vec<Series> = Vec::with_capacity(columns.len());
     for (name, values) in columns.iter() {
         let name = name.extract::<String>()?;
         let kind = if strict {
@@ -2451,7 +2521,20 @@ fn dataframe_from_py(
         } else {
             nonstrict_numeric_kind(&values)?
         };
-        series.push(series_from_py(&name, &values, kind)?);
+        let column = series_from_py(&name, &values, kind)?;
+        if let Some(first) = series.first() {
+            if first.len() != column.len() {
+                return Err(error::with_code(
+                    error::ShapeError::new_err(format!(
+                        "column '{name}' has length {}, expected {}",
+                        column.len(),
+                        first.len()
+                    )),
+                    error::GENERIC_ERROR_CODE,
+                ));
+            }
+        }
+        series.push(column);
     }
     DataFrame::new(series).map_err(dataframe_err)
 }
@@ -2935,6 +3018,10 @@ fn downcast_array<'a, T: 'static>(array: &'a ArrayRef, expected: &str) -> PyResu
 
 fn dataframe_err(err: alopex_dataframe::DataFrameError) -> PyErr {
     match err {
+        alopex_dataframe::DataFrameError::ColumnNotFound { .. } => error::with_code(
+            error::ColumnNotFoundError::new_err(err.to_string()),
+            error::GENERIC_ERROR_CODE,
+        ),
         alopex_dataframe::DataFrameError::InvalidOperation { .. } => {
             error::invalid_operation_err(err)
         }
