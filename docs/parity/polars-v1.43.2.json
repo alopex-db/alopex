@@ -638,6 +638,22 @@
       "notes": "The eager mapping and empty-schema construction paths also initialize a lazy plan. Other input forms and performance qualification are pending."
     },
     {
+      "api": "Expr.cast",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_numeric_cast.py#test_numeric_cast_preserves_values_name_dtype",
+      "notes": "Int64 and Float64 targets and strict cast failures are covered. Other targets and performance qualification remain pending."
+    },
+    {
+      "api": "DataFrame.fill_nan",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_fill_nan.py#test_fill_nan_keeps_nulls_and_other_columns",
+      "notes": "Numeric scalar replacements are covered. Expressions, null replacements and performance qualification remain pending."
+    },
+    {
       "surface": "Series",
       "api": "Series.__init__",
       "status": "not-yet-implemented",
@@ -1075,11 +1091,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.fill_nan",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_fill_nan.py#test_fill_nan_keeps_nulls_and_other_columns",
+      "notes": "Numeric scalar replacements are covered. Expressions, null replacements and performance qualification remain pending."
     },
     {
       "surface": "DataFrame",
@@ -2229,11 +2246,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.cast",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_numeric_cast.py#test_numeric_cast_preserves_values_name_dtype",
+      "notes": "Int64 and Float64 targets and strict cast failures are covered. Other targets and performance qualification remain pending."
     },
     {
       "surface": "Expr",

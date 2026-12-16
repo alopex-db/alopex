@@ -40,6 +40,11 @@ pub enum Expr {
 /// Supported namespace expression functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprFunction {
+    /// Convert values to an Arrow logical type, optionally rejecting failed conversions.
+    Cast {
+        dtype: arrow::datatypes::DataType,
+        strict: bool,
+    },
     /// String namespace function.
     String(StringFunction),
     /// Datetime namespace function.
@@ -263,6 +268,7 @@ impl Expr {
                 function:
                     ExprFunction::String(_)
                     | ExprFunction::List(_)
+                    | ExprFunction::Cast { .. }
                     | ExprFunction::Datetime(
                         DatetimeFunction::Format(_)
                         | DatetimeFunction::InTimeZone(_)

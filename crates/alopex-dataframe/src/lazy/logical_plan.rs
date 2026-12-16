@@ -339,6 +339,7 @@ fn fmt_expr(expr: &Expr) -> String {
         }
         E::Function { input, function } => {
             let f = match function {
+                ExprFunction::Cast { dtype, strict } => format!("cast({dtype}, strict={strict})"),
                 ExprFunction::String(function) => match function {
                     StringFunction::ParseDatetime => "str.to_datetime".into(),
                     StringFunction::ToLowercase => "str.to_lowercase".to_string(),
