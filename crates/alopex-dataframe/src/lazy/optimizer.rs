@@ -20,11 +20,17 @@ fn predicate_pushdown(plan: LogicalPlan) -> LogicalPlan {
         LogicalPlan::Filter { input, predicate } => {
             let input = predicate_pushdown(*input);
 
+            if predicate.needs_row_context() {
+                return LogicalPlan::Filter {
+                    input: Box::new(input),
+                    predicate,
+                };
+            }
             match input {
                 LogicalPlan::Filter {
                     input: inner,
                     predicate: inner_predicate,
-                } => {
+                } if !inner_predicate.needs_row_context() => {
                     let combined = and_expr(inner_predicate, predicate);
                     predicate_pushdown(LogicalPlan::Filter {
                         input: inner,
@@ -198,6 +204,9 @@ fn can_push_filter_through_projection(
     exprs: &[Expr],
     kind: &ProjectionKind,
 ) -> bool {
+    if exprs.iter().any(Expr::needs_row_context) {
+        return false;
+    }
     let referenced = referenced_columns(predicate);
 
     match kind {
@@ -230,7 +239,12 @@ fn collect_referenced_columns(expr: &Expr, out: &mut HashSet<String>) {
             collect_referenced_columns(right, out);
         }
         E::Agg { expr, .. } => collect_referenced_columns(expr, out),
-        E::Function { input, .. } => collect_referenced_columns(input, out),
+        E::Function { input, function } => {
+            collect_referenced_columns(input, out);
+            if let crate::expr::ExprFunction::PartitionSum(key) = function {
+                out.insert(key.clone());
+            }
+        }
         E::ConcatStr { inputs, .. } => {
             for input in inputs {
                 collect_referenced_columns(input, out);
@@ -251,7 +265,8 @@ fn projection_select_output_columns(exprs: &[Expr]) -> OutputColumns {
     for expr in exprs {
         match expr {
             E::Wildcard => return OutputColumns::All,
-            E::Alias { name, .. } => {
+            E::Alias { name, expr } if matches!(expr.as_ref(), E::Column(source) if source == name) =>
+            {
                 cols.insert(name.clone());
             }
             E::Column(name) => {
@@ -264,19 +279,10 @@ fn projection_select_output_columns(exprs: &[Expr]) -> OutputColumns {
 }
 
 fn projection_assigned_columns(exprs: &[Expr]) -> HashSet<String> {
-    let mut cols = HashSet::new();
-    for expr in exprs {
-        match expr {
-            E::Alias { name, .. } => {
-                cols.insert(name.clone());
-            }
-            E::Column(name) => {
-                cols.insert(name.clone());
-            }
-            _ => {}
-        }
-    }
-    cols
+    exprs
+        .iter()
+        .filter_map(|expr| expr.projection_binding().map(|(name, _)| name.to_owned()))
+        .collect()
 }
 
 fn projection_pushdown(plan: LogicalPlan) -> LogicalPlan {
@@ -321,19 +327,16 @@ fn projection_pushdown_inner(
             }
             ProjectionKind::WithColumns => {
                 // Conservative: keep required columns and any inputs to compute overwritten/new columns
-                let mut needed = HashSet::new();
-                if let RequiredColumns::Some(ref req) = required {
-                    needed.extend(req.clone());
-                }
-                for expr in &exprs {
-                    match expr {
-                        E::Alias { expr, .. } => needed.extend(referenced_columns(expr)),
-                        E::Column(_) => {}
-                        _ => {}
+                let mut input_required = required.clone();
+                if let RequiredColumns::Some(needed) = &mut input_required {
+                    for assigned in projection_assigned_columns(&exprs) {
+                        needed.remove(&assigned);
+                    }
+                    for expr in &exprs {
+                        needed.extend(referenced_columns(expr));
                     }
                 }
-                let (new_input, _) =
-                    projection_pushdown_inner(*input, RequiredColumns::Some(needed));
+                let (new_input, _) = projection_pushdown_inner(*input, input_required);
                 (
                     LogicalPlan::Projection {
                         input: Box::new(new_input),

@@ -369,48 +369,49 @@ async fn rest_byte_bounded_queue_backpressure_and_disconnect_cleanup() {
     execute_fixture(&app, "/sql", "CREATE TABLE big(id INT PRIMARY KEY, body TEXT);
                     INSERT INTO big SELECT g.n, 'token_padding_value_here_0123456789abcdef' FROM GENERATE_SERIES(1, 50) AS g(n);").await;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_app = app.clone();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, server_app).await;
-    });
-
-    // Connect, send streaming request, read just headers (without draining body), wait briefly so producer
-    // blocks on queue bytes and increments backpressure, then disconnect cleanly.
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    let body = serde_json::to_string(&json!({
-        "sql": "SELECT id, body FROM big ORDER BY id",
-        "streaming": true
-    }))
-    .unwrap();
-    let req = format!(
-        "POST /sql HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(req.as_bytes()).await.unwrap();
-    stream.flush().await.unwrap();
-    let mut buf = [0u8; 256];
-    let n = stream.read(&mut buf).await.unwrap();
-    assert!(n > 0);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    drop(stream);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    let metrics_text = state.metrics.expose_prometheus().unwrap();
-    let backpressure_line = metrics_text
-        .lines()
-        .find(|line| line.starts_with("stream_backpressure "))
-        .expect("stream_backpressure metric present");
-    let count: u64 = backpressure_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
+    let counter = |prefix: &str| -> u64 {
+        state
+            .metrics
+            .expose_prometheus()
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .map(|value| value.parse().unwrap())
+            .unwrap_or(0)
+    };
+    let errors_before = counter("error_count{kind=\"query\"} ");
+    let request = Request::post("/sql")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "sql": "SELECT id, body FROM big ORDER BY id",
+                "streaming": true
+            })
+            .to_string(),
+        ))
         .unwrap();
-    assert!(
-        count >= 1,
-        "expected backpressure >= 1, got: {metrics_text}"
+    // Hold the actual response body unpolled. A TCP client's receive buffer can
+    // absorb the entire fixture even when the client never reads from the socket.
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while counter("stream_backpressure ") == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("undrained response must exhaust the byte queue");
+    drop(response);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while counter("error_count{kind=\"query\"} ") == errors_before {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dropping a blocked response must finish the cancelled producer");
+    assert_eq!(
+        post_sql(&app, "/sql", json!({"sql": "SELECT 1"})).await.0,
+        StatusCode::OK
     );
 }
 

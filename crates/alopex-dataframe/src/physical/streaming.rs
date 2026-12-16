@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 
@@ -16,6 +15,7 @@ use crate::physical::budget::{
     ResourceBudget, ResourceReservation, ResourceScope, StreamFailure, StreamFailureClass,
     StreamOptions, StreamTerminal, StreamTerminalState,
 };
+use crate::physical::expr_eval::StringColumn;
 use crate::physical::plan::{
     ScanSource, SourceLimit, StreamingOperator, StreamingPhysicalPlan, StreamingSource,
 };
@@ -404,7 +404,7 @@ impl BatchSource for FrameBatchSource {
     }
 }
 
-fn preflight_streaming_schema(
+pub(crate) fn preflight_streaming_schema(
     plan: &StreamingPhysicalPlan,
     context: &BatchOpenContext,
 ) -> Result<SchemaRef> {
@@ -477,36 +477,31 @@ fn infer_projection_schema(
                 match expression {
                     E::Wildcard => fields.extend(schema.fields().iter().cloned()),
                     E::Column(name) => fields.push(schema_field(schema, name)?),
-                    E::Alias { expr, name } => fields.push(Arc::new(Field::new(
-                        name,
-                        infer_expression_dtype(expr, schema)?,
-                        true,
-                    ))),
-                    expression => fields.push(Arc::new(Field::new(
-                        format!("{expression:?}"),
-                        infer_expression_dtype(expression, schema)?,
-                        true,
-                    ))),
+                    expression => {
+                        fields.push(Arc::new(Field::new(
+                            expression.select_name(),
+                            infer_expression_dtype(expression, schema)?,
+                            true,
+                        )));
+                    }
                 }
             }
+            operators::unique_projection_names(fields.iter().map(|field| field.name().as_str()))?;
             Ok(Arc::new(Schema::new(fields)))
         }
         ProjectionKind::WithColumns => {
+            operators::unique_assignment_names(expressions)?;
             let mut fields = schema
                 .fields()
                 .iter()
                 .map(|field| field.as_ref().clone())
                 .collect::<Vec<_>>();
             for expression in expressions {
-                let (name, expression) = match expression {
-                    E::Alias { expr, name } => (name, expr.as_ref()),
-                    E::Column(name) => (name, expression),
-                    _ => {
-                        return Err(DataFrameError::invalid_operation(
-                            "with_columns requires alias for non-column expressions",
-                        ))
-                    }
-                };
+                let (name, expression) = expression.projection_binding().ok_or_else(|| {
+                    DataFrameError::invalid_operation(
+                        "with_columns requires alias for non-column expressions",
+                    )
+                })?;
                 let field = Field::new(name, infer_expression_dtype(expression, schema)?, true);
                 if let Some(index) = fields.iter().position(|existing| existing.name() == name) {
                     fields[index] = field;
@@ -568,6 +563,16 @@ fn infer_expression_dtype(expression: &Expr, schema: &SchemaRef) -> Result<DataT
                     }
                     Ok(DataType::Boolean)
                 }
+                Operator::TrueDiv => {
+                    if !is_numeric_dtype(&left) || !is_numeric_dtype(&right) {
+                        return Err(DataFrameError::type_mismatch(
+                            None::<String>,
+                            "numeric operands",
+                            format!("{left} and {right}"),
+                        ));
+                    }
+                    Ok(DataType::Float64)
+                }
                 Operator::Add | Operator::Sub | Operator::Mul | Operator::Div => {
                     if left != right || !is_numeric_dtype(&left) {
                         return Err(DataFrameError::type_mismatch(
@@ -588,10 +593,10 @@ fn infer_expression_dtype(expression: &Expr, schema: &SchemaRef) -> Result<DataT
             }
             for input in inputs {
                 let dtype = infer_expression_dtype(input, schema)?;
-                if dtype != DataType::Utf8 {
+                if !matches!(dtype, DataType::Utf8 | DataType::LargeUtf8) {
                     return Err(DataFrameError::type_mismatch(
                         None::<String>,
-                        DataType::Utf8.to_string(),
+                        "Utf8 or LargeUtf8",
                         dtype.to_string(),
                     ));
                 }
@@ -792,6 +797,10 @@ fn expression_upper_bound(expression: &Expr, batch: &RecordBatch) -> Result<u64>
                 | Operator::Lt
                 | Operator::Ge
                 | Operator::Le => fixed_width_upper_bound(&DataType::Boolean, rows),
+                // The two converted operands may coexist with the result.
+                Operator::TrueDiv => {
+                    fixed_width_upper_bound(&DataType::Float64, rows).saturating_mul(3)
+                }
                 Operator::Add | Operator::Sub | Operator::Mul | Operator::Div => {
                     fixed_width_upper_bound(&dtype, rows)
                 }
@@ -887,38 +896,14 @@ fn concat_string_value_upper_bound(
 fn string_value_upper_bound(expression: &Expr, batch: &RecordBatch) -> Result<u64> {
     match expression {
         E::Column(name) => {
-            let field = schema_field(&batch.schema(), name)?;
-            if field.data_type() != &DataType::Utf8 {
-                return Err(DataFrameError::type_mismatch(
-                    None::<String>,
-                    DataType::Utf8.to_string(),
-                    field.data_type().to_string(),
-                ));
-            }
             let index = batch
                 .schema()
-                .fields()
-                .iter()
-                .position(|field| field.name() == name)
-                .expect("schema_field found the column");
-            let array = batch
-                .column(index)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .ok_or_else(|| {
-                    DataFrameError::type_mismatch(
-                        None::<String>,
-                        DataType::Utf8.to_string(),
-                        batch.column(index).data_type().to_string(),
-                    )
-                })?;
-            Ok((0..array.len()).fold(0_u64, |bytes, index| {
-                if array.is_null(index) {
-                    bytes
-                } else {
-                    bytes
-                        .saturating_add(u64::try_from(array.value(index).len()).unwrap_or(u64::MAX))
-                }
+                .index_of(name)
+                .map_err(|_| DataFrameError::column_not_found(name.clone()))?;
+            let array = StringColumn::try_from(batch.column(index))?;
+            Ok((0..batch.num_rows()).fold(0_u64, |bytes, row| {
+                let len = array.get(row).map_or(0, str::len);
+                bytes.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))
             }))
         }
         E::Literal(Scalar::Utf8(value)) => Ok(u64::try_from(batch.num_rows())

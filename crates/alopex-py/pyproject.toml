@@ -16,7 +16,7 @@ classifiers = [
   "License :: OSI Approved :: Apache Software License",
 ]
 
-dependencies = []
+dependencies = ["backports.zoneinfo; python_version < '3.9'", "tzdata; sys_platform == 'win32'"]
 
 [project.optional-dependencies]
 numpy = ["numpy>=1.20"]

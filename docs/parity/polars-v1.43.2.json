@@ -19,6 +19,14 @@
   "claims": [
     {
       "surface": "LazyFrame",
+      "api": "LazyFrame.collect_schema",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_lazy_batch_schema.py#test_lazy_schema_is_preserved_without_any_output_batches",
+      "issue": 722,
+      "notes": "Streaming-compatible plans resolve ordered logical types without consuming output rows. Other plans and performance remain unqualified."
+    },
+    {
+      "surface": "LazyFrame",
       "api": "LazyFrame.select",
       "status": "implemented-compatible",
       "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
@@ -628,6 +636,354 @@
       "evidence": "crates/alopex-py/tests/test_polars_frame_fill_null.py#test_integer_fill_selects_columns_and_preserves_values",
       "notes": "Supports signed 64-bit integer replacement values with column supertype selection. Other scalar values and strategies are pending.",
       "issue": 722
+    },
+    {
+      "api": "LazyFrame.__init__",
+      "surface": "LazyFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_frame_mapping.py#test_lazy_schema_and_empty_mapping",
+      "notes": "The eager mapping and empty-schema construction paths also initialize a lazy plan. Other input forms and performance qualification are pending."
+    },
+    {
+      "api": "Expr.cast",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_numeric_cast.py#test_numeric_cast_preserves_values_name_dtype",
+      "notes": "Int64 and Float64 targets and strict cast failures are covered. Other targets and performance qualification remain pending."
+    },
+    {
+      "api": "DataFrame.fill_nan",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_fill_nan.py#test_fill_nan_keeps_nulls_and_other_columns",
+      "notes": "Numeric scalar replacements are covered. Expressions, null replacements and performance qualification remain pending."
+    },
+    {
+      "surface": "Series",
+      "api": "Series.__init__",
+      "status": "not-yet-implemented",
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_direct_series_construction",
+      "issue": 722,
+      "notes": "Named and unnamed iterables and existing Series support the default strict constructor for supported column types. Casting and non-default options remain incomplete."
+    },
+    {
+      "surface": "Series",
+      "api": "Series.sum",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
+      "notes": "Numeric and Boolean sums skip NULL values. Other dtype behavior remains partial."
+    },
+    {
+      "surface": "Series",
+      "api": "Series.mean",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
+      "notes": "Numeric and Boolean means skip NULL values. Temporal types remain partial."
+    },
+    {
+      "surface": "Series",
+      "api": "Series.fill_null",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
+      "notes": "Scalar filling is supported for numeric and selected same-type inputs. Strategy-based filling remains open."
+    },
+    {
+      "surface": "Expr",
+      "api": "Expr.str",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.to_lowercase",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.to_uppercase",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.contains",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr",
+      "api": "Expr.dt",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "The lazy expression namespace supports year, explicit strftime patterns and named-zone conversion."
+    },
+    {
+      "surface": "Expr.dt",
+      "api": "Expr.dt.year",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "Extracts a timestamp year in the logical time zone."
+    },
+    {
+      "surface": "Expr.dt",
+      "api": "Expr.dt.convert_time_zone",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "Named-zone conversion preserves timestamp units and instants."
+    },
+    {
+      "surface": "Expr.dt",
+      "api": "Expr.dt.to_string",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "Formats timestamps with an explicit strftime pattern."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.to_datetime",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_parse_naive_dates_and_year",
+      "notes": "Supports timezone-naive ISO calendar dates and timestamps at microsecond precision. Format inference beyond this subset and optional parameters are pending."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.replace",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
+      "issue": 722,
+      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.split",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
+      "issue": 722,
+      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
+    },
+    {
+      "surface": "Expr.str",
+      "api": "Expr.str.len_chars",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
+      "issue": 722,
+      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
+    },
+    {
+      "api": "Expr.sum",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
+    },
+    {
+      "api": "Expr.mean",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
+    },
+    {
+      "api": "Expr.count",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
+    },
+    {
+      "api": "Expr.min",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
+      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
+    },
+    {
+      "api": "Expr.max",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
+      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
+    },
+    {
+      "api": "DataFrame.null_count",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
+      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
+    },
+    {
+      "api": "Expr.null_count",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
+      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
+    },
+    {
+      "api": "Expr.shift",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
+      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
+    },
+    {
+      "api": "Expr.rolling_mean",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
+      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
+    },
+    {
+      "api": "Expr.over",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_partition_sum.py#test_partition_sum_preserves_input_rows",
+      "notes": "Materialized sum over one named partition is covered. Other expressions, options and performance remain unqualified."
+    },
+    {
+      "api": "DataFrame.head",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_slice_reference.py#test_row_selection_matches_values_and_schema",
+      "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
+    },
+    {
+      "api": "DataFrame.tail",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_slice_reference.py#test_row_selection_matches_values_and_schema",
+      "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
+    },
+    {
+      "api": "DataFrame.slice",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_slice_reference.py#test_row_selection_matches_values_and_schema",
+      "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
+    },
+    {
+      "api": "read_csv",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
+    },
+    {
+      "api": "read_parquet",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
+    },
+    {
+      "api": "DataFrame.write_csv",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
+    },
+    {
+      "api": "DataFrame.write_parquet",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
+    },
+    {
+      "surface": "Expr",
+      "api": "Expr.list",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
+    },
+    {
+      "surface": "Expr.list",
+      "api": "Expr.list.len",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
+    },
+    {
+      "surface": "Expr.list",
+      "api": "Expr.list.get",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
+    },
+    {
+      "surface": "Expr.list",
+      "api": "Expr.list.join",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
+    },
+    {
+      "surface": "Expr.list",
+      "api": "Expr.list.contains",
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
+    },
+    {
+      "api": "DataFrame.drop_nulls",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_frame_drop_nulls.py#test_drop_nulls_preserves_order_and_schema",
+      "notes": "Eager column-name subsets are covered. Selector expressions and performance qualification remain pending."
     }
   ],
   "entries": [
@@ -746,11 +1102,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.drop_nulls",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_frame_drop_nulls.py#test_drop_nulls_preserves_order_and_schema",
+      "notes": "Eager column-name subsets are covered. Selector expressions and performance qualification remain pending."
     },
     {
       "surface": "DataFrame",
@@ -798,11 +1155,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.fill_nan",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_fill_nan.py#test_fill_nan_keeps_nulls_and_other_columns",
+      "notes": "Numeric scalar replacements are covered. Expressions, null replacements and performance qualification remain pending."
     },
     {
       "surface": "DataFrame",
@@ -899,11 +1257,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.head",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_slice_reference.py#test_row_selection_matches_values_and_schema",
+      "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
     },
     {
       "surface": "DataFrame",
@@ -1147,11 +1506,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.null_count",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
+      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
     },
     {
       "surface": "DataFrame",
@@ -1333,11 +1693,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.slice",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_slice_reference.py#test_row_selection_matches_values_and_schema",
+      "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
     },
     {
       "surface": "DataFrame",
@@ -1382,11 +1743,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.tail",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_slice_reference.py#test_row_selection_matches_values_and_schema",
+      "notes": "Eager signed row selection preserves schema and row order. Performance qualification remains pending."
     },
     {
       "surface": "DataFrame",
@@ -1608,11 +1970,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.write_csv",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
     },
     {
       "surface": "DataFrame",
@@ -1671,11 +2034,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.write_parquet",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
     },
     {
       "surface": "Expr",
@@ -1949,11 +2313,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.cast",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_numeric_cast.py#test_numeric_cast_preserves_values_name_dtype",
+      "notes": "Int64 and Float64 targets and strict cast failures are covered. Other targets and performance qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -2005,11 +2370,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.count",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
     },
     {
       "surface": "Expr",
@@ -2106,8 +2472,9 @@
       "surface": "Expr",
       "api": "Expr.dt",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "The lazy expression namespace supports year, explicit strftime patterns and named-zone conversion."
     },
     {
       "surface": "Expr",
@@ -2554,9 +2921,11 @@
     {
       "surface": "Expr",
       "api": "Expr.list",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -2617,11 +2986,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.max",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
+      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -2631,11 +3001,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.mean",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
     },
     {
       "surface": "Expr",
@@ -2652,11 +3023,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.min",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_extrema.py#test_whole_input_extrema",
+      "notes": "Whole-input scalar extrema preserve supported primitive and string dtypes. Other input types and performance qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -2762,11 +3134,12 @@
       ]
     },
     {
-      "surface": "Expr",
       "api": "Expr.null_count",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_null_counts.py#test_null_counts",
+      "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
     },
     {
       "surface": "Expr",
@@ -2785,11 +3158,12 @@
       ]
     },
     {
-      "surface": "Expr",
       "api": "Expr.over",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_partition_sum.py#test_partition_sum_preserves_input_rows",
+      "notes": "Materialized sum over one named partition is covered. Other expressions, options and performance remain unqualified."
     },
     {
       "surface": "Expr",
@@ -2967,11 +3341,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.rolling_mean",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
+      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -3121,11 +3496,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.shift",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_row_windows.py#test_row_windows_across_inputs",
+      "notes": "Verified unfilled row offsets and trailing integer means across input batches. Additional options and performance qualification remain pending."
     },
     {
       "surface": "Expr",
@@ -3207,9 +3583,11 @@
     {
       "surface": "Expr",
       "api": "Expr.str",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr",
@@ -3235,11 +3613,12 @@
       ]
     },
     {
-      "surface": "Expr",
       "api": "Expr.sum",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_reduction_reference.py#test_projection_reduces_entire_input",
+      "notes": "Supported in whole-input reduction-only select projections. Window, mixed projection and streaming coverage remains incomplete."
     },
     {
       "surface": "Expr",
@@ -3385,8 +3764,9 @@
       "surface": "Expr.dt",
       "api": "Expr.dt.convert_time_zone",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "Named-zone conversion preserves timestamp units and instants."
     },
     {
       "surface": "Expr.dt",
@@ -3588,8 +3968,9 @@
       "surface": "Expr.dt",
       "api": "Expr.dt.to_string",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "Formats timestamps with an explicit strftime pattern."
     },
     {
       "surface": "Expr.dt",
@@ -3672,8 +4053,9 @@
       "surface": "Expr.dt",
       "api": "Expr.dt.year",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_zone_preserves_instants_and_formats_local_time",
+      "notes": "Extracts a timestamp year in the logical time zone."
     },
     {
       "surface": "Expr.list",
@@ -3720,9 +4102,11 @@
     {
       "surface": "Expr.list",
       "api": "Expr.list.contains",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
     },
     {
       "surface": "Expr.list",
@@ -3790,9 +4174,11 @@
     {
       "surface": "Expr.list",
       "api": "Expr.list.get",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
     },
     {
       "surface": "Expr.list",
@@ -3811,9 +4197,11 @@
     {
       "surface": "Expr.list",
       "api": "Expr.list.join",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
     },
     {
       "surface": "Expr.list",
@@ -3825,9 +4213,11 @@
     {
       "surface": "Expr.list",
       "api": "Expr.list.len",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_expr_list_reference.py#test_list_expr_values_nulls_types_and_names",
+      "issue": 722,
+      "notes": "Lazy collect, string list inputs with scalar parameters; performance and streaming qualification remain pending."
     },
     {
       "surface": "Expr.list",
@@ -3986,9 +4376,11 @@
     {
       "surface": "Expr.str",
       "api": "Expr.str.contains",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr.str",
@@ -4119,9 +4511,11 @@
     {
       "surface": "Expr.str",
       "api": "Expr.str.len_chars",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
+      "issue": 722,
+      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr.str",
@@ -4147,9 +4541,11 @@
     {
       "surface": "Expr.str",
       "api": "Expr.str.replace",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
+      "issue": 722,
+      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr.str",
@@ -4182,9 +4578,11 @@
     {
       "surface": "Expr.str",
       "api": "Expr.str.split",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_string_replace_split_length",
+      "issue": 722,
+      "notes": "Default lazy collect forms with scalar string arguments. Additional options, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr.str",
@@ -4267,8 +4665,9 @@
       "surface": "Expr.str",
       "api": "Expr.str.to_datetime",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_temporal_expr.py#test_parse_naive_dates_and_year",
+      "notes": "Supports timezone-naive ISO calendar dates and timestamps at microsecond precision. Format inference beyond this subset and optional parameters are pending."
     },
     {
       "surface": "Expr.str",
@@ -4287,9 +4686,11 @@
     {
       "surface": "Expr.str",
       "api": "Expr.str.to_lowercase",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr.str",
@@ -4308,9 +4709,11 @@
     {
       "surface": "Expr.str",
       "api": "Expr.str.to_uppercase",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b",
+      "evidence": "crates/alopex-py/tests/test_polars_string_expr_reference.py#test_polars_string_expr_projection",
+      "issue": 722,
+      "notes": "Lazy collect supports Unicode case conversion and regex matching with a string pattern. Namespace coverage, streaming and performance qualification remain incomplete."
     },
     {
       "surface": "Expr.str",
@@ -4320,11 +4723,12 @@
       "issue": 305
     },
     {
-      "surface": "LazyFrame",
       "api": "LazyFrame.__init__",
+      "surface": "LazyFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_frame_mapping.py#test_lazy_schema_and_empty_mapping",
+      "notes": "The eager mapping and empty-schema construction paths also initialize a lazy plan. Other input forms and performance qualification are pending."
     },
     {
       "surface": "LazyFrame",
@@ -4420,8 +4824,9 @@
       "surface": "LazyFrame",
       "api": "LazyFrame.collect_schema",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_lazy_batch_schema.py#test_lazy_schema_is_preserved_without_any_output_batches",
+      "issue": 722,
+      "notes": "Streaming-compatible plans resolve ordered logical types without consuming output rows. Other plans and performance remain unqualified."
     },
     {
       "surface": "LazyFrame",
@@ -5030,8 +5435,9 @@
       "surface": "Series",
       "api": "Series.__init__",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_direct_series_construction",
+      "issue": 722,
+      "notes": "Named and unnamed iterables and existing Series support the default strict constructor for supported column types. Casting and non-default options remain incomplete."
     },
     {
       "surface": "Series",
@@ -5563,8 +5969,9 @@
       "surface": "Series",
       "api": "Series.fill_null",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
+      "notes": "Scalar filling is supported for numeric and selected same-type inputs. Strategy-based filling remains open."
     },
     {
       "surface": "Series",
@@ -5913,8 +6320,9 @@
       "surface": "Series",
       "api": "Series.mean",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
+      "notes": "Numeric and Boolean means skip NULL values. Temporal types remain partial."
     },
     {
       "surface": "Series",
@@ -6473,8 +6881,9 @@
       "surface": "Series",
       "api": "Series.sum",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_1432_reference.py#test_series_reductions_and_scalar_fill",
+      "notes": "Numeric and Boolean sums skip NULL values. Other dtype behavior remains partial."
     },
     {
       "surface": "Series",
@@ -7720,11 +8129,12 @@
       "issue": 305
     },
     {
-      "surface": "function",
       "api": "read_csv",
+      "surface": "function",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
     },
     {
       "surface": "function",
@@ -7811,11 +8221,12 @@
       "issue": 305
     },
     {
-      "surface": "function",
       "api": "read_parquet",
+      "surface": "function",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_io_reference.py#test_eager_file_cross_reads_real_reference",
+      "notes": "Local file I/O for the tested argument subset. Other Polars source/sink types and options remain unqualified."
     },
     {
       "surface": "function",
