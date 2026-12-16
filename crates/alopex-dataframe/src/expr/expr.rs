@@ -40,6 +40,12 @@ pub enum Expr {
 /// Supported namespace expression functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprFunction {
+    /// Broadcast a sum to each row sharing one named partition key.
+    PartitionSum(String),
+    /// Shift rows across the complete input, padding with nulls.
+    Shift(i64),
+    /// Trailing integer mean with a minimum number of non-null observations.
+    RollingMean { window: usize, min_samples: usize },
     /// Convert values to an Arrow logical type, optionally rejecting failed conversions.
     Cast {
         dtype: arrow::datatypes::DataType,
@@ -176,6 +182,8 @@ pub enum AggFunc {
     Mean,
     /// Count of non-null values.
     Count,
+    /// Count of null values.
+    NullCount,
     /// Minimum of non-null values.
     Min,
     /// Maximum of non-null values.
@@ -245,6 +253,67 @@ impl From<&str> for Scalar {
 }
 
 impl Expr {
+    pub(crate) fn needs_row_context(&self) -> bool {
+        match self {
+            Self::Function {
+                function:
+                    ExprFunction::PartitionSum(_)
+                    | ExprFunction::Shift(_)
+                    | ExprFunction::RollingMean { .. },
+                ..
+            } => true,
+            Self::Function { input, .. }
+            | Self::Alias { expr: input, .. }
+            | Self::UnaryOp { expr: input, .. }
+            | Self::Agg { expr: input, .. } => input.needs_row_context(),
+            Self::BinaryOp { left, right, .. } => {
+                left.needs_row_context() || right.needs_row_context()
+            }
+            Self::ConcatStr { inputs, .. } => inputs.iter().any(Self::needs_row_context),
+            Self::Column(_) | Self::Literal(_) | Self::Wildcard => false,
+        }
+    }
+
+    /// Broadcast a sum over a named partition to its original rows.
+    pub fn over(self, key: String) -> Result<Self> {
+        match self {
+            Self::Agg {
+                func: AggFunc::Sum,
+                expr,
+            } => Ok(Self::Function {
+                input: expr,
+                function: ExprFunction::PartitionSum(key),
+            }),
+            _ => Err(DataFrameError::invalid_operation(
+                "over currently requires a sum expression",
+            )),
+        }
+    }
+
+    /// Shift a column by a signed row offset.
+    pub fn shift(self, n: i64) -> Self {
+        Self::Function {
+            input: Box::new(self),
+            function: ExprFunction::Shift(n),
+        }
+    }
+
+    /// Build a trailing rolling mean for integer inputs.
+    pub fn rolling_mean(self, window: usize, min_samples: usize) -> Result<Self> {
+        if window == 0 || min_samples > window {
+            return Err(DataFrameError::invalid_operation(
+                "rolling mean requires a positive window and min_samples <= window_size",
+            ));
+        }
+        Ok(Self::Function {
+            input: Box::new(self),
+            function: ExprFunction::RollingMean {
+                window,
+                min_samples,
+            },
+        })
+    }
+
     /// Name and value used by select and with_columns for named expressions.
     pub(crate) fn projection_binding(&self) -> Option<(&str, &Expr)> {
         match self {
@@ -258,7 +327,12 @@ impl Expr {
             Self::Function {
                 input,
                 function:
-                    ExprFunction::String(_) | ExprFunction::List(_) | ExprFunction::Cast { .. },
+                    ExprFunction::String(_)
+                    | ExprFunction::List(_)
+                    | ExprFunction::Cast { .. }
+                    | ExprFunction::PartitionSum(_)
+                    | ExprFunction::Shift(_)
+                    | ExprFunction::RollingMean { .. },
                 ..
             } => Some((input.root_name()?, self)),
             _ => None,
@@ -460,6 +534,14 @@ impl Expr {
     pub fn count(self) -> Expr {
         Expr::Agg {
             func: AggFunc::Count,
+            expr: Box::new(self),
+        }
+    }
+
+    /// Count logically null values in the input expression.
+    pub fn null_count(self) -> Expr {
+        Expr::Agg {
+            func: AggFunc::NullCount,
             expr: Box::new(self),
         }
     }

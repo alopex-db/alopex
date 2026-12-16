@@ -332,6 +332,7 @@ fn fmt_expr(expr: &Expr) -> String {
                 AggFunc::Sum => "sum",
                 AggFunc::Mean => "mean",
                 AggFunc::Count => "count",
+                AggFunc::NullCount => "null_count",
                 AggFunc::Min => "min",
                 AggFunc::Max => "max",
             };
@@ -367,6 +368,12 @@ fn fmt_expr(expr: &Expr) -> String {
                         capture_group,
                     } => format!("str.extract({pattern:?}, {capture_group})"),
                 },
+                ExprFunction::PartitionSum(key) => format!("sum.over({key:?})"),
+                ExprFunction::Shift(n) => format!("shift({n})"),
+                ExprFunction::RollingMean {
+                    window,
+                    min_samples,
+                } => format!("rolling_mean({window}, {min_samples})"),
                 ExprFunction::Datetime(function) => match function {
                     DatetimeFunction::Year => "dt.year".to_string(),
                     DatetimeFunction::Month => "dt.month".to_string(),

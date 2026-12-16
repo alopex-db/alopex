@@ -5,8 +5,8 @@ use super::{expr_eval::ExprEval, operators::unique_projection_names};
 use crate::expr::AggFunc;
 use crate::{DataFrameError, Expr, Result};
 use arrow::array::{
-    Array, ArrayRef, ArrowNativeTypeOp, AsArray, Float64Array, NullArray, PrimitiveArray,
-    UInt32Array,
+    Array, ArrayRef, ArrowNativeTypeOp, AsArray, BooleanArray, Float64Array, GenericStringArray,
+    NullArray, OffsetSizeTrait, PrimitiveArray, UInt32Array,
 };
 use arrow::datatypes::{
     ArrowNumericType, DataType, Field, Float64Type, Int32Type, Int64Type, Schema, UInt32Type,
@@ -17,10 +17,7 @@ use arrow::record_batch::RecordBatch;
 fn reduction(expr: &Expr) -> Option<(AggFunc, &Expr)> {
     match expr {
         Expr::Alias { expr, .. } => reduction(expr),
-        Expr::Agg {
-            func: func @ (AggFunc::Sum | AggFunc::Mean | AggFunc::Count),
-            expr,
-        } => Some((*func, expr)),
+        Expr::Agg { func, expr } => Some((*func, expr)),
         _ => None,
     }
 }
@@ -60,11 +57,90 @@ fn sum<T: ArrowNumericType>(chunks: &[ArrayRef]) -> ArrayRef {
     Arc::new(PrimitiveArray::<T>::from_iter_values([total]))
 }
 
-fn reduce(func: AggFunc, chunks: &[ArrayRef]) -> Result<ArrayRef> {
+fn ordered_extreme<T: Ord>(values: impl Iterator<Item = T>, func: AggFunc) -> Option<T> {
+    if func == AggFunc::Min {
+        values.min()
+    } else {
+        values.max()
+    }
+}
+
+fn integer_extreme<T: ArrowNumericType>(chunks: &[ArrayRef], func: AggFunc) -> ArrayRef
+where
+    T::Native: Ord,
+{
+    let value = if func == AggFunc::Min {
+        chunks
+            .iter()
+            .filter_map(|chunk| arrow::compute::min(chunk.as_primitive::<T>()))
+            .min()
+    } else {
+        chunks
+            .iter()
+            .filter_map(|chunk| arrow::compute::max(chunk.as_primitive::<T>()))
+            .max()
+    };
+    Arc::new(PrimitiveArray::<T>::from_iter([value]))
+}
+
+fn string_extreme<O: OffsetSizeTrait>(chunks: &[ArrayRef], func: AggFunc) -> ArrayRef {
+    let values = chunks
+        .iter()
+        .flat_map(|chunk| chunk.as_string::<O>().iter().flatten());
+    Arc::new(GenericStringArray::<O>::from_iter([ordered_extreme(
+        values, func,
+    )]))
+}
+
+fn extreme(dtype: &DataType, chunks: &[ArrayRef], func: AggFunc) -> Result<ArrayRef> {
+    Ok(match dtype {
+        DataType::Int64 => integer_extreme::<Int64Type>(chunks, func),
+        DataType::Int32 => integer_extreme::<Int32Type>(chunks, func),
+        DataType::UInt64 => integer_extreme::<UInt64Type>(chunks, func),
+        DataType::UInt32 => integer_extreme::<UInt32Type>(chunks, func),
+        DataType::Float64 => {
+            let values = chunks
+                .iter()
+                .flat_map(|chunk| chunk.as_primitive::<Float64Type>().iter().flatten());
+            // Ordinary Polars extrema ignore NaN if a non-NaN value exists.
+            let value = if func == AggFunc::Min {
+                values.reduce(f64::min)
+            } else {
+                values.reduce(f64::max)
+            };
+            Arc::new(Float64Array::from(vec![value]))
+        }
+        DataType::Boolean => {
+            let values = chunks
+                .iter()
+                .flat_map(|chunk| chunk.as_boolean().iter().flatten());
+            Arc::new(BooleanArray::from(vec![ordered_extreme(values, func)]))
+        }
+        DataType::Utf8 => string_extreme::<i32>(chunks, func),
+        DataType::LargeUtf8 => string_extreme::<i64>(chunks, func),
+        DataType::Null => Arc::new(NullArray::new(1)),
+        _ => {
+            return Err(DataFrameError::invalid_operation(format!(
+                "{func:?} unsupported for {dtype}"
+            )))
+        }
+    })
+}
+
+pub(super) fn reduce(func: AggFunc, chunks: &[ArrayRef]) -> Result<ArrayRef> {
     let dtype = chunks
         .first()
         .ok_or_else(|| DataFrameError::invalid_operation("reduction requires input schema"))?
         .data_type();
+    if matches!(func, AggFunc::Min | AggFunc::Max) {
+        return extreme(dtype, chunks, func);
+    }
+    if func == AggFunc::NullCount {
+        let nulls: usize = chunks.iter().map(|a| a.logical_null_count()).sum();
+        let count = u32::try_from(nulls)
+            .map_err(|_| DataFrameError::invalid_operation("null count exceeds UInt32"))?;
+        return Ok(Arc::new(UInt32Array::from(vec![count])));
+    }
     let count: usize = chunks
         .iter()
         .map(|a| a.len() - a.logical_null_count())
@@ -147,9 +223,13 @@ mod tests {
             col("x").sum(),
             col("x").mean().alias("m"),
             col("x").count().alias("n"),
+            col("x").min().alias("lo"),
+            col("x").max().alias("hi"),
         ];
         let output = reduce_projection(&input, &expressions).unwrap();
         assert_eq!(output.num_rows(), 1);
+        assert_eq!(output.column(3).as_primitive::<Int64Type>().value(0), 2);
+        assert_eq!(output.column(4).as_primitive::<Int64Type>().value(0), 6);
         assert_eq!(output.column(0).as_primitive::<Int64Type>().value(0), 8);
         assert_eq!(output.column(1).as_primitive::<Float64Type>().value(0), 4.0);
         assert_eq!(output.column(2).as_primitive::<UInt32Type>().value(0), 2);

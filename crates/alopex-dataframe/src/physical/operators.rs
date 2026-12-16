@@ -59,6 +59,7 @@ pub fn scan_dataframe(df: &DataFrame) -> Vec<RecordBatch> {
 
 /// Filter record batches using the provided boolean predicate expression.
 pub fn filter_batches(batches: Vec<RecordBatch>, predicate: &Expr) -> Result<Vec<RecordBatch>> {
+    let batches = row_context_batches(batches, std::slice::from_ref(predicate))?;
     let mut out = Vec::with_capacity(batches.len());
     for batch in batches {
         let pred = ExprEval::evaluate(predicate, &batch)?;
@@ -93,6 +94,7 @@ pub fn project_batches(
     exprs: &[Expr],
     kind: ProjectionKind,
 ) -> Result<Vec<RecordBatch>> {
+    let batches = row_context_batches(batches, exprs)?;
     if matches!(kind, ProjectionKind::Select) && super::reduction::is_reduction_projection(exprs) {
         return Ok(vec![super::reduction::reduce_projection(&batches, exprs)?]);
     }
@@ -104,6 +106,15 @@ pub fn project_batches(
         }
     }
     Ok(out)
+}
+
+fn row_context_batches(batches: Vec<RecordBatch>, exprs: &[Expr]) -> Result<Vec<RecordBatch>> {
+    if batches.len() > 1 && exprs.iter().any(Expr::needs_row_context) {
+        let whole = arrow::compute::concat_batches(&batches[0].schema(), &batches)
+            .map_err(|source| DataFrameError::Arrow { source })?;
+        return Ok(vec![whole]);
+    }
+    Ok(batches)
 }
 
 fn project_one_batch(batch: &RecordBatch, exprs: &[Expr]) -> Result<RecordBatch> {
@@ -200,6 +211,49 @@ fn expand_projection_exprs(exprs: &[Expr], schema: &Schema) -> Result<Vec<(Strin
     }
     unique_projection_names(out.iter().map(|(name, _)| name.as_str()))?;
     Ok(out)
+}
+
+/// Compute each partition once and gather its scalar back in input row order.
+pub(super) fn partition_sum(values: &ArrayRef, keys: &ArrayRef) -> Result<ArrayRef> {
+    use super::reduction::reduce;
+    use crate::expr::AggFunc;
+    use arrow::array::UInt64Array;
+
+    let arrow_error = |source| DataFrameError::Arrow { source };
+    let mut indices = HashMap::new();
+    let mut groups: Vec<Vec<u64>> = Vec::new();
+    let mut membership = Vec::with_capacity(keys.len());
+    for row in 0..keys.len() {
+        let key = key_value_from_array(keys.as_ref(), row)?;
+        let key = match key {
+            // All NaNs form one group, as do both representations of zero.
+            KeyValue::Float64(bits) if f64::from_bits(bits).is_nan() => {
+                KeyValue::Float64(f64::NAN.to_bits())
+            }
+            KeyValue::Float64(bits) if f64::from_bits(bits) == 0.0 => KeyValue::Float64(0),
+            other => other,
+        };
+        let group = *indices.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(row as u64);
+        membership.push(group as u64);
+    }
+    if groups.is_empty() {
+        return Ok(reduce(AggFunc::Sum, std::slice::from_ref(values))?.slice(0, 0));
+    }
+    let sums = groups
+        .into_iter()
+        .map(|rows| {
+            let members = arrow::compute::take(values, &UInt64Array::from(rows), None)
+                .map_err(arrow_error)?;
+            reduce(AggFunc::Sum, &[members])
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let sums = sums.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+    let totals = arrow::compute::concat(&sums).map_err(arrow_error)?;
+    arrow::compute::take(&totals, &UInt64Array::from(membership), None).map_err(arrow_error)
 }
 
 /// Aggregate record batches using group keys and aggregation expressions.
@@ -597,6 +651,14 @@ fn key_value_from_array(array: &dyn arrow::array::Array, row: usize) -> Result<K
                 .value(row)
                 .to_bits(),
         )),
+        LargeUtf8 => Ok(KeyValue::Utf8(
+            array
+                .as_any()
+                .downcast_ref::<arrow::array::LargeStringArray>()
+                .ok_or_else(|| DataFrameError::invalid_operation("bad LargeStringArray downcast"))?
+                .value(row)
+                .to_owned(),
+        )),
         Utf8 => Ok(KeyValue::Utf8(
             array
                 .as_any()
@@ -745,6 +807,7 @@ enum AggState {
     Min { v: f64, seen: bool },
     Max { v: f64, seen: bool },
     Count { count: i64 },
+    NullCount { count: u32 },
     Mean { sum: f64, count: i64 },
 }
 
@@ -753,6 +816,7 @@ impl AggState {
         use crate::expr::AggFunc;
         match spec.func {
             AggFunc::Count => Ok(AggState::Count { count: 0 }),
+            AggFunc::NullCount => Ok(AggState::NullCount { count: 0 }),
             AggFunc::Mean => Ok(AggState::Mean { sum: 0.0, count: 0 }),
             AggFunc::Sum => {
                 numeric_kind(&spec.dtype)?;
@@ -778,6 +842,16 @@ impl AggState {
     fn update(&mut self, func: &crate::expr::AggFunc, v: &Scalar, dtype: &DataType) -> Result<()> {
         use crate::expr::AggFunc;
         match func {
+            AggFunc::NullCount => {
+                if let AggState::NullCount { count } = self {
+                    if matches!(v, Scalar::Null) {
+                        *count = count.checked_add(1).ok_or_else(|| {
+                            DataFrameError::invalid_operation("null count exceeds UInt32")
+                        })?;
+                    }
+                }
+                Ok(())
+            }
             AggFunc::Count => {
                 if !matches!(v, Scalar::Null) {
                     if let AggState::Count { count } = self {
@@ -994,6 +1068,7 @@ fn build_grouped_batch(
     for (agg_idx, a) in aggs.iter().enumerate() {
         let out_dtype = match a.func {
             crate::expr::AggFunc::Count => DataType::Int64,
+            crate::expr::AggFunc::NullCount => DataType::UInt32,
             crate::expr::AggFunc::Mean => DataType::Float64,
             crate::expr::AggFunc::Sum | crate::expr::AggFunc::Min | crate::expr::AggFunc::Max => {
                 a.dtype.clone()
@@ -1216,6 +1291,7 @@ fn build_agg_array(
             groups
                 .iter()
                 .map(|g| match &g.aggs[agg_idx] {
+                    AggState::NullCount { count } => Some(*count),
                     AggState::Sum { sum, count } => (*count > 0).then_some(*sum as u32),
                     AggState::Min { v, seen } => (*seen).then_some(*v as u32),
                     AggState::Max { v, seen } => (*seen).then_some(*v as u32),
