@@ -154,12 +154,17 @@ fn execute_plan(plan: &PhysicalPlan) -> Result<Vec<RecordBatch>> {
             operators::filter_batches(batches, predicate)
         }
         PhysicalPlan::AggregateExec {
+            typed_reductions,
             input,
             group_by,
             aggs,
         } => {
             let batches = execute_plan(input)?;
-            operators::aggregate_batches(batches, group_by, aggs)
+            if *typed_reductions {
+                operators::grouped_reductions(batches, group_by, aggs)
+            } else {
+                operators::aggregate_batches(batches, group_by, aggs)
+            }
         }
         PhysicalPlan::JoinExec {
             left,
