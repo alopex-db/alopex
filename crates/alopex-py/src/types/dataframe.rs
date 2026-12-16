@@ -443,6 +443,14 @@ impl PyDataFrame {
         Ok(self.inner.width())
     }
 
+    fn fill_nan(&self, value: f64) -> PyResult<Self> {
+        self.ensure_access()?;
+        self.inner
+            .fill_nan(value)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
     fn write_csv(&self, file: PathBuf) -> PyResult<()> {
         self.ensure_access()?;
         alopex_dataframe::write_csv(file, &self.inner).map_err(dataframe_err)
@@ -825,6 +833,30 @@ impl PyExpr {
 
 #[pymethods]
 impl PyExpr {
+    #[pyo3(signature = (dtype, *, strict=true))]
+    fn cast(&self, dtype: &Bound<'_, PyAny>, strict: bool) -> PyResult<Self> {
+        let input = Box::new(self.clone_inner()?);
+        let types = dtype.py().import("alopex.datatypes")?;
+        for (name, target) in [("Int64", DataType::Int64), ("Float64", DataType::Float64)] {
+            let class = types.getattr(name)?;
+            if dtype.is(&class) || dtype.is_instance(&class)? {
+                return Ok(Self {
+                    inner: Expr::Function {
+                        input,
+                        function: alopex_dataframe::expr::ExprFunction::Cast {
+                            dtype: target,
+                            strict,
+                        },
+                    },
+                    control: self.control.clone(),
+                });
+            }
+        }
+        Err(PyNotImplementedError::new_err(
+            "cast supports Int64 and Float64 targets",
+        ))
+    }
+
     fn __add__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
         self.binary(other, Expr::add)
     }
@@ -2664,7 +2696,12 @@ fn downcast_array<'a, T: 'static>(array: &'a ArrayRef, expected: &str) -> PyResu
 }
 
 fn dataframe_err(err: alopex_dataframe::DataFrameError) -> PyErr {
-    error::to_py_err(err)
+    match err {
+        alopex_dataframe::DataFrameError::InvalidOperation { .. } => {
+            error::invalid_operation_err(err)
+        }
+        _ => error::to_py_err(err),
+    }
 }
 
 #[cfg(test)]

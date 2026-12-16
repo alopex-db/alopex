@@ -126,6 +126,50 @@ impl DataFrame {
         }
     }
 
+    /// Replace NaNs in floating-point columns, preserving NULLs and other columns.
+    pub fn fill_nan(&self, value: f64) -> Result<Self> {
+        use arrow::array::{ArrayRef, AsArray};
+        use arrow::datatypes::{DataType, Float32Type, Float64Type};
+
+        let mut batches = Vec::with_capacity(self.batches.len());
+        for batch in self.batches.iter() {
+            let columns = batch
+                .columns()
+                .iter()
+                .map(|column| -> ArrayRef {
+                    match column.data_type() {
+                        DataType::Float64 => Arc::new(
+                            column
+                                .as_primitive::<Float64Type>()
+                                .unary::<_, Float64Type>(|v| if v.is_nan() { value } else { v }),
+                        ),
+                        DataType::Float32 => Arc::new(
+                            column
+                                .as_primitive::<Float32Type>()
+                                .unary::<_, Float32Type>(
+                                    |v| if v.is_nan() { value as f32 } else { v },
+                                ),
+                        ),
+                        _ => column.clone(),
+                    }
+                })
+                .collect();
+            batches.push(
+                RecordBatch::try_new_with_options(
+                    batch.schema(),
+                    columns,
+                    &arrow::record_batch::RecordBatchOptions::new()
+                        .with_row_count(Some(batch.num_rows())),
+                )
+                .map_err(|source| DataFrameError::Arrow { source })?,
+            );
+        }
+        Ok(Self {
+            schema: self.schema.clone(),
+            batches: batches.into(),
+        })
+    }
+
     /// Return the number of rows.
     pub fn height(&self) -> usize {
         self.batches.iter().map(|b| b.num_rows()).sum()

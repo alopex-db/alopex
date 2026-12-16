@@ -46,6 +46,11 @@ pub enum ExprFunction {
     Shift(i64),
     /// Trailing integer mean with a minimum number of non-null observations.
     RollingMean { window: usize, min_samples: usize },
+    /// Convert values to an Arrow logical type, optionally rejecting failed conversions.
+    Cast {
+        dtype: arrow::datatypes::DataType,
+        strict: bool,
+    },
     /// String namespace function.
     String(StringFunction),
     /// Datetime namespace function.
@@ -324,6 +329,7 @@ impl Expr {
                 function:
                     ExprFunction::String(_)
                     | ExprFunction::List(_)
+                    | ExprFunction::Cast { .. }
                     | ExprFunction::PartitionSum(_)
                     | ExprFunction::Shift(_)
                     | ExprFunction::RollingMean { .. },
