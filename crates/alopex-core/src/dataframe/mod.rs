@@ -72,6 +72,23 @@ pub fn str_replace(
         .collect())
 }
 
+/// Replace only the first regular expression match per value.
+pub fn str_replace_first(
+    values: &[Option<String>],
+    pattern: &str,
+    replacement: &str,
+) -> Result<Utf8Column> {
+    let regex = compile_regex("str.replace", pattern)?;
+    Ok(values
+        .iter()
+        .map(|value| {
+            value
+                .as_ref()
+                .map(|text| regex.replace(text, replacement).into_owned())
+        })
+        .collect())
+}
+
 /// Strip characters from both ends of each UTF-8 value.
 pub fn str_strip_chars(values: &[Option<String>], chars: Option<&str>) -> Utf8Column {
     values
@@ -91,6 +108,9 @@ pub fn str_split(values: &[Option<String>], separator: &str) -> ListColumn<Strin
         .iter()
         .map(|value| {
             value.as_ref().map(|text| {
+                if separator.is_empty() {
+                    return text.chars().map(|ch| Some(ch.to_string())).collect();
+                }
                 text.split(separator)
                     .map(|part| Some(part.to_string()))
                     .collect()
