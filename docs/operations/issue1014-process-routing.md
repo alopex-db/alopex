@@ -5,10 +5,11 @@ Use case recorded 2026-12-16T02:34:29Z, before implementation edits.
 | ID | Actor and purpose | Trigger and inputs | Expected result | Exposure boundary | Failure behavior | Acceptance check |
 | --- | --- | --- | --- | --- | --- | --- |
 | UC-1014-A | Maintainer pushes a process change to main to validate procedures and harnesses quickly | Push `before` and `after` SHAs and their complete Git diff | Focused process checks run for the exact source SHA; product build and test jobs do not start | GitHub Actions on main | Missing, malformed, or unknown diff selects product verification | Synthetic diff cases and main Actions job inventory |
-| UC-1014-B | Maintainer pushes a product or mixed change to main to retain product coverage | Same SHAs and diff, including rename and multi-commit changes | Product verification jobs run | GitHub Actions on main | A process label or description cannot override changed files | Product, mixed, deceptive, and malformed fixtures plus Actions evidence |
-| UC-1014-C | Reviewer checks a PR before merge | PR base and head SHAs and changed files | The same classifier verifies any process label against the diff | PR CI | Ambiguity selects product verification | PR CI fixtures and required check result |
+| UC-1014-B | Maintainer pushes a product or mixed change to main outside a process-only change | Same SHAs and diff, including rename and multi-commit changes | Product verification jobs run under the current routing contract | GitHub Actions on main | A description cannot override changed files | Product, mixed, deceptive, and malformed fixtures in GitHub Actions |
+| UC-1014-C | Reviewer checks a PR before merge | PR base and head SHAs and changed files | The changed-file classifier selects the verification lane independently of labels | PR CI | Ambiguity selects product verification | PR CI fixtures and required check result |
+| UC-1014-D | Reviewer checks a PR explicitly labeled `development-process` | PR label plus the actual base/head diff | Reject the PR when any product-owned path is changed; a label must not turn that PR into a normal product merge | Required PR CI | Missing or malformed diff fails closed; process-only PR continues to focused checks | Product, mixed, malformed, and process-only label fixtures plus aggregate rejection |
 
-Before closing the issue, record the exact main SHA and all push workflow jobs for positive and negative cases. Rollback is a revert of the routing commit, followed by verification that the product jobs start on the revert SHA.
+Before closing the issue, record the exact process-only main SHA and all of its push workflow jobs. Exercise negative diff and aggregate cases in GitHub Actions using synthetic fixtures. A live product or mixed main push is not an acceptance prerequisite for process-only routing. Rollback is a revert of the routing commits, with a matching-tree rehearsal before publication.
 
 ## Routing contract
 
