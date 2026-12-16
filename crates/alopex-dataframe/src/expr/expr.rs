@@ -40,6 +40,8 @@ pub enum Expr {
 /// Supported namespace expression functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprFunction {
+    /// Broadcast a sum to each row sharing one named partition key.
+    PartitionSum(String),
     /// Shift rows across the complete input, padding with nulls.
     Shift(i64),
     /// Trailing integer mean with a minimum number of non-null observations.
@@ -241,7 +243,10 @@ impl Expr {
     pub(crate) fn needs_row_context(&self) -> bool {
         match self {
             Self::Function {
-                function: ExprFunction::Shift(_) | ExprFunction::RollingMean { .. },
+                function:
+                    ExprFunction::PartitionSum(_)
+                    | ExprFunction::Shift(_)
+                    | ExprFunction::RollingMean { .. },
                 ..
             } => true,
             Self::Function { input, .. }
@@ -253,6 +258,22 @@ impl Expr {
             }
             Self::ConcatStr { inputs, .. } => inputs.iter().any(Self::needs_row_context),
             Self::Column(_) | Self::Literal(_) | Self::Wildcard => false,
+        }
+    }
+
+    /// Broadcast a sum over a named partition to its original rows.
+    pub fn over(self, key: String) -> Result<Self> {
+        match self {
+            Self::Agg {
+                func: AggFunc::Sum,
+                expr,
+            } => Ok(Self::Function {
+                input: expr,
+                function: ExprFunction::PartitionSum(key),
+            }),
+            _ => Err(DataFrameError::invalid_operation(
+                "over currently requires a sum expression",
+            )),
         }
     }
 
@@ -293,7 +314,10 @@ impl Expr {
             Self::Function {
                 input,
                 function:
-                    ExprFunction::String(_) | ExprFunction::Shift(_) | ExprFunction::RollingMean { .. },
+                    ExprFunction::String(_)
+                    | ExprFunction::PartitionSum(_)
+                    | ExprFunction::Shift(_)
+                    | ExprFunction::RollingMean { .. },
                 ..
             } => Some((input.root_name()?, self)),
             _ => None,

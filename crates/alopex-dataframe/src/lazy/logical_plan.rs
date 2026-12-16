@@ -367,6 +367,7 @@ fn fmt_expr(expr: &Expr) -> String {
                         capture_group,
                     } => format!("str.extract({pattern:?}, {capture_group})"),
                 },
+                ExprFunction::PartitionSum(key) => format!("sum.over({key:?})"),
                 ExprFunction::Shift(n) => format!("shift({n})"),
                 ExprFunction::RollingMean {
                     window,

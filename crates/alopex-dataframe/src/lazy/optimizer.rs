@@ -239,7 +239,12 @@ fn collect_referenced_columns(expr: &Expr, out: &mut HashSet<String>) {
             collect_referenced_columns(right, out);
         }
         E::Agg { expr, .. } => collect_referenced_columns(expr, out),
-        E::Function { input, .. } => collect_referenced_columns(input, out),
+        E::Function { input, function } => {
+            collect_referenced_columns(input, out);
+            if let crate::expr::ExprFunction::PartitionSum(key) = function {
+                out.insert(key.clone());
+            }
+        }
         E::ConcatStr { inputs, .. } => {
             for input in inputs {
                 collect_referenced_columns(input, out);
