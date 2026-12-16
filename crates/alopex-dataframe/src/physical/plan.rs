@@ -249,6 +249,7 @@ pub enum PhysicalPlan {
     },
     /// Aggregate operator.
     AggregateExec {
+        typed_reductions: bool,
         input: Box<PhysicalPlan>,
         group_by: Vec<Expr>,
         aggs: Vec<Expr>,
@@ -340,10 +341,12 @@ pub fn compile(logical: &LogicalPlan) -> Result<PhysicalPlan> {
             predicate: predicate.clone(),
         },
         LogicalPlan::Aggregate {
+            typed_reductions,
             input,
             group_by,
             aggs,
         } => PhysicalPlan::AggregateExec {
+            typed_reductions: *typed_reductions,
             input: Box::new(compile(input)?),
             group_by: group_by.clone(),
             aggs: aggs.clone(),
@@ -685,6 +688,7 @@ mod streaming_tests {
     #[test]
     fn global_operator_is_rejected_before_csv_source_opening() {
         let plan = PhysicalPlan::AggregateExec {
+            typed_reductions: false,
             input: Box::new(PhysicalPlan::ScanExec {
                 source: ScanSource::Csv {
                     path: "must-not-open.csv".into(),
