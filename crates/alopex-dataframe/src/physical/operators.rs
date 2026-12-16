@@ -59,6 +59,7 @@ pub fn scan_dataframe(df: &DataFrame) -> Vec<RecordBatch> {
 
 /// Filter record batches using the provided boolean predicate expression.
 pub fn filter_batches(batches: Vec<RecordBatch>, predicate: &Expr) -> Result<Vec<RecordBatch>> {
+    let batches = row_context_batches(batches, std::slice::from_ref(predicate))?;
     let mut out = Vec::with_capacity(batches.len());
     for batch in batches {
         let pred = ExprEval::evaluate(predicate, &batch)?;
@@ -93,6 +94,7 @@ pub fn project_batches(
     exprs: &[Expr],
     kind: ProjectionKind,
 ) -> Result<Vec<RecordBatch>> {
+    let batches = row_context_batches(batches, exprs)?;
     if matches!(kind, ProjectionKind::Select) && super::reduction::is_reduction_projection(exprs) {
         return Ok(vec![super::reduction::reduce_projection(&batches, exprs)?]);
     }
@@ -104,6 +106,15 @@ pub fn project_batches(
         }
     }
     Ok(out)
+}
+
+fn row_context_batches(batches: Vec<RecordBatch>, exprs: &[Expr]) -> Result<Vec<RecordBatch>> {
+    if batches.len() > 1 && exprs.iter().any(Expr::needs_row_context) {
+        let whole = arrow::compute::concat_batches(&batches[0].schema(), &batches)
+            .map_err(|source| DataFrameError::Arrow { source })?;
+        return Ok(vec![whole]);
+    }
+    Ok(batches)
 }
 
 fn project_one_batch(batch: &RecordBatch, exprs: &[Expr]) -> Result<RecordBatch> {
@@ -258,6 +269,49 @@ pub(crate) fn grouped_reductions(
         return Ok(vec![encode(&[])?]);
     }
     groups.iter().map(|rows| encode(rows)).collect()
+}
+
+/// Compute each partition once and gather its scalar back in input row order.
+pub(super) fn partition_sum(values: &ArrayRef, keys: &ArrayRef) -> Result<ArrayRef> {
+    use super::reduction::reduce;
+    use crate::expr::AggFunc;
+    use arrow::array::UInt64Array;
+
+    let arrow_error = |source| DataFrameError::Arrow { source };
+    let mut indices = HashMap::new();
+    let mut groups: Vec<Vec<u64>> = Vec::new();
+    let mut membership = Vec::with_capacity(keys.len());
+    for row in 0..keys.len() {
+        let key = key_value_from_array(keys.as_ref(), row)?;
+        let key = match key {
+            // All NaNs form one group, as do both representations of zero.
+            KeyValue::Float64(bits) if f64::from_bits(bits).is_nan() => {
+                KeyValue::Float64(f64::NAN.to_bits())
+            }
+            KeyValue::Float64(bits) if f64::from_bits(bits) == 0.0 => KeyValue::Float64(0),
+            other => other,
+        };
+        let group = *indices.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[group].push(row as u64);
+        membership.push(group as u64);
+    }
+    if groups.is_empty() {
+        return Ok(reduce(AggFunc::Sum, std::slice::from_ref(values))?.slice(0, 0));
+    }
+    let sums = groups
+        .into_iter()
+        .map(|rows| {
+            let members = arrow::compute::take(values, &UInt64Array::from(rows), None)
+                .map_err(arrow_error)?;
+            reduce(AggFunc::Sum, &[members])
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let sums = sums.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+    let totals = arrow::compute::concat(&sums).map_err(arrow_error)?;
+    arrow::compute::take(&totals, &UInt64Array::from(membership), None).map_err(arrow_error)
 }
 
 /// Aggregate record batches using group keys and aggregation expressions.
@@ -654,6 +708,14 @@ fn key_value_from_array(array: &dyn arrow::array::Array, row: usize) -> Result<K
                 .ok_or_else(|| DataFrameError::invalid_operation("bad Float64Array downcast"))?
                 .value(row)
                 .to_bits(),
+        )),
+        LargeUtf8 => Ok(KeyValue::Utf8(
+            array
+                .as_any()
+                .downcast_ref::<arrow::array::LargeStringArray>()
+                .ok_or_else(|| DataFrameError::invalid_operation("bad LargeStringArray downcast"))?
+                .value(row)
+                .to_owned(),
         )),
         Utf8 => Ok(KeyValue::Utf8(
             array
