@@ -45,11 +45,24 @@ env:
   NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
 
 jobs:
+  release-reuse:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/published-main-reuse.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      enabled: true
+      before: ${{ github.event.before }}
+      after: ${{ github.sha }}
+
   # ============================================================================
   # Basic checks for alopex-cli
   # ============================================================================
   cli-check:
     name: CLI Checks (fmt, clippy, test)
+    needs: [release-reuse]
+    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -376,18 +389,16 @@ jobs:
   # ============================================================================
   cli-success:
     name: CLI Tests Success
-    needs: [cli-check, functional-tests, streaming-fallback-test, signal-handling-test, s3-compatibility-test]
+    needs: [release-reuse, cli-check, functional-tests, streaming-fallback-test, signal-handling-test, s3-compatibility-test]
     runs-on: ubuntu-latest
     if: ${{ !cancelled() }}
     steps:
+      - uses: actions/checkout@v4
       - name: Check all jobs passed
-        run: |
-          if [[ "${{ needs.cli-check.result }}" != "success" ]] || \
-             [[ "${{ needs.functional-tests.result }}" != "success" ]] || \
-             [[ "${{ needs.streaming-fallback-test.result }}" != "success" ]] || \
-             [[ "${{ needs.signal-handling-test.result }}" != "success" ]] || \
-             [[ "${{ needs.s3-compatibility-test.result }}" != "success" ]]; then
-            echo "One or more CLI test jobs failed"
-            exit 1
-          fi
-          echo "All CLI integration tests passed!"
+        env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+          CI_OWNER: cli
+          CI_SOURCE_SHA: ${{ github.sha }}
+          CI_EVENT: ${{ github.event_name }}
+          CI_REF: ${{ github.ref }}
+        run: python3 scripts/ci/check_reused_job_set.py

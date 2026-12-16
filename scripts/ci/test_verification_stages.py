@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from scripts.ci.check_verification_stage import expected_results, validate, HEAVY
+from scripts.ci.check_reused_job_set import OWNERS, validate as validate_reused_jobs
 from scripts.ci.check_qualification import qualified
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,18 +25,20 @@ SHA = 'a' * 40
 class StageTests(unittest.TestCase):
     def needs(self, event, product='true', security='true', hnsw='false'):
         result = {name: {'result': value} for name, value in expected_results(event, product, security, hnsw).items()}
-        result['scope']['outputs'] = {'production': product, 'security': security, 'hnsw_contract': hnsw}
+        result['release-reuse']['outputs'] = {'reuse': 'false'} if result['release-reuse']['result'] == 'success' else {}
+        result['scope']['outputs'] = {'production': product, 'raw_production': product, 'security': security, 'hnsw_contract': hnsw}
         result['scope']['outputs']['source_sha'] = SHA
         return result
 
     def test_literal_stage_owners(self):
         pr = expected_results('pull_request', 'true', 'true', 'false')
         self.assertEqual({name for name, value in pr.items() if value == 'skipped'},
-                         {'process-checks', 'hnsw-contract', 'clippy-beta', 'test', 'coverage', 'v08-release-gate'})
+                         {'release-reuse', 'process-checks', 'hnsw-contract', 'clippy-beta', 'test', 'coverage', 'v08-release-gate'})
         full = expected_results('push', 'true', 'true', 'true')
         self.assertEqual({name for name, value in full.items() if value == 'skipped'}, {'process-checks'})
         with self.assertRaises(ValueError):
             expected_results('workflow_dispatch', 'false', 'true', 'false')
+        self.assertEqual(expected_results('push', 'true', 'true', 'false', 'refs/heads/integration/v0.8.18-candidate')['release-reuse'], 'skipped')
 
     def test_every_dependency_failure_skip_and_omission_is_rejected(self):
         for event, product in (('push', 'true'), ('push', 'false'), ('workflow_dispatch', 'true'), ('pull_request', 'true'), ('pull_request', 'false')):
@@ -70,6 +73,59 @@ class StageTests(unittest.TestCase):
                 partial['jobs'][i]['conclusion'] = state
                 self.assertFalse(qualified(partial, SHA))
 
+    def test_release_route_requires_complete_source_bound_receipt(self):
+        release = self.needs('push', product='false', security='true')
+        release['scope']['outputs']['raw_production'] = 'true'
+        release['release-reuse']['outputs'] = {
+            'reuse': 'true', 'source_sha': SHA, 'release_tag': 'v0.8.18',
+            'release_sha': 'b' * 40, 'qualification_run': '123',
+            'report': 'run-456-1.json',
+        }
+        self.assertTrue(validate(release, 'push', SHA))
+        for field, value in (
+            ('source_sha', 'c' * 40), ('release_tag', 'release-like'),
+            ('release_sha', 'invalid'), ('qualification_run', ''), ('report', 'fake.json'),
+        ):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(release)
+                changed['release-reuse']['outputs'][field] = value
+                self.assertFalse(validate(changed, 'push', SHA))
+        self.assertFalse(validate(release, 'pull_request', SHA))
+        release['release-reuse']['outputs']['reuse'] = 'false'
+        self.assertFalse(validate(release, 'push', SHA))
+        dispatch = self.needs('workflow_dispatch', product='true', security='true')
+        dispatch['scope']['outputs']['raw_production'] = 'false'
+        self.assertTrue(validate(dispatch, 'workflow_dispatch', SHA))
+
+    def test_other_workflow_aggregates_require_exact_job_sets(self):
+        receipt = {
+            'reuse': 'true', 'source_sha': SHA, 'release_tag': 'v0.8.18',
+            'release_sha': 'b' * 40, 'qualification_run': '123',
+            'report': 'run-456-1.json',
+        }
+        for owner, names in OWNERS.items():
+            with self.subTest(owner=owner):
+                ordinary = {'release-reuse': {'result': 'success', 'outputs': {'reuse': 'false'}}}
+                ordinary.update({name: {'result': 'success'} for name in names})
+                self.assertTrue(validate_reused_jobs(ordinary, owner, SHA))
+                pr = copy.deepcopy(ordinary)
+                pr['release-reuse'] = {'result': 'skipped'}
+                self.assertTrue(validate_reused_jobs(pr, owner, SHA, 'pull_request', 'refs/pull/1/merge'))
+                self.assertFalse(validate_reused_jobs(pr, owner, SHA))
+                released = {'release-reuse': {'result': 'success', 'outputs': receipt}}
+                released.update({name: {'result': 'skipped'} for name in names})
+                self.assertTrue(validate_reused_jobs(released, owner, SHA))
+                for name in names:
+                    changed = copy.deepcopy(released)
+                    changed[name]['result'] = 'success'
+                    self.assertFalse(validate_reused_jobs(changed, owner, SHA))
+                    changed = copy.deepcopy(ordinary)
+                    changed[name]['result'] = 'skipped'
+                    self.assertFalse(validate_reused_jobs(changed, owner, SHA))
+                changed = copy.deepcopy(released)
+                changed['release-reuse']['outputs']['source_sha'] = 'c' * 40
+                self.assertFalse(validate_reused_jobs(changed, owner, SHA))
+
     def test_workflow_and_shared_command_contract(self):
         source = (ROOT / '.github/workflows/ci.yml').read_text()
         jobs = dict(re.findall(r'\n  ([a-z][a-z0-9-]*):\n(.*?)(?=\n  [a-z][a-z0-9-]*:\n|\Z)', source, re.S))
@@ -81,6 +137,7 @@ class StageTests(unittest.TestCase):
         self.assertIn('scripts/ci/check_process_intent.py "${EVENT_NAME}" "${PROCESS_LABEL}" "${production}"', jobs['scope'])
         self.assertIn("EVENT_NAME}\" == 'workflow_dispatch'", jobs['scope'])
         self.assertIn('CI_NEEDS: ${{ toJSON(needs) }}', jobs['ci-success'])
+        self.assertIn('uses: ./.github/workflows/published-main-reuse.yml', jobs['release-reuse'])
         self.assertIn('CI_SOURCE_SHA: ${{ github.sha }}', jobs['ci-success'])
         self.assertIn('scripts/ci/check_verification_stage.py', jobs['ci-success'])
         shared = (ROOT / 'scripts/ci/run-verification.sh').read_text()
@@ -100,7 +157,7 @@ class StageTests(unittest.TestCase):
     def test_real_aggregate_entrypoint(self):
         command = [sys.executable, str(ROOT / 'scripts/ci/check_verification_stage.py')]
         for value, code in ((self.needs('push'), 0), ({}, 1), (self.needs('pull_request'), 1)):
-            result = subprocess.run(command, env={**os.environ, 'CI_NEEDS': json.dumps(value), 'CI_EVENT': 'push', 'CI_SOURCE_SHA': SHA}, capture_output=True)
+            result = subprocess.run(command, env={**os.environ, 'CI_NEEDS': json.dumps(value), 'CI_EVENT': 'push', 'CI_REF': 'refs/heads/main', 'CI_SOURCE_SHA': SHA}, capture_output=True)
             self.assertEqual(result.returncode, code)
         process = self.needs('push', product='false', security='true')
         self.assertTrue(validate(process, 'push', SHA))

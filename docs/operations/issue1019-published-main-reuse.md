@@ -32,11 +32,21 @@ The release reuse decision requires all of the following:
    and report identity. The aggregate accepts skipped product jobs only when
    the release route was proven for its exact source SHA.
 
+The product/build-input comparison is deliberately conservative. It compares
+the Git mode and blob of root Cargo files and lockfile, toolchain inputs,
+shipped crate sources, vendor and plugin trees, the Nim build script, and its
+toolchain action. Differences from the release tag are accepted only on named
+documentation, workflow, CI, release-process, performance, compatibility,
+parity, example, and test surfaces. Unknown overlay paths select product CI.
+
 For a verified release merge, main CI retains source classifier fixtures,
 process contracts and security audit. CLI, Python, native compatibility and
 advisory product jobs skip. Parity and release process contract checks stay on;
 parser asset hosts skip only when the qualified parser inputs are unchanged.
 PR and `workflow_dispatch` qualification behavior remains unchanged.
+Each product workflow uses the same reusable proof job. Its failure or missing
+output permits product jobs to run and prevents a green aggregate; an ordinary
+`reuse=false` result selects the original product job set.
 
 ## Verification order
 
@@ -51,3 +61,14 @@ PR and `workflow_dispatch` qualification behavior remains unchanged.
 Rollback uses a protected-main PR reverting the routing change. Missing proof
 always restores the prior product CI job set, so a rollback must confirm those
 jobs start on its actual push SHA.
+
+## Historical rehearsal
+
+The published v0.8.17 tag peels to `62e890258a775a33f1e7d1fb823a6ac621938a88`.
+The actual post-release merge `ba60238903c579723e809cfbba6188dbcc80f970`
+has first parent `dfcdf0d7623624f7371a553cc262981151319c90`. Running the
+new decision script in a disposable checkout of that merge returned
+`reuse=true`, source SHA `ba602389`, tag `v0.8.17`, complete CI run
+`48931931328`, and public report `run-48962549653-1.json`. The checkout was
+removed. This establishes compatibility with an actual historical release
+merge, but the new workflow's hosted job selection awaits a future release.

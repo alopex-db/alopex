@@ -67,8 +67,21 @@ env:
   NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
 
 jobs:
+  release-reuse:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/published-main-reuse.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      enabled: true
+      before: ${{ github.event.before }}
+      after: ${{ github.sha }}
+
   rust-check:
     name: rust-check
+    needs: [release-reuse]
+    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -87,6 +100,8 @@ jobs:
 
   test:
     name: test ${{ matrix.numpy_runtime }} py${{ matrix.python }} (${{ matrix.os }})
+    needs: [release-reuse]
+    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -441,6 +456,8 @@ jobs:
 
   polars-test:
     name: polars-test py${{ matrix.python }} polars-${{ matrix.polars }}
+    needs: [release-reuse]
+    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -511,6 +528,8 @@ jobs:
 
   server-e2e:
     name: server-e2e
+    needs: [release-reuse]
+    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Free disk space
@@ -562,6 +581,8 @@ jobs:
 
   typecheck:
     name: typecheck
+    needs: [release-reuse]
+    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -597,23 +618,15 @@ jobs:
   ci-success:
     name: ci-success
     if: ${{ !cancelled() }}
-    needs: [rust-check, test, polars-test, server-e2e, typecheck]
+    needs: [release-reuse, rust-check, test, polars-test, server-e2e, typecheck]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - name: Check results
-        run: |
-          if [[ "${{ needs.rust-check.result }}" != "success" ]]; then
-            exit 1
-          fi
-          if [[ "${{ needs.test.result }}" != "success" ]]; then
-            exit 1
-          fi
-          if [[ "${{ needs.polars-test.result }}" != "success" ]]; then
-            exit 1
-          fi
-          if [[ "${{ needs.server-e2e.result }}" != "success" ]]; then
-            exit 1
-          fi
-          if [[ "${{ needs.typecheck.result }}" != "success" ]]; then
-            exit 1
-          fi
+        env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+          CI_OWNER: python
+          CI_SOURCE_SHA: ${{ github.sha }}
+          CI_EVENT: ${{ github.event_name }}
+          CI_REF: ${{ github.ref }}
+        run: python3 scripts/ci/check_reused_job_set.py

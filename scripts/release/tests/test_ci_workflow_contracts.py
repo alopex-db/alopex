@@ -613,7 +613,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         scoped = expected_results("pull_request", "false", "false", "false")
         self.assertEqual(scoped["scope"], "success")
         self.assertEqual(scoped["process-checks"], "success")
-        self.assertTrue(all(value == "skipped" for name, value in scoped.items() if name not in {"scope", "process-checks"}))
+        self.assertTrue(all(value == "skipped" for name, value in scoped.items() if name not in {"release-reuse", "scope", "process-checks"}))
         self.assertIn("python3 scripts/ci/check_process_docs.py", ci)
         from scripts.ci.classify_change_scope import HNSW_FILES, PROCESS_FILES, is_process_path
         for path in PROCESS_FILES | HNSW_FILES:

@@ -36,6 +36,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  release-reuse:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/published-main-reuse.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      enabled: true
+      before: ${{ github.event.before }}
+      after: ${{ github.sha }}
+
   contract:
     name: Delivery workflow contract
     runs-on: ubuntu-latest
@@ -77,8 +88,8 @@ jobs:
 
   parser-host:
     name: Parser asset host contract (${{ matrix.os }})
-    needs: [contract]
-    if: needs.contract.outputs.parser == 'true'
+    needs: [contract, release-reuse]
+    if: ${{ !cancelled() && needs.contract.result == 'success' && needs.contract.outputs.parser == 'true' && needs.release-reuse.outputs.reuse != 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -147,8 +158,8 @@ jobs:
 
   parser-manifest:
     name: Primary parser development assets
-    needs: [contract, parser-host]
-    if: needs.contract.outputs.parser == 'true'
+    needs: [contract, parser-host, release-reuse]
+    if: ${{ !cancelled() && needs.contract.result == 'success' && needs.parser-host.result == 'success' && needs.contract.outputs.parser == 'true' && needs.release-reuse.outputs.reuse != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

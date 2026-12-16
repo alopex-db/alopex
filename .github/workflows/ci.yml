@@ -31,14 +31,28 @@ env:
   NIM_SQL_PARSER_DIR: crates/alopex-sql/nim-sql-parser
 
 jobs:
+  release-reuse:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/published-main-reuse.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      enabled: true
+      before: ${{ github.event.before }}
+      after: ${{ github.sha }}
+
   scope:
     name: Change scope
+    needs: [release-reuse]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     outputs:
       production: ${{ steps.classify.outputs.production }}
       security: ${{ steps.classify.outputs.security }}
       hnsw_contract: ${{ steps.classify.outputs.hnsw_contract }}
       source_sha: ${{ steps.classify.outputs.source_sha }}
+      raw_production: ${{ steps.classify.outputs.raw_production }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,6 +91,8 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RELEASE_REUSE: ${{ needs.release-reuse.outputs.reuse }}
+          RELEASE_SOURCE_SHA: ${{ needs.release-reuse.outputs.source_sha }}
         run: |
           set -euo pipefail
           base_sha="${PUSH_BEFORE_SHA}"
@@ -90,7 +106,14 @@ jobs:
           scope="$(bash scripts/ci/classify-change-scope.sh "${base_sha}" "${GITHUB_SHA}")"
           production="$(sed -n 's/^production=//p' <<< "${scope}")"
           python3 scripts/ci/check_process_intent.py "${EVENT_NAME}" "${PROCESS_LABEL}" "${production}"
-          printf '%s\n' "${scope}" >> "${GITHUB_OUTPUT}"
+          printf 'raw_production=%s\n' "${production}" >> "${GITHUB_OUTPUT}"
+          if [[ "${EVENT_NAME}" == 'push' && "${GITHUB_REF}" == 'refs/heads/main' &&
+                "${production}" == 'true' && "${RELEASE_REUSE}" == 'true' &&
+                "${RELEASE_SOURCE_SHA}" == "${GITHUB_SHA}" ]]; then
+            printf 'production=false\nsecurity=true\nhnsw_contract=false\n' >> "${GITHUB_OUTPUT}"
+          else
+            printf '%s\n' "${scope}" >> "${GITHUB_OUTPUT}"
+          fi
           # Explicit qualification also covers candidates with process-only last changes.
           if [[ "${EVENT_NAME}" == 'workflow_dispatch' ]]; then
             printf 'production=true\nsecurity=true\n' >> "${GITHUB_OUTPUT}"
@@ -761,7 +784,7 @@ jobs:
 
   ci-success:
     name: CI Success
-    needs: [scope, process-checks, hnsw-contract, fmt, formal, clippy, clippy-beta, test, coverage, security-audit, build, v08-release-gate]
+    needs: [release-reuse, scope, process-checks, hnsw-contract, fmt, formal, clippy, clippy-beta, test, coverage, security-audit, build, v08-release-gate]
     runs-on: ubuntu-latest
     if: ${{ !cancelled() }}
     steps:
@@ -769,6 +792,7 @@ jobs:
       - name: Check all jobs passed
         env:
           CI_EVENT: ${{ github.event_name }}
+          CI_REF: ${{ github.ref }}
           CI_NEEDS: ${{ toJSON(needs) }}
           CI_SOURCE_SHA: ${{ github.sha }}
         run: python3 scripts/ci/check_verification_stage.py
