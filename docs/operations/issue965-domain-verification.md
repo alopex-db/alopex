@@ -60,29 +60,43 @@ that every changed byte needs every product build. A candidate must still
 qualify the exact resulting artifacts before publication.
 
 The declaration keeps `crate:<name>` as the **package identity**, but never
-interprets it alone as a product-change verdict. The role tags are
-`product:rust`, `product:nim`, `product:python`, `test:rust`, `test:nim`,
-`test:python`, `harness:rust`, `harness:nim`, `harness:python`, and
-`build:rust`, `build:nim`, `build:python`. Existing `ci`, `release`, `docs`,
-`harness` and `security` still name non-product owners. Examples:
+interprets it alone as a product-change verdict. Role tags name the
+**component being verified**, not the language used to implement its tests:
+`product:<component>`, `test:<component>`, `harness:<component>` and
+`build:<component>`. Rust crates use their package name. Additional components
+include `nim-parser`, `alopex-py-python`, `alopex-py-extension`,
+`alopex-py-wheel`, `alopex-fts-japanese` and `plugin-api`. Existing `ci`,
+`release`, `docs`, `harness` and `security` name process owners. Examples:
 
 | Change | Exact role declaration |
 | --- | --- |
-| Rust SQL implementation | `crate:alopex-sql,product:rust` |
-| Rust SQL integration test only | `crate:alopex-sql,test:rust` |
-| Nim parser source | `crate:alopex-sql,product:nim` |
-| Nim parser test only | `crate:alopex-sql,test:nim` |
-| Shipped Python module | `crate:alopex-py,product:python` |
-| Python package test only | `crate:alopex-py,test:python` |
-| Python test support | `crate:alopex-py,harness:python` |
-| Rust extension implementation | `crate:alopex-py,product:rust,product:python` |
+| Rust SQL implementation | `crate:alopex-sql,product:alopex-sql` |
+| Rust SQL integration test only | `crate:alopex-sql,test:alopex-sql` |
+| Nim parser source | `crate:alopex-sql,product:nim-parser` |
+| Nim parser test only | `crate:alopex-sql,test:nim-parser` |
+| Shipped Python module | `crate:alopex-py,product:alopex-py-python` |
+| Python package test only | `crate:alopex-py,test:alopex-py` |
+| Python test support | `crate:alopex-py,harness:alopex-py` |
+| Rust extension implementation | `crate:alopex-py,product:alopex-py-extension` |
+| FTS packaging test written in Python | `crate:alopex-fts-japanese,test:alopex-fts-japanese` |
 | Release workflow routing | `release` |
 
 The selector verifies these against both sides of renames and all commits in
 the diff. A mixed change declares the union. A missing or unfamiliar role
 fails before CI. The selected test package, native target or Python suite is
-an output of the owner map; a language tag does not imply every build for that
-language. `build:*` replaces the ambiguous generic `build` tag.
+an output of the owner map; a test's implementation language does not select
+another component's product matrix. Component-specific `build:*` replaces the
+ambiguous generic `build` tag. The consumer graph connects the Nim parser to
+Rust SQL and Python wheels, and shared Rust crates to CLI and Python bindings;
+the plan tests those consumers without redefining them as the producer.
+
+The 2026-12-16 correction retires these earlier decisions: `crate:*` alone
+implying product code, generic `build` selecting every product build, a single
+`production` boolean selecting the Rust matrix for Nim/Python/test-only edits,
+and `.github/workflows/release-process.yml` being a native parser input merely
+because it contains that job. Existing PR #1020 is already merged; this
+correction replaces its verification selection in a new PR rather than treating
+the old green checks as acceptance of the revised contract.
 
 For macOS, the claim is the target-specific native library/wheel: compilation,
 linking, archive contents, dynamic loading and runtime behavior that Linux
