@@ -92,6 +92,9 @@ impl BudgetedMaterializedExecutor {
             }
         }
 
+        if retained.is_empty() {
+            retained.push(RecordBatch::new_empty(stream.schema()));
+        }
         let dataframe = match DataFrame::from_batches(retained) {
             Ok(dataframe) => dataframe,
             Err(error) => {
@@ -154,12 +157,17 @@ fn execute_plan(plan: &PhysicalPlan) -> Result<Vec<RecordBatch>> {
             operators::filter_batches(batches, predicate)
         }
         PhysicalPlan::AggregateExec {
+            typed_reductions,
             input,
             group_by,
             aggs,
         } => {
             let batches = execute_plan(input)?;
-            operators::aggregate_batches(batches, group_by, aggs)
+            if *typed_reductions {
+                operators::grouped_reductions(batches, group_by, aggs)
+            } else {
+                operators::aggregate_batches(batches, group_by, aggs)
+            }
         }
         PhysicalPlan::JoinExec {
             left,

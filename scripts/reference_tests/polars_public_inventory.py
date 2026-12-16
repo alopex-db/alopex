@@ -11,8 +11,8 @@ from pathlib import Path
 VERSION = "1.43.2"
 COMMIT = "ae588a9f2c91171f45bace43a99fb7b80b90847b"
 PYI = Path(__file__).parents[2] / "crates/alopex-py/python/alopex/_alopex.pyi"
-EXPECTED_PUBLIC_ROWS = 995
-EXPECTED_MATERIALIZED_ROWS = 999
+EXPECTED_PUBLIC_ROWS = 997
+EXPECTED_MATERIALIZED_ROWS = 1001
 PERFORMANCE_STATUSES = {"implemented-compatible", "known-performance-divergence"}
 REPAIRED_APIS = {
     "DataFrame.__init__",
@@ -70,7 +70,7 @@ def inventory() -> list[dict[str, str]]:
     rows.extend(
         {"surface": "function", "api": name}
         for name in public_members(pl)
-        if name in {"col", "concat", "concat_str", "lit"}
+        if name in {"all", "col", "concat", "concat_str", "lit", "select"}
         or name.startswith(("read_", "scan_"))
     )
     for class_name in ("DataFrame", "Series", "LazyFrame", "Expr"):
