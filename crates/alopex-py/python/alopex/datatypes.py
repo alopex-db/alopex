@@ -28,6 +28,10 @@ class Null(DataType):
     pass
 
 
+class Date(DataType):
+    pass
+
+
 class Boolean(DataType):
     pass
 

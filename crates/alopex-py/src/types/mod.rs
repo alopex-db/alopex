@@ -35,6 +35,7 @@ pub fn register(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySeries>()?;
     m.add_class::<PyExpr>()?;
     m.add_class::<dataframe::PyExprStringNamespace>()?;
+    m.add_class::<dataframe::PyExprDatetimeNamespace>()?;
     m.add_class::<dataframe::PyExprListNamespace>()?;
     m.add_class::<PyLazyFrame>()?;
     m.add_class::<PyDataFrameStream>()?;
