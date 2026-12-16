@@ -191,6 +191,7 @@ For review of WAL measurements and historical encrypted artifacts, see the [publ
 
 | Job | Responsibility | Evidence |
 |---|---|---|
+| `alopex-py-advisory.yml:scope` | Select advisory measurement from the exact main before/after diff while preserving full scheduled, tag and manual runs | Source-bound product/process route |
 | `alopex-py-advisory.yml:measure` | Run the pinned Python measurement with read-only permissions and validate public records | Audited current record, comparison, rendered report and pipeline status |
 | `alopex-py-advisory.yml:persist` | Update canonical history and release reports for trusted refs and notify advisory regressions | Idempotent history commits, release measurement or missing-measurement reports |
 | `alopex-py-advisory.yml:persist-public-record` | Persist only the minimal public measurement record for the intended source commit, then verify the committed bytes | Public record in `advisory-public-records`, source identity check and Git readback equality; independent of optional runtime debug output |

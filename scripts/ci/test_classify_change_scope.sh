@@ -32,10 +32,13 @@ printf 'name: CI v2\n' > "${fixture}/.github/workflows/ci.yml"
 second="$(commit workflow-again)"
 expect "${base}" "${first}" false true false
 expect "${base}" "${second}" false true false
+printf 'name: advisory\n' > "${fixture}/.github/workflows/alopex-py-advisory.yml"
+advisory="$(commit advisory-workflow)"
+expect "${second}" "${advisory}" false true false
 
 printf '# Process procedure\n' > "${fixture}/docs/ci-build-responsibility.md"
 procedure="$(commit procedure)"
-expect "${second}" "${procedure}" false false false
+expect "${advisory}" "${procedure}" false false false
 printf 'harness\n' > "${fixture}/scripts/parity/runner/report.py"
 harness="$(commit harness)"
 expect "${procedure}" "${harness}" false false false

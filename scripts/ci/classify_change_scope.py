@@ -14,6 +14,7 @@ HNSW_FILES = {
 PROCESS_FILES = {
     ".github/workflows/alopex-cli.yml",
     ".github/workflows/alopex-py.yml",
+    ".github/workflows/alopex-py-advisory.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/compatibility.yml",
     ".github/workflows/parity-harness.yml",

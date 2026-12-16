@@ -661,6 +661,23 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertEqual(expected_results("pull_request", "false", "true", "true")["hnsw-contract"], "success")
         self.assertEqual(expected_results("pull_request", "false", "true", "false")["hnsw-contract"], "skipped")
 
+    def test_advisory_measurement_skips_process_only_main_pushes(self) -> None:
+        advisory = self.workflow("alopex-py-advisory.yml")
+        scope = advisory.split("  scope:", 1)[1].split("\n  measure:", 1)[0]
+        measure = advisory.split("  measure:", 1)[1].split("\n  persist:", 1)[0]
+        persist = advisory.split("  persist:", 1)[1].split("\n  persist-public-record:", 1)[0]
+        public = advisory.split("  persist-public-record:", 1)[1]
+        self.assertIn("github.event.before", scope)
+        self.assertIn("scripts/ci/classify-change-scope.sh", scope)
+        self.assertIn("refs/heads/main", scope)
+        self.assertIn("needs: scope", measure)
+        self.assertIn("needs.scope.outputs.production == 'true'", measure)
+        for job in (persist, public):
+            self.assertIn("needs: [scope, measure]", job)
+            self.assertIn("needs.scope.outputs.production == 'true'", job)
+        from scripts.ci.classify_change_scope import is_process_path
+        self.assertTrue(is_process_path(".github/workflows/alopex-py-advisory.yml"))
+
     def test_workflows_do_not_clone_an_unpinned_chirps_checkout(self) -> None:
         for workflow_path in WORKFLOW_DIR.glob("*.yml"):
             with self.subTest(workflow=workflow_path.name):

@@ -27,6 +27,8 @@ On a verified process diff, `CI Success` requires `Change scope` and `Process co
 
 ## Main verification and rollback
 
+The first main merge of PR #1016 produced `0011a3163b54ad0f0957ba07d5678e463a193ba6`. Its actual first-parent diff was classified `production=false`, `security=true`, `hnsw_contract=false`. [Release Process Contract run 49720100320](https://github.com/alopex-db/alopex/actions/runs/49720100320) passed. [CI run 49720100209](https://github.com/alopex-db/alopex/actions/runs/49720100209) was still running at this checkpoint. An unscoped [Performance Advisory run 49720100440](https://github.com/alopex-db/alopex/actions/runs/49720100440) was queued; it was cancelled before any measurement job started. This is a failed positive routing observation and motivated the advisory scope gate.
+
 After a process-only commit reaches main, use its exact SHA to enumerate **all push-triggered workflow runs and their jobs**. Record successful focused jobs, skipped product jobs, and the absence of running product build/test matrix jobs. Compare a product or mixed push SHA and verify that product jobs actually ran. Record the run URLs and job conclusions here before closing #1014.
 
 To roll back, revert the routing commit through the normal protected-main PR path. Keep the same required checks. Verify the revert's exact push SHA and confirm product verification jobs start again. The reverse patch must apply cleanly in a local rollback rehearsal before publishing.
