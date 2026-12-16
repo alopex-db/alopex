@@ -2,12 +2,16 @@
 """Run the committed PR contract command before a hosted CI push."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.ci.select_verification_domains import select
 
 
 COMMAND = "bash scripts/ci/run-verification.sh contracts"
@@ -56,8 +60,9 @@ git -c user.name=Preflight -c user.email=preflight@localhost \
 test "$(git show HEAD:.github/workflows/release-process.yml | grep -Fc 'run: bash scripts/ci/run-verification.sh contracts')" -eq 1
 bash scripts/ci/run-verification.sh contracts
 if test "$2" = product; then
-  test "$(git show HEAD:.github/workflows/ci.yml | grep -Fc 'run: bash scripts/ci/run-verification.sh fmt')" -eq 1
-  bash scripts/ci/run-verification.sh fmt
+  test "$(git show HEAD:.github/workflows/ci.yml | grep -Fc 'run: bash scripts/ci/run-pr-owner.sh')" -eq 1
+  source scripts/ci/prepare-pr-owner-preflight.sh "$tmp" "$1"
+  bash scripts/ci/run-pr-owner.sh "$3" "$4"
 fi
 '''
 
@@ -139,15 +144,17 @@ def route(target_ref, before, sha):
     return "product"
 
 
-def run(sha, runner, python, selected_route):
+def run(sha, runner, python, selected_route, packages=None, domains=None):
     common = Path(git("rev-parse", "--git-common-dir")).resolve()
     logdir = common / "preflight-logs"
     logdir.mkdir(mode=0o700, exist_ok=True)
     log = logdir / f"{sha}.log"
     archive = subprocess.Popen(["git", "archive", "--format=tar", sha],
                                stdout=subprocess.PIPE)
-    command = ([*runner, f"sh -c {shlex.quote(RUN)} preflight {shlex.quote(python)} {shlex.quote(selected_route)}"]
-               if runner else ["sh", "-c", RUN, "preflight", python, selected_route])
+    packages_json = json.dumps(packages or [], separators=(",", ":"))
+    domains_json = json.dumps(domains or [], separators=(",", ":"))
+    command = ([*runner, f"bash -c {shlex.quote(RUN)} preflight {shlex.quote(python)} {shlex.quote(selected_route)} {shlex.quote(packages_json)} {shlex.quote(domains_json)}"]
+               if runner else ["bash", "-c", RUN, "preflight", python, selected_route, packages_json, domains_json])
     try:
         with log.open("wb") as output:
             result = subprocess.run(command, stdin=archive.stdout, stdout=output,
@@ -173,9 +180,15 @@ def main():
         sha = git("rev-parse", "--verify", f"{args.sha}^{{commit}}")
         check_workflow(sha)
         selected_route = route(args.target_ref, args.before, sha)
+        ownership = {"packages": [], "domains": []}
+        if selected_route != "published-reuse":
+            base = git("merge-base", "refs/remotes/origin/main", sha)
+            ownership = select(Path.cwd(), base, sha)
+            selected_route = "product" if ownership["product"] else "process"
+            print(f"Verified domains: {', '.join(ownership['domains'])}")
         runner, python = choose_runner(args.ssh)
-        run(sha, runner, python, selected_route)
-    except (OSError, subprocess.CalledProcessError, RuntimeError) as error:
+        run(sha, runner, python, selected_route, ownership["packages"], ownership["domains"])
+    except (OSError, ValueError, subprocess.CalledProcessError, RuntimeError) as error:
         print(f"PR contract preflight blocked: {error}", file=sys.stderr)
         return 1
     return 0

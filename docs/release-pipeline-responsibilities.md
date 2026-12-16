@@ -81,6 +81,7 @@ original run/attempt and verifier identity.
 | `ci.yml:scope` | Development CI | exact-SHA change classification |
 | `ci.yml:release-reuse` | Development CI | source-bound published-main reuse decision or false on other events |
 | `ci.yml:process-checks` | Development CI | exact-SHA process format, link, workflow, and harness contracts |
+| `ci.yml:pr-owner` | Development CI | declared package or build domain PR tests and affected local consumers |
 | `ci.yml:hnsw-contract` | Development CI | exact-SHA bounded HNSW public harness contract tests |
 | `ci.yml:fmt` | Development CI | exact-SHA formatting result |
 | `ci.yml:formal` | Development CI | exact-SHA bounded model result |

@@ -19,7 +19,7 @@ class PreflightTests(unittest.TestCase):
         shared = (ROOT / "scripts/ci/run-verification.sh").read_text()
         hook = (ROOT / ".githooks/pre-push").read_text()
         self.assertEqual(workflow.count(f"run: {preflight.COMMAND}"), 1)
-        self.assertEqual(ci.count("run: bash scripts/ci/run-verification.sh fmt"), 1)
+        self.assertGreaterEqual(ci.count("run: bash scripts/ci/run-verification.sh fmt"), 1)
         self.assertIn("python3 -B -m unittest discover -s scripts/release/tests", shared)
         self.assertIn("python3 scripts/ci/pr-preflight.py --sha", hook)
         self.assertIn('--before "$remote_sha" --target-ref "$remote_ref"', hook)

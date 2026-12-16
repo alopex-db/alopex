@@ -15,11 +15,15 @@ The declaration uses `Verification-Domains: ...` in the tip commit. Local
 pre-push validates it against the complete diff before a hosted PR run. A GitHub
 PR label can describe intent, but cannot replace the source-bound declaration
 or change the computed owners. Each published Cargo package is a domain derived
-from its manifest; build inputs, CI, release, documentation and harness inputs
-have explicit owners. New paths without an owner block selection with a clear
+from its manifest; build inputs, dependency security, CI, release, documentation
+and harness inputs have explicit owners. Manifest and security policy changes
+also declare `security`. New paths without an owner block selection with a clear
 diagnostic. They do not silently become product code or trigger every build.
 
-PR checks execute fast, deterministic owner tests. Full cross-platform,
-compatibility, coverage and performance checks belong to the composition or
-selected verification stage. The existing stable release tag is the source
+PR checks execute the changed package and local consumers on Linux; a build
+input change selects the Linux workspace test. A release workflow only change
+runs release contracts without a product build or dependency audit. The CLI,
+Python and compatibility matrices run on push qualification, not on PRs. Full
+cross-platform, compatibility, coverage and performance checks belong to the
+composition or selected verification stage. The existing stable release tag is the source
 identity for #1019; this change does not introduce a new Git tag namespace.

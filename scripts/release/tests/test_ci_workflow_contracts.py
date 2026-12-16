@@ -339,7 +339,7 @@ class CiWorkflowContractTests(unittest.TestCase):
                 self.assertIn("if: runner.os != 'Linux'", setup_block)
                 self.assertIn(EXACT_SETUP, setup_block)
 
-    def test_parser_toolchain_owners_trigger_every_consumer_workflow(self) -> None:
+    def test_parser_toolchain_owners_trigger_candidate_consumer_workflows(self) -> None:
         required_paths = (
             ".github/actions/setup-nim-parser-toolchain/**",
             "scripts/build-nim-parser.sh",
@@ -351,9 +351,10 @@ class CiWorkflowContractTests(unittest.TestCase):
                 for required_path in required_paths:
                     self.assertGreaterEqual(
                         workflow.count(required_path),
-                        2,
-                        f"{required_path} must trigger push and pull_request",
+                        1,
+                        f"{required_path} must trigger the push qualification stage",
                     )
+                self.assertNotIn("  pull_request:", workflow)
 
     def test_signal_harness_captures_status_and_rejects_unexpected_exit(self) -> None:
         workflow = self.workflow("alopex-cli.yml")
@@ -619,9 +620,9 @@ class CiWorkflowContractTests(unittest.TestCase):
         for path in PROCESS_FILES | HNSW_FILES:
             if path.startswith((".github/workflows/", "scripts/release/", "scripts/parity/")):
                 continue
-            self.assertGreaterEqual(compatibility.count(f"'{path}'"), 2, path)
+            self.assertGreaterEqual(compatibility.count(f"'{path}'"), 1, path)
         for pattern in ("scripts/performance/issue681_*", "scripts/performance/tests/test_issue681_*"):
-            self.assertGreaterEqual(compatibility.count(f"'{pattern}'"), 2, pattern)
+            self.assertGreaterEqual(compatibility.count(f"'{pattern}'"), 1, pattern)
         self.assertNotIn(".github/workflows/alopex-cli.yml", self.workflow("alopex-cli.yml"))
         self.assertNotIn(".github/workflows/alopex-py.yml", self.workflow("alopex-py.yml"))
         self.assertFalse(is_process_path(".github/workflows/release-process.yml"))
@@ -638,7 +639,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("pull_request:", stress)
         self.assertNotIn("release-process-contract:", ci)
         self.assertIn('"scripts/parity/runner/"', scope)
-        self.assertGreaterEqual(compatibility.count("scripts/parity/**"), 2)
+        self.assertGreaterEqual(compatibility.count("scripts/parity/**"), 1)
         self.assertGreaterEqual(parity.count("scripts/parity/**"), 2)
         self.assertIn("scripts.parity.test_compat_fixture_contract", parity)
         self.assertNotIn("cargo test", parity)

@@ -22,26 +22,6 @@ on:
       # change on the server side has to re-run it.
       - "crates/alopex-server/**"
       - "crates/alopex-cluster/**"
-  pull_request:
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "scripts/release/verify_macos_wheel_linkedit.py"
-      - ".github/actions/setup-nim-parser-toolchain/**"
-      - "scripts/build-nim-parser.sh"
-      - "scripts/compatibility/**"
-      - "scripts/reference_tests/hnsw_public_inventory.py"
-      - "scripts/reference_tests/test_hnsw_public_inventory.py"
-      - "docs/parity/hnsw-v0.8.11.json"
-      - "plugins/**"
-      - "crates/alopex-py/**"
-      - "crates/alopex-embedded/**"
-      - "crates/alopex-core/**"
-      - "crates/alopex-sql/**"
-      # The server client's e2e lane asserts the HTTP wire contract, so a
-      # change on the server side has to re-run it.
-      - "crates/alopex-server/**"
-      - "crates/alopex-cluster/**"
 
 # Supersede PRs and unprotected development branch pushes. Preserve other
 # push runs (protected/integration/release branches and tags), scheduled

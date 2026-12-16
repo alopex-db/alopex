@@ -12,20 +12,18 @@ class ReleaseIdentityContractTests(unittest.TestCase):
     def read(self, path: str) -> str:
         return (ROOT / path).read_text(encoding="utf-8")
 
-    def test_development_workflows_check_prs_and_candidate_pushes(self) -> None:
-        for path in (
-            ".github/workflows/ci.yml",
-            ".github/workflows/alopex-cli.yml",
-            ".github/workflows/alopex-py.yml",
-            ".github/workflows/compatibility.yml",
-            ".github/workflows/parity-harness.yml",
-            ".github/workflows/release-process.yml",
-        ):
+    def test_pr_owners_and_push_qualification_have_separate_triggers(self) -> None:
+        pr_owners = {"ci.yml", "parity-harness.yml", "release-process.yml"}
+        for name in (*pr_owners, "alopex-cli.yml", "alopex-py.yml", "compatibility.yml"):
+            path = f".github/workflows/{name}"
             workflow = self.read(path)
             push = workflow.split("\n  push:\n", 1)[1].split("\n  pull_request:\n", 1)[0]
-            pull_request = workflow.split("\n  pull_request:\n", 1)[1].split("\n\n", 1)[0]
             self.assertIn("branches: [main, 'integration/**', 'release/**']", push, path)
-            self.assertNotIn("    branches:", pull_request, path)
+            if name in pr_owners:
+                pull_request = workflow.split("\n  pull_request:\n", 1)[1].split("\n\n", 1)[0]
+                self.assertNotIn("    branches:", pull_request, path)
+            else:
+                self.assertNotIn("\n  pull_request:\n", workflow, path)
 
     def test_safe_tag_validates_commit_identity_not_branch_membership(self) -> None:
         script = self.read("scripts/release/safe-tag.sh")

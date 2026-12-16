@@ -24,20 +24,35 @@ SHA = 'a' * 40
 
 class StageTests(unittest.TestCase):
     def needs(self, event, product='true', security='true', hnsw='false'):
-        result = {name: {'result': value} for name, value in expected_results(event, product, security, hnsw).items()}
+        production = 'false' if event == 'pull_request' else product
+        pr_product = product if event == 'pull_request' else 'false'
+        pr_process = 'true' if event == 'pull_request' else 'false'
+        result = {name: {'result': value} for name, value in expected_results(
+            event, production, security, hnsw, pr_product=pr_product, pr_process=pr_process).items()}
         result['release-reuse']['outputs'] = {'reuse': 'false'} if result['release-reuse']['result'] == 'success' else {}
-        result['scope']['outputs'] = {'production': product, 'raw_production': product, 'security': security, 'hnsw_contract': hnsw}
+        domains = (['ci', 'security'] if security == 'true' else ['docs']) if event == 'pull_request' else []
+        packages = []
+        if event == 'pull_request' and product == 'true':
+            domains.append('crate:alopex-core')
+            packages.append('alopex-core')
+        result['scope']['outputs'] = {'production': production, 'raw_production': production,
+                                      'security': security, 'hnsw_contract': hnsw,
+                                      'pr_product': pr_product, 'pr_process': pr_process,
+                                      'domains': json.dumps(domains), 'packages': json.dumps(packages)}
         result['scope']['outputs']['source_sha'] = SHA
         return result
 
     def test_literal_stage_owners(self):
-        pr = expected_results('pull_request', 'true', 'true', 'false')
+        pr = expected_results('pull_request', 'false', 'true', 'false', pr_product='true')
         self.assertEqual({name for name, value in pr.items() if value == 'skipped'},
-                         {'process-checks', 'hnsw-contract', 'clippy-beta', 'test', 'coverage', 'v08-release-gate'})
+                         {'hnsw-contract', 'fmt', 'formal', 'clippy', 'clippy-beta', 'test',
+                          'coverage', 'build', 'v08-release-gate'})
         full = expected_results('push', 'true', 'true', 'true')
-        self.assertEqual({name for name, value in full.items() if value == 'skipped'}, {'process-checks'})
+        self.assertEqual({name for name, value in full.items() if value == 'skipped'}, {'process-checks', 'pr-owner'})
         with self.assertRaises(ValueError):
             expected_results('workflow_dispatch', 'false', 'true', 'false')
+        with self.assertRaises(ValueError):
+            expected_results('pull_request', 'true', 'true', 'false')
         self.assertEqual(expected_results('push', 'true', 'true', 'false', 'refs/heads/integration/v0.8.18-candidate')['release-reuse'], 'success')
 
     def test_every_dependency_failure_skip_and_omission_is_rejected(self):
@@ -97,6 +112,19 @@ class StageTests(unittest.TestCase):
         dispatch['scope']['outputs']['raw_production'] = 'false'
         self.assertTrue(validate(dispatch, 'workflow_dispatch', SHA))
 
+    def test_pr_owner_receipt_rejects_hidden_product_or_audit_domain(self):
+        focused = self.needs('pull_request', product='true', security='false')
+        self.assertTrue(validate(focused, 'pull_request', SHA, 'refs/pull/3/merge'))
+        for field, value in (
+            ('pr_product', 'false'), ('packages', '[]'),
+            ('security', 'true'), ('domains', '["docs", "crate:alopex-core", "security"]'),
+        ):
+            changed = copy.deepcopy(focused)
+            changed['scope']['outputs'][field] = value
+            self.assertFalse(validate(changed, 'pull_request', SHA, 'refs/pull/3/merge'), field)
+        focused['pr-owner']['result'] = 'skipped'
+        self.assertFalse(validate(focused, 'pull_request', SHA, 'refs/pull/3/merge'))
+
     def test_other_workflow_aggregates_require_exact_job_sets(self):
         receipt = {
             'reuse': 'true', 'source_sha': SHA, 'release_tag': 'v0.8.18',
@@ -140,6 +168,9 @@ class StageTests(unittest.TestCase):
         self.assertIn('uses: ./.github/workflows/published-main-reuse.yml', jobs['release-reuse'])
         self.assertIn('CI_SOURCE_SHA: ${{ github.sha }}', jobs['ci-success'])
         self.assertIn('scripts/ci/check_verification_stage.py', jobs['ci-success'])
+        self.assertIn("github.event_name == 'pull_request' && needs.scope.outputs.pr_product == 'true'", jobs['pr-owner'])
+        self.assertIn("needs.scope.outputs.production == 'true' && github.event_name != 'pull_request'", jobs['build'])
+        self.assertIn('scripts/ci/select_verification_domains.py', jobs['scope'])
         shared = (ROOT / 'scripts/ci/run-verification.sh').read_text()
         for literal in ('cargo test --workspace --features lane_ci --timings',
                         'cargo llvm-cov --workspace --features lane_ci --lcov --output-path lcov.info -- --skip e2e_',

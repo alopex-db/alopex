@@ -52,6 +52,10 @@ jobs:
       hnsw_contract: ${{ steps.classify.outputs.hnsw_contract }}
       source_sha: ${{ steps.classify.outputs.source_sha }}
       raw_production: ${{ steps.classify.outputs.raw_production }}
+      pr_product: ${{ steps.classify.outputs.pr_product }}
+      pr_process: ${{ steps.classify.outputs.pr_process }}
+      packages: ${{ steps.classify.outputs.packages }}
+      domains: ${{ steps.classify.outputs.domains }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,6 +64,7 @@ jobs:
         run: |
           bash scripts/ci/test_classify_change_scope.sh
           python3 -m unittest scripts.ci.test_classify_change_scope
+          python3 -m unittest scripts.ci.test_select_verification_domains scripts.ci.test_affected_consumers
           python3 -m unittest scripts.ci.test_check_parser_wire_contract scripts.ci.test_pinned_tool_download scripts.ci.test_candidate_macos_runner_contract scripts.ci.test_verification_stages
       - name: Verify parser source contract guard
         run: python3 scripts/ci/test_parser_source_contract.py
@@ -102,6 +107,25 @@ jobs:
           fi
           [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
           echo "source_sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          if [[ "${EVENT_NAME}" == 'pull_request' ]]; then
+            selection="$(python3 scripts/ci/select_verification_domains.py "${base_sha}" "${GITHUB_SHA}")"
+            SELECTION="${selection}" python3 - <<'PY' >> "${GITHUB_OUTPUT}"
+          import json
+          import os
+          value = json.loads(os.environ['SELECTION'])
+          print('pr_product=' + str(value['product']).lower())
+          print('pr_process=' + str(bool(set(value['domains']) & {'ci', 'release', 'docs', 'harness', 'security'})).lower())
+          print('packages=' + json.dumps(value['packages'], separators=(',', ':')))
+          print('domains=' + json.dumps(value['domains'], separators=(',', ':')))
+          print('security=' + str(value['security']).lower())
+          print('production=false')
+          print('raw_production=false')
+          print('hnsw_contract=false')
+          PY
+            python3 scripts/ci/check_process_intent.py "${EVENT_NAME}" "${PROCESS_LABEL}" "$(SELECTION="${selection}" python3 -c 'import json,os; print(str(json.loads(os.environ["SELECTION"])["product"]).lower())')"
+            exit 0
+          fi
+          printf 'pr_product=false\npr_process=false\npackages=[]\ndomains=[]\n' >> "${GITHUB_OUTPUT}"
           scope="$(bash scripts/ci/classify-change-scope.sh "${base_sha}" "${GITHUB_SHA}")"
           production="$(sed -n 's/^production=//p' <<< "${scope}")"
           python3 scripts/ci/check_process_intent.py "${EVENT_NAME}" "${PROCESS_LABEL}" "${production}"
@@ -124,7 +148,7 @@ jobs:
   process-checks:
     name: Process contract
     needs: [scope]
-    if: needs.scope.outputs.production == 'false'
+    if: needs.scope.outputs.production == 'false' && (github.event_name != 'pull_request' || needs.scope.outputs.pr_process == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -136,6 +160,36 @@ jobs:
         run: |
           python3 -m unittest scripts.ci.test_check_process_docs scripts.release.tests.test_ci_workflow_contracts.CiWorkflowContractTests.test_release_process_changes_have_a_short_dedicated_lane
           python3 -m unittest scripts.parity.runner.test_report scripts.parity.runner.test_surfaces scripts.parity.test_compat_fixture_contract
+
+  pr-owner:
+    name: PR package owner
+    needs: [scope]
+    if: github.event_name == 'pull_request' && needs.scope.outputs.pr_product == 'true'
+    runs-on: ubuntu-latest
+    env:
+      ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
+      NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Python test dependency
+        run: python -m pip install 'numpy<2'
+      - name: Setup exact Nim parser toolchain
+        uses: ./.github/actions/setup-nim-parser-toolchain
+      - name: Build Nim SQL parser library
+        run: bash scripts/build-nim-parser.sh --backend host
+      - name: Test package and affected consumers
+        env:
+          PACKAGES: ${{ needs.scope.outputs.packages }}
+          DOMAINS: ${{ needs.scope.outputs.domains }}
+          LD_LIBRARY_PATH: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser:${{ env.LD_LIBRARY_PATH }}
+        run: bash scripts/ci/run-pr-owner.sh "${PACKAGES}" "${DOMAINS}"
 
   hnsw-contract:
     name: HNSW public harness contract
@@ -539,7 +593,7 @@ jobs:
   build:
     name: Build (${{ matrix.os }})
     needs: [scope]
-    if: needs.scope.outputs.production == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted')
+    if: (needs.scope.outputs.production == 'true' && github.event_name != 'pull_request') || (github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted')
     # Opt in only for trusted candidate pushes; PRs retain hosted runners.
     runs-on: ${{ matrix.os == 'macos-latest' && github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted' && 'alopex-v0816-macos' || matrix.os }}
     env:
@@ -783,7 +837,7 @@ jobs:
 
   ci-success:
     name: CI Success
-    needs: [release-reuse, scope, process-checks, hnsw-contract, fmt, formal, clippy, clippy-beta, test, coverage, security-audit, build, v08-release-gate]
+    needs: [release-reuse, scope, process-checks, pr-owner, hnsw-contract, fmt, formal, clippy, clippy-beta, test, coverage, security-audit, build, v08-release-gate]
     runs-on: ubuntu-latest
     if: ${{ !cancelled() }}
     steps:

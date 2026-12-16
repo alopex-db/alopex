@@ -12,16 +12,6 @@ on:
       - 'scripts/ci/check_cli_streaming.py'
       - 'scripts/release/tests/test_cli_streaming_check.py'
       - '.github/actions/setup-nim-parser-toolchain/**'
-  pull_request:
-    paths:
-      - 'crates/alopex-cli/**'
-      - 'crates/alopex-embedded/**'
-      - 'crates/alopex-core/**'
-      - 'crates/alopex-sql/**'
-      - 'scripts/build-nim-parser.sh'
-      - 'scripts/ci/check_cli_streaming.py'
-      - 'scripts/release/tests/test_cli_streaming_check.py'
-      - '.github/actions/setup-nim-parser-toolchain/**'
 
 # Supersede PRs and unprotected development branch pushes. Preserve other
 # push runs (protected/integration/release branches and tags), scheduled
