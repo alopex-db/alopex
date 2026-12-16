@@ -166,3 +166,19 @@ is process-only. This reuses the existing CI surface and creates no new workflow
 The qualification consumer inspects the actual required jobs for push or
 manual full runs; event or green aggregate alone is insufficient. PR success
 cannot qualify publication. Test both events and refuse partial manual evidence.
+
+## Tracking flow improvements
+
+Apply the `development-process` label to an `alopex-db/alopex` issue or pull
+request when the change is meant to alter PR lead time, the `ci.yml` PR lane,
+runner allocation, or retries.
+
+- The [Development flow](https://alopex-db.github.io/development/flow/) dashboard
+  reads items carrying `development-process` as its single source of truth to
+  mark landing dates on `main` and compute 14-day before/after comparisons.
+- Marker resolution uses the merge date into `main` of the labeled PR or of the
+  closing/linked PR for a labeled issue, falling back to the issue close date
+  when no linked PR merged into `main`.
+- Do not label umbrella trackers with mixed unrelated PRs (label the specific
+  flow-changing issue or PR instead), and leave measurement-only or
+  release-delivery-only items unlabeled.
