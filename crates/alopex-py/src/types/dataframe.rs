@@ -443,6 +443,87 @@ impl PyDataFrame {
         Ok(self.inner.width())
     }
 
+    fn write_csv(&self, file: PathBuf) -> PyResult<()> {
+        self.ensure_access()?;
+        alopex_dataframe::write_csv(file, &self.inner).map_err(dataframe_err)
+    }
+
+    fn write_parquet(&self, file: PathBuf) -> PyResult<()> {
+        self.ensure_access()?;
+        alopex_dataframe::write_parquet(file, &self.inner).map_err(dataframe_err)
+    }
+
+    #[pyo3(signature = (n=5))]
+    fn head(&self, #[pyo3(from_py_with = take_argument)] n: i128) -> PyResult<Self> {
+        self.ensure_access()?;
+        let length = take_rows(self.inner.height(), n)?;
+        Ok(Self::with_control(
+            self.inner.slice(0, length),
+            self.control.clone(),
+        ))
+    }
+
+    #[pyo3(signature = (n=5))]
+    fn tail(&self, #[pyo3(from_py_with = take_argument)] n: i128) -> PyResult<Self> {
+        self.ensure_access()?;
+        let height = self.inner.height();
+        let length = take_rows(height, n)?;
+        Ok(Self::with_control(
+            self.inner.slice(height - length, length),
+            self.control.clone(),
+        ))
+    }
+
+    #[pyo3(signature = (offset, length=None))]
+    fn slice(&self, offset: i64, length: Option<i128>) -> PyResult<Self> {
+        self.ensure_access()?;
+        let height = self.inner.height() as i128;
+        let offset = i128::from(offset);
+        let start = if offset < 0 { height + offset } else { offset };
+        // Polars computes a negative length from the original signed offset,
+        // then intersects the resulting interval with the available rows.
+        let length = match length {
+            Some(n) if n < 0 => row_count((height - offset).saturating_add(n))?,
+            Some(n) => row_count(n)?,
+            None => usize::MAX,
+        };
+        let end = (start + length as i128).clamp(0, height);
+        let start = start.clamp(0, height);
+        Ok(Self::with_control(
+            self.inner.slice(start as usize, (end - start) as usize),
+            self.control.clone(),
+        ))
+    }
+
+    #[pyo3(signature = (subset=None))]
+    fn drop_nulls(&self, subset: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        self.ensure_access()?;
+        let columns = subset
+            .map(|value| {
+                if let Ok(name) = value.extract::<String>() {
+                    Ok(vec![name])
+                } else {
+                    value.extract::<Vec<String>>()
+                }
+            })
+            .transpose()?;
+        if let Some(names) = &columns {
+            let schema = self.inner.schema();
+            for name in names {
+                schema
+                    .field_with_name(name)
+                    .map_err(|_| PyValueError::new_err(format!("column not found: {name}")))?;
+            }
+            if names.is_empty() {
+                return Ok(self.clone());
+            }
+        }
+        self.inner
+            .drop_nulls(columns)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
     /// Return the row and column counts in Polars order.
     #[getter]
     fn shape(&self) -> PyResult<(usize, usize)> {
@@ -827,6 +908,11 @@ impl PyExpr {
     }
 
     #[getter]
+    fn list(&self) -> PyExprListNamespace {
+        PyExprListNamespace(self.clone())
+    }
+
+    #[getter]
     fn str(&self) -> PyExprStringNamespace {
         PyExprStringNamespace(self.clone())
     }
@@ -979,6 +1065,35 @@ impl PyExpr {
     }
 }
 
+/// List operations on a string-list expression.
+#[pyclass(name = "ExprListNamespace", frozen, skip_from_py_object)]
+pub struct PyExprListNamespace(PyExpr);
+
+#[pymethods]
+impl PyExprListNamespace {
+    fn len(&self) -> PyResult<PyExpr> {
+        self.0.map_expression(|expr| expr.list().len_u32())
+    }
+
+    #[pyo3(signature = (item, *, nulls_equal=true))]
+    fn contains(&self, item: Option<String>, nulls_equal: bool) -> PyResult<PyExpr> {
+        self.0
+            .map_expression(|expr| expr.list().contains_nullable(item, nulls_equal))
+    }
+
+    #[pyo3(signature = (separator, *, ignore_nulls=true))]
+    fn join(&self, separator: String, ignore_nulls: bool) -> PyResult<PyExpr> {
+        self.0
+            .map_expression(|expr| expr.list().join_nullable(separator, ignore_nulls))
+    }
+
+    #[pyo3(signature = (index, *, null_on_oob=false))]
+    fn get(&self, index: i64, null_on_oob: bool) -> PyResult<PyExpr> {
+        self.0
+            .map_expression(|expr| expr.list().get(index, null_on_oob))
+    }
+}
+
 /// String operations on an expression in a lazy plan.
 #[pyclass(name = "ExprStringNamespace", frozen, skip_from_py_object)]
 pub struct PyExprStringNamespace(PyExpr);
@@ -986,35 +1101,36 @@ pub struct PyExprStringNamespace(PyExpr);
 #[pymethods]
 impl PyExprStringNamespace {
     fn replace(&self, pattern: String, value: String) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().replace_first(pattern, value))
+        self.0
+            .map_expression(|expr| expr.str().replace_first(pattern, value))
     }
 
     fn split(&self, by: String) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().split(by))
+        self.0.map_expression(|expr| expr.str().split(by))
     }
 
     fn len_chars(&self) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().len_chars_u32())
+        self.0.map_expression(|expr| expr.str().len_chars_u32())
     }
 
     fn to_lowercase(&self) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().to_lowercase())
+        self.0.map_expression(|expr| expr.str().to_lowercase())
     }
 
     fn to_uppercase(&self) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().to_uppercase())
+        self.0.map_expression(|expr| expr.str().to_uppercase())
     }
 
     fn contains(&self, pattern: String) -> PyResult<PyExpr> {
-        self.expression(|expr| expr.str().contains(pattern))
+        self.0.map_expression(|expr| expr.str().contains(pattern))
     }
 }
 
-impl PyExprStringNamespace {
-    fn expression(&self, build: impl FnOnce(Expr) -> Expr) -> PyResult<PyExpr> {
+impl PyExpr {
+    fn map_expression(&self, build: impl FnOnce(Expr) -> Expr) -> PyResult<PyExpr> {
         Ok(PyExpr {
-            inner: build(self.0.clone_inner()?),
-            control: self.0.control.clone(),
+            inner: build(self.clone_inner()?),
+            control: self.control.clone(),
         })
     }
 }
@@ -1228,6 +1344,55 @@ impl PyLazyFrame {
 }
 
 /// Lazily scan a single local CSV path using the default reader options.
+#[pyfunction(name = "read_csv", signature = (source, *, separator=",", null_values=None, schema_overrides=None))]
+pub(crate) fn py_read_csv(
+    source: PathBuf,
+    separator: &str,
+    null_values: Option<&Bound<'_, PyAny>>,
+    schema_overrides: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyDataFrame> {
+    let [delimiter] = separator.as_bytes() else {
+        return Err(PyValueError::new_err("separator must be a single byte"));
+    };
+    let mut options = alopex_dataframe::io::CsvReadOptions::default().with_delimiter(*delimiter);
+    if let Some(values) = null_values {
+        let tokens = match values.extract::<String>() {
+            Ok(value) => vec![value],
+            Err(_) => values.extract::<Vec<String>>()?,
+        };
+        options = options.with_null_values(tokens);
+    }
+    let mut overrides = std::collections::HashMap::new();
+    if let Some(schema) = schema_overrides {
+        for (name, dtype) in schema.iter() {
+            let name = name.extract::<String>()?;
+            let kind = column_kind(&dtype, &name)?;
+            let empty = PyList::empty(schema.py());
+            overrides.insert(
+                name.clone(),
+                series_from_py(&name, empty.as_any(), kind)?.dtype(),
+            );
+        }
+    }
+    alopex_dataframe::io::read_csv_with_schema_overrides(source, &options, &overrides)
+        .map(PyDataFrame::new)
+        .map_err(dataframe_err)
+}
+
+#[pyfunction(name = "read_parquet", signature = (source, *, columns=None))]
+pub(crate) fn py_read_parquet(
+    source: PathBuf,
+    columns: Option<Vec<String>>,
+) -> PyResult<PyDataFrame> {
+    let options = alopex_dataframe::io::ParquetReadOptions {
+        columns,
+        ..Default::default()
+    };
+    alopex_dataframe::io::read_parquet_with_options(source, &options)
+        .map(PyDataFrame::new)
+        .map_err(dataframe_err)
+}
+
 #[pyfunction(name = "scan_csv")]
 pub(crate) fn py_scan_csv(source: PathBuf) -> PyResult<PyLazyFrame> {
     PyLazyFrame::scan_csv(source)
@@ -1345,6 +1510,29 @@ fn expression_from_operand(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
     } else {
         py_scalar(value).map(lit)
     }
+}
+
+fn take_argument(value: &Bound<'_, PyAny>) -> PyResult<i128> {
+    match value.extract::<i128>() {
+        Err(error)
+            if error.is_instance_of::<pyo3::exceptions::PyOverflowError>(value.py())
+                && value.lt(0)? =>
+        {
+            Ok(i128::MIN)
+        }
+        result => result,
+    }
+}
+
+fn row_count(n: i128) -> PyResult<usize> {
+    usize::try_from(n).map_err(|e| pyo3::exceptions::PyOverflowError::new_err(e.to_string()))
+}
+
+fn take_rows(height: usize, n: i128) -> PyResult<usize> {
+    if n < 0 {
+        return Ok((height as i128 + n).max(0) as usize);
+    }
+    Ok(row_count(n)?.min(height))
 }
 
 fn reject_non_default(condition: bool, option: &str) -> PyResult<()> {
@@ -2565,8 +2753,11 @@ mod tests {
             let selected = frame.select(&names, None).unwrap();
             let added = frame.with_columns(&empty, None).unwrap();
             let filtered = frame.filter(&empty, None).unwrap();
+            let first = frame.head(1).unwrap();
+            let last = frame.tail(1).unwrap();
+            let range = frame.slice(0, Some(1)).unwrap();
             control.begin_close().unwrap();
-            for result in [selected, added, filtered] {
+            for result in [selected, added, filtered, first, last, range] {
                 assert!(result.height().is_err());
             }
             assert!(frame.select(&empty, None).is_err());
