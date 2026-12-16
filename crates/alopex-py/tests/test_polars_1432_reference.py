@@ -370,7 +370,7 @@ def test_polars_1432_unsupported_options_are_explicitly_rejected():
     with pytest.raises(NotImplementedError):
         lit(1, dtype="int64")
     with pytest.raises(NotImplementedError):
-        concat([frame], how="horizontal")
+        concat([frame], how="diagonal_relaxed")
     with pytest.raises(NotImplementedError):
         frame.lazy().collect(background=True)
     with pytest.raises(NotImplementedError):

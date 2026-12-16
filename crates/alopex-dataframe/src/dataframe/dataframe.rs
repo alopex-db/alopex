@@ -113,6 +113,64 @@ impl DataFrame {
         crate::LazyFrame::concat(lazy_inputs)?.collect()
     }
 
+    /// Concatenate columns in input order, padding shorter frames with typed nulls.
+    pub fn concat_horizontal(inputs: Vec<Self>) -> Result<Self> {
+        let height = inputs.iter().map(Self::height).max().unwrap_or(0);
+        let mut columns = Vec::new();
+        for frame in inputs {
+            let padding = height - frame.height();
+            for column in frame.columns() {
+                let mut chunks = column.to_arrow();
+                if padding > 0 {
+                    chunks.push(arrow::array::new_null_array(&column.dtype(), padding));
+                }
+                columns.push(Series::from_arrow(column.name(), chunks)?);
+            }
+        }
+        Self::new(columns)
+    }
+
+    /// Stack rows by column name, filling absent fields with typed null arrays.
+    pub fn concat_diagonal(inputs: Vec<Self>) -> Result<Self> {
+        let mut seen = HashSet::new();
+        let mut fields = Vec::new();
+        for frame in &inputs {
+            for field in frame.schema.fields() {
+                if seen.insert(field.name().clone()) {
+                    fields.push(field);
+                }
+            }
+        }
+        let mut columns = Vec::with_capacity(fields.len());
+        for field in fields {
+            let mut chunks = Vec::new();
+            for frame in &inputs {
+                if let Ok(index) = frame.schema.index_of(field.name()) {
+                    if frame.schema.field(index).data_type() != field.data_type() {
+                        return Err(DataFrameError::type_mismatch(
+                            Some(field.name().clone()),
+                            field.data_type().to_string(),
+                            frame.schema.field(index).data_type().to_string(),
+                        ));
+                    }
+                    chunks.extend(
+                        frame
+                            .batches
+                            .iter()
+                            .map(|batch| batch.column(index).clone()),
+                    );
+                } else {
+                    chunks.push(arrow::array::new_null_array(
+                        field.data_type(),
+                        frame.height(),
+                    ));
+                }
+            }
+            columns.push(Series::from_arrow(field.name(), chunks)?);
+        }
+        Self::new(columns)
+    }
+
     /// Alias for `DataFrame::new`.
     pub fn from_series(series: Vec<Series>) -> Result<Self> {
         Self::new(series)
