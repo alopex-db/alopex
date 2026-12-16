@@ -571,6 +571,15 @@ impl PyDataFrame {
         }
     }
 
+    /// Return a named column as a Series sharing this frame's access policy.
+    fn __getitem__(&self, name: &str) -> PyResult<PySeries> {
+        self.ensure_access()?;
+        Ok(PySeries {
+            inner: self.inner.column(name).map_err(dataframe_err)?,
+            control: self.control.clone(),
+        })
+    }
+
     fn str(&self, column: &str) -> PyResult<PyStringNamespace> {
         self.ensure_access()?;
         Ok(PyStringNamespace {
@@ -1575,9 +1584,58 @@ pub(crate) fn py_lit(
     dtype: Option<&Bound<'_, PyAny>>,
     allow_object: bool,
 ) -> PyResult<PyExpr> {
-    reject_non_default(dtype.is_some(), "lit dtype")?;
     reject_non_default(allow_object, "allow_object=True")?;
-    Ok(PyExpr::new(lit(py_scalar(&value)?)))
+    let expr = PyExpr::new(lit(py_scalar(&value)?));
+    match dtype {
+        Some(target) => expr.cast(target, true),
+        None => Ok(expr),
+    }
+}
+
+/// Evaluate a scalar projection against one row with no input columns.
+#[pyfunction(name = "select")]
+#[pyo3(signature = (*exprs, **named_exprs))]
+pub(crate) fn py_select(
+    exprs: &Bound<'_, PyTuple>,
+    named_exprs: Option<&Bound<'_, PyDict>>,
+) -> PyResult<PyDataFrame> {
+    use arrow::datatypes::Schema;
+    use arrow::record_batch::{RecordBatch, RecordBatchOptions};
+
+    // A standalone materialized Series already determines the result height.
+    let named_count = named_exprs.map_or(0, |names| names.len());
+    if exprs.len() + named_count == 1 {
+        let (arg, name) = if exprs.len() == 1 {
+            (exprs.get_item(0)?, None)
+        } else {
+            let (key, value) = named_exprs
+                .and_then(|names| names.iter().next())
+                .ok_or_else(|| PyTypeError::new_err("expected a named expression"))?;
+            (value, Some(key.extract::<String>()?))
+        };
+        if let Ok(series) = arg.extract::<PyRef<'_, PySeries>>() {
+            series.control.ensure_open()?;
+            let column = match name {
+                Some(name) => {
+                    Series::from_arrow(&name, series.inner.to_arrow()).map_err(dataframe_err)?
+                }
+                None => series.inner.clone(),
+            };
+            let frame = DataFrame::new(vec![column]).map_err(dataframe_err)?;
+            return Ok(PyDataFrame::with_control(frame, series.control.clone()));
+        }
+    }
+    let expressions = expressions_from_args(exprs, named_exprs)?;
+    if expressions.is_empty() {
+        return Ok(PyDataFrame::new(DataFrame::empty()));
+    }
+    let one_row = RecordBatchOptions::new().with_row_count(Some(1));
+    let input = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), Vec::new(), &one_row)
+        .map_err(|source| dataframe_err(alopex_dataframe::DataFrameError::Arrow { source }))?;
+    let frame = DataFrame::from_batches(vec![input])
+        .and_then(|input| input.select(expressions))
+        .map_err(dataframe_err)?;
+    Ok(PyDataFrame::new(frame))
 }
 
 /// Strict vertical eager concatenation using Phase 3's schema/null/row-order semantics.

@@ -992,6 +992,14 @@
       "issue": 722,
       "evidence": "crates/alopex-py/tests/test_polars_frame_drop_nulls.py#test_drop_nulls_preserves_order_and_schema",
       "notes": "Eager column-name subsets are covered. Selector expressions and performance qualification remain pending."
+    },
+    {
+      "api": "select",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_scalar_projection.py#test_typed_literals_match_polars",
+      "notes": "Scalar expression projection covers explicit Int64 and Float64 literal targets. Additional expression inputs, integer width inference and performance qualification remain open."
     }
   ],
   "entries": [
@@ -8314,6 +8322,14 @@
       "status": "not-yet-implemented",
       "evidence": "docs/parity/README.md",
       "issue": 305
+    },
+    {
+      "api": "select",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_scalar_projection.py#test_typed_literals_match_polars",
+      "notes": "Scalar expression projection covers explicit Int64 and Float64 literal targets. Additional expression inputs, integer width inference and performance qualification remain open."
     },
     {
       "surface": "LazyFrame",
