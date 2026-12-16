@@ -398,3 +398,22 @@ print(lazy_frame.collect())
 plan for a single local file using the default reader options. Pass a string
 or a path-like object and call `collect()` or `collect_batches()` to read the
 data. Both functions use the same readers as the static methods on `LazyFrame`.
+
+String expressions support Unicode case conversion with
+`col("text").str.to_lowercase()` and `to_uppercase()`, and regular-expression
+matching with `col("text").str.contains(pattern)` for a string pattern.
+These operations preserve nulls and the input column name in lazy projections.
+
+For scalar string patterns, `Expr.str.replace(pattern, value)` replaces the
+first regex match per value. `Expr.str.split(by)` splits on literal text; an
+empty delimiter splits into Unicode scalar values. `Expr.str.len_chars()`
+counts these scalars and returns a nullable UInt32 column.
+
+For lazy projections of string lists, `Expr.list` supports `contains(item)`,
+`join(separator)`, and signed `get(index)`. Use `null_on_oob=True` to return a
+null for an out-of-range index. Joining skips null elements by default.
+`list.len()` counts null elements and returns nullable UInt32 lengths.
+
+Lazy expressions accept Python arithmetic and comparison operators for matching
+numeric inputs, reflected scalar arithmetic, and `&`, `|`, and `~` on Boolean
+predicates. True division produces floating-point values from integer inputs.

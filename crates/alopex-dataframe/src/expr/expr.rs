@@ -67,12 +67,19 @@ pub enum StringFunction {
         pattern: String,
         replacement: String,
     },
+    /// Replace the first regex match in each value.
+    ReplaceFirst {
+        pattern: String,
+        replacement: String,
+    },
     /// Strip whitespace or the provided characters.
     StripChars { chars: Option<String> },
     /// Split by a literal separator.
     Split { separator: String },
     /// Count Unicode scalar values.
     LenChars,
+    /// Count Unicode scalars using checked UInt32 offsets.
+    LenCharsU32,
     /// Extract a regex capture group.
     Extract {
         pattern: String,
@@ -103,6 +110,14 @@ pub enum DatetimeFunction {
 /// Supported `list.*` functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListFunction {
+    /// Join non-null string elements.
+    JoinNonNull { separator: String },
+    /// Checked UInt32 list lengths.
+    LenU32,
+    /// Test membership of a null item.
+    ContainsNull { nulls_equal: bool },
+    /// Select a string element by signed index.
+    Get { index: i64, null_on_oob: bool },
     /// Join string list elements.
     Join {
         separator: String,
@@ -125,6 +140,8 @@ pub enum Operator {
     Mul,
     /// Division.
     Div,
+    /// Floating-point division of numeric operands.
+    TrueDiv,
     /// Equality.
     Eq,
     /// Inequality.
@@ -233,12 +250,17 @@ impl Expr {
         match self {
             Self::Column(name) => Some((name, self)),
             Self::Alias { name, expr } => Some((name, expr)),
-            Self::BinaryOp { left, .. } => Some((left.root_name()?, self)),
+            Self::Agg { expr, .. } => Some((expr.root_name()?, self)),
+            Self::BinaryOp { left, .. } | Self::UnaryOp { expr: left, .. } => {
+                Some((left.root_name()?, self))
+            }
+            Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
             Self::Function {
                 input,
-                function: ExprFunction::Cast { .. },
+                function:
+                    ExprFunction::String(_) | ExprFunction::List(_) | ExprFunction::Cast { .. },
+                ..
             } => Some((input.root_name()?, self)),
-            Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
             _ => None,
         }
     }
@@ -325,6 +347,15 @@ impl Expr {
         Expr::BinaryOp {
             left: Box::new(self),
             op: Operator::Div,
+            right: Box::new(rhs),
+        }
+    }
+
+    /// Build a floating-point division expression.
+    pub fn true_div(self, rhs: Expr) -> Expr {
+        Expr::BinaryOp {
+            left: Box::new(self),
+            op: Operator::TrueDiv,
             right: Box::new(rhs),
         }
     }
@@ -513,6 +544,14 @@ impl StringExpr {
         })
     }
 
+    /// Replace the first match in each value.
+    pub fn replace_first(self, pattern: String, replacement: String) -> Expr {
+        self.function(StringFunction::ReplaceFirst {
+            pattern,
+            replacement,
+        })
+    }
+
     /// Strip whitespace from both ends.
     pub fn strip_chars(self, chars: Option<impl Into<String>>) -> Expr {
         self.function(StringFunction::StripChars {
@@ -530,6 +569,11 @@ impl StringExpr {
     /// Count Unicode scalar values.
     pub fn len_chars(self) -> Expr {
         self.function(StringFunction::LenChars)
+    }
+
+    /// Count Unicode scalars and return UInt32.
+    pub fn len_chars_u32(self) -> Expr {
+        self.function(StringFunction::LenCharsU32)
     }
 
     /// Extract a regex capture group.
@@ -606,6 +650,33 @@ impl ListExpr {
             input: Box::new(self.input),
             function: ExprFunction::List(function),
         }
+    }
+
+    /// Join string elements, optionally ignoring missing elements.
+    pub fn join_nullable(self, separator: String, ignore_nulls: bool) -> Expr {
+        if ignore_nulls {
+            self.function(ListFunction::JoinNonNull { separator })
+        } else {
+            self.join(separator, None::<String>)
+        }
+    }
+
+    /// Return UInt32 lengths including null elements.
+    pub fn len_u32(self) -> Expr {
+        self.function(ListFunction::LenU32)
+    }
+
+    /// Match a string or null item.
+    pub fn contains_nullable(self, item: Option<String>, nulls_equal: bool) -> Expr {
+        match item {
+            Some(value) => self.contains(value),
+            None => self.function(ListFunction::ContainsNull { nulls_equal }),
+        }
+    }
+
+    /// Select by signed index and choose the out-of-bounds behavior.
+    pub fn get(self, index: i64, null_on_oob: bool) -> Expr {
+        self.function(ListFunction::Get { index, null_on_oob })
     }
 
     /// Join string list elements with a separator.
