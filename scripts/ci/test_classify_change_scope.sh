@@ -4,110 +4,86 @@ set -euo pipefail
 repo_root="$(git rev-parse --show-toplevel)"
 fixture="$(mktemp -d)"
 trap 'rm -rf "${fixture}"' EXIT
-
 git -C "${fixture}" init --quiet
-git -C "${fixture}" config user.email 'ci@example.invalid'
-git -C "${fixture}" config user.name 'CI test'
-mkdir -p "${fixture}/scripts/ci" "${fixture}/scripts/release" "${fixture}/.github/workflows" "${fixture}/.github/actions/cargo-deny"
+git -C "${fixture}" config user.email ci@example.invalid
+git -C "${fixture}" config user.name CI
+mkdir -p "${fixture}/scripts/ci" "${fixture}/scripts/parity/runner" "${fixture}/scripts/performance" "${fixture}/scripts/release" "${fixture}/docs" "${fixture}/.github/workflows" "${fixture}/.github/actions/cargo-deny" "${fixture}/crates/alopex-core"
 cp "${repo_root}/scripts/ci/classify-change-scope.sh" "${fixture}/scripts/ci/"
-printf 'baseline\n' >"${fixture}/README.md"
+cp "${repo_root}/scripts/ci/classify_change_scope.py" "${fixture}/scripts/ci/"
+printf 'base\n' > "${fixture}/README.md"
 git -C "${fixture}" add .
-git -C "${fixture}" commit --quiet -m baseline
-base_sha="$(git -C "${fixture}" rev-parse HEAD)"
+git -C "${fixture}" commit --quiet -m base
+base="$(git -C "${fixture}" rev-parse HEAD)"
 
-run_classifier() {
-  (
-    cd "${fixture}"
-    bash scripts/ci/classify-change-scope.sh "$1" "$2"
-  )
+classify() { (cd "${fixture}" && bash scripts/ci/classify-change-scope.sh "$1" "$2"); }
+commit() { git -C "${fixture}" add -A && git -C "${fixture}" commit --quiet -m "$1" && git -C "${fixture}" rev-parse HEAD; }
+expect() {
+  local actual
+  actual="$(classify "$1" "$2")"
+  [[ "${actual}" == "$(printf 'production=%s\nsecurity=%s\nhnsw_contract=%s' "$3" "$4" "$5")" ]] || {
+    printf 'unexpected scope for %s..%s: %s\n' "$1" "$2" "${actual}" >&2
+    exit 1
+  }
 }
 
-printf 'release\n' >"${fixture}/scripts/release/process.sh"
-git -C "${fixture}" add scripts/release/process.sh
-git -C "${fixture}" commit --quiet -m release-process-change
-release_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${base_sha}" "${release_sha}")" == $'production=false\nsecurity=false\nhnsw_contract=false' ]]
+printf 'name: CI\n' > "${fixture}/.github/workflows/ci.yml"
+first="$(commit workflow)"
+printf 'name: CI v2\n' > "${fixture}/.github/workflows/ci.yml"
+second="$(commit workflow-again)"
+expect "${base}" "${first}" false true false
+expect "${base}" "${second}" false true false
 
-printf 'name: release\n' >"${fixture}/.github/workflows/release.yml"
-git -C "${fixture}" add .github/workflows/release.yml
-git -C "${fixture}" commit --quiet -m other-workflow-change
-workflow_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${release_sha}" "${workflow_sha}")" == $'production=false\nsecurity=true\nhnsw_contract=false' ]]
+printf '# Process procedure\n' > "${fixture}/docs/ci-build-responsibility.md"
+procedure="$(commit procedure)"
+expect "${second}" "${procedure}" false false false
+printf 'harness\n' > "${fixture}/scripts/parity/runner/report.py"
+harness="$(commit harness)"
+expect "${procedure}" "${harness}" false false false
 
-printf 'name: ci\n' >"${fixture}/.github/workflows/ci.yml"
-git -C "${fixture}" add .github/workflows/ci.yml
-git -C "${fixture}" commit --quiet -m security-workflow-change
-security_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${workflow_sha}" "${security_sha}")" == $'production=false\nsecurity=true\nhnsw_contract=false' ]]
+printf 'pub fn changed() {}\n' > "${fixture}/crates/alopex-core/lib.rs"
+product="$(commit 'development performance process, PR #902 regression')"
+expect "${harness}" "${product}" true true false
+expect "${base}" "${product}" true true false
+PROCESS_LABEL=development-process expect "${harness}" "${product}" true true false
 
-printf 'name: deny\n' >"${fixture}/.github/actions/cargo-deny/action.yml"
-git -C "${fixture}" add .github/actions/cargo-deny/action.yml
-git -C "${fixture}" commit --quiet -m audit-action-change
-action_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${security_sha}" "${action_sha}")" == $'production=true\nsecurity=true\nhnsw_contract=false' ]]
+git -C "${fixture}" mv .github/workflows/ci.yml .github/workflows/alopex-cli.yml
+renamed="$(commit process-rename)"
+expect "${product}" "${renamed}" false true false
+git -C "${fixture}" mv .github/workflows/alopex-cli.yml crates/alopex-core/workflow.yml
+escaped="$(commit cross-boundary-rename)"
+expect "${renamed}" "${escaped}" true true false
 
-printf 'config\n' >"${fixture}/deny.toml"
-git -C "${fixture}" add deny.toml
-git -C "${fixture}" commit --quiet -m audit-policy-change
-policy_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${action_sha}" "${policy_sha}")" == $'production=true\nsecurity=true\nhnsw_contract=false' ]]
+printf 'unknown\n' > "${fixture}/scripts/ci/unknown.sh"
+unknown="$(commit unknown)"
+expect "${escaped}" "${unknown}" true true false
+printf 'product test\n' > "${fixture}/scripts/parity/corpus.sql"
+test_input="$(commit product-test-input)"
+expect "${unknown}" "${test_input}" true true false
+printf 'release input\n' > "${fixture}/scripts/release/input.py"
+release_input="$(commit release-input)"
+expect "${test_input}" "${release_input}" true true false
 
-printf 'lock\n' >"${fixture}/Cargo.lock"
-git -C "${fixture}" add Cargo.lock
-git -C "${fixture}" commit --quiet -m lockfile-change
-lock_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${policy_sha}" "${lock_sha}")" == $'production=true\nsecurity=true\nhnsw_contract=false' ]]
+printf 'workflow\n' > "${fixture}/.github/workflows/release-process.yml"
+parser_input="$(commit parser-workflow-input)"
+expect "${release_input}" "${parser_input}" true true false
+printf 'release publication\n' > "${fixture}/.github/workflows/release.yml"
+release_workflow="$(commit release-publication-workflow)"
+expect "${parser_input}" "${release_workflow}" true true false
+printf 'audit action\n' > "${fixture}/.github/actions/cargo-deny/action.yml"
+action="$(commit audit-action)"
+expect "${release_workflow}" "${action}" true true false
+printf 'lock\n' > "${fixture}/Cargo.lock"
+lock="$(commit dependency-lockfile)"
+expect "${action}" "${lock}" true true false
 
-printf '# classifier change\n' >>"${fixture}/scripts/ci/classify-change-scope.sh"
-git -C "${fixture}" add scripts/ci/classify-change-scope.sh
-git -C "${fixture}" commit --quiet -m ci-script-change
-ci_script_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${lock_sha}" "${ci_script_sha}")" == $'production=true\nsecurity=true\nhnsw_contract=false' ]]
+printf 'hnsw harness\n' > "${fixture}/scripts/performance/issue681_contract.py"
+hnsw="$(commit hnsw-harness)"
+expect "${lock}" "${hnsw}" false false true
+printf 'hnsw workflow\n' > "${fixture}/.github/workflows/issue681-contract.yml"
+hnsw_workflow="$(commit hnsw-workflow)"
+expect "${hnsw}" "${hnsw_workflow}" true true true
 
-printf 'production\n' >"${fixture}/README.md"
-git -C "${fixture}" add README.md
-git -C "${fixture}" commit --quiet -m production-change
-production_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${ci_script_sha}" "${production_sha}")" == $'production=true\nsecurity=true\nhnsw_contract=false' ]]
-[[ "$(run_classifier 0000000000000000000000000000000000000000 "${production_sha}")" == $'production=true\nsecurity=true\nhnsw_contract=true' ]]
-[[ "$(run_classifier "${production_sha}" "${production_sha}")" == $'production=true\nsecurity=true\nhnsw_contract=true' ]]
-
-# A move from production into an excluded process path must still run production jobs.
-mkdir -p "${fixture}/scripts/release"
-git -C "${fixture}" mv README.md scripts/release/README.md
-git -C "${fixture}" commit --quiet -m production-to-release-rename
-rename_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${production_sha}" "${rename_sha}")" == $'production=true\nsecurity=true\nhnsw_contract=false' ]]
-
-# A workflow renamed into an excluded release path must still trigger the audit.
-git -C "${fixture}" mv .github/workflows/release.yml scripts/release/release.yml
-git -C "${fixture}" commit --quiet -m workflow-to-release-rename
-workflow_rename_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${rename_sha}" "${workflow_rename_sha}")" == $'production=false\nsecurity=true\nhnsw_contract=false' ]]
-
-# The public HNSW harness contract is a short CI check, not a Rust product build.
-mkdir -p "${fixture}/scripts/performance/tests"
-printf 'contract\n' >"${fixture}/scripts/performance/issue681_public_pair.py"
-git -C "${fixture}" add scripts/performance/issue681_public_pair.py
-git -C "${fixture}" commit --quiet -m hnsw-harness-change
-hnsw_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${workflow_rename_sha}" "${hnsw_sha}")" == $'production=false\nsecurity=false\nhnsw_contract=true' ]]
-
-printf 'name: probe\n' >"${fixture}/.github/workflows/issue681-hosted-qualify.yml"
-git -C "${fixture}" add .github/workflows/issue681-hosted-qualify.yml
-git -C "${fixture}" commit --quiet -m hnsw-workflow-change
-hnsw_workflow_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${hnsw_sha}" "${hnsw_workflow_sha}")" == $'production=false\nsecurity=true\nhnsw_contract=true' ]]
-
-printf 'test\n' >"${fixture}/scripts/performance/tests/test_issue681_public_pair.py"
-printf 'product\n' >"${fixture}/README.md"
-git -C "${fixture}" add README.md scripts/performance/tests/test_issue681_public_pair.py
-git -C "${fixture}" commit --quiet -m mixed-hnsw-product-change
-mixed_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${hnsw_workflow_sha}" "${mixed_sha}")" == $'production=true\nsecurity=true\nhnsw_contract=true' ]]
-
-printf 'observer\n' >"${fixture}/scripts/performance/phase_rss.py"
-git -C "${fixture}" add scripts/performance/phase_rss.py
-git -C "${fixture}" commit --quiet -m shared-hnsw-observer-change
-observer_sha="$(git -C "${fixture}" rev-parse HEAD)"
-[[ "$(run_classifier "${mixed_sha}" "${observer_sha}")" == $'production=false\nsecurity=false\nhnsw_contract=true' ]]
+expect 0000000000000000000000000000000000000000 "${hnsw_workflow}" true true true
+expect "${hnsw_workflow}" "${hnsw_workflow}" true true true
+expect invalid "${hnsw_workflow}" true true true
+expect "${hnsw_workflow}" invalid true true true

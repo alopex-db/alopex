@@ -25,13 +25,15 @@ class StageTests(unittest.TestCase):
     def needs(self, event, product='true', security='true', hnsw='false'):
         result = {name: {'result': value} for name, value in expected_results(event, product, security, hnsw).items()}
         result['scope']['outputs'] = {'production': product, 'security': security, 'hnsw_contract': hnsw}
+        result['scope']['outputs']['source_sha'] = SHA
         return result
 
     def test_literal_stage_owners(self):
         pr = expected_results('pull_request', 'true', 'true', 'false')
         self.assertEqual({name for name, value in pr.items() if value == 'skipped'},
-                         {'hnsw-contract', 'clippy-beta', 'test', 'coverage', 'v08-release-gate'})
-        self.assertEqual(set(expected_results('push', 'true', 'true', 'true').values()), {'success'})
+                         {'process-checks', 'hnsw-contract', 'clippy-beta', 'test', 'coverage', 'v08-release-gate'})
+        full = expected_results('push', 'true', 'true', 'true')
+        self.assertEqual({name for name, value in full.items() if value == 'skipped'}, {'process-checks'})
         with self.assertRaises(ValueError):
             expected_results('workflow_dispatch', 'false', 'true', 'false')
 
@@ -76,6 +78,7 @@ class StageTests(unittest.TestCase):
         self.assertIn("printf 'production=true\\nsecurity=true\\n'", jobs['scope'])
         self.assertIn("EVENT_NAME}\" == 'workflow_dispatch'", jobs['scope'])
         self.assertIn('CI_NEEDS: ${{ toJSON(needs) }}', jobs['ci-success'])
+        self.assertIn('CI_SOURCE_SHA: ${{ github.sha }}', jobs['ci-success'])
         self.assertIn('scripts/ci/check_verification_stage.py', jobs['ci-success'])
         shared = (ROOT / 'scripts/ci/run-verification.sh').read_text()
         for literal in ('cargo test --workspace --features lane_ci --timings',
@@ -94,8 +97,13 @@ class StageTests(unittest.TestCase):
     def test_real_aggregate_entrypoint(self):
         command = [sys.executable, str(ROOT / 'scripts/ci/check_verification_stage.py')]
         for value, code in ((self.needs('push'), 0), ({}, 1), (self.needs('pull_request'), 1)):
-            result = subprocess.run(command, env={**os.environ, 'CI_NEEDS': json.dumps(value), 'CI_EVENT': 'push'}, capture_output=True)
+            result = subprocess.run(command, env={**os.environ, 'CI_NEEDS': json.dumps(value), 'CI_EVENT': 'push', 'CI_SOURCE_SHA': SHA}, capture_output=True)
             self.assertEqual(result.returncode, code)
+        process = self.needs('push', product='false', security='true')
+        self.assertTrue(validate(process, 'push', SHA))
+        self.assertFalse(validate(process, 'push', 'b' * 40))
+        process['process-checks']['result'] = 'skipped'
+        self.assertFalse(validate(process, 'push', SHA))
 
 
 class DriverTests(unittest.TestCase):

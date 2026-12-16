@@ -37,6 +37,7 @@ jobs:
       production: ${{ steps.classify.outputs.production }}
       security: ${{ steps.classify.outputs.security }}
       hnsw_contract: ${{ steps.classify.outputs.hnsw_contract }}
+      source_sha: ${{ steps.classify.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,6 +45,7 @@ jobs:
       - name: Verify change scope classifier
         run: |
           bash scripts/ci/test_classify_change_scope.sh
+          python3 -m unittest scripts.ci.test_classify_change_scope
           python3 -m unittest scripts.ci.test_check_parser_wire_contract scripts.ci.test_pinned_tool_download scripts.ci.test_candidate_macos_runner_contract scripts.ci.test_verification_stages
       - name: Verify parser source contract guard
         run: python3 scripts/ci/test_parser_source_contract.py
@@ -65,7 +67,7 @@ jobs:
           python3 -B -m unittest discover -s scripts/ops/wal_cost_next -p 'test_*.py' -v
           python3 -B -m unittest discover -s scripts/ops/tests -p 'test_wal_cost_next*.py' -v
           python3 -B scripts/ops/tests/test_sql_diagnostic_qualification_copy.py -v
-      - name: Classify production and release-process changes
+      - name: Classify product and process changes
         id: classify
         shell: bash
         env:
@@ -78,16 +80,35 @@ jobs:
           base_sha="${PUSH_BEFORE_SHA}"
           if [[ "${EVENT_NAME}" == "pull_request" ]]; then
             base_sha="${PR_BASE_SHA}"
-          elif [[ "${EVENT_NAME}" == 'workflow_dispatch' || "${base_sha}" == "0000000000000000000000000000000000000000" ]]; then
+          elif [[ "${EVENT_NAME}" == 'workflow_dispatch' ]]; then
             base_sha="$(git merge-base "origin/${DEFAULT_BRANCH}" "${GITHUB_SHA}")"
           fi
+          [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
+          echo "source_sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
           bash scripts/ci/classify-change-scope.sh "${base_sha}" "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
           # Explicit qualification also covers candidates with process-only last changes.
           if [[ "${EVENT_NAME}" == 'workflow_dispatch' ]]; then
             printf 'production=true\nsecurity=true\n' >> "${GITHUB_OUTPUT}"
           fi
-          [[ "${base_sha}" =~ ^[0-9a-f]{40}$ ]]
-          python3 scripts/ci/check_parser_wire_contract.py "${base_sha}" "${GITHUB_SHA}"
+          if [[ "${base_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            python3 scripts/ci/check_parser_wire_contract.py "${base_sha}" "${GITHUB_SHA}"
+          fi
+
+  process-checks:
+    name: Process contract
+    needs: [scope]
+    if: needs.scope.outputs.production == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify source SHA
+        run: test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+      - name: Verify process format and links
+        run: python3 scripts/ci/check_process_docs.py
+      - name: Verify workflow and harness contracts
+        run: |
+          python3 -m unittest scripts.ci.test_check_process_docs scripts.release.tests.test_ci_workflow_contracts.CiWorkflowContractTests.test_release_process_changes_have_a_short_dedicated_lane
+          python3 -m unittest scripts.parity.runner.test_report scripts.parity.runner.test_surfaces scripts.parity.test_compat_fixture_contract
 
   hnsw-contract:
     name: HNSW public harness contract
@@ -735,7 +756,7 @@ jobs:
 
   ci-success:
     name: CI Success
-    needs: [scope, hnsw-contract, fmt, formal, clippy, clippy-beta, test, coverage, security-audit, build, v08-release-gate]
+    needs: [scope, process-checks, hnsw-contract, fmt, formal, clippy, clippy-beta, test, coverage, security-audit, build, v08-release-gate]
     runs-on: ubuntu-latest
     if: ${{ !cancelled() }}
     steps:
@@ -744,4 +765,5 @@ jobs:
         env:
           CI_EVENT: ${{ github.event_name }}
           CI_NEEDS: ${{ toJSON(needs) }}
+          CI_SOURCE_SHA: ${{ github.sha }}
         run: python3 scripts/ci/check_verification_stage.py

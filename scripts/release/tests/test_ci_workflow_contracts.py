@@ -600,14 +600,11 @@ class CiWorkflowContractTests(unittest.TestCase):
         ):
             self.assertIn(path, process)
             self.assertIn(path, compatibility)
-        scope = (REPOSITORY_ROOT / "scripts/ci/classify-change-scope.sh").read_text()
+        scope = (REPOSITORY_ROOT / "scripts/ci/classify_change_scope.py").read_text()
         self.assertIn("bash scripts/ci/classify-change-scope.sh", ci)
-        for path in (
-            ".github/workflows/*",
-            "scripts/release/*",
-            "formal/release-report/*",
-        ):
+        for path in (".github/workflows/", "scripts/parity/runner/"):
             self.assertIn(path, scope)
+        self.assertNotIn('"scripts/release/",', scope)
         self.assertIn("name: Change scope", ci)
         self.assertIn("needs: [scope]", ci)
         self.assertIn("needs.scope.outputs.production == 'true'", ci)
@@ -615,13 +612,26 @@ class CiWorkflowContractTests(unittest.TestCase):
         from scripts.ci.check_verification_stage import expected_results
         scoped = expected_results("pull_request", "false", "false", "false")
         self.assertEqual(scoped["scope"], "success")
-        self.assertTrue(all(value == "skipped" for name, value in scoped.items() if name != "scope"))
+        self.assertEqual(scoped["process-checks"], "success")
+        self.assertTrue(all(value == "skipped" for name, value in scoped.items() if name not in {"scope", "process-checks"}))
+        self.assertIn("python3 scripts/ci/check_process_docs.py", ci)
+        from scripts.ci.classify_change_scope import HNSW_FILES, PROCESS_FILES, is_process_path
+        for path in PROCESS_FILES | HNSW_FILES:
+            if path.startswith((".github/workflows/", "scripts/release/", "scripts/parity/")):
+                continue
+            self.assertGreaterEqual(compatibility.count(f"'{path}'"), 2, path)
+        for pattern in ("scripts/performance/issue681_*", "scripts/performance/tests/test_issue681_*"):
+            self.assertGreaterEqual(compatibility.count(f"'{pattern}'"), 2, pattern)
+        self.assertNotIn(".github/workflows/alopex-cli.yml", self.workflow("alopex-cli.yml"))
+        self.assertNotIn(".github/workflows/alopex-py.yml", self.workflow("alopex-py.yml"))
+        self.assertFalse(is_process_path(".github/workflows/release-process.yml"))
+        self.assertFalse(is_process_path(".github/workflows/release.yml"))
         self.assertIn("paths-ignore:", compatibility)
         self.assertIn("python -m unittest discover -s scripts/release/tests", process)
         self.assertNotIn("cargo test", process)
         self.assertNotIn("pull_request:", stress)
         self.assertNotIn("release-process-contract:", ci)
-        self.assertIn("scripts/parity/*", scope)
+        self.assertIn('"scripts/parity/runner/"', scope)
         self.assertGreaterEqual(compatibility.count("scripts/parity/**"), 2)
         self.assertGreaterEqual(parity.count("scripts/parity/**"), 2)
         self.assertIn("scripts.parity.test_compat_fixture_contract", parity)
@@ -629,15 +639,15 @@ class CiWorkflowContractTests(unittest.TestCase):
 
     def test_hnsw_harness_contract_is_scoped_and_joined_without_raw_logs(self) -> None:
         workflow = self.workflow("ci.yml")
-        scope = (REPOSITORY_ROOT / "scripts/ci/classify-change-scope.sh").read_text()
+        scope = (REPOSITORY_ROOT / "scripts/ci/classify_change_scope.py").read_text()
         job = workflow.split("  hnsw-contract:", maxsplit=1)[1].split(
             "\n  fmt:", maxsplit=1
         )[0]
         join = workflow.split("  ci-success:", maxsplit=1)[1]
 
         self.assertIn("hnsw_contract: ${{ steps.classify.outputs.hnsw_contract }}", workflow)
-        self.assertIn("scripts/performance/issue681_*", scope)
-        self.assertIn("scripts/performance/tests/test_issue681_*", scope)
+        self.assertIn("scripts/performance/issue681_", scope)
+        self.assertIn("scripts/performance/tests/test_issue681_", scope)
         self.assertIn("scripts/performance/phase_rss.py", scope)
         self.assertIn("if: needs.scope.outputs.hnsw_contract == 'true'", job)
         self.assertIn("timeout-minutes: 5", job)
