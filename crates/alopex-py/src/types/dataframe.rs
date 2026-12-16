@@ -1606,7 +1606,25 @@ pub(crate) fn py_scan_parquet(source: PathBuf) -> PyResult<PyLazyFrame> {
 /// Construct a column-reference expression for lazy DataFrame plans.
 #[pyfunction(name = "col")]
 pub(crate) fn py_col(name: String) -> PyExpr {
-    PyExpr::new(col(&name))
+    PyExpr::new(column_selector(&name))
+}
+
+fn column_selector(name: &str) -> Expr {
+    if name == "*" {
+        alopex_dataframe::all()
+    } else {
+        col(name)
+    }
+}
+
+/// Expand every input column in schema order.
+#[pyfunction(name = "all")]
+#[pyo3(signature = (*names, ignore_nulls=true))]
+pub(crate) fn py_all(names: &Bound<'_, PyTuple>, ignore_nulls: bool) -> PyResult<PyExpr> {
+    // ignore_nulls applies to named boolean reductions, not wildcard projection.
+    let _ = ignore_nulls;
+    reject_non_default(!names.is_empty(), "named boolean all reduction")?;
+    Ok(PyExpr::new(alopex_dataframe::all()))
 }
 
 /// Construct a supported scalar literal expression for lazy DataFrame plans.
@@ -1787,7 +1805,7 @@ fn expression_from_any(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
         return expression.clone_inner();
     }
     if let Ok(name) = value.extract::<String>() {
-        return Ok(col(&name));
+        return Ok(column_selector(&name));
     }
     py_scalar(value).map(lit)
 }
