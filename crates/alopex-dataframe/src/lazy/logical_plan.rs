@@ -51,6 +51,7 @@ pub enum LogicalPlan {
     },
     /// Aggregate node (group keys and aggregations).
     Aggregate {
+        typed_reductions: bool,
         input: Box<LogicalPlan>,
         group_by: Vec<Expr>,
         aggs: Vec<Expr>,
@@ -204,6 +205,7 @@ impl LogicalPlan {
                 input.fmt_into(out, indent + 1);
             }
             LogicalPlan::Aggregate {
+                typed_reductions: _,
                 input,
                 group_by,
                 aggs,
@@ -333,6 +335,7 @@ fn fmt_expr(expr: &Expr) -> String {
                 AggFunc::Mean => "mean",
                 AggFunc::Count => "count",
                 AggFunc::NullCount => "null_count",
+                AggFunc::NUnique => "n_unique",
                 AggFunc::Min => "min",
                 AggFunc::Max => "max",
             };

@@ -630,6 +630,14 @@
       "notes": "Candidate package qualification is pending."
     },
     {
+      "api": "all",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_wildcard.py#test_wildcard_projection",
+      "notes": "Wildcard projection preserves schema order and values. Named Boolean reductions and performance qualification remain pending."
+    },
+    {
       "surface": "DataFrame",
       "api": "DataFrame.sort",
       "status": "known-divergence",
@@ -853,6 +861,38 @@
       "notes": "Whole-input logical null counts are verified. Performance qualification remains pending."
     },
     {
+      "api": "Expr.n_unique",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_distinct_keys.py#test_distinct_keys",
+      "notes": "Scalar distinct counts and first-seen primitive row keys are verified. Other input types, keep policies and performance qualification are pending."
+    },
+    {
+      "api": "DataFrame.unique",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_distinct_keys.py#test_distinct_keys",
+      "notes": "Scalar distinct counts and first-seen primitive row keys are verified. Other input types, keep policies and performance qualification are pending."
+    },
+    {
+      "api": "DataFrame.group_by",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_group_reductions.py#test_grouped_reductions",
+      "notes": "Scalar grouped reductions over column keys are verified. Other aggregations and performance qualification remain pending."
+    },
+    {
+      "api": "LazyFrame.group_by",
+      "surface": "LazyFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_group_reductions.py#test_grouped_reductions",
+      "notes": "Scalar grouped reductions over column keys are verified. Other aggregations and performance qualification remain pending."
+    },
+    {
       "api": "Expr.shift",
       "surface": "Expr",
       "status": "not-yet-implemented",
@@ -984,6 +1024,14 @@
       "issue": 722,
       "evidence": "crates/alopex-py/tests/test_polars_frame_drop_nulls.py#test_drop_nulls_preserves_order_and_schema",
       "notes": "Eager column-name subsets are covered. Selector expressions and performance qualification remain pending."
+    },
+    {
+      "api": "select",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_scalar_projection.py#test_typed_literals_match_polars",
+      "notes": "Scalar expression projection covers explicit Int64 and Float64 literal targets. Additional expression inputs, integer width inference and performance qualification remain open."
     }
   ],
   "entries": [
@@ -1234,11 +1282,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.group_by",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_group_reductions.py#test_grouped_reductions",
+      "notes": "Scalar grouped reductions over column keys are verified. Other aggregations and performance qualification remain pending."
     },
     {
       "surface": "DataFrame",
@@ -1855,11 +1904,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.unique",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_distinct_keys.py#test_distinct_keys",
+      "notes": "Scalar distinct counts and first-seen primitive row keys are verified. Other input types, keep policies and performance qualification are pending."
     },
     {
       "surface": "DataFrame",
@@ -3068,11 +3118,12 @@
       ]
     },
     {
-      "surface": "Expr",
       "api": "Expr.n_unique",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_distinct_keys.py#test_distinct_keys",
+      "notes": "Scalar distinct counts and first-seen primitive row keys are verified. Other input types, keep policies and performance qualification are pending."
     },
     {
       "surface": "Expr",
@@ -4967,11 +5018,12 @@
       "issue": 305
     },
     {
-      "surface": "LazyFrame",
       "api": "LazyFrame.group_by",
+      "surface": "LazyFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_group_reductions.py#test_grouped_reductions",
+      "notes": "Scalar grouped reductions over column keys are verified. Other aggregations and performance qualification remain pending."
     },
     {
       "surface": "LazyFrame",
@@ -8051,6 +8103,14 @@
       "issue": 305
     },
     {
+      "api": "all",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_wildcard.py#test_wildcard_projection",
+      "notes": "Wildcard projection preserves schema order and values. Named Boolean reductions and performance qualification remain pending."
+    },
+    {
       "surface": "function",
       "api": "col",
       "status": "implemented-compatible",
@@ -8306,6 +8366,14 @@
       "status": "not-yet-implemented",
       "evidence": "docs/parity/README.md",
       "issue": 305
+    },
+    {
+      "api": "select",
+      "surface": "function",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_scalar_projection.py#test_typed_literals_match_polars",
+      "notes": "Scalar expression projection covers explicit Int64 and Float64 literal targets. Additional expression inputs, integer width inference and performance qualification remain open."
     },
     {
       "surface": "LazyFrame",

@@ -213,6 +213,64 @@ fn expand_projection_exprs(exprs: &[Expr], schema: &Schema) -> Result<Vec<(Strin
     Ok(out)
 }
 
+/// Reduce row groups in first-seen order with projection naming and dtype semantics.
+pub(crate) fn grouped_reductions(
+    input: Vec<RecordBatch>,
+    keys: &[Expr],
+    aggs: &[Expr],
+) -> Result<Vec<RecordBatch>> {
+    use super::reduction::reduce_projection;
+    use arrow::array::UInt64Array;
+    let first = input
+        .first()
+        .ok_or_else(|| DataFrameError::invalid_operation("grouping requires input schema"))?;
+    if keys.is_empty() || aggs.is_empty() {
+        return Err(DataFrameError::invalid_operation(
+            "expected keys and aggregation expressions",
+        ));
+    }
+    let arrow_error = |source| DataFrameError::Arrow { source };
+    let schema = first.schema();
+    let batch = arrow::compute::concat_batches(&schema, &input).map_err(arrow_error)?;
+    let specs = keys
+        .iter()
+        .map(|key| resolve_column_expr(key, &schema))
+        .collect::<Result<Vec<_>>>()?;
+    let mut lookup = HashMap::new();
+    let mut groups: Vec<Vec<u64>> = Vec::new();
+    for row in 0..batch.num_rows() {
+        let key = specs
+            .iter()
+            .map(|s| key_value_from_array(batch.column(s.index).as_ref(), row))
+            .collect::<Result<Vec<_>>>()?;
+        let index = *lookup.entry(GroupKey(key)).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[index].push(row as u64);
+    }
+    let encode = |rows: &[u64]| -> Result<RecordBatch> {
+        let selected = arrow::compute::take_record_batch(&batch, &UInt64Array::from(rows.to_vec()))
+            .map_err(arrow_error)?;
+        let reduced = reduce_projection(std::slice::from_ref(&selected), aggs)?;
+        let height = usize::from(!rows.is_empty());
+        let mut fields = Vec::new();
+        let mut arrays = Vec::new();
+        for spec in &specs {
+            fields.push(Field::new(&spec.name, spec.dtype.clone(), true));
+            arrays.push(selected.column(spec.index).slice(0, height));
+        }
+        fields.extend(reduced.schema().fields().iter().map(|f| f.as_ref().clone()));
+        arrays.extend(reduced.columns().iter().map(|c| c.slice(0, height)));
+        unique_projection_names(fields.iter().map(|f| f.name().as_str()))?;
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).map_err(arrow_error)
+    };
+    if groups.is_empty() {
+        return Ok(vec![encode(&[])?]);
+    }
+    groups.iter().map(|rows| encode(rows)).collect()
+}
+
 /// Compute each partition once and gather its scalar back in input row order.
 pub(super) fn partition_sum(values: &ArrayRef, keys: &ArrayRef) -> Result<ArrayRef> {
     use super::reduction::reduce;
@@ -816,6 +874,9 @@ impl AggState {
         use crate::expr::AggFunc;
         match spec.func {
             AggFunc::Count => Ok(AggState::Count { count: 0 }),
+            AggFunc::NUnique => Err(DataFrameError::invalid_operation(
+                "n_unique requires typed reductions",
+            )),
             AggFunc::NullCount => Ok(AggState::NullCount { count: 0 }),
             AggFunc::Mean => Ok(AggState::Mean { sum: 0.0, count: 0 }),
             AggFunc::Sum => {
@@ -842,6 +903,9 @@ impl AggState {
     fn update(&mut self, func: &crate::expr::AggFunc, v: &Scalar, dtype: &DataType) -> Result<()> {
         use crate::expr::AggFunc;
         match func {
+            AggFunc::NUnique => Err(DataFrameError::invalid_operation(
+                "n_unique requires typed reductions",
+            )),
             AggFunc::NullCount => {
                 if let AggState::NullCount { count } = self {
                     if matches!(v, Scalar::Null) {
@@ -1068,7 +1132,7 @@ fn build_grouped_batch(
     for (agg_idx, a) in aggs.iter().enumerate() {
         let out_dtype = match a.func {
             crate::expr::AggFunc::Count => DataType::Int64,
-            crate::expr::AggFunc::NullCount => DataType::UInt32,
+            crate::expr::AggFunc::NUnique | crate::expr::AggFunc::NullCount => DataType::UInt32,
             crate::expr::AggFunc::Mean => DataType::Float64,
             crate::expr::AggFunc::Sum | crate::expr::AggFunc::Min | crate::expr::AggFunc::Max => {
                 a.dtype.clone()
