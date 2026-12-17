@@ -314,6 +314,13 @@ def main(argv=None):
     except BaseException as error:
         code = error.code if base is not None and isinstance(error, base.Failure) else "INTERNAL"
         public["error_code"] = code if base is not None and code in base.ERRORS else "INTERNAL"
+        if public["error_code"] == "MEASUREMENT":
+            # Only locations in the hash-pinned public controller may leave the job.
+            locations = [frame.lineno for frame in traceback.extract_tb(error.__traceback__)
+                         if frame.filename == str(BASE_PATH)]
+            if locations:
+                print(json.dumps({"case": "HOST_QUALIFICATION_CHECK",
+                                  "base_line": locations[-1]}))
         return_code = 1
         if base is not None and "private" in locals():
             base.atomic_json(private / "failure.private.json", {
