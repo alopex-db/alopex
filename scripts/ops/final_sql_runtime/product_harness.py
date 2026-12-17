@@ -6,8 +6,8 @@ from pathlib import Path
 import stat
 import subprocess
 
-COMMIT = "426418099c4337e73f5ced4444215a640898ed5a"
-TREE = "84f2b38c5a1e0aa9becd1527a2de9cb5356e4b93"
+COMMIT = "419f668e8c2aee43d71490e5b2cb68807e3cc6ce"
+TREE = "3a2de097723e8b9c2498d4eb9a23ceddcae502c6"
 FILES = {
     "parity_v0811_measure.py": (30611,
         "e6b9f9544763f482ff4236f11d044a63cd058a6fdd51fb07cca37ff959c7bab3"),

@@ -1815,7 +1815,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: alopex-db/alopex
-          ref: 426418099c4337e73f5ced4444215a640898ed5a
+          ref: 419f668e8c2aee43d71490e5b2cb68807e3cc6ce
           path: alopex-final-product
           fetch-depth: 1
           persist-credentials: false

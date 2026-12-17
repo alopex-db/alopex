@@ -17,7 +17,7 @@ ROLES = {
     "receipt": "receipts/build.json",
     "harness": "harness.tar",
 }
-SUPPORTED_VERSIONS = {"0.8.16", "0.8.17"}
+SUPPORTED_VERSIONS = {"0.8.16", "0.8.17", "0.8.18"}
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 
