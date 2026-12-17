@@ -1865,6 +1865,27 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+      - name: Check live S04 peer identity after qualification and capture
+        if: inputs.s04_capture_mode && steps.wire_status.outcome == 'success'
+        env:
+          EXPECTED_CONTROLLER_SHA: ${{ inputs.expected_controller_sha }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          PYTHONPATH=scripts/ops python3 -B - <<'PYTHON'
+          import argparse
+          import os
+          from pathlib import Path
+          import s04_same_job_capture as capture
+
+          profile, *_ = capture.accepted_inputs(Path(os.environ["RUNNER_TEMP"]) / "alopex-804-qualification")
+          observed = capture.wire.inspect(argparse.Namespace(cli="/usr/bin/docker", context=profile["docker_context"]))
+          peer = observed["daemon_peer"]
+          if peer.get("pid_lifecycle") != "stable" or peer.get("peer_pidfd") != "bound":
+              raise SystemExit("S04_PEER_LIFETIME_UNVERIFIED")
+          if peer.get("status") != "peer_executable_observed":
+              raise SystemExit("S04_PEER_EXECUTABLE_UNVERIFIED")
+          print("S04_PEER_IDENTITY_OBSERVED")
+          PYTHON
       - name: Compare four independent server/client SQL cases
         if: inputs.sql_four_case_mode
         id: matrix
