@@ -9,6 +9,7 @@ machine details stay in the private evidence archive.
 
 import argparse
 import copy
+from email.parser import BytesParser
 import hashlib
 import json
 import math
@@ -19,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
+import zipfile
 
 OPS = Path(__file__).resolve().parent
 REPO = OPS.parents[1]
@@ -53,6 +56,15 @@ def operators():
     return result
 
 
+def check_wheel_version(wheel, version):
+    with zipfile.ZipFile(wheel) as archive:
+        metadata = [item for item in archive.infolist() if item.filename.endswith(".dist-info/METADATA")]
+        require(len(metadata) == 1 and metadata[0].file_size <= 1_048_576, "invalid wheel metadata")
+        headers = BytesParser().parsebytes(archive.read(metadata[0]), headersonly=True)
+    require(headers.get_all("Name") == ["alopex"] and headers.get_all("Version") == [version],
+            "wheel distribution identity differs")
+
+
 def identity(manifest_path, source, expected_digest):
     require(re.fullmatch("[0-9a-f]{40}", source), "exact source commit required")
     require(
@@ -78,13 +90,15 @@ def identity(manifest_path, source, expected_digest):
     )
     lock = hashlib.sha256(git("show", source + ":Cargo.lock")).hexdigest()
     require(receipt["cargo_lock_sha256"] == lock, "source lockfile differs")
+    version = tomllib.loads(git("show", source + ":Cargo.toml").decode())["workspace"]["package"]["version"]
+    require(receipt.get("version") == version, "source package version differs")
+    wheel = contained(manifest_path.parent, entries["wheel"]["path"])
+    check_wheel_version(wheel, version)
     return dict(
         source_commit=source,
         source_tree=tree,
         assets_digest=expected_digest,
-        extension_sha256=extension_digest(
-            contained(manifest_path.parent, entries["wheel"]["path"])
-        ),
+        extension_sha256=extension_digest(wheel),
         harness_sha256=entries["harness"]["sha256"],
         wheel_sha256=entries["wheel"]["sha256"],
     )

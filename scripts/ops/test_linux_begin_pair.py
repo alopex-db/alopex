@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import zipfile
 
 import linux_begin_pair as pair
 
@@ -29,6 +30,15 @@ class LinuxBeginPairTests(unittest.TestCase):
                     (2, "candidate"),
                 ],
             )
+
+    def test_wheel_metadata_must_match_source_package_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            wheel = Path(directory) / "distribution.whl"
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr("alopex.dist-info/METADATA", "Name: alopex\nVersion: 0.8.17\n")
+            pair.check_wheel_version(wheel, "0.8.17")
+            with self.assertRaisesRegex(ValueError, "distribution identity"):
+                pair.check_wheel_version(wheel, "0.8.18")
 
     def test_reject_rebuilt_baseline(self):
         with self.assertRaisesRegex(ValueError, "baseline build differs"):
