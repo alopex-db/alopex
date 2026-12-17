@@ -53,16 +53,18 @@ class LockedFetch(Fixture):
             (self.root / "cache/deps/package.deb").unlink()
             opener.reset_mock()
             sleep.reset_mock()
-            opener.open.side_effect = [urllib.error.HTTPError(item["url"], 503,
-                                                              "unavailable", None, None),
-                                       io.BytesIO(body)]
-            envctl.fetch(profile, docker, budget)
-            self.assertEqual(opener.open.call_count, 2)
-            sleep.assert_called_once_with(1)
-            self.assertEqual((self.root / "cache/deps/package.deb").read_bytes(), body)
-            self.assertFalse((self.root / "cache/deps/package.deb.pending").exists())
-            (self.root / "cache/deps/package.deb").unlink()
-            opener.reset_mock()
+            for status in (408, 429, 500, 502, 503, 504):
+                sleep.reset_mock()
+                opener.open.side_effect = [urllib.error.HTTPError(item["url"], status,
+                                                                  "unavailable", None, None),
+                                           io.BytesIO(body)]
+                envctl.fetch(profile, docker, budget)
+                self.assertEqual(opener.open.call_count, 2)
+                sleep.assert_called_once_with(1)
+                self.assertEqual((self.root / "cache/deps/package.deb").read_bytes(), body)
+                self.assertFalse((self.root / "cache/deps/package.deb.pending").exists())
+                (self.root / "cache/deps/package.deb").unlink()
+                opener.reset_mock()
             opener.open.side_effect = urllib.error.HTTPError(item["url"], 404,
                                                              "missing", None, None)
             with self.assertRaises(urllib.error.HTTPError):

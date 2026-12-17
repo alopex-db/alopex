@@ -525,6 +525,7 @@ def envctl(profile, *args):
         for prefix, label in (
             ("<HTTPError 404:", "HTTP_404"), ("<HTTPError 403:", "HTTP_403"),
             ("<HTTPError 429:", "HTTP_429"), ("<HTTPError 503:", "HTTP_503"),
+            *((f"<HTTPError {status}:", f"HTTP_{status}") for status in (400, 401, 408, 410, 500, 502, 504)),
             ("<HTTPError", "HTTP_OTHER"), ("URLError(", "TRANSPORT"),
             ("TimeoutError(", "TIMEOUT"), ("FileNotFoundError(", "MISSING_FILE"),
         ):

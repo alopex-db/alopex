@@ -112,7 +112,7 @@ def fetch(profile, docker, budget):
             except (TimeoutError, urllib.error.URLError) as error:
                 timed_out = isinstance(error, TimeoutError) or isinstance(
                     getattr(error, "reason", None), TimeoutError)
-                unavailable = isinstance(error, urllib.error.HTTPError) and error.code == 503
+                unavailable = isinstance(error, urllib.error.HTTPError) and error.code in (408, 429, 500, 502, 503, 504)
                 if not (timed_out or unavailable) or attempt == 2:
                     raise
                 budget.check()
