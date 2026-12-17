@@ -30,7 +30,7 @@ def main():
     temp = Path(os.environ["RUNNER_TEMP"])
     profile, *_ = accepted_inputs(temp / "alopex-804-qualification")
     pair_path = temp / "alopex-684-pair.json"
-    require(digest(pair_path) == "bf84f7f35d79a1ad8ee411ae7220f928f35ca0cca919114d2e0b65cd0c8b9f5c", "IDENTITY")
+    require(digest(pair_path) == "fb3e63a30ca52ce02a393bf3168d69e882c439041e91c787f158b2c78ccf92d3", "IDENTITY")
     pair = json.loads(pair_path.read_bytes())
     manifests = {"before": temp / "alopex-684-before/assets/assets.json",
                  "candidate": Path(profile["assets"])}
