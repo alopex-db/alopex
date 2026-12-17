@@ -2295,7 +2295,52 @@ pub struct LsmTransaction<'a> {
     store: &'a LsmKV,
 }
 
+struct MaterializedLsmRange(std::collections::btree_map::IntoIter<Key, Option<Value>>);
+
+impl OwnedKVScan for MaterializedLsmRange {
+    fn next_entry(&mut self) -> Result<Option<(Key, Value)>> {
+        Ok(self
+            .0
+            .find_map(|(key, value)| value.map(|value| (key, value))))
+    }
+}
+
 impl<'a> LsmTransaction<'a> {
+    fn visible_range_with_overlay(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> BTreeMap<Key, Option<Value>> {
+        let mut map: BTreeMap<Key, Option<Value>> = self
+            .store
+            .scan_range_visible(start, end, self.start_ts)
+            .into_iter()
+            .map(|(k, e)| (k, e.value))
+            .collect();
+
+        // スナップショットで観測したキーは read_set に入れる（read-write conflict 検出の最低限）。
+        self.read_set.extend(map.keys().cloned());
+
+        let overlays: Vec<(Key, Option<Value>)> = self
+            .write_set
+            .range(start.to_vec()..end.to_vec())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, v) in overlays {
+            self.read_set.insert(k.clone());
+            match v {
+                Some(val) => {
+                    map.insert(k, Some(val));
+                }
+                None => {
+                    map.remove(&k);
+                }
+            }
+        }
+
+        map
+    }
+
     fn new(store: &'a LsmKV, txn_id: TxnId, mode: TxnMode, start_ts: u64) -> Self {
         Self {
             start_ts,
@@ -2607,33 +2652,7 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         start: &[u8],
         end: &[u8],
     ) -> Result<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
-        let mut map: BTreeMap<Key, Option<Value>> = self
-            .store
-            .scan_range_visible(start, end, self.start_ts)
-            .into_iter()
-            .map(|(k, e)| (k, e.value))
-            .collect();
-
-        // スナップショットで観測したキーは read_set に入れる（read-write conflict 検出の最低限）。
-        self.read_set.extend(map.keys().cloned());
-
-        let overlays: Vec<(Key, Option<Value>)> = self
-            .write_set
-            .range(start.to_vec()..end.to_vec())
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (k, v) in overlays {
-            self.read_set.insert(k.clone());
-            match v {
-                Some(val) => {
-                    map.insert(k, Some(val));
-                }
-                None => {
-                    map.remove(&k);
-                }
-            }
-        }
-
+        let map = self.visible_range_with_overlay(start, end);
         let iter = map.into_iter().filter_map(|(k, v)| v.map(|vv| (k, vv)));
         Ok(Box::new(iter))
     }
@@ -2643,10 +2662,10 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         start: &[u8],
         end: &[u8],
     ) -> Result<Option<Box<dyn OwnedKVScan + 'a>>> {
-        // The owned cursor is intended for a stable read-only snapshot. Staged writes and
-        // read-write conflict tracking stay on the legacy borrowed scan path.
+        // Capture the same visible rows and conflict keys as the borrowed scan.
         if self.mode != TxnMode::ReadOnly || !self.write_set.is_empty() {
-            return Ok(None);
+            let rows = self.visible_range_with_overlay(start, end);
+            return Ok(Some(Box::new(MaterializedLsmRange(rows.into_iter()))));
         }
         let bounds = OwnedLsmScanBounds::range(start.to_vec(), end.to_vec());
         let snapshot = self.store.acquire_owned_snapshot_reader();
@@ -2972,6 +2991,28 @@ mod kv_store {
 
         b.put(b"k".to_vec(), b"v2".to_vec()).unwrap();
         assert!(b.commit_self().is_err());
+    }
+
+    #[test]
+    fn range_cursor_preserves_local_writes_and_read_conflicts() {
+        let store = new_test_store();
+        let mut seed = store.begin(TxnMode::ReadWrite).unwrap();
+        for key in [b"a", b"b", b"c"] {
+            seed.put(key.to_vec(), vec![1]).unwrap();
+        }
+        seed.commit_self().unwrap();
+        let mut reader = store.begin(TxnMode::ReadWrite).unwrap();
+        reader.put(b"b".to_vec(), vec![2]).unwrap();
+        reader.delete(b"c".to_vec()).unwrap();
+        let mut cursor = reader.scan_range_cursor(b"a", b"d").unwrap().unwrap();
+        assert_eq!(cursor.next_entry().unwrap(), Some((b"a".to_vec(), vec![1])));
+        assert_eq!(cursor.next_entry().unwrap(), Some((b"b".to_vec(), vec![2])));
+        assert_eq!(cursor.next_entry().unwrap(), None);
+        drop(cursor);
+        let mut updater = store.begin(TxnMode::ReadWrite).unwrap();
+        updater.put(b"a".to_vec(), vec![3]).unwrap();
+        updater.commit_self().unwrap();
+        assert!(reader.commit_self().is_err());
     }
 
     #[test]

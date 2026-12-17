@@ -1047,6 +1047,8 @@ where
     needed_columns: Option<Vec<bool>>,
     next_row_id: u64,
     exhausted: bool,
+    cursor: Option<crate::storage::table::TableScanCursor<'txn>>,
+    cursor_checked: bool,
     row_buffer: VecDeque<Row>,
     predicate: Option<TypedExpr>,
     projected_join: bool,
@@ -1072,6 +1074,8 @@ where
             needed_columns,
             next_row_id: 0,
             exhausted: false,
+            cursor: None,
+            cursor_checked: false,
             row_buffer: VecDeque::new(),
             predicate: None,
             projected_join: false,
@@ -1211,6 +1215,40 @@ where
                 self.exhausted = true;
             }
             return result.transpose();
+        }
+        if self.exhausted && self.row_buffer.is_empty() {
+            return None;
+        }
+        if !self.cursor_checked {
+            self.cursor_checked = true;
+            let mut txn = self.txn.borrow_mut();
+            let mut storage = txn.table_storage(&self.table);
+            match storage.range_scan_cursor(self.next_row_id, u64::MAX) {
+                Ok(cursor) => self.cursor = cursor,
+                Err(err) => {
+                    self.exhausted = true;
+                    return Some(Err(err.into()));
+                }
+            }
+        }
+        if let Some(cursor) = self.cursor.as_mut() {
+            match cursor.next_row() {
+                Ok(Some((id, mut values))) => {
+                    prune_row_values(&mut values, self.needed_columns.as_deref());
+                    let row = Row::new(id, values);
+                    return Some(row_accounted_bytes(&row).and_then(|bytes| {
+                        self.budget.try_reserve(bytes)?;
+                        self.budget.release(bytes)?;
+                        Ok(row)
+                    }));
+                }
+                Ok(None) => self.exhausted = true,
+                Err(err) => {
+                    self.exhausted = true;
+                    return Some(Err(err.into()));
+                }
+            }
+            return None;
         }
         while self.row_buffer.is_empty() {
             match self.refill() {
