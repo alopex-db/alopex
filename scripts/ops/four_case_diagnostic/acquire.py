@@ -23,7 +23,7 @@ ENTRY_LIMIT = 32
 PUBLIC_FILES = frozenset({
     "result.json", "assets/assets.json", "assets/bin/alopex-server",
     "assets/lib/libalopex_sql_parser.so",
-    "assets/wheels/alopex-0.8.17-cp38-abi3-linux_x86_64.whl",
+    "assets/wheels/alopex-0.8.18-cp38-abi3-linux_x86_64.whl",
     "assets/receipts/build.json", "assets/harness.tar",
 })
 PUBLIC_DIRS = frozenset({"assets", "assets/bin", "assets/lib",
@@ -147,8 +147,11 @@ def acquire(lock, *, job_id, directory, fetch):
              run.get("head_sha") == pin["asset_run_head"])
     jobs = fetch(f"/actions/runs/{run_id}/jobs?per_page=100", timeout=30)
     _require(type(jobs) is dict and type(jobs.get("jobs")) is list and
-             type(jobs.get("total_count")) is int and jobs["total_count"] == len(jobs["jobs"]) == 1)
-    job = jobs["jobs"][0]
+             type(jobs.get("total_count")) is int and jobs["total_count"] == len(jobs["jobs"]) and
+             all(type(row) is dict and row.get("status") == "completed" for row in jobs["jobs"]))
+    executed = [row for row in jobs["jobs"] if row.get("conclusion") != "skipped"]
+    _require(len(executed) == 1 and executed[0].get("name") == "public_native_build")
+    job = executed[0]
     _require(type(job) is dict and job.get("run_id") == run_id and
              job.get("head_sha") == pin["asset_run_head"] and
              job.get("status") == "completed" and job.get("conclusion") == "success" and

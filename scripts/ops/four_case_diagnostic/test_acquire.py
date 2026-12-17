@@ -42,10 +42,10 @@ class AcquisitionProducerTests(unittest.TestCase):
         receipt = json.dumps({"source_commit": source, "platform": "linux/amd64",
                               "source": {"commit": source, "tree": tree, "profile": "release"},
                               "artifacts": {"bin/alopex-server": digest(server),
-                                            "wheels/alopex-0.8.17-cp38-abi3-linux_x86_64.whl": digest(wheel),
+                                            "wheels/alopex-0.8.18-cp38-abi3-linux_x86_64.whl": digest(wheel),
                                             "lib/libalopex_sql_parser.so": digest(library)}}).encode()
         inventory = [("server", "bin/alopex-server", server),
-                     ("wheel", "wheels/alopex-0.8.17-cp38-abi3-linux_x86_64.whl", wheel),
+                     ("wheel", "wheels/alopex-0.8.18-cp38-abi3-linux_x86_64.whl", wheel),
                      ("library", "lib/libalopex_sql_parser.so", library),
                      ("receipt", "receipts/build.json", receipt),
                      ("harness", "harness.tar", harness_file)]
@@ -79,10 +79,10 @@ class AcquisitionProducerTests(unittest.TestCase):
         self.run = {"id": 88, "status": "completed", "conclusion": "success",
                     "event": "workflow_dispatch", "run_attempt": 1,
                     "head_sha": self.pin["asset_run_head"]}
-        self.jobs = {"total_count": 1, "jobs": [{"run_id": 88,
+        self.jobs = {"total_count": 2, "jobs": [{"name": "public_native_build", "run_id": 88,
                      "head_sha": self.pin["asset_run_head"], "status": "completed",
                      "conclusion": "success", "steps": [{"status": "completed",
-                     "conclusion": "success"}]}]}
+                     "conclusion": "success"}]}, {"status": "completed", "conclusion": "skipped"}]}
         self.listing = {"total_count": 1, "artifacts": [{"id": 77,
                         "name": "native-product-assets", "expired": False,
                         "digest": "sha256:" + self.pin["zip_sha256"],

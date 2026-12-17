@@ -141,7 +141,7 @@ def verified_inputs(base, pin, assets_root):
                  (2, 1, 62) and
                  base.elf_signature(assets_root / "assets" / by_role["library"]["path"]) ==
                  (2, 1, 62) and
-                 by_role["wheel"]["path"].endswith("alopex-0.8.17-cp38-abi3-linux_x86_64.whl"),
+                 by_role["wheel"]["path"].endswith("alopex-0.8.18-cp38-abi3-linux_x86_64.whl"),
                  "IDENTITY")
     return manifest_path
 
