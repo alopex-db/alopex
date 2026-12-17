@@ -109,7 +109,10 @@ v0.8.17 legacy adapter validates both report hashes and the producing run,
 retains the original outcome, and renders the current allowlisted public pair.
 Tool environment values are `unknown`; debug text is omitted.
 
-Recovery retains the public files on a separate content-bound source ref:
+Runs `48946449191` and `48951009361` use the legacy adapter. Other runs
+retain and confirm the standard failure bundle and clean its ordinary source
+refs after confirmation. The two legacy runs retain the public files on a
+separate content-bound source ref:
 `report/verify-release-failure-vVERSION-RUN-ATTEMPT-public-DIGEST`.
 The old report refs are not overwritten. The digest binds the existing public
 paths and bytes, without adding fields to the report schema or dispatch event.
