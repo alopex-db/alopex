@@ -1,6 +1,6 @@
 # FM-STORAGE-001 design and implementation scenarios
 
-Design rules are in alopex-db/docs `design/storage-layer-boundaries-design.md` r10. Implementation evidence is empty until #920 is implemented.
+Design rules are in alopex-db/docs `design/storage-layer-boundaries-design.md` r11. Implementation evidence is empty until #920 is implemented.
 
 | Model transition or invariant | Design rule | Ablation that breaks it | Implementation evidence |
 | --- | --- | --- | --- |
