@@ -461,6 +461,26 @@ impl PyDataFrame {
         Ok(self.inner.height())
     }
 
+    #[pyo3(signature = (on, *, index, values, aggregate_function=None, maintain_order=true, sort_columns=false))]
+    fn pivot(
+        &self,
+        on: &str,
+        index: &str,
+        values: &str,
+        aggregate_function: Option<&str>,
+        maintain_order: bool,
+        sort_columns: bool,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        reject_non_default(
+            aggregate_function != Some("sum"),
+            "pivot aggregation other than sum",
+        )?;
+        reject_non_default(!maintain_order, "pivot maintain_order=False")?;
+        super::dataframe_pivot::pivot_sum(&self.inner, on, index, values, sort_columns)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+    }
+
     #[getter]
     fn width(&self) -> PyResult<usize> {
         self.ensure_access()?;
