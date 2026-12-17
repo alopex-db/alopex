@@ -229,6 +229,8 @@ class DriverTests(unittest.TestCase):
             root = Path(temp) / 'repo'
             (root / 'scripts/ci').mkdir(parents=True)
             (root / 'scripts/verify-development.py').write_bytes((ROOT / 'scripts/verify-development.py').read_bytes())
+            (root / 'scripts/ci/local_tool_identity.py').write_bytes(
+                (ROOT / 'scripts/ci/local_tool_identity.py').read_bytes())
             shared = root / 'scripts/ci/run-verification.sh'
             shared.write_text('#!/bin/sh\nexit 0\n')
             subprocess.run(['git', 'init', '-q', str(root)], check=True)

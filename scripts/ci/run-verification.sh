@@ -6,7 +6,7 @@ profile="${1:?verification profile required}"
 shift
 case "${profile}" in
   contracts)
-    python3 -B -m unittest scripts.ci.test_check_parser_wire_contract scripts.ci.test_pinned_tool_download scripts.ci.test_candidate_macos_runner_contract scripts.ci.test_verification_stages
+    python3 -B -m unittest scripts.ci.test_check_parser_wire_contract scripts.ci.test_pinned_tool_download scripts.ci.test_candidate_macos_runner_contract scripts.ci.test_verification_stages scripts.ci.test_local_tool_identity
     python3 -B -m unittest scripts.ci.test_pr_preflight
     python3 -B -m unittest scripts.ci.test_select_verification_domains scripts.ci.test_affected_consumers
     python3 -B -m unittest discover -s scripts/release/tests -p 'test_*.py'

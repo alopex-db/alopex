@@ -67,7 +67,7 @@ jobs:
       - name: Verify domain selection
         run: |
           python3 -m unittest scripts.ci.test_select_verification_domains scripts.ci.test_affected_consumers
-          python3 -m unittest scripts.ci.test_check_parser_wire_contract scripts.ci.test_pinned_tool_download scripts.ci.test_candidate_macos_runner_contract scripts.ci.test_verification_stages
+          python3 -m unittest scripts.ci.test_check_parser_wire_contract scripts.ci.test_pinned_tool_download scripts.ci.test_candidate_macos_runner_contract scripts.ci.test_verification_stages scripts.ci.test_local_tool_identity
       - name: Verify parser source contract guard
         run: python3 scripts/ci/test_parser_source_contract.py
       - name: Verify evidence certificate rotation contracts

@@ -13,6 +13,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from scripts.ci.local_tool_identity import pin_parser_tools, rust_tools
 PROFILES = ('contracts', 'clippy', 'workspace', 'isolated-python', 'coverage', 'surface', 'focused')
 
 
@@ -105,6 +107,8 @@ def main():
         env['ALOPEX_VERIFICATION_RUNTIME'] = str(runtime_file)
         if args.profile != 'contracts':
             env['RUSTUP_TOOLCHAIN'] = args.toolchain or ('1.90.0' if args.profile == 'clippy' else 'stable')
+            pin_parser_tools(env)
+            rust_tools(env)
         tools = {}
         for tool, flags in (('python3', ['--version']), ('cargo', ['--version']), ('rustc', ['-vV'])):
             if args.profile == 'contracts' and tool != 'python3':
