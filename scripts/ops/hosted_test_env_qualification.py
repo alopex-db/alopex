@@ -646,15 +646,19 @@ def main(argv=None):
                                     "assets_digest": ASSETS_DIGEST} and
                     digest(private / "candidate.original.zip") == ASSET_ZIP_DIGEST,
                     "IDENTITY")
+            PRIVATE_STAGE = "asset_receipt"
             manifest = verified_inputs(assets_root)
+            PRIVATE_STAGE = "runner_recheck"
             current = admission_facts()
             facts = current
             same_runner(previous, current)
             EXPECTED_TEMP_SNAPSHOT = previous["temp_snapshot"]
+            PRIVATE_STAGE = "profile_recheck"
             configured = load_profile(profile)
             require(configured["assets"] == str(manifest) and
                     configured["storage"] == previous["storage"], "IDENTITY")
             accepted = execute(profile)
+            PRIVATE_STAGE = "final_capacity"
             final_bytes = Budget(current["storage"]).used()
             verify_temp_snapshot(previous["temp_snapshot"])
             atomic_json(private / "storage-after.private.json", {"allocated_bytes": final_bytes})
@@ -669,6 +673,14 @@ def main(argv=None):
         return_code = 0
     except BaseException as error:
         code = error.code if isinstance(error, Failure) else "INTERNAL"
+        # Only fixed stage names may leave this job. Keep exceptions private.
+        if PRIVATE_STAGE in {
+            "asset_receipt", "runner_recheck", "profile_recheck", "final_capacity",
+            "controller_identity", "envctl_doctor_preflight", "envctl_fetch",
+            "envctl_build", "envctl_doctor_runtime", "envctl_collect", "envctl_clean",
+            "envctl_accept", "envctl_export-public",
+        }:
+            print(json.dumps({"case": "HOST_QUALIFICATION_STAGE", "stage": PRIVATE_STAGE}))
         public["error_code"] = code
         read_status = error.detail if isinstance(error, Failure) and error.detail in {
             "BOOT_ID:unreadable", "BOOT_ID:missing_or_oversize", "BOOT_ID:unexpected",
