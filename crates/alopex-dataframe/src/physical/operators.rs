@@ -421,7 +421,11 @@ pub fn null_count_batches(input: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
 }
 
 /// Explode one `List<Utf8>` column and duplicate all other column values per source row.
-pub fn explode_batches(input: Vec<RecordBatch>, column: &str) -> Result<Vec<RecordBatch>> {
+pub fn explode_batches(
+    input: Vec<RecordBatch>,
+    column: &str,
+    options: crate::ExplodeOptions,
+) -> Result<Vec<RecordBatch>> {
     let mut out = Vec::with_capacity(input.len());
     for batch in input {
         let idx = batch
@@ -431,15 +435,16 @@ pub fn explode_batches(input: Vec<RecordBatch>, column: &str) -> Result<Vec<Reco
             .position(|field| field.name() == column)
             .ok_or_else(|| DataFrameError::column_not_found(column.to_string()))?;
         let lists = list_utf8_to_core(batch.column(idx))?;
-        let exploded = core_df::explode_list(&lists);
+        let exploded = core_df::explode_list_with_options(&lists, options);
         let indices = source_rows_to_indices(&exploded.source_rows)?;
+        let values = Arc::new(StringArray::from(exploded.values)) as ArrayRef;
 
         let mut arrays = Vec::with_capacity(batch.num_columns());
         let mut fields = Vec::with_capacity(batch.num_columns());
         for (col_idx, field) in batch.schema().fields().iter().enumerate() {
             if col_idx == idx {
                 fields.push(Field::new(field.name(), DataType::Utf8, true));
-                arrays.push(Arc::new(StringArray::from(exploded.values.clone())) as ArrayRef);
+                arrays.push(values.clone());
             } else {
                 fields.push(field.as_ref().clone());
                 arrays.push(

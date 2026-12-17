@@ -154,7 +154,12 @@ fn predicate_pushdown(plan: LogicalPlan) -> LogicalPlan {
         LogicalPlan::NullCount { input } => LogicalPlan::NullCount {
             input: Box::new(predicate_pushdown(*input)),
         },
-        LogicalPlan::Explode { input, column } => LogicalPlan::Explode {
+        LogicalPlan::Explode {
+            input,
+            column,
+            options,
+        } => LogicalPlan::Explode {
+            options,
             input: Box::new(predicate_pushdown(*input)),
             column,
         },
@@ -481,10 +486,15 @@ fn projection_pushdown_inner(
                 RequiredColumns::All,
             )
         }
-        LogicalPlan::Explode { input, column } => {
+        LogicalPlan::Explode {
+            input,
+            column,
+            options,
+        } => {
             let (new_input, _) = projection_pushdown_inner(*input, RequiredColumns::All);
             (
                 LogicalPlan::Explode {
+                    options,
                     input: Box::new(new_input),
                     column,
                 },
