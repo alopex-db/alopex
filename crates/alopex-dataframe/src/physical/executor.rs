@@ -92,6 +92,9 @@ impl BudgetedMaterializedExecutor {
             }
         }
 
+        if retained.is_empty() {
+            retained.push(RecordBatch::new_empty(stream.schema()));
+        }
         let dataframe = match DataFrame::from_batches(retained) {
             Ok(dataframe) => dataframe,
             Err(error) => {

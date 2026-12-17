@@ -436,6 +436,25 @@ impl PyDataFrame {
         dataframe_from_py(columns, schema, true).map(Self::new)
     }
 
+    #[pyo3(signature = (on=None, *, index=None, variable_name=None, value_name=None))]
+    fn unpivot(
+        &self,
+        on: Option<&Bound<'_, PyAny>>,
+        index: Option<&Bound<'_, PyAny>>,
+        variable_name: Option<&str>,
+        value_name: Option<&str>,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        super::dataframe_unpivot::unpivot(
+            &self.inner,
+            on,
+            index,
+            variable_name.unwrap_or("variable"),
+            value_name.unwrap_or("value"),
+        )
+        .map(|frame| Self::with_control(frame, self.control.clone()))
+    }
+
     #[getter]
     fn height(&self) -> PyResult<usize> {
         self.ensure_access()?;
@@ -564,6 +583,65 @@ impl PyDataFrame {
         Ok((self.inner.height(), self.inner.width()))
     }
 
+    /// Stable eager sorting by a named column; NULL placement is independent of direction.
+    #[pyo3(signature = (by, *, descending=false, nulls_last=false, maintain_order=false))]
+    fn sort(
+        &self,
+        by: String,
+        descending: bool,
+        nulls_last: bool,
+        maintain_order: bool,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        self.inner.schema().index_of(&by).map_err(|_| {
+            dataframe_err(alopex_dataframe::DataFrameError::column_not_found(
+                by.clone(),
+            ))
+        })?;
+        let options = alopex_dataframe::SortOptions {
+            by: vec![by],
+            descending: vec![descending],
+            nulls_last,
+            stable: maintain_order,
+        };
+        alopex_dataframe::ops::sort::sort_polars_batches(self.inner.to_arrow(), &options)
+            .and_then(DataFrame::from_batches)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
+    #[pyo3(signature = (value=None, strategy=None, limit=None, *, matches_supertype=true))]
+    fn fill_null(
+        &self,
+        value: Option<&Bound<'_, PyAny>>,
+        strategy: Option<&str>,
+        limit: Option<usize>,
+        matches_supertype: bool,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        if strategy.is_some() && value.is_some() {
+            return Err(PyValueError::new_err(
+                "cannot specify both value and strategy",
+            ));
+        }
+        if limit.is_some() && !matches!(strategy, Some("forward" | "backward")) {
+            return Err(PyValueError::new_err(
+                "limit requires forward or backward filling",
+            ));
+        }
+        reject_non_default(strategy.is_some(), "frame fill strategies")?;
+        let value =
+            value.ok_or_else(|| PyValueError::new_err("must specify a fill value or strategy"))?;
+        if value.is_instance_of::<PyBool>() || !value.is_instance_of::<pyo3::types::PyInt>() {
+            return Err(PyNotImplementedError::new_err(
+                "frame scalar fill requires an integer",
+            ));
+        }
+        super::dataframe_fill::fill_integer(&self.inner, value.extract()?, matches_supertype)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
     /// Return whether the frame contains no rows, irrespective of its schema width.
     fn is_empty(&self) -> PyResult<bool> {
         self.ensure_access()?;
@@ -644,6 +722,32 @@ impl PyDataFrame {
         })?;
         self.inner
             .explode(&column)
+            .map(|frame| Self::with_control(frame, self.control.clone()))
+            .map_err(dataframe_err)
+    }
+
+    #[pyo3(signature = (subset=None, *, keep="any", maintain_order=false))]
+    fn unique(
+        &self,
+        subset: Option<&Bound<'_, PyAny>>,
+        keep: &str,
+        maintain_order: bool,
+    ) -> PyResult<Self> {
+        self.ensure_access()?;
+        reject_non_default(!matches!(keep, "first" | "any"), "unique keep policy")?;
+        // First-seen order also satisfies the unspecified-order contract.
+        let _ = maintain_order;
+        let subset = subset
+            .map(|value| {
+                if let Ok(name) = value.extract::<String>() {
+                    Ok(vec![name])
+                } else {
+                    value.extract::<Vec<String>>()
+                }
+            })
+            .transpose()?;
+        self.inner
+            .unique(subset)
             .map(|frame| Self::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
     }
@@ -1122,6 +1226,13 @@ impl PyExpr {
         })
     }
 
+    fn n_unique(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.n_unique(),
+            control: self.control.clone(),
+        })
+    }
+
     #[pyo3(signature = (n=1, *, fill_value=None))]
     fn shift(&self, n: i64, fill_value: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
         reject_non_default(fill_value.is_some(), "shift fill_value")?;
@@ -1487,16 +1598,28 @@ impl PyLazyFrame {
         reject_non_default(!cluster_with_columns, "cluster_with_columns=False")?;
         reject_non_default(!collapse_joins, "collapse_joins=False")?;
         reject_non_default(no_optimization, "no_optimization=True")?;
-        reject_non_default(engine != "auto", "non-default collect engine")?;
+        reject_non_default(!matches!(engine, "auto" | "streaming"), "collect engine")?;
         reject_non_default(background, "background=True")?;
         reject_non_default(optimizations.is_some(), "optimizations")?;
         reject_non_default(
             _kwargs.is_some_and(|kwargs| !kwargs.is_empty()),
             "collect keyword",
         )?;
-        self.inner
-            .clone()
-            .collect()
+        let plan = self.inner.clone();
+        let result = if engine == "streaming" {
+            // Materialization retains earlier batches while the next batch is produced.
+            // The shared byte budget bounds both retained output and active operators.
+            let options = StreamOptions::default();
+            let batch_slots = options.memory_limit_bytes as usize
+                / std::mem::size_of::<arrow::record_batch::RecordBatch>();
+            plan.collect_with_options(StreamOptions {
+                max_in_flight_batches: NonZeroUsize::new(batch_slots).unwrap_or(NonZeroUsize::MIN),
+                ..options
+            })
+        } else {
+            plan.collect()
+        };
+        result
             .map(|frame| PyDataFrame::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
     }
@@ -1593,7 +1716,25 @@ pub(crate) fn py_scan_parquet(source: PathBuf) -> PyResult<PyLazyFrame> {
 /// Construct a column-reference expression for lazy DataFrame plans.
 #[pyfunction(name = "col")]
 pub(crate) fn py_col(name: String) -> PyExpr {
-    PyExpr::new(col(&name))
+    PyExpr::new(column_selector(&name))
+}
+
+fn column_selector(name: &str) -> Expr {
+    if name == "*" {
+        alopex_dataframe::all()
+    } else {
+        col(name)
+    }
+}
+
+/// Expand every input column in schema order.
+#[pyfunction(name = "all")]
+#[pyo3(signature = (*names, ignore_nulls=true))]
+pub(crate) fn py_all(names: &Bound<'_, PyTuple>, ignore_nulls: bool) -> PyResult<PyExpr> {
+    // ignore_nulls applies to named boolean reductions, not wildcard projection.
+    let _ = ignore_nulls;
+    reject_non_default(!names.is_empty(), "named boolean all reduction")?;
+    Ok(PyExpr::new(alopex_dataframe::all()))
 }
 
 /// Construct a supported scalar literal expression for lazy DataFrame plans.
@@ -1774,7 +1915,7 @@ fn expression_from_any(value: &Bound<'_, PyAny>) -> PyResult<Expr> {
         return expression.clone_inner();
     }
     if let Ok(name) = value.extract::<String>() {
-        return Ok(col(&name));
+        return Ok(column_selector(&name));
     }
     py_scalar(value).map(lit)
 }

@@ -27,6 +27,25 @@ enum SortValue {
 }
 
 pub fn sort_batches(input: Vec<RecordBatch>, options: &SortOptions) -> Result<Vec<RecordBatch>> {
+    sort_batches_with_float_order(input, options, f64::total_cmp)
+}
+
+/// Polars treats signed zeros and all NaN payloads as ties; NaNs follow finite numbers.
+pub fn sort_polars_batches(
+    input: Vec<RecordBatch>,
+    options: &SortOptions,
+) -> Result<Vec<RecordBatch>> {
+    sort_batches_with_float_order(input, options, |a, b| {
+        a.partial_cmp(b)
+            .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+    })
+}
+
+fn sort_batches_with_float_order(
+    input: Vec<RecordBatch>,
+    options: &SortOptions,
+    float_order: fn(&f64, &f64) -> Ordering,
+) -> Result<Vec<RecordBatch>> {
     let batch = concat_batches(&input)?;
     if batch.num_rows() == 0 {
         return Ok(vec![batch]);
@@ -51,7 +70,7 @@ pub fn sort_batches(input: Vec<RecordBatch>, options: &SortOptions) -> Result<Ve
         keys.push(RowKey { index: row, values });
     }
 
-    keys.sort_by(|a, b| compare_keys(a, b, &options.descending));
+    keys.sort_by(|a, b| compare_keys(a, b, options, float_order));
 
     let index_array = build_indices(keys.iter().map(|k| k.index))?;
     let mut arrays = Vec::with_capacity(batch.num_columns());
@@ -109,6 +128,8 @@ struct SortColumn {
 }
 
 enum SortColumnData {
+    Null,
+    LargeUtf8(Arc<arrow::array::LargeStringArray>),
     Boolean(Arc<BooleanArray>),
     Int8(Arc<Int8Array>),
     Int16(Arc<Int16Array>),
@@ -126,6 +147,10 @@ enum SortColumnData {
 impl SortColumn {
     fn value(&self, row: usize) -> Result<Option<SortValue>> {
         match &self.data {
+            SortColumnData::Null => Ok(None),
+            SortColumnData::LargeUtf8(array) => {
+                Ok((!array.is_null(row)).then(|| SortValue::Utf8(array.value(row).to_owned())))
+            }
             SortColumnData::Boolean(array) => {
                 if array.is_null(row) {
                     Ok(None)
@@ -226,6 +251,14 @@ fn build_sort_columns(batch: &RecordBatch, by: &[String]) -> Result<Vec<SortColu
             .ok_or_else(|| DataFrameError::column_not_found(name.clone()))?;
         let array = batch.column(idx);
         let data = match array.data_type() {
+            DataType::Null => SortColumnData::Null,
+            DataType::LargeUtf8 => SortColumnData::LargeUtf8(Arc::new(
+                array
+                    .as_any()
+                    .downcast_ref::<arrow::array::LargeStringArray>()
+                    .ok_or_else(|| DataFrameError::invalid_operation("bad LargeStringArray"))?
+                    .clone(),
+            )),
             DataType::Boolean => SortColumnData::Boolean(Arc::new(
                 array
                     .as_any()
@@ -333,15 +366,25 @@ fn build_sort_columns(batch: &RecordBatch, by: &[String]) -> Result<Vec<SortColu
     Ok(columns)
 }
 
-fn compare_keys(a: &RowKey, b: &RowKey, descending: &[bool]) -> Ordering {
+fn compare_keys(
+    a: &RowKey,
+    b: &RowKey,
+    options: &SortOptions,
+    float_order: fn(&f64, &f64) -> Ordering,
+) -> Ordering {
+    let null_order = if options.nulls_last {
+        Ordering::Greater
+    } else {
+        Ordering::Less
+    };
     for (idx, (av, bv)) in a.values.iter().zip(b.values.iter()).enumerate() {
         match (av, bv) {
             (None, None) => continue,
-            (None, Some(_)) => return Ordering::Greater,
-            (Some(_), None) => return Ordering::Less,
+            (None, Some(_)) => return null_order,
+            (Some(_), None) => return null_order.reverse(),
             (Some(av), Some(bv)) => {
-                let mut ord = compare_value(av, bv);
-                if descending[idx] {
+                let mut ord = compare_value(av, bv, float_order);
+                if options.descending[idx] {
                     ord = ord.reverse();
                 }
                 if ord != Ordering::Equal {
@@ -353,12 +396,16 @@ fn compare_keys(a: &RowKey, b: &RowKey, descending: &[bool]) -> Ordering {
     Ordering::Equal
 }
 
-fn compare_value(a: &SortValue, b: &SortValue) -> Ordering {
+fn compare_value(
+    a: &SortValue,
+    b: &SortValue,
+    float_order: fn(&f64, &f64) -> Ordering,
+) -> Ordering {
     match (a, b) {
         (SortValue::Boolean(a), SortValue::Boolean(b)) => a.cmp(b),
         (SortValue::Signed(a), SortValue::Signed(b)) => a.cmp(b),
         (SortValue::Unsigned(a), SortValue::Unsigned(b)) => a.cmp(b),
-        (SortValue::Float64(a), SortValue::Float64(b)) => a.total_cmp(b),
+        (SortValue::Float64(a), SortValue::Float64(b)) => float_order(a, b),
         (SortValue::Utf8(a), SortValue::Utf8(b)) => a.cmp(b),
         _ => Ordering::Equal,
     }

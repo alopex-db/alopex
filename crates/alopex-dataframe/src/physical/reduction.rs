@@ -135,6 +135,11 @@ pub(super) fn reduce(func: AggFunc, chunks: &[ArrayRef]) -> Result<ArrayRef> {
     if matches!(func, AggFunc::Min | AggFunc::Max) {
         return extreme(dtype, chunks, func);
     }
+    if func == AggFunc::NUnique {
+        return Ok(Arc::new(UInt32Array::from(vec![
+            crate::ops::unique::distinct_count(chunks)?,
+        ])));
+    }
     if func == AggFunc::NullCount {
         let nulls: usize = chunks.iter().map(|a| a.logical_null_count()).sum();
         let count = u32::try_from(nulls)
