@@ -169,9 +169,9 @@ dependencies = [
 
 [[package]]
 name = "alopex-cli"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-embedded",
  "alopex-server",
  "alopex-sql",
@@ -221,13 +221,13 @@ dependencies = [
 
 [[package]]
 name = "alopex-cluster"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "alopex-chirps-core",
  "alopex-chirps-gossip-swim",
  "alopex-chirps-raft-storage",
  "alopex-chirps-transport-quic",
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-sql",
  "serde",
  "serde_json",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "alopex-core"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "alopex-dataframe",
  "alopex-sql",
@@ -297,9 +297,9 @@ dependencies = [
 
 [[package]]
 name = "alopex-dataframe"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "arrow",
  "arrow-csv",
  "chrono",
@@ -315,10 +315,10 @@ dependencies = [
 
 [[package]]
 name = "alopex-embedded"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "alopex-cluster",
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-dataframe",
  "alopex-sql",
  "arrow",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "alopex-fts-japanese"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "lindera",
  "sha2",
@@ -354,17 +354,17 @@ dependencies = [
 name = "alopex-functional"
 version = "0.0.0"
 dependencies = [
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-sql",
  "tempfile",
 ]
 
 [[package]]
 name = "alopex-py"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "alopex-cluster",
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-dataframe",
  "alopex-embedded",
  "alopex-sql",
@@ -381,11 +381,11 @@ dependencies = [
 
 [[package]]
 name = "alopex-server"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "alopex-cli",
  "alopex-cluster",
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-embedded",
  "alopex-sql",
  "anyhow",
@@ -430,9 +430,9 @@ dependencies = [
 
 [[package]]
 name = "alopex-sql"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",

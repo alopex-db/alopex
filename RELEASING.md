@@ -202,8 +202,13 @@ RC タグ（`vX.Y.Z-rc.N`）:
 
 ### 1. 候補ブランチを作る
 
-main から `integration/vX.Y.Z-candidate` を専用の worktree で作り、
-`Cargo.toml` の `[workspace.package].version` と workspace 内の依存版を更新する。
+main から `integration/vX.Y.Z-candidate` を専用の worktree で作る。
+候補ブランチ作成時の最初のコミットで、`Cargo.toml` の `[workspace.package].version` を
+次版 `X.Y.Z` に上げ、workspace 内の依存版と対応する lockfile を揃える。
+版上げ後は `cargo metadata --locked --all-features --format-version 1` で依存グラフ全体を解決し、
+lockfile 内の版付き依存参照も更新されていることを確認する。
+CI は候補ブランチへの push と、そのブランチをマージ先とする PR の両方で、
+ブランチ名の版と workspace の版が一致することを検査する。
 project root は `main` のまま固定する。
 
 ```bash
@@ -212,7 +217,8 @@ git fetch origin
 git worktree add ".wt/v${VERSION}-candidate" -b "integration/v${VERSION}-candidate" origin/main
 ```
 
-改修の PR はこの候補ブランチへマージする。main へはマージしない。
+版上げ後、この候補ブランチへ改修の PR をマージする。版番号は配布物の内容とハッシュに影響するため、
+配布物の生成・計測・認定には、次版を含む固定済みの候補 SHA を使用する。
 
 ### 2. 公開する SHA を固定する
 

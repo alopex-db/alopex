@@ -38,7 +38,7 @@ class V07GateContractTests(unittest.TestCase):
             self.assertEqual(current.returncode, 0, current.stdout + current.stderr)
 
             (root / "Cargo.toml").write_text(
-                cargo.replace('version = "0.8.17"', 'version = "0.8.16"', 1),
+                '[workspace.package]\nversion = "0.8.16"\n',
                 encoding="utf-8",
             )
             legacy = check()
