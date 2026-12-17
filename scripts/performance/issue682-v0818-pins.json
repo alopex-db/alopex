@@ -1,0 +1,12 @@
+{
+  "before": {
+    "commit": "d995c550152e734ce821eb3de93180b533aad2f7",
+    "tree": "09a42bade3400f91836a59ba3104a3dd907704b3",
+    "lock": "1679161e7f92fc40f8813cbbf1e9330dfa8796beefeb2317f815f31bf761b501"
+  },
+  "candidate": {
+    "commit": "419f668e8c2aee43d71490e5b2cb68807e3cc6ce",
+    "tree": "3a2de097723e8b9c2498d4eb9a23ceddcae502c6",
+    "lock": "eabd4de5e8e5d52bcb9aefffaceb4ea4f1ef2b50bb9e1def5e2b6252cdc3ca6e"
+  }
+}

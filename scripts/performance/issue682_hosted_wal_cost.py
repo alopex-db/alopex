@@ -72,7 +72,7 @@ TARGET = "x86_64-unknown-linux-gnu"
 PARSER_CONTRACT_VERSION = "0.28.0"
 RUST_VERSION = "1.90.0"
 PARSER_SCRATCH = Path(
-    "/tmp/alopex-nim-parser-v0.8.17-contract-0.28.0-" + TARGET
+    f"/tmp/alopex-nim-parser-v{parser_stage.manifest.REQUIRED_ALOPEX_VERSION}-contract-{PARSER_CONTRACT_VERSION}-{TARGET}"
 )
 BASH = Path("/usr/bin/bash")
 PYTHON = Path("/usr/bin/python3")

@@ -142,7 +142,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn("GIT_CONFIG_NOSYSTEM", steps[1]["run"])
         self.assertIn("HEAD^{tree}", steps[1]["run"])
         self.assertEqual(steps[2]["timeout-minutes"], 75)
-        self.assertIn("args=(--candidate-head)", steps[2]["run"])
+        self.assertIn("args=(--pins-file scripts/performance/issue682-v0818-pins.json)", steps[2]["run"])
         self.assertIn(
             'python3 -B scripts/performance/issue682_hosted_wal_cost.py "${args[@]}"',
             steps[2]["run"],
@@ -152,7 +152,7 @@ class CiWorkflowContractTests(unittest.TestCase):
             steps[2]["run"],
         )
         self.assertEqual(steps[3]["if"], "${{ success() && inputs.wal_quick == '' }}")
-        self.assertIn("audit_wal_public_export.py --candidate-head", steps[3]["run"])
+        self.assertIn("audit_wal_public_export.py --pins-file scripts/performance/issue682-v0818-pins.json", steps[3]["run"])
         self.assertEqual(
             steps[3]["env"],
             {

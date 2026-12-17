@@ -19,7 +19,7 @@ import parser_asset_manifest as manifest
 
 
 TARGET = "x86_64-unknown-linux-gnu"
-STEM = "alopex-parser-v0.8.17-contract-0.28.0-" + TARGET
+STEM = manifest.archive_stem(manifest.REQUIRED_ALOPEX_VERSION, "0.28.0", TARGET)
 ROOT_NAME = "parser-input"
 
 
@@ -79,7 +79,7 @@ def stage_parser(archive_dir, destination_parent, guard):
         manifest.validate_record_shape(record)
         expected_record_digest = hashlib.sha256(record_raw).hexdigest()
         require(record["target"] == TARGET and
-                record["alopex_version"] == "0.8.17" and
+                record["alopex_version"] == manifest.REQUIRED_ALOPEX_VERSION and
                 record["contract_version"] == "0.28.0")
         raw = _owned_file(asset_path, manifest.MAX_ARCHIVE_BYTES)
         require(len(raw) == record["archive"]["size"] and
