@@ -1884,9 +1884,11 @@ jobs:
               raise SystemExit("S04_PEER_LIFETIME_UNVERIFIED")
           if peer.get("status") != "peer_executable_observed":
               import s04_launch_identity
-              if s04_launch_identity.observe(peer):
+              launch = s04_launch_identity.observe(peer)
+              if launch == "verified":
                   print("S04_PEER_LAUNCH_IDENTITY_OBSERVED")
                   raise SystemExit(0)
+              print("S04_LAUNCH_CHECK", launch, flush=True)
               stage = peer.get("executable_error_stage")
               if stage not in {"open", "fstat", "read", "stat", "readlink", "stat_after_readlink"}:
                   stage = "unknown"
