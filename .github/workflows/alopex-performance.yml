@@ -1900,6 +1900,30 @@ jobs:
               raise SystemExit(f"S04_PEER_EXECUTABLE_UNVERIFIED {stage} {reason}")
           print("S04_PEER_IDENTITY_OBSERVED")
           PYTHON
+      - name: Acquire pinned before build for the begin comparison
+        if: success() && inputs.s04_capture_mode
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: alopex-db/alopex
+          run-id: 49257184228
+          artifact-ids: 16739635992
+          merge-multiple: true
+          path: ${{ runner.temp }}/alopex-684-before
+      - name: Verify both builds and the 54-cell begin plan
+        if: success() && inputs.s04_capture_mode
+        run: |
+          set -eu
+          git fetch --no-tags --depth=1 --filter=blob:none origin b5ad28540edcd8aacb91ff0d2d3dae8f4fd873bf 419f668e8c2aee43d71490e5b2cb68807e3cc6ce
+          python3 -B scripts/ops/linux_begin_pair.py prepare \
+            --candidate-source 419f668e8c2aee43d71490e5b2cb68807e3cc6ce \
+            --before-manifest "$RUNNER_TEMP/alopex-684-before/assets/assets.json" \
+            --before-sha256 bac11edf712aeb7960c28b081b50b088223deb9f5a34ca1053945cd1d9a66b4e \
+            --candidate-manifest "$RUNNER_TEMP/alopex-804-candidate/assets/assets.json" \
+            --candidate-sha256 20c601bc7e5568327dd3c1c1e9853caecb54376cd92a298a19b8c72d7a6bb1d9 \
+            --output "$RUNNER_TEMP/alopex-684-pair.json"
+          echo "bf84f7f35d79a1ad8ee411ae7220f928f35ca0cca919114d2e0b65cd0c8b9f5c  $RUNNER_TEMP/alopex-684-pair.json" | sha256sum --check --status
+          echo S04_PAIR_54_PREPARED
       - name: Compare four independent server/client SQL cases
         if: inputs.sql_four_case_mode
         id: matrix
