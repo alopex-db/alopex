@@ -43,19 +43,19 @@
           "path": "deps/libpython3.12-minimal_3.12.3-1ubuntu0.17_amd64.deb",
           "sha256": "d646ad7112b5adec21ba0e1af015f04ae8ca7f5efdc619622547dd6673c4c14b",
           "size": 838536,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/p/python3.12/libpython3.12-minimal_3.12.3-1ubuntu0.17_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/p/python3.12/libpython3.12-minimal_3.12.3-1ubuntu0.17_amd64.deb"
         },
         {
           "path": "deps/libexpat1_2.6.1-2ubuntu0.6_amd64.deb",
           "sha256": "494b8e672f722130c6bca6a7bc4cc31a43ca891a31d60d868bfdd699a3c20b13",
           "size": 98940,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.6_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/e/expat/libexpat1_2.6.1-2ubuntu0.6_amd64.deb"
         },
         {
           "path": "deps/python3.12-minimal_3.12.3-1ubuntu0.17_amd64.deb",
           "sha256": "d452689b9660845345a4c3e05e4ad82c082d5474e04031b7aa47f1a6d5610a6e",
           "size": 2334634,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/p/python3.12/python3.12-minimal_3.12.3-1ubuntu0.17_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/p/python3.12/python3.12-minimal_3.12.3-1ubuntu0.17_amd64.deb"
         },
         {
           "path": "deps/python3-minimal_3.12.3-0ubuntu2.1_amd64.deb",
@@ -79,7 +79,7 @@
           "path": "deps/tzdata_2026e-0ubuntu0.24.04.1_all.deb",
           "sha256": "2f6794a7f31753fc947d9ac02ff03ea46510f34864f9d132a93d7b105e3c4447",
           "size": 282136,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/t/tzdata/tzdata_2026e-0ubuntu0.24.04.1_all.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/t/tzdata/tzdata_2026e-0ubuntu0.24.04.1_all.deb"
         },
         {
           "path": "deps/readline-common_8.2-4build1_all.deb",
@@ -97,19 +97,19 @@
           "path": "deps/libsqlite3-0_3.45.1-1ubuntu2.9_amd64.deb",
           "sha256": "e04c9d3cf7d0fc4d63332bea2395280550a0b5daef35d19c3c079fc2e96a92e5",
           "size": 701804,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/s/sqlite3/libsqlite3-0_3.45.1-1ubuntu2.9_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/s/sqlite3/libsqlite3-0_3.45.1-1ubuntu2.9_amd64.deb"
         },
         {
           "path": "deps/libpython3.12-stdlib_3.12.3-1ubuntu0.17_amd64.deb",
           "sha256": "45d3f530ba1f9d6e879ad46b92046fabab13fe50a82450e4f65557a3bbad1489",
           "size": 2070530,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/p/python3.12/libpython3.12-stdlib_3.12.3-1ubuntu0.17_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/p/python3.12/libpython3.12-stdlib_3.12.3-1ubuntu0.17_amd64.deb"
         },
         {
           "path": "deps/python3.12_3.12.3-1ubuntu0.17_amd64.deb",
           "sha256": "6745c9463432e619d7402b117ad4ac86c31dcd3999ba20daa9e395f6f9909d86",
           "size": 650732,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/p/python3.12/python3.12_3.12.3-1ubuntu0.17_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/p/python3.12/python3.12_3.12.3-1ubuntu0.17_amd64.deb"
         },
         {
           "path": "deps/libpython3-stdlib_3.12.3-0ubuntu2.1_amd64.deb",
@@ -169,7 +169,7 @@
           "path": "deps/openssl_3.0.13-0ubuntu3.16_amd64.deb",
           "sha256": "675b84971ffd4467707008c25ef7520f90ea7c23ef27b7a76b0dccf1d7c4dc3f",
           "size": 1003702,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/o/openssl/openssl_3.0.13-0ubuntu3.16_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/o/openssl/openssl_3.0.13-0ubuntu3.16_amd64.deb"
         },
         {
           "path": "deps/ssl-cert_1.1.2ubuntu1_all.deb",
@@ -193,7 +193,7 @@
           "path": "deps/libelf1t64_0.190-1.1ubuntu0.1_amd64.deb",
           "sha256": "b4aee123a37472d213647594b4f7d4a0d13615b0ca2a6fd33926b768d6b232c2",
           "size": 57810,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/e/elfutils/libelf1t64_0.190-1.1ubuntu0.1_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/e/elfutils/libelf1t64_0.190-1.1ubuntu0.1_amd64.deb"
         },
         {
           "path": "deps/libbpf1_1%3a1.3.0-2build2_amd64.deb",
@@ -241,13 +241,13 @@
           "path": "deps/libkrb5support0_1.20.1-6ubuntu2.10_amd64.deb",
           "sha256": "9224ede3246a82a845ea97652ecfae57f88e8d8f520d8a186f9157167574fb34",
           "size": 34942,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/k/krb5/libkrb5support0_1.20.1-6ubuntu2.10_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/k/krb5/libkrb5support0_1.20.1-6ubuntu2.10_amd64.deb"
         },
         {
           "path": "deps/libk5crypto3_1.20.1-6ubuntu2.10_amd64.deb",
           "sha256": "273f7cc95a68d927d7f71c3e78b7717a16a8d86e646a206bae7bf797150ae9db",
           "size": 81944,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/k/krb5/libk5crypto3_1.20.1-6ubuntu2.10_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/k/krb5/libk5crypto3_1.20.1-6ubuntu2.10_amd64.deb"
         },
         {
           "path": "deps/libkeyutils1_1.6.3-3build1_amd64.deb",
@@ -259,19 +259,19 @@
           "path": "deps/libkrb5-3_1.20.1-6ubuntu2.10_amd64.deb",
           "sha256": "60b48c5a3233f1d8caba30d6573edc8e131911ab6d63adcd664f7cbe62708362",
           "size": 347568,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/k/krb5/libkrb5-3_1.20.1-6ubuntu2.10_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/k/krb5/libkrb5-3_1.20.1-6ubuntu2.10_amd64.deb"
         },
         {
           "path": "deps/libgssapi-krb5-2_1.20.1-6ubuntu2.10_amd64.deb",
           "sha256": "0d4a0187bcdbbe3e6a10bfa574100087d12052d0d0ef28614fd6210021c587b2",
           "size": 142830,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/k/krb5/libgssapi-krb5-2_1.20.1-6ubuntu2.10_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/k/krb5/libgssapi-krb5-2_1.20.1-6ubuntu2.10_amd64.deb"
         },
         {
           "path": "deps/libicu74_74.2-1ubuntu3.1_amd64.deb",
           "sha256": "c9a70989678660eed9a1e904c74fa043da8bec8e2036856fc16e31ced79b04f8",
           "size": 10860078,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/i/icu/libicu74_74.2-1ubuntu3.1_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/i/icu/libicu74_74.2-1ubuntu3.1_amd64.deb"
         },
         {
           "path": "deps/libxml2_2.9.14+dfsg-1.3ubuntu3.10_amd64.deb",
@@ -307,13 +307,13 @@
           "path": "deps/libsasl2-modules-db_2.1.28+dfsg1-5ubuntu3.1_amd64.deb",
           "sha256": "1f13548b1774cd9c70c50b8c3267204a101334a4d2f979338896ba5a4c6f81b8",
           "size": 20354,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/c/cyrus-sasl2/libsasl2-modules-db_2.1.28%2bdfsg1-5ubuntu3.1_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/c/cyrus-sasl2/libsasl2-modules-db_2.1.28%2bdfsg1-5ubuntu3.1_amd64.deb"
         },
         {
           "path": "deps/libsasl2-2_2.1.28+dfsg1-5ubuntu3.1_amd64.deb",
           "sha256": "eda097f98dcb3a08b9ce157d6191d140e4885c1cba47b683c94b8ca45e88f458",
           "size": 53194,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28%2bdfsg1-5ubuntu3.1_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28%2bdfsg1-5ubuntu3.1_amd64.deb"
         },
         {
           "path": "deps/libldap2_2.6.10+dfsg-0ubuntu0.24.04.1_amd64.deb",
@@ -367,7 +367,7 @@
           "path": "deps/python3.12-venv_3.12.3-1ubuntu0.17_amd64.deb",
           "sha256": "b8d4bfea3df63945b6a202bd0773caf7727dde86d2df91df6e88a8ccf7c18b7e",
           "size": 5684,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/universe/p/python3.12/python3.12-venv_3.12.3-1ubuntu0.17_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/universe/p/python3.12/python3.12-venv_3.12.3-1ubuntu0.17_amd64.deb"
         },
         {
           "path": "wheelhouse/psycopg-3.2.10-py3-none-any.whl",
