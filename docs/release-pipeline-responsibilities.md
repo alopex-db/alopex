@@ -2,6 +2,13 @@
 
 ## Target invariant and source of truth
 
+The first commit on a new `integration/vX.Y.Z-candidate` branch sets the root
+Cargo workspace version to `X.Y.Z` and updates the workspace dependencies and
+lockfiles. Development CI checks the destination branch version on pushes and
+pull requests. After integrating the intended changes, freeze the product SHA.
+Build, measure and qualify distributions from that versioned source and record
+their digests. A subsequent version change requires a new SHA and qualification.
+
 The release identity is an exact commit SHA, never branch membership. Development
 CI and Extended Verification produce machine-readable evidence for that SHA. An
 immutable `vX.Y.Z-rc.N` tag binds the SHA to qualified bytes listed in

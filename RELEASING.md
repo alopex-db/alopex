@@ -205,6 +205,8 @@ RC タグ（`vX.Y.Z-rc.N`）:
 main から `integration/vX.Y.Z-candidate` を専用の worktree で作る。
 候補ブランチ作成時の最初のコミットで、`Cargo.toml` の `[workspace.package].version` を
 次版 `X.Y.Z` に上げ、workspace 内の依存版と対応する lockfile を揃える。
+CI は候補ブランチへの push と、そのブランチをマージ先とする PR の両方で、
+ブランチ名の版と workspace の版が一致することを検査する。
 project root は `main` のまま固定する。
 
 ```bash
