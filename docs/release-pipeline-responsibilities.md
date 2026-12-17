@@ -47,6 +47,7 @@ original run/attempt and verifier identity.
 |---|---|---|
 | `published-main-reuse.yml:proof` | Development CI | exact source and public release proof, or false on other events |
 | `alopex-cli.yml:release-reuse` | Development CI | source-bound published-main reuse decision or false on other events |
+| `alopex-cli.yml:domain-scope` | Development CI | source-bound CLI native matrix selection; test-only changes skip the target matrix |
 | `alopex-cli.yml:cli-check` | Development CI | exact-SHA CLI compile/lint result |
 | `alopex-cli.yml:functional-tests` | Development CI | exact-SHA CLI behavior result |
 | `alopex-cli.yml:streaming-fallback-test` | Development CI | exact-SHA execution-path result |
@@ -72,6 +73,7 @@ original run/attempt and verifier identity.
 | `alopex-py-release.yml:final-release-join` | Stable Delivery | publication identity join |
 | `alopex-py.yml:rust-check` | Development CI | exact-SHA binding lint result |
 | `alopex-py.yml:release-reuse` | Development CI | source-bound published-main reuse decision or false on other events |
+| `alopex-py.yml:domain-scope` | Development CI | source-bound Python native matrix selection; Python test-only changes skip target builds |
 | `alopex-py.yml:test` | Development CI | exact-SHA binding behavior result |
 | `alopex-py.yml:polars-test` | Development CI | exact-SHA Polars compatibility result |
 | `alopex-py.yml:server-e2e` | Development CI | exact-SHA client/server behavior result |
@@ -81,7 +83,7 @@ original run/attempt and verifier identity.
 | `ci.yml:scope` | Development CI | exact-SHA change classification |
 | `ci.yml:release-reuse` | Development CI | source-bound published-main reuse decision or false on other events |
 | `ci.yml:process-checks` | Development CI | exact-SHA process format, link, workflow, and harness contracts |
-| `ci.yml:pr-owner` | Development CI | declared package or build domain PR tests and affected local consumers |
+| `ci.yml:pr-owner` | Development CI | declared component's Rust, Nim or Python tests and affected local consumers on PR or focused main push |
 | `ci.yml:hnsw-contract` | Development CI | exact-SHA bounded HNSW public harness contract tests |
 | `ci.yml:fmt` | Development CI | exact-SHA formatting result |
 | `ci.yml:formal` | Development CI | exact-SHA bounded model result |
@@ -127,6 +129,7 @@ original run/attempt and verifier identity.
 | `public-release-verification.yml:notify-publication-failure` | Stable Delivery | report-publication failure notification |
 | `public-release-verification.yml:notify-scheduled-failure` | Post-release Verification | scheduled public-package scenario failure notification |
 | `release-process.yml:contract` | Development CI | workflow contract tests |
+| `release-process.yml:nim-tests` | Development CI | changed Nim parser test cases and harness on the exact source |
 | `release-process.yml:release-reuse` | Development CI | source-bound published-main reuse decision or false on other events |
 | `test-env.yml:contracts` | Development CI | tiny container-controller and observer regressions; no image builds or load tests |
 | `release-process.yml:parser-host` | Development CI | four native hosts: parser regression tests, real shared/static archives, strict target verification and native load smoke |

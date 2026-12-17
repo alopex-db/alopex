@@ -1,75 +1,48 @@
 #!/usr/bin/env python3
-"""Select native parser checks from their inputs, defaulting to checks on doubt."""
+"""Select Nim tests and native asset builds from source-bound component roles."""
 
 from __future__ import annotations
 
 import argparse
-import re
+from pathlib import Path
 import subprocess
 import sys
-from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PARSER_FILES = {
-    "Cargo.toml",  # The archive identity includes the workspace version.
-    ".github/workflows/release-process.yml",
-    "scripts/build-nim-parser.sh",
-    "scripts/release/parser_asset_manifest.py",
-    "scripts/release/tests/test_parser_asset_manifest.py",
-    "scripts/release/tests/host_tools.py",
-    "scripts/release/classify_parser_changes.py",
-    "scripts/release/tests/test_classify_parser_changes.py",
-}
-PARSER_PREFIXES = (
-    "crates/alopex-sql/nim-sql-parser/",
-    ".github/actions/setup-nim-parser-toolchain/",
-)
+sys.path.insert(0, str(ROOT))
+from scripts.ci.select_verification_domains import select  # noqa: E402
 
 
-def needs_native_parser(base: str, head: str, repository: Path = ROOT) -> bool:
-    """Use both rename sides; unavailable or empty comparisons run all hosts."""
-    try:
-        for commit in (base, head):
-            if not re.fullmatch(r"[0-9a-f]{40}", commit):
-                return True
-            subprocess.run(
-                ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
-                cwd=repository,
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        paths = subprocess.check_output(
-            ["git", "diff", "--no-renames", "--name-only", "-z", base, head],
-            cwd=repository,
-            stderr=subprocess.DEVNULL,
-        ).split(b"\0")[:-1]
-    except (OSError, subprocess.CalledProcessError):
-        return True
-    return not paths or any(
-        path.decode("utf-8", errors="surrogateescape") in PARSER_FILES
-        or path.decode("utf-8", errors="surrogateescape").startswith(PARSER_PREFIXES)
-        for path in paths
-    )
+def selected(base: str, head: str, event: str, ref: str, repo: Path = ROOT) -> dict[str, bool]:
+    if event not in {"push", "pull_request"}:
+        raise ValueError(f"unsupported event: {event}")
+    if event == "push" and ref.startswith(("refs/heads/integration/", "refs/heads/release/")):
+        return {"native_assets": True, "nim_tests": True, "contracts": True}
+    scope = select(repo, base, head)
+    nim_change = "nim-parser" in set(scope["products"] + scope["builds"])
+    return {
+        "native_assets": event == "push" and ref == "refs/heads/main" and nim_change,
+        "nim_tests": scope["nim_owner"],
+        "contracts": bool(set(scope["domains"]) & {"release", "ci", "test:release"}),
+    }
 
 
-def main() -> None:
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base")
     parser.add_argument("head")
+    parser.add_argument("--event", required=True)
+    parser.add_argument("--ref", required=True)
     args = parser.parse_args()
-    required = needs_native_parser(args.base, args.head)
-    print(f"parser={str(required).lower()}")
-    print(
-        "Native parser checks: "
-        + (
-            "required (changed inputs or unavailable comparison)"
-            if required
-            else "skipped (inputs unchanged)"
-        ),
-        file=sys.stderr,
-    )
+    try:
+        decisions = selected(args.base, args.head, args.event, args.ref)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"Nim owner selection failed: {error}", file=sys.stderr)
+        return 1
+    for name, value in decisions.items():
+        print(f"{name}={str(value).lower()}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

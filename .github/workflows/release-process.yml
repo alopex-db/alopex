@@ -50,11 +50,13 @@ jobs:
     name: Delivery workflow contract
     runs-on: ubuntu-latest
     outputs:
-      parser: ${{ steps.parser-scope.outputs.parser }}
+      native_assets: ${{ steps.parser-scope.outputs.native_assets }}
+      nim_tests: ${{ steps.parser-scope.outputs.nim_tests }}
+      contracts: ${{ steps.parser-scope.outputs.contracts }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
       - name: Classify native parser inputs
         id: parser-scope
         env:
@@ -68,21 +70,43 @@ jobs:
           fi
           if [[ "${base_sha}" =~ ^[0-9a-f]{40}$ &&
                 "${base_sha}" != '0000000000000000000000000000000000000000' ]]; then
-            if ! git fetch --no-tags --depth=1 origin "${base_sha}"; then
+            if ! git fetch --no-tags origin "${base_sha}"; then
               echo 'Base fetch failed; native parser checks are required.' >&2
-              echo 'parser=true' >> "${GITHUB_OUTPUT}"
+              echo 'native_assets=true' >> "${GITHUB_OUTPUT}"
+              echo 'nim_tests=true' >> "${GITHUB_OUTPUT}"
+              echo 'contracts=true' >> "${GITHUB_OUTPUT}"
               exit 0
             fi
           fi
           python3 scripts/release/classify_parser_changes.py \
-            "${base_sha}" "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+            "${base_sha}" "${GITHUB_SHA}" \
+            --event "${EVENT_NAME}" --ref "${GITHUB_REF}" >> "${GITHUB_OUTPUT}"
       - name: Verify workflow and report contracts
+        if: steps.parser-scope.outputs.contracts == 'true'
         run: bash scripts/ci/run-verification.sh contracts
+      - name: Verify Nim owner routing contract
+        if: steps.parser-scope.outputs.contracts != 'true'
+        run: |
+          python3 -m unittest \
+            scripts.release.tests.test_classify_parser_changes \
+            scripts.release.tests.test_parser_asset_manifest \
+            scripts.release.tests.test_parser_build_cleanup
+
+  nim-tests:
+    name: Nim parser test owner
+    needs: [contract, release-reuse]
+    if: ${{ !cancelled() && needs.contract.result == 'success' && needs.contract.outputs.nim_tests == 'true' && needs.release-reuse.outputs.reuse != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-nim-parser-toolchain
+      - name: Run Nim parser test cases and harness
+        run: bash scripts/test-nim-parser.sh --backend host
 
   parser-host:
     name: Parser asset host contract (${{ matrix.os }})
     needs: [contract, release-reuse]
-    if: ${{ !cancelled() && needs.contract.result == 'success' && needs.contract.outputs.parser == 'true' && needs.release-reuse.outputs.reuse != 'true' }}
+    if: ${{ !cancelled() && needs.contract.result == 'success' && needs.contract.outputs.native_assets == 'true' && needs.release-reuse.outputs.reuse != 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -99,11 +123,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Verify native parser archive and cleanup behavior
-        shell: bash
-        run: python -m unittest scripts.release.tests.test_parser_asset_manifest
-      - name: Verify bounded Python release orchestration
-        run: python -m unittest scripts.release.tests.test_python_rc_storage scripts.release.tests.test_python_parquet_qualification scripts.release.tests.test_python_rc_staging_contract
       - name: Setup exact Nim parser toolchain
         uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build real native parser assets
@@ -152,7 +171,7 @@ jobs:
   parser-manifest:
     name: Primary parser development assets
     needs: [contract, parser-host, release-reuse]
-    if: ${{ !cancelled() && needs.contract.result == 'success' && needs.parser-host.result == 'success' && needs.contract.outputs.parser == 'true' && needs.release-reuse.outputs.reuse != 'true' }}
+    if: ${{ !cancelled() && needs.contract.result == 'success' && needs.parser-host.result == 'success' && needs.contract.outputs.native_assets == 'true' && needs.release-reuse.outputs.reuse != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

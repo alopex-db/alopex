@@ -10,23 +10,33 @@ PRODUCT = ('fmt', 'formal', 'clippy', 'build')
 JOBS = ('release-reuse', 'scope', 'process-checks', 'pr-owner', 'hnsw-contract', 'security-audit') + PRODUCT + HEAVY
 
 
+def has_ci_owner(domains):
+    return any(value.startswith(('product:', 'test:', 'harness:', 'build:'))
+               and value not in {'test:ci', 'test:release'}
+               and value.split(':', 1)[1] != 'nim-parser' for value in domains)
+
+
 def expected_results(event, production, security, hnsw, ref='refs/heads/main',
-                     pr_product='false', pr_process='true'):
+                     owner=None, process=None):
     if event not in ('push', 'pull_request', 'workflow_dispatch'):
         raise ValueError('unsupported event')
     if any(value not in ('true', 'false') for value in (production, security, hnsw)):
         raise ValueError('unknown scope')
-    if any(value not in ('true', 'false') for value in (pr_product, pr_process)):
-        raise ValueError('unknown PR ownership')
     if event == 'pull_request' and production != 'false':
         raise ValueError('PR must use owner selection instead of full product matrix')
     if event == 'workflow_dispatch' and production != 'true':
         raise ValueError('composition must run full verification')
+    if owner is None:
+        owner = 'false'
+    if process is None:
+        process = 'true' if event == 'pull_request' or production == 'false' else 'false'
+    if owner not in ('true', 'false') or process not in ('true', 'false'):
+        raise ValueError('unknown component ownership')
     result = dict.fromkeys(JOBS, 'skipped')
     result['release-reuse'] = 'success'
     result['scope'] = 'success'
-    result['process-checks'] = 'success' if (pr_process == 'true' if event == 'pull_request' else production == 'false') else 'skipped'
-    result['pr-owner'] = 'success' if event == 'pull_request' and pr_product == 'true' else 'skipped'
+    result['process-checks'] = 'success' if process == 'true' else 'skipped'
+    result['pr-owner'] = 'success' if owner == 'true' and (event == 'pull_request' or production == 'false') else 'skipped'
     result['hnsw-contract'] = 'success' if hnsw == 'true' else 'skipped'
     result['security-audit'] = 'success' if security == 'true' else 'skipped'
     if production == 'true':
@@ -40,9 +50,11 @@ def expected_results(event, production, security, hnsw, ref='refs/heads/main',
 def validate(needs, event, source_sha=None, ref='refs/heads/main'):
     try:
         scope = needs['scope']['outputs']
-        pr_product = scope['pr_product']
-        pr_process = scope['pr_process']
-        if pr_product not in ('true', 'false') or pr_process not in ('true', 'false'):
+        if scope['event_name'] != event:
+            return False
+        owner = scope['owner']
+        process = scope['process']
+        if owner not in ('true', 'false') or process not in ('true', 'false'):
             return False
         if event == 'pull_request':
             domains = json.loads(scope['domains'])
@@ -51,14 +63,30 @@ def validate(needs, event, source_sha=None, ref='refs/heads/main'):
                 not isinstance(domains, list) or not isinstance(packages, list)
                 or len(domains) != len(set(domains)) or len(packages) != len(set(packages))
                 or not domains or not all(isinstance(item, str) for item in domains + packages)
-                or (pr_product == 'true') != (bool(packages) or 'build' in domains)
-                or (pr_process == 'true') != bool(set(domains) & {'ci', 'release', 'docs', 'harness', 'security'})
+                or (owner == 'true') != has_ci_owner(domains)
+                or (process == 'true') != bool(set(domains) & {'ci', 'release', 'docs', 'harness', 'security', 'test:ci', 'test:release'})
+                or {value.removeprefix('crate:') for value in domains if value.startswith('crate:')
+                    and any(role in domains for role in (value.replace('crate:', 'product:'),
+                                                         value.replace('crate:', 'test:'),
+                                                         value.replace('crate:', 'harness:'),
+                                                         value.replace('crate:', 'build:')))} - set(packages)
                 or (scope['security'] == 'true') != ('security' in domains)
                 or scope['production'] != 'false' or scope['raw_production'] != 'false'
             ):
                 return False
-        elif pr_product != 'false' or pr_process != 'false' or scope['packages'] != '[]' or scope['domains'] != '[]':
-            return False
+        elif event != 'push' or ref != 'refs/heads/main':
+            if owner != 'false' or process != 'false' or scope['packages'] != '[]' or scope['domains'] != '[]':
+                return False
+        elif needs['release-reuse'].get('outputs', {}).get('reuse') == 'true':
+            if owner != 'false' or process != 'true' or scope['packages'] != '[]' or scope['domains'] != '[]':
+                return False
+        else:
+            domains = json.loads(scope['domains'])
+            packages = json.loads(scope['packages'])
+            if (not domains or len(domains) != len(set(domains)) or
+                    (owner == 'true') != has_ci_owner(domains) or
+                    (process == 'true') != bool(set(domains) & {'ci', 'release', 'docs', 'harness', 'security', 'test:ci', 'test:release'})):
+                return False
         if source_sha is not None and scope['source_sha'] != source_sha:
             return False
         release_job = needs['release-reuse']
@@ -83,7 +111,7 @@ def validate(needs, event, source_sha=None, ref='refs/heads/main'):
         elif event != 'workflow_dispatch' and scope['raw_production'] != scope['production']:
             return False
         expected = expected_results(event, scope['production'], scope['security'], scope['hnsw_contract'],
-                                    ref, pr_product, pr_process)
+                                    ref, owner, process)
         return set(needs) == set(expected) and all(needs[job]['result'] == result for job, result in expected.items())
     except (KeyError, TypeError, ValueError):
         return False

@@ -57,10 +57,34 @@ jobs:
       before: ${{ github.event.before }}
       after: ${{ github.sha }}
 
+  domain-scope:
+    name: Python native matrix scope
+    runs-on: ubuntu-latest
+    outputs:
+      native: ${{ steps.select.outputs.native }}
+      source_sha: ${{ steps.select.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select Python native inputs
+        id: select
+        env:
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          echo "source_sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          if [[ "${GITHUB_REF}" == 'refs/heads/main' ]]; then
+            python3 scripts/ci/select_native_matrix.py python "${PUSH_BEFORE_SHA}" "${GITHUB_SHA}" \
+              --ref "${GITHUB_REF}" >> "${GITHUB_OUTPUT}"
+          else
+            echo 'native=true' >> "${GITHUB_OUTPUT}"
+          fi
+
   rust-check:
     name: rust-check
-    needs: [release-reuse]
-    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' }}
+    needs: [release-reuse, domain-scope]
+    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' && needs.domain-scope.outputs.native == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -79,8 +103,8 @@ jobs:
 
   test:
     name: test ${{ matrix.numpy_runtime }} py${{ matrix.python }} (${{ matrix.os }})
-    needs: [release-reuse]
-    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' }}
+    needs: [release-reuse, domain-scope]
+    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' && needs.domain-scope.outputs.native == 'true' }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -435,8 +459,8 @@ jobs:
 
   polars-test:
     name: polars-test py${{ matrix.python }} polars-${{ matrix.polars }}
-    needs: [release-reuse]
-    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' }}
+    needs: [release-reuse, domain-scope]
+    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' && needs.domain-scope.outputs.native == 'true' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -507,8 +531,8 @@ jobs:
 
   server-e2e:
     name: server-e2e
-    needs: [release-reuse]
-    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' }}
+    needs: [release-reuse, domain-scope]
+    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' && needs.domain-scope.outputs.native == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Free disk space
@@ -560,8 +584,8 @@ jobs:
 
   typecheck:
     name: typecheck
-    needs: [release-reuse]
-    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' }}
+    needs: [release-reuse, domain-scope]
+    if: ${{ !cancelled() && needs.release-reuse.outputs.reuse != 'true' && needs.domain-scope.outputs.native == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -597,7 +621,7 @@ jobs:
   ci-success:
     name: ci-success
     if: ${{ !cancelled() }}
-    needs: [release-reuse, rust-check, test, polars-test, server-e2e, typecheck]
+    needs: [release-reuse, domain-scope, rust-check, test, polars-test, server-e2e, typecheck]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

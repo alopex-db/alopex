@@ -16,7 +16,7 @@ OWNERS = {
 def validate(needs, owner, source_sha, event='push', ref='refs/heads/main'):
     try:
         expected = OWNERS[owner]
-        scoped = owner == 'compatibility'
+        scoped = owner in {'compatibility', 'cli', 'python'}
         if set(needs) != ({"release-reuse", "domain-scope", *expected} if scoped else {"release-reuse", *expected}):
             return False
         domain_product = 'true'
@@ -24,7 +24,7 @@ def validate(needs, owner, source_sha, event='push', ref='refs/heads/main'):
             scope = needs['domain-scope']
             if scope['result'] != 'success' or scope['outputs']['source_sha'] != source_sha:
                 return False
-            domain_product = scope['outputs']['product']
+            domain_product = scope['outputs']['product' if owner == 'compatibility' else 'native']
             if domain_product not in {'true', 'false'}:
                 return False
         release = needs["release-reuse"]
@@ -37,7 +37,7 @@ def validate(needs, owner, source_sha, event='push', ref='refs/heads/main'):
         if proof.get("reuse") == "true":
             return (
                 event == "push" and ref == "refs/heads/main" and proof["source_sha"] == source_sha
-                and (not scoped or domain_product == 'false')
+                and (owner != 'compatibility' or domain_product == 'false')
                 and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", proof["release_tag"]) is not None
                 and re.fullmatch(r"[0-9a-f]{40}", proof["release_sha"]) is not None
                 and re.fullmatch(r"[1-9][0-9]*", proof["qualification_run"]) is not None
