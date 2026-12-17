@@ -171,7 +171,7 @@ dependencies = [
 name = "alopex-cli"
 version = "0.8.18"
 dependencies = [
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-embedded",
  "alopex-server",
  "alopex-sql",
@@ -227,7 +227,7 @@ dependencies = [
  "alopex-chirps-gossip-swim",
  "alopex-chirps-raft-storage",
  "alopex-chirps-transport-quic",
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-sql",
  "serde",
  "serde_json",
@@ -299,7 +299,7 @@ dependencies = [
 name = "alopex-dataframe"
 version = "0.8.18"
 dependencies = [
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "arrow",
  "arrow-csv",
  "chrono",
@@ -318,7 +318,7 @@ name = "alopex-embedded"
 version = "0.8.18"
 dependencies = [
  "alopex-cluster",
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-dataframe",
  "alopex-sql",
  "arrow",
@@ -354,7 +354,7 @@ dependencies = [
 name = "alopex-functional"
 version = "0.0.0"
 dependencies = [
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-sql",
  "tempfile",
 ]
@@ -364,7 +364,7 @@ name = "alopex-py"
 version = "0.8.18"
 dependencies = [
  "alopex-cluster",
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-dataframe",
  "alopex-embedded",
  "alopex-sql",
@@ -385,7 +385,7 @@ version = "0.8.18"
 dependencies = [
  "alopex-cli",
  "alopex-cluster",
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-embedded",
  "alopex-sql",
  "anyhow",
@@ -432,7 +432,7 @@ dependencies = [
 name = "alopex-sql"
 version = "0.8.18"
 dependencies = [
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
