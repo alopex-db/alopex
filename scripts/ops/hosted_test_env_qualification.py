@@ -517,6 +517,13 @@ def envctl(profile, *args):
         raise Failure("COMMAND") from error
     if not isinstance(output, dict):
         raise Failure("COMMAND")
+    if args == ("build",) and result.returncode and output.get("error_code") == "MEASUREMENT":
+        config = read_json(profile, private=True)
+        report = read_json(Path(config["private_output"]) / "last-error.json", private=True)
+        site = report.get("error_site") or {}
+        if site.get("module") in ("capacity.py", "envctl.py") and type(site.get("line")) is int:
+            print(json.dumps({"case": "BUILD_MEASUREMENT_CHECK", "module": site["module"],
+                              "line": site["line"]}), flush=True)
     if args == ("fetch",) and result.returncode:
         config = read_json(profile, private=True)
         report = read_json(Path(config["private_output"]) / "last-error.json", private=True)
@@ -700,6 +707,11 @@ def main(argv=None):
             "envctl_accept", "envctl_export-public",
         }:
             print(json.dumps({"case": "HOST_QUALIFICATION_STAGE", "stage": PRIVATE_STAGE}))
+        if code == "MEASUREMENT":
+            lines = [frame.lineno for frame in traceback.extract_tb(error.__traceback__)
+                     if frame.filename == __file__]
+            if lines:
+                print(json.dumps({"case": "HOST_MEASUREMENT_CHECK", "line": lines[-1]}))
         public["error_code"] = code
         read_status = error.detail if isinstance(error, Failure) and error.detail in {
             "BOOT_ID:unreadable", "BOOT_ID:missing_or_oversize", "BOOT_ID:unexpected",
