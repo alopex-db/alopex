@@ -183,6 +183,16 @@ def execute_admitted_matrix(
     rows = []
     cells = plan()
     require(len(pair["cells"]) == len(cells), "incomplete prepared matrix")
+    for expected, prepared in zip(cells, pair["cells"], strict=True):
+        require(
+            all(prepared.get(key) == value for key, value in expected.items()),
+            "cell order differs",
+        )
+        require(
+            isinstance(prepared.get("assets_digest"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", prepared["assets_digest"]),
+            "invalid staged manifest digest",
+        )
     require(os.environ.get("RUNNER_TEMP"), "selected runner is required")
     qualified, *_ = accepted_inputs(
         Path(os.environ["RUNNER_TEMP"]) / "alopex-804-qualification"

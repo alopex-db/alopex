@@ -46,6 +46,19 @@ class LinuxBeginPairTests(unittest.TestCase):
                 deadline=0,
             )
 
+    def test_invalid_last_pair_stops_before_any_cell_runs(self):
+        for failure in ("cell order differs", "invalid staged manifest digest"):
+            cells = [dict(cell, assets_digest="a" * 64) for cell in pair.plan()]
+            if failure == "cell order differs":
+                cells[-2], cells[-1] = cells[-1], cells[-2]
+            else:
+                cells[-1]["assets_digest"] = "bad"
+            with self.subTest(failure=failure), self.assertRaisesRegex(ValueError, failure):
+                pair.execute_admitted_matrix(
+                    {"cells": cells}, {}, None, candidate=None,
+                    candidate_manifest_sha256=None, budget=None, deadline=0,
+                )
+
     def test_cell_cannot_change_the_qualified_environment(self):
         original = {
             "run_id": "qualified",
