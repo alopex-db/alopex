@@ -45,6 +45,8 @@ original run/attempt and verifier identity.
 
 | Job | Responsibility | Canonical evidence or output |
 |---|---|---|
+| `published-main-reuse.yml:proof` | Development CI | exact source and public release proof, or false on other events |
+| `alopex-cli.yml:release-reuse` | Development CI | source-bound published-main reuse decision or false on other events |
 | `alopex-cli.yml:cli-check` | Development CI | exact-SHA CLI compile/lint result |
 | `alopex-cli.yml:functional-tests` | Development CI | exact-SHA CLI behavior result |
 | `alopex-cli.yml:streaming-fallback-test` | Development CI | exact-SHA execution-path result |
@@ -69,6 +71,7 @@ original run/attempt and verifier identity.
 | `alopex-py-release.yml:github-release` | Stable Delivery | exact wheel/sdist and Japanese bundle promotion |
 | `alopex-py-release.yml:final-release-join` | Stable Delivery | publication identity join |
 | `alopex-py.yml:rust-check` | Development CI | exact-SHA binding lint result |
+| `alopex-py.yml:release-reuse` | Development CI | source-bound published-main reuse decision or false on other events |
 | `alopex-py.yml:test` | Development CI | exact-SHA binding behavior result |
 | `alopex-py.yml:polars-test` | Development CI | exact-SHA Polars compatibility result |
 | `alopex-py.yml:server-e2e` | Development CI | exact-SHA client/server behavior result |
@@ -76,7 +79,9 @@ original run/attempt and verifier identity.
 | `alopex-py.yml:benchmarks` | Development CI | fast exact-SHA benchmark policy result |
 | `alopex-py.yml:ci-success` | Development CI | status-only owner join |
 | `ci.yml:scope` | Development CI | exact-SHA change classification |
+| `ci.yml:release-reuse` | Development CI | source-bound published-main reuse decision or false on other events |
 | `ci.yml:process-checks` | Development CI | exact-SHA process format, link, workflow, and harness contracts |
+| `ci.yml:pr-owner` | Development CI | declared package or build domain PR tests and affected local consumers |
 | `ci.yml:hnsw-contract` | Development CI | exact-SHA bounded HNSW public harness contract tests |
 | `ci.yml:fmt` | Development CI | exact-SHA formatting result |
 | `ci.yml:formal` | Development CI | exact-SHA bounded model result |
@@ -89,6 +94,7 @@ original run/attempt and verifier identity.
 | `ci.yml:build` | Development CI | exact-SHA cross-platform build result |
 | `ci.yml:v08-release-gate` | Development CI | exact-SHA implementation-surface result |
 | `ci.yml:ci-success` | Development CI | required status-only join |
+| `compatibility.yml:domain-scope` | Compatibility | exact-source product domain selection for main push |
 | `main-merge-scope.yml:main-merge-scope` | Development CI | PR-to-main product change scope result (RELEASING.md) |
 | `compatibility.yml:historical-parser` | Extended Verification | historical parser matrix result |
 | `compatibility.yml:historical-contract` | Extended Verification | historical API matrix result |
@@ -96,6 +102,8 @@ original run/attempt and verifier identity.
 | `compatibility.yml:windows-overflow-public` | Extended Verification | manually selected Windows public overflow, fault/exit recovery and published old-reader receipts; source identity and cleanup |
 | `compatibility.yml:windows-overflow-pilot` | Extended Verification | bounded 30-minute Windows overflow pilot attestation preceding full `windows-overflow-public` acceptance, verifying storage capacity, timing extrapolation, and clean teardown |
 | `compatibility.yml:native` | Development CI | exact-SHA native compatibility result |
+| `compatibility.yml:release-reuse` | Development CI | source-bound published-main reuse decision or false on other events |
+| `compatibility.yml:compatibility-success` | Development CI | exact ordinary or reused native and WASM job set |
 | `compatibility.yml:wasm` | Development CI | exact-SHA WASM compatibility result |
 | `issue681-hosted-qualify.yml:qualify` | Extended Verification | #681 Draft PR head and selected Linux host admission with a fixed qualification result, without performance measurement |
 | `parity-harness.yml:contract` | Development CI | benchmark harness contract result |
@@ -119,6 +127,7 @@ original run/attempt and verifier identity.
 | `public-release-verification.yml:notify-publication-failure` | Stable Delivery | report-publication failure notification |
 | `public-release-verification.yml:notify-scheduled-failure` | Post-release Verification | scheduled public-package scenario failure notification |
 | `release-process.yml:contract` | Development CI | workflow contract tests |
+| `release-process.yml:release-reuse` | Development CI | source-bound published-main reuse decision or false on other events |
 | `test-env.yml:contracts` | Development CI | tiny container-controller and observer regressions; no image builds or load tests |
 | `release-process.yml:parser-host` | Development CI | four native hosts: parser regression tests, real shared/static archives, strict target verification and native load smoke |
 | `release-process.yml:parser-manifest` | Development CI | complete four-target manifest and downloadable development assets tied to the workflow source SHA and run; not release qualification |
@@ -177,6 +186,7 @@ contract test then requires their new workflow-qualified names.
 
 | Job | Responsibility | Evidence |
 |---|---|---|
+| `alopex-py-advisory.yml:release-reuse` | Select source-bound published-main reuse route or false on other events | Exact release receipt or false |
 | `alopex-py-release.yml:intel-qualify` | Build and execute the optional Intel CLI/parser/wheel and a published-crate consumer from the same immutable Core source, in an independent `mode=intel` run | Sealed `optional-intel-qualified` artifact with exact digests and four native smoke logs |
 | `alopex-py-release.yml:intel-publish` | Reverify the qualification run and frozen Core identity, compare existing PyPI/GitHub bytes, then publish only missing Intel artifacts | Versioned Intel manifest; byte-identical retries reuse the qualification run without rebuilding |
 

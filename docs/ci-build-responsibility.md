@@ -63,7 +63,7 @@ The wrapper exits with the wrapped command's status, so measurement can never co
 |---|---|---|---|---|---|
 | `.github/workflows/ci.yml:test` | all stable OS plus Linux beta | complementary macOS stable/Linux beta lanes | shrink | Linux current and Windows responsibilities have explicit owners | workflow contract tests |
 | `v08-release-gate` | current suite plus nested v0.7 | stable Linux full owner | replace | old nested step and duplicate Windows test owner are absent | workflow contract tests and owner JSON |
-| Windows current validation | full workspace repeated on every PR | PR release compilation plus one weekly/manual full workspace owner | move | Windows remains in the build matrix and the scheduled catch-all is wired | workflow contract tests and owner JSON |
+| Windows current validation | candidate and push qualification | weekly/manual full workspace owner plus selected candidate builds | move | PR package owner check runs on Linux and the scheduled catch-all remains wired | workflow contract tests and owner JSON |
 | `scripts/release/v07_gate.sh` | v0.7, nested v0.6, and delivery smoke | independent historical v0.7 behavior | shrink | scheduled owner is wired | workflow contract-only gate |
 | `compatibility.yml` parser build | repeated per historical gate | one checksum-verified artifact producer | replace | both consumers verify the artifact | scheduled/manual workflow |
 | `target/cargo-timings` | local transient output | optional diagnostic artifact | keep | workflow artifact upload completes | Actions artifact inventory |

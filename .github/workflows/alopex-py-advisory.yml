@@ -36,8 +36,20 @@ env:
   RAYON_NUM_THREADS: "1"
 
 jobs:
+  release-reuse:
+    uses: ./.github/workflows/published-main-reuse.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      enabled: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      before: ${{ github.event.before }}
+      after: ${{ github.sha }}
+
   scope:
     name: Select advisory measurement from source diff
+    needs: [release-reuse]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     outputs:
       production: ${{ steps.classify.outputs.production }}
@@ -50,11 +62,18 @@ jobs:
         id: classify
         env:
           PUSH_BEFORE_SHA: ${{ github.event.before }}
+          RELEASE_REUSE: ${{ needs.release-reuse.outputs.reuse }}
+          RELEASE_SOURCE_SHA: ${{ needs.release-reuse.outputs.source_sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           if [[ "$GITHUB_EVENT_NAME" == 'push' && "$GITHUB_REF" == 'refs/heads/main' ]]; then
-            bash scripts/ci/classify-change-scope.sh "$PUSH_BEFORE_SHA" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            if [[ "${RELEASE_REUSE}" == true && "${RELEASE_SOURCE_SHA}" == "${GITHUB_SHA}" ]]; then
+              echo 'production=false' >> "$GITHUB_OUTPUT"
+            else
+              selection="$(python3 scripts/ci/select_verification_domains.py "$PUSH_BEFORE_SHA" "$GITHUB_SHA")"
+              SELECTION="$selection" python3 -c 'import json,os; print("production=" + str(json.loads(os.environ["SELECTION"])["product"]).lower())' >> "$GITHUB_OUTPUT"
+            fi
           else
             echo 'production=true' >> "$GITHUB_OUTPUT"
           fi

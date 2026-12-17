@@ -22,19 +22,41 @@ jobs:
       - name: Check out trusted base policy
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Fetch and stage PR dependency data
+        id: scope
         shell: bash
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]
+          [[ "${PR_BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]
           [[ "${PR_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "${PR_BASE_SHA}" ]]
           git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
           [[ "$(git rev-parse FETCH_HEAD)" == "${PR_HEAD_SHA}" ]]
+          security="$(python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          from scripts.ci.select_verification_domains import changed_paths, owners
+
+          base, head = os.environ['PR_BASE_SHA'], os.environ['PR_HEAD_SHA']
+          common = subprocess.check_output(['git', 'merge-base', base, head], text=True).strip()
+          paths = changed_paths(Path.cwd(), common, head)
+          domains = set()
+          for path in paths:
+              domains.update(owners(Path.cwd(), common, head, path))
+          print(str('security' in domains).lower())
+          PY
+          )"
+          echo "security=${security}" >> "${GITHUB_OUTPUT}"
+          [[ "${security}" == 'true' ]] || exit 0
           python3 - <<'PY'
           import os
           from pathlib import Path
@@ -91,6 +113,7 @@ jobs:
                   target.touch(exist_ok=True)
           PY
       - name: Reject local dependencies outside PR data
+        if: steps.scope.outputs.security == 'true'
         shell: bash
         run: |
           python3 - <<'PY'
@@ -111,6 +134,7 @@ jobs:
                   raise ValueError("local dependency manifest escapes PR data")
           PY
       - name: Select trusted dependency duplication policy
+        if: steps.scope.outputs.security == 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -130,6 +154,7 @@ jobs:
             --stable-releases "${stable}" \
             --output trusted-deny.toml
       - name: Enforce trusted dependency duplication policy
+        if: steps.scope.outputs.security == 'true'
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25
         with:
           command: check bans
@@ -141,6 +166,7 @@ jobs:
             --deny unnecessary-skip
       - uses: dtolnay/rust-toolchain@1.90.0
       - name: Verify ignored rkyv advisory remains unreachable
+        if: steps.scope.outputs.security == 'true'
         shell: bash
         working-directory: audit-input
         run: |
@@ -152,8 +178,10 @@ jobs:
             exit 1
           fi
       - name: Install pinned cargo-audit
+        if: steps.scope.outputs.security == 'true'
         run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Run trusted RustSec audit
+        if: steps.scope.outputs.security == 'true'
         working-directory: audit-input
         # The preceding full dependency-tree check must fail before the
         # unreachable rkyv 0.7.46 exception can be applied. Tracking: #94.

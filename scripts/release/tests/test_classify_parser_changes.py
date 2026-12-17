@@ -177,14 +177,14 @@ class ParserScopeTests(unittest.TestCase):
         self.assertIn('"${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"', contract)
         self.assertIn("scripts/release/classify_parser_changes.py", contract)
         for job, following, dependencies in (
-            ("parser-host", "parser-manifest", "[contract]"),
-            ("parser-manifest", "state-model", "[contract, parser-host]"),
+            ("parser-host", "parser-manifest", "[contract, release-reuse]"),
+            ("parser-manifest", "state-model", "[contract, parser-host, release-reuse]"),
         ):
             block = workflow.split(f"\n  {job}:\n", 1)[1].split(
                 f"\n  {following}:\n", 1
             )[0]
             self.assertIn(f"needs: {dependencies}", block)
-            self.assertIn("if: needs.contract.outputs.parser == 'true'", block)
+            self.assertIn("needs.contract.outputs.parser == 'true'", block)
 
 
 if __name__ == "__main__":

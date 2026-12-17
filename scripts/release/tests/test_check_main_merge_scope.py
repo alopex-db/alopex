@@ -54,20 +54,25 @@ class MainMergeScopeTests(unittest.TestCase):
         head = self.branch("fix", self.base, {LIB: "two\n"})
         self.assertEqual(self.check(self.base, head, ["v0.1.0"]), [LIB])
 
-    def test_documents_tests_ci_and_manifests_are_accepted(self) -> None:
+    def test_documents_and_ci_are_separate_from_shipped_package_inputs(self) -> None:
         head = self.branch(
             "docs",
             self.base,
             {
                 "README.md": "b\n",
-                "crates/alopex-core/tests/it.rs": "x\n",
-                "crates/alopex-core/Cargo.toml": "x\n",
-                "Cargo.lock": "x\n",
                 ".github/workflows/ci.yml": "x\n",
                 "scripts/release/tool.py": "x\n",
             },
         )
         self.assertEqual(self.check(self.base, head, ["v0.1.0"]), [])
+        shipped = self.branch("shipped", self.base, {
+            "crates/alopex-core/tests/it.rs": "x\n",
+            "crates/alopex-core/Cargo.toml": "x\n",
+            "Cargo.lock": "x\n",
+        })
+        self.assertEqual(self.check(self.base, shipped, ["v0.1.0"]),
+                         ["Cargo.lock", "crates/alopex-core/Cargo.toml",
+                          "crates/alopex-core/tests/it.rs"])
 
     def test_integration_requires_a_published_release_not_only_a_tag(self) -> None:
         released = self.branch("candidate", self.base, {LIB: "two\n"})
@@ -126,7 +131,7 @@ class MainMergeScopeTests(unittest.TestCase):
         head = self.branch("fix", self.base, {LIB: "two\n"})
         self.assertEqual(self.check(self.base, head, []), [LIB])
 
-    def test_path_classification(self) -> None:
+    def test_published_package_input_boundary(self) -> None:
         for path in (
             LIB,
             "crates/alopex-sql/build.rs",
@@ -134,12 +139,14 @@ class MainMergeScopeTests(unittest.TestCase):
             "crates/alopex-server/proto/alopex.proto",
             "crates/alopex-py/python/alopex/__init__.py",
             "vendor/ratatui-testlib/src/lib.rs",
-        ):
-            self.assertTrue(is_product(path), path)
-        for path in (
             "crates/alopex-sql/nim-sql-parser/tests/t.nim",
             "crates/alopex-core/benches/b.rs",
             "crates/alopex-core/README.md",
+            "Cargo.lock",
+            "plugins/alopex-fts-japanese/src/lib.rs",
+        ):
+            self.assertTrue(is_product(path), path)
+        for path in (
             "docs/a.md",
             "crates/alopex-tools/src/bin/demo.rs",
             "deny.toml",
