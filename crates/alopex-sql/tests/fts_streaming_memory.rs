@@ -120,6 +120,70 @@ fn unindexed_fts_scan_after_disk_reopen_obeys_finite_budget_and_rank() {
 }
 
 #[test]
+fn boolean_filter_scans_one_snapshot_across_batch_boundaries() {
+    use alopex_core::{StorageFactory, StorageMode, kv::AnyKV};
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || {
+        Arc::new(
+            StorageFactory::create(StorageMode::Disk {
+                path: dir.path().to_owned(),
+                config: None,
+            })
+            .unwrap(),
+        )
+    };
+    let store = open();
+    let catalog = Arc::new(RwLock::new(MemoryCatalog::new()));
+    let mut exec = Executor::new(store.clone(), catalog.clone());
+    run(
+        &mut exec,
+        &catalog,
+        "CREATE TABLE bench(id INTEGER PRIMARY KEY, enabled BOOLEAN)",
+    )
+    .unwrap();
+    let values = (0..513)
+        .map(|id| format!("({id}, {})", id % 2 == 0))
+        .collect::<Vec<_>>()
+        .join(",");
+    run(
+        &mut exec,
+        &catalog,
+        &format!("INSERT INTO bench VALUES {values}"),
+    )
+    .unwrap();
+    store.flush().unwrap();
+    drop(exec);
+    drop(store);
+    let store = open();
+    let AnyKV::Lsm(lsm) = &*store else {
+        panic!("expected LSM store")
+    };
+    let tables = lsm.metrics().sstable_count_per_level.iter().sum::<usize>();
+    assert!(tables > 0);
+    let mut exec = Executor::new(store.clone(), catalog.clone());
+    for (sql, expected_rows) in [
+        ("SELECT COUNT(*) FROM bench WHERE enabled = true", 1),
+        ("SELECT id FROM bench WHERE enabled = true", 257),
+    ] {
+        let plan = plan_sql(&catalog, sql).pop().unwrap();
+        lsm.test_reset_sstable_open_count();
+        let ExecutionResult::Query(result) = exec.execute(plan).unwrap() else {
+            panic!("expected rows")
+        };
+        assert_eq!(result.rows.len(), expected_rows);
+        if expected_rows == 1 {
+            assert_eq!(result.rows, vec![vec![SqlValue::BigInt(257)]]);
+        }
+        assert!(
+            lsm.test_sstable_open_count() <= tables,
+            "reopened an SSTable during {sql}: {} opens for {tables} tables",
+            lsm.test_sstable_open_count()
+        );
+    }
+}
+
+#[test]
 fn unindexed_fts_reuses_one_snapshot_cursor_across_limit_refills() {
     use alopex_core::{StorageFactory, StorageMode, kv::AnyKV};
 
