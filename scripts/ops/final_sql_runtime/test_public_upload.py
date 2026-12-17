@@ -143,7 +143,10 @@ class PublicUploadTests(unittest.TestCase):
                                                RuntimeError("/private/secret"))
         body = public_upload.failure_log(failure)
         self.assertNotIn(b"/private/secret", body)
-        self.assertEqual(json.loads(body)["completed_runs"], "unknown")
+        self.assertEqual(json.loads(body)["condition"], "UNCLASSIFIED")
+        mismatch = controller.ControllerFailure("PRIVATE_AUDIT_FAILED", 52, ValueError("RUN_IDENTITY"))
+        self.assertEqual(json.loads(public_upload.failure_log(mismatch))["condition"], "RUN_IDENTITY")
+        self.assertEqual(json.loads(body)["completed_runs"], 52)
         self.assertFalse(list(self.directory.iterdir()))
 
 

@@ -145,16 +145,42 @@ def prepare_success(controller_result, pins, directory, independent_evidence):
         raise ValueError("PUBLIC_OUTPUT") from None
 
 
+AUDIT_CONDITIONS = frozenset((
+    "AUDIT_CONTRACT", "CASE", "CELL", "CELL_COUNT", "CELL_STATUS", "COLLECTED_REPORT",
+    "COLLECTION_FILES", "COLLECTION_MANIFEST", "COORDINATE", "COORDINATE_SUBSTITUTION",
+    "CROSS_SUBJECT_RESULT", "CURRENT_JOB", "CURRENT_JOB_PATH", "DUPLICATE_PRIVATE_FILE",
+    "HARNESS_ARCHIVE", "HARNESS_MEMBER", "IDENTITY", "INCOMPLETE_OPERATION",
+    "MATRIX_COVERAGE", "MEASUREMENT_IDENTITY", "MEASUREMENT_JSON", "MEDIAN",
+    "OPERATION_COLLECTION_BINDING", "OPERATION_STATUS", "OPERATION_SUMMARY",
+    "OPERATOR_PIN", "OWNED_RESOURCES", "OWNED_RUN", "PIN", "PREFLIGHT_AUTHENTICATION",
+    "PREFLIGHT_COVERAGE", "PREFLIGHT_DIGEST", "PREFLIGHT_DUPLICATE_FILE",
+    "PREFLIGHT_FILES", "PREFLIGHT_JSON", "PREFLIGHT_RESULT", "PRIVATE_AUDIT_FAILED",
+    "PRIVATE_FILE", "PRIVATE_JSON", "PRODUCT_PIN", "PRODUCT_SOURCE", "PROFILE_IDENTITY",
+    "PROFILE_PIN", "PUBLIC_COVERAGE", "PUBLIC_IDENTITY", "PUBLIC_INCOMPLETE",
+    "PUBLIC_MISMATCH", "PUBLIC_PRIVATE_MISMATCH", "PUBLIC_SIZE", "PUBLIC_STATUS",
+    "RAW_BYTES", "RAW_DIGEST", "RAW_JSON", "RECEIPT_AUTHENTICATOR", "RECEIPT_DIGESTS",
+    "RECEIPT_SUBJECT_IDENTITY", "RECORD_SHAPE", "RESOURCE_COVERAGE",
+    "RESOURCE_DIGEST_COVERAGE", "RESOURCE_DUPLICATE", "RESOURCE_FIELDS", "RESOURCE_SCOPE",
+    "RESULT_CHECKSUM", "REVIEWED_PINS", "RUN_COVERAGE", "RUN_IDENTITY", "SAMPLES",
+    "SAMPLE_SEQUENCE", "SQL_BOUNDARY", "STAGED_ASSETS", "STAGED_CONFIG",
+    "STALE_OR_SUBSTITUTED_FILE", "SUBJECTS", "SUBJECT_PIN", "SUBJECT_PINS",
+    "SURVIVING_RESOURCE", "TRIAL_MEDIANS", "UNAUTHENTICATED_RECEIPT", "VERIFIER_IDENTITY",
+))
+
+
 def failure_log(failure):
-    """Fixed failed-job log line, with no upload artifact or claimed run count."""
+    """Fixed failed-job log line, with verified progress and an allowlisted condition."""
     from .controller import ControllerFailure
     require(isinstance(failure, ControllerFailure))
     status = failure.public_status
     require(type(status) is dict and status.get("status") == "failed" and
             status.get("error_code") in public_export.ERROR_CODES)
+    cause = failure.cause
+    condition = str(cause) if type(cause) is ValueError else None
     return _canonical({"schema": public_export.SCHEMA, "status": "failed",
+                       "condition": condition if condition in AUDIT_CONDITIONS else "UNCLASSIFIED",
                        "error_code": status["error_code"],
-                       "completed_runs": "unknown",
+                       "completed_runs": status["completed_runs"],
                        "performance_acceptance": False})
 
 

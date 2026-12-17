@@ -125,7 +125,7 @@ class PreparedEntrypointTests(unittest.TestCase):
         self.arguments["qualification_args"] = {}
         with self.assertRaises(entry.PreparedFailure) as caught:
             entry.run(**self.arguments)
-        self.assertIn(b'"completed_runs":"unknown"', caught.exception.public_line)
+        self.assertIn(b'"completed_runs":0', caught.exception.public_line)
         self.assertFalse((self.root / "public/public.json").exists())
 
     def test_failed_final_recheck_removes_public_file(self):
