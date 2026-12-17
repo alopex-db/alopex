@@ -1924,6 +1924,19 @@ jobs:
             --output "$RUNNER_TEMP/alopex-684-pair.json"
           echo "bf84f7f35d79a1ad8ee411ae7220f928f35ca0cca919114d2e0b65cd0c8b9f5c  $RUNNER_TEMP/alopex-684-pair.json" | sha256sum --check --status
           echo S04_PAIR_54_PREPARED
+      - name: Measure and independently verify 54 begin cells
+        if: success() && inputs.s04_capture_mode
+        env:
+          EXPECTED_CONTROLLER_SHA: ${{ inputs.expected_controller_sha }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 -B scripts/ops/selected_begin_measurement.py
+      - name: Retain audited begin comparisons
+        if: success() && inputs.s04_capture_mode
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-begin-final-comparison
+          path: ${{ runner.temp }}/alopex-684-public/summary.json
+          if-no-files-found: error
       - name: Compare four independent server/client SQL cases
         if: inputs.sql_four_case_mode
         id: matrix

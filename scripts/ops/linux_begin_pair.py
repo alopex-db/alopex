@@ -233,6 +233,7 @@ def execute_admitted_matrix(
                 dict(cell, **result, assets_digest=digest(destination / "assets.json"))
             )
             atomic_json(private / "begin-progress.json", rows)
+            print(f"BEGIN_CELLS_VERIFIED {len(rows)}/54", flush=True)
     atomic_json(private / "begin-results.json", rows)
     return rows
 
