@@ -108,7 +108,9 @@ class AcquisitionProducerTests(unittest.TestCase):
         self.assertEqual(proof["zip_size_bytes"], len(self.zip))
         self.assertEqual((self.directory / "candidate.original.zip").read_bytes(), self.zip)
         for path in self.directory.rglob("*"):
-            self.assertEqual(path.stat().st_mode & 0o777, 0o700 if path.is_dir() else 0o600)
+            server = self.directory / "assets-root/assets/bin/alopex-server"
+            expected = 0o700 if path.is_dir() or path == server else 0o600
+            self.assertEqual(path.stat().st_mode & 0o777, expected)
 
     def test_rejects_remote_identity_and_bytes_without_output(self):
         changes = [(self.run, "run_attempt", 2), (self.run, "head_sha", "0" * 40),

@@ -224,6 +224,7 @@ def acquire(lock, *, job_id, directory, fetch):
                             "source": source_identity,
                             "assets_digest": pin["assets_digest"],
                             "performance_qualification": False}, "ASSET_MANIFEST")
+        (manifest_path.parent / "bin/alopex-server").chmod(0o700)
         proof = {"schema": acquisition.SCHEMA, "qualification_job_id": job_id,
                  "run": run_id, "head": pin["asset_run_head"],
                  "artifact_id": pin["artifact_id"], "zip_sha256": pin["zip_sha256"],
