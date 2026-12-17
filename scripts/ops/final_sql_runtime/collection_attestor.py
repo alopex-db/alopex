@@ -69,7 +69,7 @@ def _run(root, run_id, assets_digest, image_digest, controller_commit,
             record.get("run_id") == run_id and record.get("phase") == "deleted" and
             type(record.get("ownership_token")) is str and
             len(record["ownership_token"]) == 32 and
-            type(record.get("resources")) is list and len(record["resources"]) == 3,
+            type(record.get("resources")) is list and len(record["resources"]) == 4,
             "OWNED_RUN")
     identities = record.get("identities")
     require(type(identities) is dict and
@@ -78,7 +78,8 @@ def _run(root, run_id, assets_digest, image_digest, controller_commit,
             identities.get("controller_commit") == controller_commit and
             identities.get("controller_digest") == controller_digest and
             record.get("expected_cases") == [], "RUN_IDENTITY")
-    names = {("container", "alopex-test-" + run_id),
+    names = {("container", "alopex-stage-" + run_id),
+             ("container", "alopex-test-" + run_id),
              ("volume", "alopex-test-" + run_id + "-input"),
              ("volume", "alopex-test-" + run_id + "-work")}
     resources = record["resources"]

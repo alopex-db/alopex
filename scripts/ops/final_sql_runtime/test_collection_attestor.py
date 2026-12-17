@@ -41,6 +41,7 @@ class CollectionAttestorTests(unittest.TestCase):
         self.digest = "d" * 64
         self.docker = Docker()
         self.resources = [
+            {"kind": "container", "name": "alopex-stage-" + self.run_id, "id": "stage-id"},
             {"kind": "container", "name": "alopex-test-" + self.run_id, "id": "container-id"},
             {"kind": "volume", "name": "alopex-test-" + self.run_id + "-input", "id": "input@now"},
             {"kind": "volume", "name": "alopex-test-" + self.run_id + "-work", "id": "work@now"},
