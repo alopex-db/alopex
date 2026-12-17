@@ -192,7 +192,8 @@ class Inputs(unittest.TestCase):
             run = {"status": "completed", "conclusion": "success",
                    "head_sha": qualification.ASSET_RUN_HEAD, "run_attempt": 1,
                    "event": "workflow_dispatch"}
-            jobs = {"total_count": 1, "jobs": [{"conclusion": "success",
+            jobs = {"total_count": 2, "jobs": [{"conclusion": "skipped"},
+                                               {"name": "public_native_build", "conclusion": "success",
                                                 "steps": [{"conclusion": "success"}]}]}
             listing = {"total_count": 1, "artifacts": [{
                 "id": qualification.ASSET_ARTIFACT_ID, "name": "native-product-assets",

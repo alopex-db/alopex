@@ -32,13 +32,13 @@ from docker_backend import Docker  # noqa: E402
 from envctl import image_lock, source_identity  # noqa: E402
 from hosted_test_env_inventory import read_text  # noqa: E402
 
-PRODUCT = "a4158b873963dd79c7844953d64a8b511ee75fde"
-ASSET_RUN = 43110932395
-ASSET_RUN_HEAD = "39657522a2712f8019880826d28e82567d040b70"
-ASSET_ARTIFACT_ID = 13895989882
-ASSET_ZIP_DIGEST = "2f8c652140ec7f7ae75f7e7553d1227e1dbe0fef3e007e4310f7e83fe658e720"
+PRODUCT = "419f668e8c2aee43d71490e5b2cb68807e3cc6ce"
+ASSET_RUN = 49988385036
+ASSET_RUN_HEAD = "034480a73c8bfbbea9d707463bc97804a9e96003"
+ASSET_ARTIFACT_ID = 17087066502
+ASSET_ZIP_DIGEST = "0dad7e7b9b408d004ba444066ab0eb67d45ada4136e626a7d332a9277f6c56ea"
 HARNESS = "5c3d068b9ce4d60fbc1608924882df13b0a27568"
-ASSETS_DIGEST = "36e16e155e96982f094482ae53615789ae7eab4fcf7ef0d0c77cf282d464cb6e"
+ASSETS_DIGEST = "20c601bc7e5568327dd3c1c1e9853caecb54376cd92a298a19b8c72d7a6bb1d9"
 LOCK_DIGEST = "5135a640122ec13bd61fb9ef29371a9b45f020f7395dfc16719a4a1fe945c00b"
 POLICY_DIGEST = "536529b665dd0972c37bfb569f5d4ac8a53592e7b00752bc39ff063ca9864c74"
 CONTROLLER_DIGEST = "e64a2a52ed6fecbfa03359ac26d7c46b80c48f73322adc9dd1c98e1fc46389b0"
@@ -69,7 +69,7 @@ def verified_inputs(assets_root):
     published = json.loads(result.read_text())
     require(published == {"schema": "alopex.native-assets/v1", "status": "passed",
                           "source": {"commit": PRODUCT,
-                                     "tree": "99de240db970a91057ea60852bd2688c1d879fc8",
+                                     "tree": "3a2de097723e8b9c2498d4eb9a23ceddcae502c6",
                                      "profile": "release"},
                           "assets_digest": ASSETS_DIGEST,
                           "performance_qualification": False}, "IDENTITY")
@@ -80,7 +80,7 @@ def verified_inputs(assets_root):
                for item in checked["files"]}
     require(elf_signature(by_role["server"]) == (2, 1, 62) and
             elf_signature(by_role["library"]) == (2, 1, 62) and
-            by_role["wheel"].name == "alopex-0.8.17-cp38-abi3-linux_x86_64.whl",
+            by_role["wheel"].name == "alopex-0.8.18-cp38-abi3-linux_x86_64.whl",
             "IDENTITY")
     with zipfile.ZipFile(by_role["wheel"]) as wheel:
         shared = [name for name in wheel.namelist()
@@ -281,9 +281,11 @@ def acquire_assets(private, assets_root):
             run["head_sha"] == ASSET_RUN_HEAD and run["run_attempt"] == 1 and
             run["event"] == "workflow_dispatch", "IDENTITY")
     jobs = gh_api(f"/actions/runs/{ASSET_RUN}/jobs?per_page=100")
-    require(jobs["total_count"] == len(jobs["jobs"]) == 1 and
-            jobs["jobs"][0]["conclusion"] == "success" and
-            all(step["conclusion"] == "success" for step in jobs["jobs"][0]["steps"]),
+    executed = [job for job in jobs["jobs"] if job["conclusion"] != "skipped"]
+    require(jobs["total_count"] == len(jobs["jobs"]) and len(executed) == 1 and
+            executed[0]["name"] == "public_native_build" and
+            executed[0]["conclusion"] == "success" and
+            all(step["conclusion"] == "success" for step in executed[0]["steps"]),
             "IDENTITY")
     listing = gh_api(f"/actions/runs/{ASSET_RUN}/artifacts?per_page=100")
     require(listing["total_count"] == len(listing["artifacts"]) == 1, "IDENTITY")
@@ -307,14 +309,17 @@ def acquire_assets(private, assets_root):
         names = [entry.filename for entry in entries]
         require(0 < len(entries) <= 32 and len(names) == len(set(names)) and
                 sum(entry.file_size for entry in entries) <= 268_435_456 and
-                {"result.json", "private-evidence.cms", "assets/assets.json"} <= set(names),
+                set(names) == {"result.json", "assets/assets.json", "assets/bin/alopex-server",
+                               "assets/harness.tar", "assets/lib/libalopex_sql_parser.so",
+                               "assets/receipts/build.json",
+                               "assets/wheels/alopex-0.8.18-cp38-abi3-linux_x86_64.whl"},
                 "ARCHIVE")
         for entry in entries:
             name = PurePosixPath(entry.filename)
             mode = entry.external_attr >> 16
             require(not name.is_absolute() and ".." not in name.parts and
                     "\\" not in entry.filename and
-                    (entry.filename in ("result.json", "private-evidence.cms") or
+                    (entry.filename == "result.json" or
                      entry.filename.startswith("assets/")) and
                     stat.S_IFMT(mode) != stat.S_IFLNK and
                     entry.file_size <= 268_435_456, "ARCHIVE")
