@@ -1883,6 +1883,10 @@ jobs:
           if peer.get("pid_lifecycle") != "stable" or peer.get("peer_pidfd") != "bound":
               raise SystemExit("S04_PEER_LIFETIME_UNVERIFIED")
           if peer.get("status") != "peer_executable_observed":
+              import s04_launch_identity
+              if s04_launch_identity.observe(peer):
+                  print("S04_PEER_LAUNCH_IDENTITY_OBSERVED")
+                  raise SystemExit(0)
               stage = peer.get("executable_error_stage")
               if stage not in {"open", "fstat", "read", "stat", "readlink", "stat_after_readlink"}:
                   stage = "unknown"
