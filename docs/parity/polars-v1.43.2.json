@@ -1040,6 +1040,14 @@
       "evidence": "crates/alopex-py/tests/test_polars_unpivot.py#test_named_unpivot",
       "notes": "Named column selectors preserve input order, duplicate value selections, and compatible column types. General mixed-type coercion and expressions are pending.",
       "issue": 722
+    },
+    {
+      "surface": "DataFrame",
+      "api": "DataFrame.fill_null",
+      "status": "known-divergence",
+      "evidence": "crates/alopex-py/tests/test_polars_frame_fill_null.py#test_integer_fill_selects_columns_and_preserves_values",
+      "notes": "Supports signed 64-bit integer replacement values with column supertype selection. Other scalar values and strategies are pending.",
+      "issue": 722
     }
   ],
   "entries": [
@@ -1221,9 +1229,11 @@
     {
       "surface": "DataFrame",
       "api": "DataFrame.fill_null",
-      "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "status": "known-divergence",
+      "evidence": "crates/alopex-py/tests/test_polars_frame_fill_null.py#test_integer_fill_selects_columns_and_preserves_values",
+      "notes": "Supports signed 64-bit integer replacement values with column supertype selection. Other scalar values and strategies are pending.",
+      "issue": 722,
+      "reference": "polars:1.43.2@ae588a9f2c91171f45bace43a99fb7b80b90847b"
     },
     {
       "surface": "DataFrame",
