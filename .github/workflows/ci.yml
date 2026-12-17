@@ -51,9 +51,13 @@ jobs:
       security: ${{ steps.classify.outputs.security }}
       hnsw_contract: ${{ steps.classify.outputs.hnsw_contract }}
       source_sha: ${{ steps.classify.outputs.source_sha }}
+      event_name: ${{ steps.classify.outputs.event_name }}
       raw_production: ${{ steps.classify.outputs.raw_production }}
-      pr_product: ${{ steps.classify.outputs.pr_product }}
-      pr_process: ${{ steps.classify.outputs.pr_process }}
+      owner: ${{ steps.classify.outputs.owner }}
+      process: ${{ steps.classify.outputs.process }}
+      nim_owner: ${{ steps.classify.outputs.nim_owner }}
+      python_owner: ${{ steps.classify.outputs.python_owner }}
+      rust_owner: ${{ steps.classify.outputs.rust_owner }}
       packages: ${{ steps.classify.outputs.packages }}
       domains: ${{ steps.classify.outputs.domains }}
     steps:
@@ -105,14 +109,18 @@ jobs:
           fi
           [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
           echo "source_sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "event_name=${EVENT_NAME}" >> "${GITHUB_OUTPUT}"
           if [[ "${EVENT_NAME}" == 'pull_request' ]]; then
             selection="$(python3 scripts/ci/select_verification_domains.py "${base_sha}" "${GITHUB_SHA}")"
             SELECTION="${selection}" python3 - <<'PY' >> "${GITHUB_OUTPUT}"
           import json
           import os
           value = json.loads(os.environ['SELECTION'])
-          print('pr_product=' + str(value['product']).lower())
-          print('pr_process=' + str(bool(set(value['domains']) & {'ci', 'release', 'docs', 'harness', 'security'})).lower())
+          print('owner=' + str(value['owner']).lower())
+          print('process=' + str(value['process']).lower())
+          print('nim_owner=' + str(value['nim_owner']).lower())
+          print('python_owner=' + str(value['python_owner']).lower())
+          print('rust_owner=' + str(value['rust_owner']).lower())
           print('packages=' + json.dumps(value['packages'], separators=(',', ':')))
           print('domains=' + json.dumps(value['domains'], separators=(',', ':')))
           print('security=' + str(value['security']).lower())
@@ -123,26 +131,32 @@ jobs:
             python3 scripts/ci/check_process_intent.py "${EVENT_NAME}" "${PROCESS_LABEL}" "$(SELECTION="${selection}" python3 -c 'import json,os; print(str(json.loads(os.environ["SELECTION"])["product"]).lower())')"
             exit 0
           fi
-          printf 'pr_product=false\npr_process=false\npackages=[]\ndomains=[]\n' >> "${GITHUB_OUTPUT}"
           if [[ "${EVENT_NAME}" == 'push' && "${GITHUB_REF}" == 'refs/heads/main' ]]; then
             if [[ "${RELEASE_REUSE}" == 'true' && "${RELEASE_SOURCE_SHA}" == "${GITHUB_SHA}" ]]; then
-              printf 'raw_production=true\nproduction=false\nsecurity=true\nhnsw_contract=false\n' >> "${GITHUB_OUTPUT}"
+              printf 'raw_production=true\nproduction=false\nsecurity=true\nhnsw_contract=false\nowner=false\nprocess=true\nnim_owner=false\npython_owner=false\nrust_owner=false\npackages=[]\ndomains=[]\n' >> "${GITHUB_OUTPUT}"
             else
               selection="$(python3 scripts/ci/select_verification_domains.py "${base_sha}" "${GITHUB_SHA}")"
               SELECTION="${selection}" python3 - <<'PY' >> "${GITHUB_OUTPUT}"
           import json
           import os
           value = json.loads(os.environ['SELECTION'])
-          product = value['product']
+          product = value['rust_product']
           print('raw_production=' + str(product).lower())
           print('production=' + str(product).lower())
           print('security=' + str(value['security'] or product).lower())
           print('hnsw_contract=' + str(value['hnsw_contract']).lower())
+          print('owner=' + str(value['owner']).lower())
+          print('process=' + str(value['process']).lower())
+          print('nim_owner=' + str(value['nim_owner']).lower())
+          print('python_owner=' + str(value['python_owner']).lower())
+          print('rust_owner=' + str(value['rust_owner']).lower())
+          print('packages=' + json.dumps(value['packages'], separators=(',', ':')))
+          print('domains=' + json.dumps(value['domains'], separators=(',', ':')))
           PY
             fi
           else
             # Candidate and manual qualification must verify the composed source.
-            printf 'raw_production=true\nproduction=true\nsecurity=true\nhnsw_contract=true\n' >> "${GITHUB_OUTPUT}"
+            printf 'raw_production=true\nproduction=true\nsecurity=true\nhnsw_contract=true\nowner=false\nprocess=false\nnim_owner=false\npython_owner=false\nrust_owner=false\npackages=[]\ndomains=[]\n' >> "${GITHUB_OUTPUT}"
           fi
           if [[ "${base_sha}" =~ ^[0-9a-f]{40}$ ]]; then
             python3 scripts/ci/check_parser_wire_contract.py "${base_sha}" "${GITHUB_SHA}"
@@ -151,7 +165,7 @@ jobs:
   process-checks:
     name: Process contract
     needs: [scope]
-    if: needs.scope.outputs.production == 'false' && (github.event_name != 'pull_request' || needs.scope.outputs.pr_process == 'true')
+    if: needs.scope.outputs.process == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -167,7 +181,7 @@ jobs:
   pr-owner:
     name: PR package owner
     needs: [scope]
-    if: github.event_name == 'pull_request' && needs.scope.outputs.pr_product == 'true'
+    if: needs.scope.outputs.owner == 'true' && (github.event_name == 'pull_request' || needs.scope.outputs.production == 'false')
     runs-on: ubuntu-latest
     env:
       ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
@@ -178,14 +192,24 @@ jobs:
         with:
           python-version: '3.11'
       - uses: dtolnay/rust-toolchain@1.90.0
+        if: needs.scope.outputs.rust_owner == 'true' || needs.scope.outputs.python_owner == 'true'
         with:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
+        if: needs.scope.outputs.rust_owner == 'true' || needs.scope.outputs.python_owner == 'true'
+      - name: Prepare Python owner environment
+        if: needs.scope.outputs.python_owner == 'true'
+        run: |
+          python -m venv .venv-owner
+          echo "${PWD}/.venv-owner/bin" >> "${GITHUB_PATH}"
       - name: Install Python test dependency
-        run: python -m pip install 'numpy<2'
+        if: needs.scope.outputs.python_owner == 'true' || needs.scope.outputs.rust_owner == 'true'
+        run: python -m pip install 'numpy<2' pytest maturin
       - name: Setup exact Nim parser toolchain
+        if: needs.scope.outputs.nim_owner == 'true' || needs.scope.outputs.rust_owner == 'true' || needs.scope.outputs.python_owner == 'true'
         uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
+        if: needs.scope.outputs.rust_owner == 'true' || needs.scope.outputs.python_owner == 'true'
         run: bash scripts/build-nim-parser.sh --backend host
       - name: Test package and affected consumers
         env:

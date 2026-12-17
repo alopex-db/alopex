@@ -3,6 +3,27 @@
 set -euo pipefail
 preflight_temp="${1:?temporary directory required}"
 preflight_python="${2:?Python 3.11 required}"
+preflight_packages="${3:?package selection required}"
+preflight_domains="${4:?domain selection required}"
+needs_nim=0
+needs_python=0
+if [[ "${preflight_domains}" == *':nim-parser"'* || "${preflight_packages}" != '[]' ||
+      "${preflight_domains}" == *':alopex-py"'* ||
+      "${preflight_domains}" == *':alopex-py-python"'* ||
+      "${preflight_domains}" == *':alopex-py-extension"'* ||
+      "${preflight_domains}" == *':alopex-py-wheel"'* ]]; then
+  needs_nim=1
+fi
+if [[ "${preflight_domains}" == *':alopex-py"'* ||
+      "${preflight_domains}" == *':alopex-py-python"'* ||
+      "${preflight_domains}" == *':alopex-py-extension"'* ||
+      "${preflight_domains}" == *':alopex-py-wheel"'* ||
+      "${preflight_packages}" == *'"alopex-py"'* ]]; then
+  needs_python=1
+fi
+if [[ "${needs_nim}" != 1 ]]; then
+  return 0
+fi
 export PATH="${HOME}/.nimble/bin:${PATH}"
 # choosenim's shim reads HOME; the exact compiler must also work when the
 # official action isolates HOME while building its pinned Nimble binary.
@@ -25,13 +46,22 @@ set -a
 source "${GITHUB_ENV}"
 set +a
 export PATH="$(paste -sd: "${GITHUB_PATH}"):${PATH}"
-bash scripts/build-nim-parser.sh --backend host
+if [[ "${preflight_packages}" != '[]' || "${needs_python}" == 1 ]]; then
+  bash scripts/build-nim-parser.sh --backend host
+fi
+if [[ "${needs_python}" != 1 ]]; then
+  export NIM_SQL_PARSER_LIB_DIR="${PWD}/crates/alopex-sql/nim-sql-parser"
+  export ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD=1
+  export LD_LIBRARY_PATH="${NIM_SQL_PARSER_LIB_DIR}:${LD_LIBRARY_PATH:-}"
+  export DYLD_LIBRARY_PATH="${NIM_SQL_PARSER_LIB_DIR}:${DYLD_LIBRARY_PATH:-}"
+  return 0
+fi
 if command -v uv >/dev/null 2>&1; then
   uv venv --python "${preflight_python}" "${preflight_temp}/venv"
-  uv pip install --python "${preflight_temp}/venv/bin/python" 'numpy<2'
+  uv pip install --python "${preflight_temp}/venv/bin/python" 'numpy<2' pytest maturin
 else
   "${preflight_python}" -m venv "${preflight_temp}/venv"
-  "${preflight_temp}/venv/bin/python" -m pip install 'numpy<2'
+  "${preflight_temp}/venv/bin/python" -m pip install 'numpy<2' pytest maturin
 fi
 export PATH="${preflight_temp}/venv/bin:${PATH}"
 export PYO3_PYTHON="${preflight_temp}/venv/bin/python"
