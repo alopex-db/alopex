@@ -1884,7 +1884,7 @@ jobs:
               raise SystemExit("S04_PEER_LIFETIME_UNVERIFIED")
           if peer.get("status") != "peer_executable_observed":
               import s04_launch_identity
-              launch = s04_launch_identity.observe(peer)
+              launch = s04_launch_identity.observe(peer, observed["endpoint"].removeprefix("unix://"))
               if launch == "verified":
                   print("S04_PEER_LAUNCH_IDENTITY_OBSERVED")
                   raise SystemExit(0)
