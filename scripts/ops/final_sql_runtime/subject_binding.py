@@ -18,7 +18,7 @@ from . import matrix, reference_public, same_job
 PRODUCTS = ("published", "before", "candidate")
 VERSIONS = {"published": "0.8.16", "before": "0.8.17", "candidate": "0.8.17"}
 SOURCE_COMMITS = {**reference_public.SOURCE_COMMIT,
-                  "candidate": "426418099c4337e73f5ced4444215a640898ed5a"}
+                  "candidate": "654d0ad87cbdc851cf0945a031e0cb1b45c90966"}
 ROLES = {"server", "library", "wheel", "receipt"}
 
 

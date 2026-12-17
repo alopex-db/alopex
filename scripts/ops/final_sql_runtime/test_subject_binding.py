@@ -121,7 +121,7 @@ class SubjectBindingTests(unittest.TestCase):
 
     def test_wrong_source_image_and_product_bytes_fail(self):
         self.assertEqual(binding.SOURCE_COMMITS["candidate"],
-                         "426418099c4337e73f5ced4444215a640898ed5a")
+                         "654d0ad87cbdc851cf0945a031e0cb1b45c90966")
         wrong = copy.deepcopy(self.reviewed)
         wrong["candidate"]["source"]["commit"] = "d7818774379b6d451ebdc2742778114f1e53c748"
         with self.assertRaisesRegex(ValueError, "SUBJECT_BINDING"):
