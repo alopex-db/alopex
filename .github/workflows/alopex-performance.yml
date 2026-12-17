@@ -1883,7 +1883,15 @@ jobs:
           if peer.get("pid_lifecycle") != "stable" or peer.get("peer_pidfd") != "bound":
               raise SystemExit("S04_PEER_LIFETIME_UNVERIFIED")
           if peer.get("status") != "peer_executable_observed":
-              raise SystemExit("S04_PEER_EXECUTABLE_UNVERIFIED")
+              stage = peer.get("executable_error_stage")
+              if stage not in {"open", "fstat", "read", "stat", "readlink", "stat_after_readlink"}:
+                  stage = "unknown"
+              reason = peer.get("executable_errno_class")
+              if reason not in {"permission_denied", "not_found", "other"}:
+                  reason = peer.get("status")
+                  if reason not in {"peer_executable_too_large", "peer_executable_changed"}:
+                      reason = "unknown"
+              raise SystemExit(f"S04_PEER_EXECUTABLE_UNVERIFIED {stage} {reason}")
           print("S04_PEER_IDENTITY_OBSERVED")
           PYTHON
       - name: Compare four independent server/client SQL cases
