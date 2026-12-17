@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 
@@ -68,6 +69,43 @@ def matches(record, expected, binary):
             and record["binary_sha256"] == digest(binary))
 
 
+def observe(record, binary, run, job, commit, artifact, expected_tree):
+    """Read-only decision from independently retrieved GitHub API objects."""
+    try:
+        producer = record["producer"]
+        environment = record["environment"]
+        source_sha = producer["GITHUB_SHA"]
+        run_head = run["head_sha"]
+        repository = run["repository"]["full_name"]
+        event_ref = (f"refs/pull/{run['pull_requests'][0]['number']}/merge"
+                     if run["event"] == "pull_request" else run["head_branch"])
+        if run["event"] != "pull_request":
+            event_ref = f"refs/heads/{event_ref}"
+        workflow_ref = f"{repository}/.github/workflows/ci.yml@{event_ref}"
+        started = datetime.fromisoformat(job["started_at"].replace("Z", "+00:00"))
+        created = datetime.fromisoformat(artifact["created_at"].replace("Z", "+00:00"))
+        completed = datetime.fromisoformat(job["completed_at"].replace("Z", "+00:00"))
+        return (
+            matches(record, record, binary)
+            and run["conclusion"] == "success" and run["path"] == ".github/workflows/ci.yml"
+            and producer["GITHUB_REPOSITORY"] == repository == "alopex-db/alopex"
+            and producer["GITHUB_WORKFLOW_REF"] == workflow_ref
+            and producer["GITHUB_RUN_ID"] == str(run["id"])
+            and producer["GITHUB_RUN_ATTEMPT"] == str(job["run_attempt"])
+            and job["workflow_name"] == "CI" and job["name"] == "Build (ubuntu-latest)"
+            and job["conclusion"] == "success" and job["head_sha"] == run_head
+            and commit["sha"] == source_sha
+            and (source_sha == run_head or run_head in {parent["sha"] for parent in commit["parents"]})
+            and commit["tree"]["sha"] == record["source"] == expected_tree
+            and environment["RUNNER_ARCH"] == "X64" and environment["ImageOS"].startswith("ubuntu")
+            and artifact["name"] == "alopex-ubuntu-latest" and not artifact["expired"]
+            and artifact["workflow_run"]["head_sha"] == run_head
+            and started <= created <= completed
+        )
+    except (KeyError, IndexError, TypeError, ValueError):
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
@@ -77,12 +115,20 @@ def main():
         command.add_argument("record", type=Path)
         if name == "compare":
             command.add_argument("expected", type=Path)
+    observation = commands.add_parser("observe")
+    for name in ("binary", "record", "run", "job", "commit", "artifact"):
+        observation.add_argument(name, type=Path)
+    observation.add_argument("expected_tree")
     args = parser.parse_args()
     try:
         if args.command == "capture":
             args.record.write_text(json.dumps(capture(args.binary), sort_keys=True) + "\n")
             return 0
         record = json.loads(args.record.read_text())
+        if args.command == "observe":
+            objects = [json.loads(getattr(args, name).read_text())
+                       for name in ("run", "job", "commit", "artifact")]
+            return 0 if observe(record, args.binary, *objects, args.expected_tree) else 1
         expected = json.loads(args.expected.read_text())
         return 0 if matches(record, expected, args.binary) else 1
     except (OSError, KeyError, ValueError, subprocess.CalledProcessError):

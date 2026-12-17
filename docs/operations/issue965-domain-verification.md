@@ -135,3 +135,33 @@ contracts do not establish that claim and run once at their contract owner.
    correction's actual main push must show the owner contract jobs passing and
    unrelated product matrices skipped. A future eligible published-release
    integration remains #1019's separate positive reuse proof.
+
+## Native build handoff and cost observation (2026-12-18)
+
+The existing #1011 run `49494353895` attempt 3 succeeded and contains all
+three actual CLI files: macOS Mach-O arm64 (36,649,736 bytes), Linux ELF x86-64
+(46,800,576 bytes), and Windows PE x86-64 (43,317,248 bytes). The Linux file's
+SHA-256 is `7bcedcf2730fdf2069b6f1d4ff0c49ae2f6937bcf485a9844e2204139dccd711`,
+matching the separately downloaded build record. That record names the PR merge
+commit `f9fb7f0ab672c9b0584b24521d568fa697d4919c`; its tree is
+`88d4d8ee3c2c62523d4eae3960ecdef2f645bc4c`. The Linux producer was the
+successful Build job in attempt 1; the run's later attempt 3 success and the
+artifact's presence alone would not identify that producer. The observation
+command compares GitHub run, job, commit, and artifact API objects separately
+against the downloaded CLI and a locally checked Git tree. It does not select
+or skip a job. New main integration must establish its own exact-source result.
+
+The historical composed push `3d485497` used 15.9, 36.5, and 56.0 runner
+minutes for Linux, macOS, and Windows native Build respectively (108.4 total).
+Its separate Compatibility push used about 15.2 runner minutes across the six
+executed jobs; the workflow's wall time was about 7 hours because of queueing.
+The #1011 PR run's three native builds used 13.0, 28.1, and 88.6 runner
+minutes (129.7 total) under the older PR route. The process-only `859658f7`
+main push completed CI in about 4.6 minutes with product matrices skipped.
+These are different sources and routing regimes, so they account for cost but
+do not establish a same-source end-to-end latency reduction. Before changing
+build selection, compare a trusted successful producer, actual checkout tree,
+target and build command, and retrieved artifact digest under the same source
+and measure queue delay, critical-path latency, and runner time against a
+comparable normal-build run. Missing or mismatched evidence selects the normal
+build; candidate qualification retains its complete exact-source job set.
