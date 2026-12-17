@@ -176,6 +176,7 @@ def prepare_cell(product_manifest, destination, harness, harness_record, cell, o
         manifest["files"].append({"role": role, "path": name, "size": path.stat().st_size, "sha256": digest(path)})
     shutil.copyfile(harness, destination / "measurement-harness.tar")
     require(digest(destination / "measurement-harness.tar") == harness_record["sha256"], "combined harness changed")
+    (destination / "measurement-harness.tar").chmod(0o600)
     add("harness", "measurement-harness.tar")
     config = {"schema": "alopex.native-sql-supervisor/v1", **cell, "phase": kind,
               "source": pinned_source,
@@ -187,6 +188,7 @@ def prepare_cell(product_manifest, destination, harness, harness_record, cell, o
         name = "controller.py" if role == "measurement_controller" else "worker.py"
         require(digest(record["path"]) == record["sha256"], "operator bytes changed")
         shutil.copyfile(record["path"], destination / name)
+        (destination / name).chmod(0o600)
         add(role, name)
     path = destination / "assets.json"
     atomic_json(path, manifest)

@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import io
+import os
 import stat
 import tarfile
 import tempfile
@@ -11,7 +12,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-from scripts.ops.final_sql_runtime import docs_harness, matrix, worker
+from scripts.ops.final_sql_runtime import collection_attestor, docs_harness, matrix, worker
 
 
 class MatrixTests(unittest.TestCase):
@@ -113,6 +114,22 @@ class MatrixTests(unittest.TestCase):
             common.digest = lambda item: hashlib.sha256(item.read_bytes()).hexdigest()
             common.private_dir = lambda item: item.mkdir(parents=True, exist_ok=True)
             common.atomic_json = lambda item, value: item.write_text(json.dumps(value))
+            harness = root / "harness.tar"
+            harness.write_bytes(b"test harness")
+            harness_record = dict(docs_subdirectory="docs", product_subdirectory="product",
+                                  docs_files={}, product_files={}, sha256=common.digest(harness))
+            operators = {role: {"path": harness, "sha256": common.digest(harness)}
+                         for role in ("measurement_worker", "measurement_controller")}
+            staged = root / "staged"
+            previous = os.umask(0o022)
+            try:
+                with patch.dict(sys.modules, {"common": common}):
+                    matrix.prepare_cell(path, staged, harness, harness_record, cell,
+                                        operators, pin, kind="cell")
+            finally:
+                os.umask(previous)
+            for name in ("worker.py", "controller.py", "measurement-harness.tar"):
+                self.assertEqual(collection_attestor.private_file(staged / name), harness.read_bytes())
             bads = [dict(pin, subject="candidate"),
                     dict(pin, assets_digest="0" * 64),
                     dict(pin, source=dict(source, tree="c" * 40)),
