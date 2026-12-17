@@ -106,11 +106,15 @@ class PublicExportTests(unittest.TestCase):
             public.verify(self.export, asset_verifier=lambda *_: None)
 
     def test_supported_versions_bind_receipt_and_exact_wheel(self):
-        for version in ("0.8.16", "0.8.17"):
+        for version in ("0.8.16", "0.8.17", "0.8.18"):
             with self.subTest(version=version):
                 self.success(version)
                 self.assertEqual(public.verify(self.export, asset_verifier=lambda *_: None),
                                  "passed")
+
+    def test_unreviewed_version_is_rejected_even_when_receipt_and_filename_match(self):
+        self.success("0.8.19")
+        self.assert_rejected()
 
     def test_receipt_version_and_source_mismatches_are_rejected(self):
         changes = (
