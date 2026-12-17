@@ -512,6 +512,25 @@ def envctl(profile, *args):
         raise Failure("COMMAND") from error
     if not isinstance(output, dict):
         raise Failure("COMMAND")
+    if args == ("fetch",) and result.returncode:
+        config = read_json(profile, private=True)
+        report = read_json(Path(config["private_output"]) / "last-error.json", private=True)
+        detail = report.get("detail", "")
+        category = "UNCLASSIFIED"
+        for prefix, label in (
+            ("<HTTPError 404:", "HTTP_404"), ("<HTTPError 403:", "HTTP_403"),
+            ("<HTTPError 429:", "HTTP_429"), ("<HTTPError 503:", "HTTP_503"),
+            *((f"<HTTPError {status}:", f"HTTP_{status}") for status in (400, 401, 408, 410, 500, 502, 504)),
+            ("<HTTPError", "HTTP_OTHER"), ("URLError(", "TRANSPORT"),
+            ("TimeoutError(", "TIMEOUT"), ("FileNotFoundError(", "MISSING_FILE"),
+        ):
+            if isinstance(detail, str) and detail.startswith(prefix):
+                category = label
+                break
+        files = read_json(INPUT / "abi-image.lock.json")["platforms"]["linux/amd64"]["files"]
+        cached = sum((Path(config["cache"]) / item["path"]).is_file() for item in files)
+        print(json.dumps({"case": "FETCH_DIAGNOSTIC", "category": category,
+                          "cached_entries": cached}), flush=True)
     require(result.returncode == 0 and output == {"status": "passed", "error_code": None},
             output.get("error_code") if output.get("error_code") in ERRORS else "COMMAND")
     if EXPECTED_TEMP_SNAPSHOT is not None and args[0] not in ("collect", "clean"):

@@ -22,7 +22,7 @@ sys.path.insert(0, str(HERE))
 from four_case_diagnostic import acquire, acquisition, entrypoint, qualification  # noqa: E402
 
 BASE_PATH = HERE / "hosted_test_env_qualification.py"
-BASE_SHA256 = "bb52019771e059475a3fe8f9db1493849094dd39699d0b3fffb0b5a69cc9051d"
+BASE_SHA256 = "3dc17c070106d3bde9b5c166ceeb9e7f6c462ed1fd8fbb4901e38d62db937148"
 LOCK_RELATIVE = Path("alopex-712-lock/lock.json")
 
 
@@ -314,7 +314,7 @@ def main(argv=None):
     except BaseException as error:
         code = error.code if base is not None and isinstance(error, base.Failure) else "INTERNAL"
         public["error_code"] = code if base is not None and code in base.ERRORS else "INTERNAL"
-        if public["error_code"] == "MEASUREMENT":
+        if public["error_code"] in {"MEASUREMENT", "INTERNAL"}:
             # Only locations in the hash-pinned public controller may leave the job.
             locations = [frame.lineno for frame in traceback.extract_tb(error.__traceback__)
                          if frame.filename == str(BASE_PATH)]
