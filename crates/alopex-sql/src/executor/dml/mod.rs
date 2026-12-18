@@ -179,10 +179,7 @@ where
     let row_ids = {
         let mut storage =
             txn.index_storage(index.index_id, index.unique, index.column_indices.clone());
-        storage
-            .range_scan(Some(start), None, start_inclusive, true)?
-            .take(max_rows)
-            .collect::<std::result::Result<Vec<_>, crate::storage::StorageError>>()?
+        storage.first_row_ids_from(start, start_inclusive, max_rows)?
     };
     let mut storage = txn.table_storage(table);
     let mut rows = Vec::with_capacity(row_ids.len());
