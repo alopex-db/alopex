@@ -557,8 +557,8 @@ pub(crate) async fn execute_non_streaming(
 ) -> Result<SqlResponse> {
     let start = Instant::now();
     let sql = request.sql.as_str();
-    let is_ddl = is_ddl(sql);
-    if is_write_sql(sql) {
+    let effects = SqlEffects::classify(sql);
+    if effects.write {
         state.lifecycle_state.check_write_allowed()?;
     }
 
@@ -570,12 +570,13 @@ pub(crate) async fn execute_non_streaming(
             let session_id = session_id
                 .parse::<SessionId>()
                 .map_err(|_| ServerError::BadRequest("invalid session_id".into()))?;
-            execute_session_statements_with_routing(
+            execute_classified_session_statements(
                 state.clone(),
                 &session_id,
                 sql,
                 &ctx.correlation_id,
                 state.config.query_timeout,
+                effects,
             )
             .await
         } else {
@@ -597,7 +598,7 @@ pub(crate) async fn execute_non_streaming(
         }
     };
 
-    if state.config.audit_log_enabled && is_ddl {
+    if state.config.audit_log_enabled && effects.ddl {
         state
             .audit
             .log_ddl(sql, ctx.actor.as_deref(), &ctx.correlation_id);
@@ -621,6 +622,28 @@ pub(crate) async fn execute_session_statements_with_routing(
     sql: &str,
     correlation_id: &str,
     timeout: Duration,
+) -> Result<(
+    Vec<alopex_sql::executor::ExecutionResult>,
+    Vec<RoutingDiagnostics>,
+)> {
+    execute_classified_session_statements(
+        state,
+        session_id,
+        sql,
+        correlation_id,
+        timeout,
+        SqlEffects::classify(sql),
+    )
+    .await
+}
+
+async fn execute_classified_session_statements(
+    state: Arc<ServerState>,
+    session_id: &SessionId,
+    sql: &str,
+    correlation_id: &str,
+    timeout: Duration,
+    effects: SqlEffects,
 ) -> Result<(
     Vec<alopex_sql::executor::ExecutionResult>,
     Vec<RoutingDiagnostics>,
@@ -655,8 +678,8 @@ pub(crate) async fn execute_session_statements_with_routing(
     if let Some(started) = operation_started {
         log_sql_inner_timing(trace_id, "session_operation_wait", started.elapsed());
     }
-    let schema_mutation = mutates_catalog(sql);
-    let retain_catalog_reader = is_write_sql(sql) && !schema_mutation;
+    let schema_mutation = effects.catalog_mutation;
+    let retain_catalog_reader = effects.write && !schema_mutation;
     let guard_kind = handle.catalog_txn_guard_kind(&operation).await;
     let catalog_txn_operation = match (guard_kind, schema_mutation) {
         (SessionCatalogTxnGuardKind::Write, _) | (SessionCatalogTxnGuardKind::Read, false) => None,
@@ -2978,28 +3001,38 @@ fn classify_statement_schema(
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct SqlEffects {
+    write: bool,
+    ddl: bool,
+    catalog_mutation: bool,
+}
+
+impl SqlEffects {
+    fn classify(sql: &str) -> Self {
+        let mut effects = Self::default();
+        if let Ok(statements) = alopex_sql::parser::Parser::parse_sql(&AlopexDialect, sql) {
+            for statement in statements {
+                let schema = classify_statement_schema(&statement.kind);
+                effects.write |= statement.kind.requires_write();
+                effects.ddl |= schema.is_schema_mutation();
+                effects.catalog_mutation |= schema == StatementSchemaClass::SchemaMutation;
+            }
+        }
+        effects
+    }
+}
+
 fn mutates_catalog(sql: &str) -> bool {
-    has_schema_class(sql, |class| class == StatementSchemaClass::SchemaMutation)
+    SqlEffects::classify(sql).catalog_mutation
 }
 
 fn is_ddl(sql: &str) -> bool {
-    has_schema_class(sql, StatementSchemaClass::is_schema_mutation)
-}
-
-fn has_schema_class(sql: &str, matches: impl Fn(StatementSchemaClass) -> bool) -> bool {
-    let Ok(statements) = alopex_sql::parser::Parser::parse_sql(&AlopexDialect, sql) else {
-        return false;
-    };
-    statements
-        .iter()
-        .any(|statement| matches(classify_statement_schema(&statement.kind)))
+    SqlEffects::classify(sql).ddl
 }
 
 fn is_write_sql(sql: &str) -> bool {
-    let Ok(statements) = alopex_sql::parser::Parser::parse_sql(&AlopexDialect, sql) else {
-        return false;
-    };
-    statements.iter().any(|stmt| stmt.kind.requires_write())
+    SqlEffects::classify(sql).write
 }
 
 fn sql_transaction_mode(requires_write: bool) -> TxnMode {
@@ -3019,6 +3052,17 @@ mod tests {
     use tracing::{Event, Subscriber};
     use tracing_subscriber::layer::{Context, Layer};
     use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn batch_effects_preserve_earlier_schema_and_write_statements() {
+        let effects =
+            SqlEffects::classify("CREATE TABLE t (id INT); INSERT INTO t VALUES (1); SELECT 1");
+        assert!(effects.ddl && effects.catalog_mutation && effects.write);
+        let effects = SqlEffects::classify("CREATE SEQUENCE ids; SELECT 1");
+        assert!(effects.ddl && !effects.catalog_mutation);
+        let effects = SqlEffects::classify("EXPLAIN INSERT INTO t VALUES (1)");
+        assert!(!effects.write && !effects.ddl && !effects.catalog_mutation);
+    }
 
     struct TimingFields(BTreeMap<String, String>);
 
