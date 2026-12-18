@@ -31,7 +31,7 @@ alopex-dataframe = { version = "=0.8.18", path = "crates/alopex-dataframe" }
 alopex-embedded = { version = "=0.8.18", path = "crates/alopex-embedded" }
 alopex-cluster = { version = "=0.8.18", path = "crates/alopex-cluster" }
 # Async runtime
-tokio = { version = "1.35", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
