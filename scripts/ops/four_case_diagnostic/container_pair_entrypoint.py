@@ -30,9 +30,10 @@ def process_identity(pid):
         pid_namespace = os.readlink(root / "ns/pid")
         net_namespace = os.readlink(root / "ns/net")
         after = (root / "stat").read_text()
+        final_ticks = int(after.rsplit(")", 1)[1].split()[19])
     except (OSError, IndexError, ValueError) as error:
         raise ValueError("PAIR_IDENTITY") from error
-    supervisor.require(before == after and start_ticks > 0 and
+    supervisor.require(start_ticks == final_ticks and start_ticks > 0 and
                        NAMESPACE.fullmatch(pid_namespace) and
                        NAMESPACE.fullmatch(net_namespace) and
                        pid_namespace.startswith("pid:") and

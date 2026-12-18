@@ -20,6 +20,20 @@ class FakeRun:
 
 
 class ContainerPairTests(unittest.TestCase):
+    def test_process_identity_uses_stable_start_ticks(self):
+        def proc_stat(state, ticks):
+            return "201 (server) " + " ".join([state] + ["0"] * 18 + [str(ticks)])
+
+        for ticks in (301, 302):
+            with self.subTest(ticks=ticks), patch.object(
+                    Path, "read_text", side_effect=[proc_stat("R", 301), proc_stat("S", ticks)]), patch.object(
+                    inside.os, "readlink", side_effect=["pid:[1234]", "net:[5678]"]):
+                if ticks == 301:
+                    self.assertEqual(inside.process_identity(201), self.server)
+                else:
+                    with self.assertRaisesRegex(ValueError, "PAIR_IDENTITY"):
+                        inside.process_identity(201)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
