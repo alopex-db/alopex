@@ -73,7 +73,7 @@ Each is closed by an r16 rule, and switching that rule off gives the same shape 
 ## What the model establishes
 
 - With every rule on, from a v0.8.17 file, from a v0.8.17 crash sidecar and from no database, through two kills, two power losses, or one of each: every open the new version makes succeeds and shows the newest acknowledged value of every key; v0.8.17 never returns a wrong value, it either reads correctly or is refused; after a completed close only `X.alopex` remains, the new version and v0.8.17 both read it, and its footer lists each table once.
-- Every one of the 12 rules is needed in these bounds: switching off any one of them, or reversing an order the rule fixes, gives a counterexample.
+- Each of the ten rules that has a switch is needed in these bounds: switching off any one of them, or reversing an order the rule fixes, gives a counterexample. R-A-FOOT and R-A-REWRITE are transitions themselves and have no switch.
 - `OldReadsAtRest` and `OldNeverWrong` hold for a v0.8.17 reader modeled as restoring values from idealized table entries and checking the stored WAL format version. Byte compatibility with the published binaries is checked in the implementation tests.
 
 ## Counterexample
