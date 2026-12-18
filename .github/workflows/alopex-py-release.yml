@@ -87,16 +87,9 @@ jobs:
           Path('crates/alopex-py/python/alopex/native/CONTRACT_VERSION').write_bytes(b'0.28.0\n')
           Path('crates/alopex-py/python/alopex/native/SHA256SUMS').write_bytes(f"{asset['library']['sha256']}  {name}\n".encode())
           PY
-      - name: Checkout release parser tool
-        uses: actions/checkout@v4
-        with:
-          ref: 7ec4b39d5438a38d9aa9e05aeead8d0ee4b0c06e
-          path: .release-tools
-          sparse-checkout: scripts/release/retarget_python_parser_source.py
-          sparse-checkout-cone-mode: false
       - name: Bind source parser pins to release assets
         run: |
-          python .release-tools/scripts/release/retarget_python_parser_source.py \
+          python scripts/release/retarget_python_parser_source.py \
             --manifest "${PARSER_MANIFEST}" \
             --vendor-dir crates/alopex-sql/nim-sql-parser/vendor \
             --build-support crates/alopex-sql/build_support.rs
