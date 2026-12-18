@@ -1914,15 +1914,15 @@ jobs:
         if: success() && inputs.s04_capture_mode
         run: |
           set -eu
-          git fetch --no-tags --depth=1 --filter=blob:none origin b5ad28540edcd8aacb91ff0d2d3dae8f4fd873bf e8b1279ae22d5fc6851e3639b05115cb5eaa05c7
+          git fetch --no-tags --depth=1 --filter=blob:none origin b5ad28540edcd8aacb91ff0d2d3dae8f4fd873bf 5e8220b4eef9c64edf1882f7fcf13de9193a3691
           python3 -B scripts/ops/linux_begin_pair.py prepare \
-            --candidate-source e8b1279ae22d5fc6851e3639b05115cb5eaa05c7 \
+            --candidate-source 5e8220b4eef9c64edf1882f7fcf13de9193a3691 \
             --before-manifest "$RUNNER_TEMP/alopex-684-before/assets/assets.json" \
             --before-sha256 bac11edf712aeb7960c28b081b50b088223deb9f5a34ca1053945cd1d9a66b4e \
             --candidate-manifest "$RUNNER_TEMP/alopex-804-candidate/assets/assets.json" \
-            --candidate-sha256 34fd0f408d16cfbf151dff6618370999e1c1e2c94467451ac7e69b97a7adcb9d \
+            --candidate-sha256 badead47e1414f01faac04be2749051af3ace0b5a77278c3470912f7e32e687e \
             --output "$RUNNER_TEMP/alopex-684-pair.json"
-          echo "4d5d21cd742bfa382202dc64cd5c090e241ddb0864b2bf2d36b5023882547ea9  $RUNNER_TEMP/alopex-684-pair.json" | sha256sum --check --status
+          echo "5acfceaf12342b79c62131e951bc94f4d9ef9fc019a9e246c41bda529b6c96d6  $RUNNER_TEMP/alopex-684-pair.json" | sha256sum --check --status
           echo S04_PAIR_54_PREPARED
       - name: Measure and independently verify 54 begin cells
         if: success() && inputs.s04_capture_mode
