@@ -166,9 +166,7 @@ def _extra_bundle(manifest, config, proof, profile, bundle, budget, *, repo,
         paths[name] = (package_root / name, expected, package_root)
     for group, inventory in (("docs", docs), ("product", product)):
         for name, expected in inventory.items():
-            if (type(name) is not str or not name or name.startswith("/") or
-                    ".." in Path(name).parts or "\\" in name or
-                    not name.endswith(".py")):
+            if not controller.valid_harness_file(group + "_files", name):
                 raise ValueError("MISSING_PIN")
             root = docs_root if group == "docs" else repo
             paths[f"{group}/scripts/performance/{name}"] = (

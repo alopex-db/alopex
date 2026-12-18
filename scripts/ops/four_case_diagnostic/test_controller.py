@@ -36,7 +36,8 @@ class ControllerTests(unittest.TestCase):
                                "supervisor", "worker")},
             "docs_files": {"subject_identity.py": "c" * 64,
                            "sql_resources.py": "d" * 64},
-            "product_files": {"parity_v0811_measure.py": "e" * 64}}
+            "product_files": {name: "e" * 64 for name in (controller.SQL_FIXTURE,
+                              "parity_v0811_gate.py", "parity_v0811_measure.py")}}
         self.manifest_path = self.root / "manifest.json"
         self.output = self.root / "output"
         self.env = {"GITHUB_RUN_ID": JOB, "GITHUB_RUN_ATTEMPT": "1",

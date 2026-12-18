@@ -118,7 +118,8 @@ class FourCaseJobTests(unittest.TestCase):
                                                    "supervisor", "worker")},
                     "docs_files": {"subject_identity.py": "c" * 64,
                                    "sql_resources.py": "d" * 64},
-                    "product_files": {"parity_v0811_measure.py": "e" * 64}}
+                    "product_files": {name: "e" * 64 for name in (job.controller.SQL_FIXTURE,
+                                      "parity_v0811_measure.py", "parity_v0811_gate.py")}}
         manifest_raw = json.dumps(manifest).encode()
         self.env = {"RUNNER_TEMP": str(self.root),
                     "ALOPEX_FOUR_CASE_LOCK_SHA256": self.lock_sha,

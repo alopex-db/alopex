@@ -112,11 +112,22 @@ class StagePairTests(unittest.TestCase):
         manifest = {"package_files": package,
                     "docs_files": {"subject_identity.py": harness_digest},
                     "product_files": {"subject_identity.py": harness_digest}}
+        import shutil
+        import subprocess
+        import sys
+        source = Path(__file__).resolve().parents[2] / "performance"
+        for name in (controller.SQL_FIXTURE, "parity_v0811_gate.py", "parity_v0811_measure.py"):
+            target = product_root / "scripts/performance" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / name, target)
+            manifest["product_files"][name] = hashlib.sha256(target.read_bytes()).hexdigest()
         bundle = root / "bundle"
         files = stage_pair._extra_bundle(
             manifest, self.config, self.proof, {"platform": "linux/amd64"},
             bundle, Mock(), repo=repo, runner_temp=runner_temp)
-        self.assertEqual(len(files), 13)
+        self.assertEqual(len(files), 16)
+        subprocess.run([sys.executable, "-B", "-c", "import parity_v0811_measure"],
+                       cwd=bundle / "product/scripts/performance", check=True)
         self.assertEqual(json.loads((bundle / "stage.json").read_text())["files"], files)
         (package_root / "four_case_diagnostic/worker.py").write_text("# changed\n")
         with self.assertRaisesRegex(ValueError, "MISSING_PIN"):

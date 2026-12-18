@@ -30,6 +30,16 @@ WORKER_SITE = re.compile(
 )
 
 
+SQL_FIXTURE = "fixtures/sql-v0.8.11-curated.json"
+
+
+def valid_harness_file(group, name):
+    return type(name) is str and (
+        (group == "product_files" and name == SQL_FIXTURE) or
+        (Path(name).name == name and '\\' not in name and name.endswith(".py"))
+    )
+
+
 def is_container_site(code):
     if type(code) is not str:
         return False
@@ -87,14 +97,13 @@ def load_manifest(path, expected_digest):
             all(type(value) is str and qualification.HEX64.fullmatch(value)
                 for value in manifest["package_files"].values()) and
             all(type(manifest[key]) is dict and 0 < len(manifest[key]) <= 32 and
-                all(type(name) is str and name.endswith(".py") and
-                    Path(name).name == name and
+                all(valid_harness_file(key, name) and
                     type(value) is str and qualification.HEX64.fullmatch(value)
                     for name, value in manifest[key].items())
                 for key in ("docs_files", "product_files")) and
             {"subject_identity.py", "sql_resources.py"} <=
             set(manifest["docs_files"]) and
-            "parity_v0811_measure.py" in manifest["product_files"],
+            {SQL_FIXTURE, "parity_v0811_gate.py", "parity_v0811_measure.py"} <= set(manifest["product_files"]),
             "PRIVATE_MANIFEST")
     return manifest
 
