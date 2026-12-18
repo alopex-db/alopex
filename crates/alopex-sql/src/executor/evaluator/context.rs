@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::executor::{EvaluationError, ExecutorError};
@@ -61,7 +61,9 @@ fn utc_now_micros() -> i64 {
 pub struct EvalContext<'a> {
     row: &'a [SqlValue],
     pub(crate) source: Option<RefCell<&'a mut crate::executor::memory::CheckedMemoryBudget>>,
-    statement_timestamp: i64,
+    /// Resolved on first use: most rows never evaluate a time function, and reading the
+    /// clock for every row context dominated simple scans on threads without a statement guard.
+    statement_timestamp: Cell<Option<i64>>,
 }
 
 impl<'a> EvalContext<'a> {
@@ -70,7 +72,7 @@ impl<'a> EvalContext<'a> {
         Self {
             row,
             source: None,
-            statement_timestamp: current_statement_timestamp(),
+            statement_timestamp: Cell::new(None),
         }
     }
 
@@ -83,7 +85,14 @@ impl<'a> EvalContext<'a> {
 
     /// Return the UTC timestamp fixed at the start of this statement.
     pub(crate) fn statement_timestamp(&self) -> i64 {
-        self.statement_timestamp
+        match self.statement_timestamp.get() {
+            Some(timestamp) => timestamp,
+            None => {
+                let timestamp = current_statement_timestamp();
+                self.statement_timestamp.set(Some(timestamp));
+                timestamp
+            }
+        }
     }
 }
 
@@ -96,6 +105,26 @@ mod tests {
         let row = vec![SqlValue::Integer(1), SqlValue::Text("a".into())];
         let ctx = EvalContext::new(&row);
         assert!(matches!(ctx.get(0), Ok(SqlValue::Integer(1))));
+    }
+
+    #[test]
+    fn statement_timestamp_is_resolved_once_and_only_on_use() {
+        let row = vec![SqlValue::Integer(1)];
+        let ctx = EvalContext::new(&row);
+        assert!(ctx.statement_timestamp.get().is_none());
+        let first = ctx.statement_timestamp();
+        assert_eq!(ctx.statement_timestamp.get(), Some(first));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(ctx.statement_timestamp(), first);
+    }
+
+    #[test]
+    fn statement_guard_timestamp_is_shared_by_contexts() {
+        let row = vec![SqlValue::Integer(1)];
+        let _guard = begin_statement();
+        let first = EvalContext::new(&row).statement_timestamp();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(EvalContext::new(&row).statement_timestamp(), first);
     }
 
     #[test]

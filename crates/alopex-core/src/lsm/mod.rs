@@ -2452,15 +2452,59 @@ struct LsmSearchState {
     last_key: Option<Key>,
 }
 
+/// Rows read per MemTable lock and seek by an active-only read cursor.
+const LSM_RANGE_SCAN_BATCH: usize = 256;
+
 /// Incremental read-only range cursor that owns a stable LSM source snapshot.
 struct LsmRangeScan<'a> {
+    active_only: bool,
+    /// Entries already read from the active MemTable under one lock and seek.
+    batch: std::collections::VecDeque<(Key, Value)>,
+    batch_done: bool,
     store: &'a LsmKV,
     read_timestamp: u64,
     state: LsmSearchState,
 }
 
+impl LsmRangeScan<'_> {
+    fn refill_active_batch(&mut self) {
+        let mut rows = Vec::with_capacity(LSM_RANGE_SCAN_BATCH);
+        let resume = {
+            let table = self
+                .store
+                .active_memtable
+                .read()
+                .expect("lsm active_memtable lock poisoned");
+            table.visible_batch_after(
+                self.state.last_key.as_deref(),
+                self.state.bounds.start(),
+                self.state.bounds.end().map(Vec::as_slice),
+                self.read_timestamp,
+                LSM_RANGE_SCAN_BATCH,
+                &mut rows,
+            )
+        };
+        match resume {
+            Some(key) => self.state.last_key = Some(key),
+            None => self.batch_done = true,
+        }
+        self.batch.extend(rows);
+    }
+}
+
 impl OwnedKVScan for LsmRangeScan<'_> {
     fn next_entry(&mut self) -> Result<Option<(Key, Value)>> {
+        if self.active_only {
+            loop {
+                if let Some(entry) = self.batch.pop_front() {
+                    return Ok(Some(entry));
+                }
+                if self.batch_done {
+                    return Ok(None);
+                }
+                self.refill_active_batch();
+            }
+        }
         loop {
             let memory_key = self
                 .store
@@ -2669,7 +2713,7 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
         }
         let bounds = OwnedLsmScanBounds::range(start.to_vec(), end.to_vec());
         let snapshot = self.store.acquire_owned_snapshot_reader();
-        let tables = self
+        let tables: Vec<_> = self
             .store
             .open_owned_sstable_cursors(&bounds)?
             .into_iter()
@@ -2678,7 +2722,18 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
                 candidate: None,
             })
             .collect();
+        // The reader token holds the source layout stable for the entire cursor.
+        let active_only = tables.is_empty()
+            && self
+                .store
+                .immutable_memtables
+                .read()
+                .expect("lsm immutable_memtables lock poisoned")
+                .is_empty();
         Ok(Some(Box::new(LsmRangeScan {
+            active_only,
+            batch: std::collections::VecDeque::new(),
+            batch_done: false,
             store: self.store,
             read_timestamp: self.start_ts,
             state: LsmSearchState {
@@ -2991,6 +3046,75 @@ mod kv_store {
 
         b.put(b"k".to_vec(), b"v2".to_vec()).unwrap();
         assert!(b.commit_self().is_err());
+    }
+
+    #[test]
+    fn read_only_range_cursor_uses_the_visible_version_within_bounds() {
+        let store = new_test_store();
+        let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+        for key in [b"a", b"b", b"c", b"d"] {
+            writer.put(key.to_vec(), vec![1]).unwrap();
+        }
+        writer.commit_self().unwrap();
+        let mut old = store.begin(TxnMode::ReadOnly).unwrap();
+        let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+        writer.delete(b"b".to_vec()).unwrap();
+        writer.put(b"c".to_vec(), vec![2]).unwrap();
+        writer.commit_self().unwrap();
+        let mut new = store.begin(TxnMode::ReadOnly).unwrap();
+        for (reader, expected) in [
+            (
+                &mut old,
+                vec![(b"b".to_vec(), vec![1]), (b"c".to_vec(), vec![1])],
+            ),
+            (&mut new, vec![(b"c".to_vec(), vec![2])]),
+        ] {
+            let mut cursor = reader.scan_range_cursor(b"b", b"d").unwrap().unwrap();
+            for row in expected {
+                assert_eq!(cursor.next_entry().unwrap(), Some(row));
+            }
+            assert!(cursor.next_entry().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn read_only_range_cursor_batches_across_versions_and_tombstones() {
+        let store = new_test_store();
+        let total = LSM_RANGE_SCAN_BATCH * 2 + 37;
+        let key = |i: usize| format!("k{i:05}").into_bytes();
+        let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+        for i in 0..total {
+            writer.put(key(i), vec![1]).unwrap();
+        }
+        writer.commit_self().unwrap();
+        let mut old = store.begin(TxnMode::ReadOnly).unwrap();
+        let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+        for i in (0..total).step_by(3) {
+            writer.delete(key(i)).unwrap();
+        }
+        for i in (1..total).step_by(3) {
+            writer.put(key(i), vec![2]).unwrap();
+        }
+        writer.commit_self().unwrap();
+        let mut new = store.begin(TxnMode::ReadOnly).unwrap();
+        let drain = |reader: &mut LsmTransaction<'_>| {
+            let mut cursor = reader
+                .scan_range_cursor(&key(0), &key(total))
+                .unwrap()
+                .unwrap();
+            let mut rows = Vec::new();
+            while let Some(row) = cursor.next_entry().unwrap() {
+                rows.push(row);
+            }
+            rows
+        };
+        let expected_old: Vec<_> = (0..total).map(|i| (key(i), vec![1])).collect();
+        let expected_new: Vec<_> = (0..total)
+            .filter(|i| i % 3 != 0)
+            .map(|i| (key(i), vec![if i % 3 == 1 { 2 } else { 1 }]))
+            .collect();
+        assert_eq!(drain(&mut old), expected_old);
+        assert_eq!(drain(&mut new), expected_new);
     }
 
     #[test]
