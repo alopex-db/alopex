@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import traceback
@@ -20,6 +21,10 @@ MANIFEST_FIELDS = frozenset(("schema", "lock_sha256",
                              "source_commit", "source_tree", "assets_digest",
                              "fixture_sha256", "package_files", "docs_files",
                              "product_files"))
+
+
+def is_container_site(code):
+    return type(code) is str and re.fullmatch(r"PAIR_ENTRY_LINE_[1-9][0-9]{0,2}", code) is not None
 
 
 def require(value, code):
@@ -327,7 +332,7 @@ def run_current_job(manifest_path, manifest_digest, *, repo, runner_temp,
                    "QUALIFICATION_BINDING", "POLICY", "CLEANUP", "IDENTITY",
                    "OPERATOR_IDENTITY", "OUTPUT_STATE", "PAIR_STAGE", "PAIR_FAILED"}
         public = {"schema": SCHEMA, "status": "failed",
-                  "error_code": code if code in allowed else "INTERNAL",
+                  "error_code": code if code in allowed or is_container_site(code) else "INTERNAL",
                   "pair_count": completed["pair_count"],
                   "performance_qualification": False}
         attempt = environment.get("GITHUB_RUN_ATTEMPT")
