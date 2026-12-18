@@ -10,10 +10,28 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import shutil
 import stat
 
 from . import qualification, supervisor
+
+
+def _container_failure_site(log):
+    """Extract only the pinned entrypoint line from a bounded traceback tail."""
+    try:
+        with log.open("rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - 8192))
+            lines = stream.read(8192).splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        match = re.fullmatch(
+            rb'  File "/input/four-case/four_case_diagnostic/container_pair_entrypoint.py", line ([1-9][0-9]{0,2}), in main',
+            line)
+        if match:
+            return "PAIR_ENTRY_LINE_" + match[1].decode("ascii")
+    return None
 
 
 def _valid_storage(value):
@@ -313,10 +331,16 @@ def run_in_container(config, pair_output, proof, receipt, *, manifest,
         run.resource("container", name, identity)
         docker.validate_container(name)
         run.transition("running")
-        budget.run([*docker.prefix, "start", "--attach", name],
-                   timeout=min(profile["limits"]["run_seconds"], supervisor.PAIR_SECONDS),
-                   log=run.root / "container.log",
-                   cancel=lambda: docker.stop(name))
+        try:
+            budget.run([*docker.prefix, "start", "--attach", name],
+                       timeout=min(profile["limits"]["run_seconds"], supervisor.PAIR_SECONDS),
+                       log=run.root / "container.log",
+                       cancel=lambda: docker.stop(name))
+        except common.Failure as error:
+            site = _container_failure_site(run.root / "container.log")
+            if error.code == "COMMAND" and site:
+                raise ValueError(site) from error
+            raise
         state = json.loads(docker.call("container", "inspect", name))[0]["State"]
         common.atomic_json(run.root / "exit.json", state)
         supervisor.require(state["ExitCode"] == 0 and not state["OOMKilled"], "PAIR_FAILED")

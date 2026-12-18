@@ -28,6 +28,15 @@ class StagePairTests(unittest.TestCase):
             "assets_digest": self.receipt["assets_digest"],
             "same_job_id": JOB, "fixture_sha256": "a" * 64}
 
+    def test_container_line_is_extracted_without_exception_details(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root) / "container.log"
+            log.write_bytes(b'x' * 9000 + b'\n  File "/input/four-case/four_case_diagnostic/container_pair_entrypoint.py", line 155, in main\nValueError: private detail')
+            self.assertEqual(stage_pair._container_failure_site(log), "PAIR_ENTRY_LINE_155")
+            log.write_text('  File "/other/path", line 155, in main')
+            self.assertIsNone(stage_pair._container_failure_site(log))
+
     def test_valid_binding_still_cannot_start_unowned_server(self):
         stage_pair.validate_stage_binding(
             self.config, self.output, self.proof, self.receipt)

@@ -33,7 +33,7 @@ class WorkflowContract(unittest.TestCase):
                   for section in workflow.split(start)[1:]]
         self.assertEqual(len(blocks), 1)
         self.assertEqual(hashlib.sha256(blocks[0].encode()).hexdigest(),
-                         '0e63e4211e117c2c87abfcbc6ad9b6597796b527adff7e7a4a84610515bfdc03')
+                         '4bb24ad1ee0d8fb869239b0758c40ac71ed9ed9fd0b3b9030fd8b1e2e7405f94')
         qualification = workflow.split('  qualification:\n', 1)[1].split('  wal_cost_682:\n', 1)[0]
         self.assertIn("inputs.issue_number == '804'", qualification)
         self.assertIn("inputs.issue_number == '712'", qualification)
