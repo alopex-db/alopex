@@ -573,7 +573,12 @@ impl Database {
             cache.reject_oversize(&name, bytes, limit_bytes);
             return;
         }
-        cache.insert(name.clone(), index);
+        if cache.used_bytes.saturating_add(bytes) <= limit_bytes && cache.len() < cache.max_entries
+        {
+            cache.insert_sized(name, index, bytes);
+            return;
+        }
+        cache.insert_sized(name.clone(), index, bytes);
         Self::trim_hnsw_cache(cache, limit_bytes, Some(&name));
     }
 
