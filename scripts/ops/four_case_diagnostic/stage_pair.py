@@ -14,7 +14,7 @@ import re
 import shutil
 import stat
 
-from . import qualification, supervisor
+from . import controller, qualification, supervisor
 
 
 def _container_failure_site(log):
@@ -25,6 +25,10 @@ def _container_failure_site(log):
             lines = stream.read(8192).splitlines()
     except OSError:
         return None
+    if lines and lines[-1].startswith(b"ValueError: WORKER_EXIT_"):
+        code = lines[-1][len(b"ValueError: "):].decode("ascii", errors="replace")
+        if controller.is_container_site(code):
+            return code
     for line in reversed(lines):
         match = re.fullmatch(
             rb'  File "/input/four-case/four_case_diagnostic/container_pair_entrypoint.py", line ([1-9][0-9]{0,2}), in main',

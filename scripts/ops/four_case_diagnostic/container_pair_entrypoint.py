@@ -19,6 +19,26 @@ from . import supervisor
 NAMESPACE = re.compile(r"(?:pid|net):\[[1-9][0-9]*\]\Z")
 
 
+def worker_failure(log, returncode):
+    """Return only a process status, known exception class and pinned worker line."""
+    log.seek(max(0, os.fstat(log.fileno()).st_size - 8192))
+    lines = log.read(8192).splitlines()
+    site = 0
+    kind = "Other"
+    for line in lines:
+        if line == b"Traceback (most recent call last):":
+            site = 0
+        frame = re.fullmatch(rb'  File "/input/four-case/four_case_diagnostic/worker.py", line ([1-9][0-9]{0,2}), in [a-zA-Z_0-9<>]+', line)
+        if frame:
+            site = int(frame[1])
+    if lines:
+        exception = lines[-1].partition(b":")[0]
+        if exception in (b"ValueError", b"KeyError", b"ImportError", b"ModuleNotFoundError",
+                         b"TypeError", b"RuntimeError", b"PermissionError", b"AttributeError"):
+            kind = exception.decode("ascii")
+    return f"WORKER_EXIT_{returncode}_{kind}_{site}"
+
+
 def process_identity(pid):
     """Capture a live process and its namespace identity without PID reuse."""
     supervisor.require(type(pid) is int and pid > 0, "PAIR_IDENTITY")
@@ -184,15 +204,16 @@ def main():
                           ALOPEX_PERF_SUBJECT_SHA256=digest(output / "subject.json"),
                           ALOPEX_PERF_SQL_RESOURCE_MANIFEST=str(output / "resources.json"),
                           PYTHONPATH=str(staged))
-        with (output / "worker.log").open("xb") as log:
+        with (output / "worker.log").open("x+b") as log:
             child = subprocess.Popen([str(python), "-B", "-P", "-m",
                 "four_case_diagnostic.worker", str(output / "worker.json")],
                 stdout=log, stderr=log, env=worker_env, start_new_session=True,
                 preexec_fn=lambda: os.sched_setaffinity(0, request["cpu"]["client"]))
             client_identity = process_identity(child.pid)
             validate_process_pair(server_identity, client_identity, url)
-            supervisor.require(child.wait(timeout=supervisor.WORKER_SECONDS) == 0,
-                               "WORKER_EXIT")
+            returncode = child.wait(timeout=supervisor.WORKER_SECONDS)
+            if returncode:
+                raise ValueError(worker_failure(log, returncode))
             worker_reaped = True
         supervisor.require(not supervisor._clear_group(child.pid), "WORKER_ORPHAN")
         supervisor.verify_output(config, output,

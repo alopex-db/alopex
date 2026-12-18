@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from . import stage_pair
+from . import container_pair_entrypoint, controller, stage_pair
 from .test_qualification import fixture, JOB
 
 
@@ -36,6 +36,20 @@ class StagePairTests(unittest.TestCase):
             self.assertEqual(stage_pair._container_failure_site(log), "PAIR_ENTRY_LINE_155")
             log.write_text('  File "/other/path", line 155, in main')
             self.assertIsNone(stage_pair._container_failure_site(log))
+
+    def test_worker_exception_receipt_excludes_private_details(self):
+        with tempfile.TemporaryFile("w+b") as log:
+            log.write(b'  File "/input/four-case/four_case_diagnostic/worker.py", line 233, in main\n'
+                      b'ValueError: private detail\n')
+            log.flush()
+            code = container_pair_entrypoint.worker_failure(log, 1)
+        self.assertEqual(code, "WORKER_EXIT_1_ValueError_233")
+        log = self.output / "container.log"
+        log.write_text("ValueError: " + code)
+        self.assertEqual(stage_pair._container_failure_site(log), code)
+        self.assertTrue(controller.is_container_site(code))
+        for invalid in (code + "_private", "WORKER_EXIT_999_ValueError_233"):
+            self.assertFalse(controller.is_container_site(invalid))
 
     def test_valid_binding_still_cannot_start_unowned_server(self):
         stage_pair.validate_stage_binding(
