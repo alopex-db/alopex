@@ -39,8 +39,8 @@ class ProductHarnessTests(unittest.TestCase):
         self.assertEqual(set(records), set(product.FILES))
 
     def test_wrong_source_or_changed_bytes_fail(self):
-        self.assertEqual(product.COMMIT, "976d5a43e368c747793bbee0764b55f71e8cf84f")
-        self.assertEqual(product.TREE, "1675dccb5914471d015210b38699ece894b33fbd")
+        self.assertEqual(product.COMMIT, "e8b1279ae22d5fc6851e3639b05115cb5eaa05c7")
+        self.assertEqual(product.TREE, "787db2dc41fbd5ea75a843770218da1c57a4efba")
         with self.assertRaisesRegex(ValueError, "PRODUCT_HARNESS"):
             self.verify(head=self.OLD_COMMIT)
         with self.assertRaisesRegex(ValueError, "PRODUCT_HARNESS"):
