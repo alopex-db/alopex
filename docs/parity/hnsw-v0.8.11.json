@@ -875,6 +875,15 @@
     },
     {
       "surface": "Rust",
+      "api": "Rust.HnswIndex.is_empty",
+      "claim": "HnswIndex.stats",
+      "status": "alopex-extension",
+      "reference": "alopex",
+      "evidence": "crates/alopex-py/tests/test_hnsw.py#test_hnsw_create_search_delete",
+      "issue": 306
+    },
+    {
+      "surface": "Rust",
       "api": "Rust.HnswIndex.load",
       "claim": "HnswIndex.load/save",
       "status": "known-performance-divergence",
