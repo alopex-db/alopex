@@ -1,11 +1,12 @@
 //! Observe real source-table reads; the adapter delegates all data operations.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use alopex_core::Result as CoreResult;
 use alopex_core::kv::memory::{MemoryKV, MemoryTransaction};
-use alopex_core::kv::{KVStore, KVTransaction};
+use alopex_core::kv::{KVStore, KVTransaction, OwnedKVScan};
 use alopex_core::txn::TxnManager;
 use alopex_core::types::{Key, TxnId, TxnMode, Value};
 use alopex_sql::catalog::{Catalog, MemoryCatalog};
@@ -19,12 +20,14 @@ struct CountingStore {
     inner: MemoryKV,
     scans: Arc<Mutex<HashMap<u32, usize>>>,
     gets: Arc<Mutex<HashMap<u32, usize>>>,
+    index_cursor_reads: Arc<AtomicUsize>,
 }
 
 struct CountingTransaction<'a> {
     inner: MemoryTransaction<'a>,
     scans: Arc<Mutex<HashMap<u32, usize>>>,
     gets: Arc<Mutex<HashMap<u32, usize>>>,
+    index_cursor_reads: Arc<AtomicUsize>,
 }
 
 impl CountingTransaction<'_> {
@@ -47,6 +50,7 @@ impl KVStore for CountingStore {
             inner: self.inner.begin(mode)?,
             scans: self.scans.clone(),
             gets: self.gets.clone(),
+            index_cursor_reads: self.index_cursor_reads.clone(),
         })
     }
 }
@@ -60,6 +64,18 @@ impl<'a> TxnManager<'a, CountingTransaction<'a>> for &'a CountingStore {
     }
     fn rollback(&'a self, transaction: CountingTransaction<'a>) -> CoreResult<()> {
         transaction.rollback_self()
+    }
+}
+
+struct CountingIndexCursor {
+    rows: std::vec::IntoIter<(Key, Value)>,
+    reads: Arc<AtomicUsize>,
+}
+
+impl OwnedKVScan for CountingIndexCursor {
+    fn next_entry(&mut self) -> CoreResult<Option<(Key, Value)>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        Ok(self.rows.next())
     }
 }
 
@@ -97,6 +113,20 @@ impl<'a> KVTransaction<'a> for CountingTransaction<'a> {
     ) -> CoreResult<Box<dyn Iterator<Item = (Key, Value)> + '_>> {
         self.observe(start);
         self.inner.scan_range(start, end)
+    }
+    fn scan_range_cursor(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> CoreResult<Option<Box<dyn OwnedKVScan + 'a>>> {
+        if start.first() != Some(&2) {
+            return Ok(None);
+        }
+        let rows: Vec<_> = self.inner.scan_range(start, end)?.collect();
+        Ok(Some(Box::new(CountingIndexCursor {
+            rows: rows.into_iter(),
+            reads: self.index_cursor_reads.clone(),
+        })))
     }
     fn scan_from(
         &mut self,
@@ -329,6 +359,22 @@ fn ordinary_select_with_subquery_keeps_bounded_ordered_limit_reads() {
         .table_id;
     assert_eq!(fixture.store.gets.lock().unwrap().get(&table_id), Some(&1));
     assert_eq!(fixture.scans("hw"), 0);
+}
+
+#[test]
+fn ordered_primary_key_limit_only_pulls_offset_and_requested_rows() {
+    let mut fixture = Fixture::new();
+    fixture.store.index_cursor_reads.store(0, Ordering::Relaxed);
+    let ExecutionResult::Query(result) =
+        fixture.run("SELECT id FROM hw WHERE id >= 1 ORDER BY id LIMIT 2 OFFSET 3")
+    else {
+        panic!("expected query")
+    };
+    assert_eq!(
+        result.rows,
+        vec![vec![SqlValue::Integer(4)], vec![SqlValue::Integer(5)]]
+    );
+    assert_eq!(fixture.store.index_cursor_reads.load(Ordering::Relaxed), 5);
 }
 
 #[test]
