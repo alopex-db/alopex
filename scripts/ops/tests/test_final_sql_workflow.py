@@ -25,7 +25,7 @@ class FinalSqlWorkflowTests(unittest.TestCase):
         self.assertLess(job.index("scripts/ops/final_sql_job.py admit-sources"),
                         job.index("Check out fixed public SQL docs source"))
         self.assertIn("ref: 5c3d068b9ce4d60fbc1608924882df13b0a27568", job)
-        self.assertIn("ref: e8b1279ae22d5fc6851e3639b05115cb5eaa05c7", job)
+        self.assertIn("ref: 5e8220b4eef9c64edf1882f7fcf13de9193a3691", job)
         self.assertNotIn("ref: d7818774379b6d451ebdc2742778114f1e53c748", job)
         self.assertEqual(job.count("persist-credentials: false"), 2)
         final = job.split("      - name: Measure public final SQL comparison\n", 1)[1].split(
