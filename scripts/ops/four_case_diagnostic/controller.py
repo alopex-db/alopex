@@ -23,8 +23,20 @@ MANIFEST_FIELDS = frozenset(("schema", "lock_sha256",
                              "product_files"))
 
 
+WORKER_SITE = re.compile(
+    r"WORKER_EXIT_(-?[1-9][0-9]{0,2})_"
+    r"(Other|ValueError|KeyError|ImportError|ModuleNotFoundError|TypeError|RuntimeError|PermissionError|AttributeError)_"
+    r"(0|[1-9][0-9]{0,2})"
+)
+
+
 def is_container_site(code):
-    return type(code) is str and re.fullmatch(r"PAIR_ENTRY_LINE_[1-9][0-9]{0,2}", code) is not None
+    if type(code) is not str:
+        return False
+    worker = WORKER_SITE.fullmatch(code)
+    if worker:
+        return -64 <= int(worker[1]) <= 255
+    return re.fullmatch(r"PAIR_ENTRY_LINE_[1-9][0-9]{0,2}", code) is not None
 
 
 def require(value, code):
