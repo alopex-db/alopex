@@ -245,6 +245,13 @@ impl HnswIndex {
         self.storage.delete(txn)
     }
 
+    /// True when the graph holds neither active nor logically deleted nodes.
+    ///
+    /// Reads the cached counters only, so callers on a hot path avoid cloning [`HnswStats`].
+    pub fn is_empty(&self) -> bool {
+        self.stats_cache.node_count == 0 && self.stats_cache.deleted_count == 0
+    }
+
     /// 現在の統計情報を返す。
     pub fn stats(&self) -> HnswStats {
         self.stats_cache.clone()

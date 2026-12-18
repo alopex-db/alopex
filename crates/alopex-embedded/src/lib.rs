@@ -866,7 +866,7 @@ impl Database {
         entries: &HashMap<String, alopex_sql::storage::HnswTxnEntry>,
         visit: impl FnOnce(&mut dyn FnMut(&[u8])) -> bool,
     ) -> Vec<(String, HnswIndex)> {
-        if !entries.values().any(|entry| entry.is_unmodified_load()) {
+        if !entries.values().any(|entry| entry.is_publishable_load()) {
             return Vec::new();
         }
         let mut has_writes = false;
@@ -875,6 +875,7 @@ impl Database {
         }
         entries
             .iter()
+            .filter(|(_, entry)| entry.is_publishable_load())
             .filter_map(|(name, entry)| {
                 entry
                     .clone_unmodified_load()

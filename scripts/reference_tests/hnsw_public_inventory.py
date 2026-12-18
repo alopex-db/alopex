@@ -202,6 +202,7 @@ def claim_for(row: dict[str, object]) -> str:
         "commit_staged": "HnswIndex staged commit/rollback",
         "rollback": "HnswIndex staged commit/rollback",
         "compact": "HnswIndex.compact",
+        "is_empty": "HnswIndex.stats",
         "stats": "HnswIndex.stats",
         "name": "HnswIndex.stats",
     }[method]
