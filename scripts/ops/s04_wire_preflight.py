@@ -35,7 +35,7 @@ SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)  # Linux UAPI asm-generic/soc
 SOURCE_HASHES = {
     "scripts/test-env/common.py": "a84a6951f6b1303869cc74f12a92053e691b854c2ac9b8835811bfdcf135c47f",
     "scripts/test-env/docker_backend.py": "4f16cc16e8e4d620f568b53dbb8ced965cdee2ea7476978a464d4fe4579c712e",
-    "scripts/ops/hosted_test_env_qualification.py": "83d8ccfb7843774d0d619908fac5b52dae8cbe1f34a7ef7f596f52221e30d4e6",
+    "scripts/ops/hosted_test_env_qualification.py": "9124d6a738e1df3fb7136f2138139a2f860388583eaa4d5dcd36ec50f8fda1f9",
 }
 
 

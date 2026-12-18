@@ -32,13 +32,13 @@ from docker_backend import Docker  # noqa: E402
 from envctl import image_lock, source_identity  # noqa: E402
 from hosted_test_env_inventory import read_text  # noqa: E402
 
-PRODUCT = "976d5a43e368c747793bbee0764b55f71e8cf84f"
-ASSET_RUN = 50148399475
-ASSET_RUN_HEAD = "9f70fb8e253eb5ae05d9f03e4098225b8c706b7d"
-ASSET_ARTIFACT_ID = 17161292375
-ASSET_ZIP_DIGEST = "dea3bb3ca201da7374d1213973b7aa28711185f2aa6fceb45094bd17f4214572"
+PRODUCT = "e8b1279ae22d5fc6851e3639b05115cb5eaa05c7"
+ASSET_RUN = 50225823748
+ASSET_RUN_HEAD = "b207a29fa43261390719935ed9e59616a996d2b7"
+ASSET_ARTIFACT_ID = 17196346548
+ASSET_ZIP_DIGEST = "ee61e7c56e9dd9ab56f9a96d5ad357342b9e0c8fcf3f338bb30070c4b7bdef27"
 HARNESS = "5c3d068b9ce4d60fbc1608924882df13b0a27568"
-ASSETS_DIGEST = "9b9390ad4a93692a65164e2d84bea45c5a25cab3085b0672daed2dfc020c49bd"
+ASSETS_DIGEST = "34fd0f408d16cfbf151dff6618370999e1c1e2c94467451ac7e69b97a7adcb9d"
 LOCK_DIGEST = "39d0eeedb77af113b11e4d33bd4ef3d9a2fec8e424163f7eb331342f35a8e8d1"
 POLICY_DIGEST = "536529b665dd0972c37bfb569f5d4ac8a53592e7b00752bc39ff063ca9864c74"
 CONTROLLER_DIGEST = "37325e1e8b74235be16b4879ab2a2e94b6a2052196db7a0fc09959e6f13d0a3b"
@@ -69,7 +69,7 @@ def verified_inputs(assets_root):
     published = json.loads(result.read_text())
     require(published == {"schema": "alopex.native-assets/v1", "status": "passed",
                           "source": {"commit": PRODUCT,
-                                     "tree": "1675dccb5914471d015210b38699ece894b33fbd",
+                                     "tree": "787db2dc41fbd5ea75a843770218da1c57a4efba",
                                      "profile": "release"},
                           "assets_digest": ASSETS_DIGEST,
                           "performance_qualification": False}, "IDENTITY")
