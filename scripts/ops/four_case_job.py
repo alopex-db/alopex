@@ -119,7 +119,7 @@ def run_job(environment):
     def staged(config, output, proof, receipt):
         nonlocal docs_ready
         if not docs_ready:
-            docs_stage.stage_docs(root / "alopex-804-candidate", root,
+            docs_stage.stage_docs(root / "alopex-804-candidate", root / LOCK_DIR,
                                   pin=lock["pin"], docs_files=manifest["docs_files"])
             docs_ready = True
         return launch(config, output, proof, receipt)

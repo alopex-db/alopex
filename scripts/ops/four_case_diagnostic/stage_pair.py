@@ -125,7 +125,7 @@ def _extra_bundle(manifest, config, proof, profile, bundle, budget, *, repo,
         raise ValueError("MISSING_PIN")
     repo, runner_temp = Path(repo), Path(runner_temp)
     package_root = repo / "scripts/ops"
-    docs_root = runner_temp / "alopex-712-docs"
+    docs_root = runner_temp / "alopex-712-lock" / "alopex-712-docs"
     try:
         repo_info = repo.lstat()
         docs_info = docs_root.lstat()

@@ -67,7 +67,9 @@ class StagePairTests(unittest.TestCase):
         repo.mkdir()
         runner_temp.mkdir()
         package_root = repo / "scripts/ops"
-        docs_root, product_root = runner_temp / "alopex-712-docs", repo
+        runner_temp.chmod(0o755)
+        (runner_temp / "alopex-712-lock").mkdir(mode=0o700)
+        docs_root, product_root = runner_temp / "alopex-712-lock/alopex-712-docs", repo
         docs_root.mkdir(mode=0o700)
         package = {}
         for name in ("__init__", "adapter", "log_parser", "operation", "oracle",

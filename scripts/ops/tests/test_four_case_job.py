@@ -350,6 +350,7 @@ class FourCaseJobTests(unittest.TestCase):
             job.run_job(self.env)
         self.assertEqual(attested.call_count, 1)
         self.assertEqual(staged_docs.call_count, 1)
+        self.assertEqual(staged_docs.call_args.args[1], Path(self.env["RUNNER_TEMP"]) / job.LOCK_DIR)
         self.assertEqual(assembled.call_count, 1)
         self.assertEqual(len(assembled.call_args.args[0]), 12)
         self.assertEqual(order, ["attest", "docs", *("pair" for _ in range(12)),
