@@ -1,4 +1,4 @@
-"""The ignored-advisory exception is valid only while rkyv is unreachable."""
+"""Verify the rkyv reachability guard before each audit."""
 
 import argparse
 import subprocess
@@ -9,7 +9,7 @@ from pathlib import Path
 WORKFLOW_DIR = Path(__file__).resolve().parents[2] / ".github/workflows"
 WORKFLOWS = [WORKFLOW_DIR / "ci.yml", WORKFLOW_DIR / "trusted-security-audit.yml"]
 GRAPH = "cargo tree --locked --workspace --all-features --target all --prefix none --format '{p}'"
-AUDIT = "cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0235"
+AUDIT = "cargo audit --file Cargo.lock"
 
 
 class IgnoredRkyvGuard(unittest.TestCase):
