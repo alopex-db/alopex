@@ -152,6 +152,24 @@ class StagePairTests(unittest.TestCase):
                 manifest, self.config, self.proof, {"platform": "linux/amd64"},
                 root / "open-docs", Mock(), repo=repo, runner_temp=runner_temp)
 
+    def test_successful_exit_survives_collector_recovery(self):
+        import sys
+        backend = Path(__file__).resolve().parents[2] / "test-env"
+        with patch.object(sys, "path", [str(backend), *sys.path]):
+            from lifecycle import Run
+            from envctl import recover
+        run = Run(str(self.output), "pair").create({})
+        run.transition("running")
+        state = {"Running": False, "ExitCode": 0, "OOMKilled": False}
+        for invalid in ({"Running": True}, {"ExitCode": 1}, {"OOMKilled": True}):
+            with self.assertRaisesRegex(ValueError, "PAIR_FAILED"):
+                stage_pair.record_successful_stop(run, dict(state, **invalid))
+            self.assertEqual(run.load().record["phase"], "running")
+        stage_pair.record_successful_stop(run, state)
+        recover(run.load(), None)
+        self.assertEqual(run.record["phase"], "stopped")
+        self.assertFalse((run.root / "failure.json").exists())
+
     def test_secondary_receipt_and_removal_errors_preserve_primary(self):
         primary = ValueError("MISSING_PIN")
         run = SimpleNamespace(root=Path(self.temp.name))

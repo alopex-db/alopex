@@ -221,6 +221,12 @@ def _remove_staging(run, primary, common):
     return primary
 
 
+def record_successful_stop(run, state):
+    supervisor.require(state["Running"] is False and state["ExitCode"] == 0 and
+                       not state["OOMKilled"], "PAIR_FAILED")
+    run.transition("stopped")
+
+
 def run_in_container(config, pair_output, proof, receipt, *, manifest,
                      repo, runner_temp, operations):
     """Own one #804-policy container through stage, run, collection and deletion.
@@ -345,7 +351,7 @@ def run_in_container(config, pair_output, proof, receipt, *, manifest,
             raise
         state = json.loads(docker.call("container", "inspect", name))[0]["State"]
         common.atomic_json(run.root / "exit.json", state)
-        supervisor.require(state["ExitCode"] == 0 and not state["OOMKilled"], "PAIR_FAILED")
+        record_successful_stop(run, state)
     except BaseException as error:
         primary = error
         _record_failure(run, error, common)
