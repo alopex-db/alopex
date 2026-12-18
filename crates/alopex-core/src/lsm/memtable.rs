@@ -451,6 +451,51 @@ impl MemTable {
         None
     }
 
+    /// Collect up to `limit` visible live entries strictly after `after` in one ordered walk.
+    ///
+    /// This is the batched form of [`Self::next_visible_after`]: one lock acquisition and one
+    /// seek serve many rows, so long read-only cursors do not re-seek the ordered map per key.
+    /// Tombstoned keys are consumed without being returned.  The returned key is the last user
+    /// key examined (live or deleted); callers resume strictly after it.  `None` means the
+    /// range is exhausted.
+    pub fn visible_batch_after(
+        &self,
+        after: Option<&[u8]>,
+        start: &[u8],
+        end: Option<&[u8]>,
+        read_timestamp: u64,
+        limit: usize,
+        out: &mut Vec<(Key, Value)>,
+    ) -> Option<Key> {
+        let anchor = internal_key_prefix(after.unwrap_or(start));
+        let data = self.data.read().expect("memtable lock poisoned");
+        let mut resume: Option<Key> = None;
+        let mut examined: Option<&[u8]> = after;
+        for (internal_key, entry) in data.range((Included(anchor), Unbounded)) {
+            let user_key = decode_user_key(internal_key);
+            if examined.is_some_and(|last| user_key <= last) || user_key < start {
+                continue;
+            }
+            if end.is_some_and(|range_end| user_key >= range_end) {
+                break;
+            }
+            if entry.timestamp > read_timestamp {
+                continue;
+            }
+            // First version visible at `read_timestamp` is the newest one for this key; older
+            // versions of the same key are skipped by the `examined` comparison above.
+            examined = Some(user_key);
+            if let Some(value) = &entry.value {
+                if out.len() >= limit {
+                    break;
+                }
+                out.push((user_key.to_vec(), value.clone()));
+            }
+            resume = Some(user_key.to_vec());
+        }
+        resume
+    }
+
     /// Convert this MemTable into an immutable snapshot.
     pub fn freeze(self) -> ImmutableMemTable {
         let min_timestamp = self.min_timestamp();
