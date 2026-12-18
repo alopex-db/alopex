@@ -13,12 +13,15 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
-use ratatui::Terminal;
+use ratatui_core::layout::{Constraint, Direction, Layout, Rect};
+use ratatui_core::style::{Color, Modifier, Style};
+use ratatui_core::terminal::{Frame, Terminal};
+use ratatui_core::text::{Line, Span};
+use ratatui_crossterm::CrosstermBackend;
+use ratatui_widgets::block::Block;
+use ratatui_widgets::borders::Borders;
+use ratatui_widgets::list::{List, ListItem, ListState};
+use ratatui_widgets::paragraph::{Paragraph, Wrap};
 use tokio::runtime::{Handle, Runtime};
 
 use alopex_embedded::{CreateCatalogRequest, CreateNamespaceRequest};
@@ -210,7 +213,7 @@ impl<'a> AdminApp<'a> {
         cleanup_terminal(terminal)
     }
 
-    fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
+    fn draw(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -240,7 +243,7 @@ impl<'a> AdminApp<'a> {
         }
     }
 
-    fn render_action_list(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+    fn render_action_list(&self, frame: &mut Frame<'_>, area: Rect) {
         let items = self
             .items
             .iter()
@@ -275,7 +278,7 @@ impl<'a> AdminApp<'a> {
         frame.render_stateful_widget(list, area, &mut state);
     }
 
-    fn render_input(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+    fn render_input(&self, frame: &mut Frame<'_>, area: Rect) {
         let layout = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(10), Constraint::Min(6)])
@@ -394,7 +397,7 @@ impl<'a> AdminApp<'a> {
         lines.len()
     }
 
-    fn render_resources(&mut self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+    fn render_resources(&mut self, frame: &mut Frame<'_>, area: Rect) {
         self.resources.ensure_selection_in_range();
         let layout = if self.resources.search.is_some() {
             Layout::default()
@@ -479,7 +482,7 @@ impl<'a> AdminApp<'a> {
         frame.render_stateful_widget(list, list_area, &mut state);
     }
 
-    fn render_preview(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+    fn render_preview(&self, frame: &mut Frame<'_>, area: Rect) {
         let mut lines = Vec::new();
         if let Some(result) = &self.last_result {
             append_result_lines(&mut lines, result);
@@ -503,7 +506,7 @@ impl<'a> AdminApp<'a> {
         frame.render_widget(paragraph, area);
     }
 
-    fn render_status(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
+    fn render_status(&self, frame: &mut Frame<'_>, area: Rect) {
         let action = self
             .items
             .get(self.selected)
@@ -2797,7 +2800,7 @@ fn parse_metric(value: &str) -> Option<DistanceMetric> {
     }
 }
 
-fn render_help(frame: &mut ratatui::Frame<'_>, area: Rect) {
+fn render_help(frame: &mut Frame<'_>, area: Rect) {
     let help_width = area.width.saturating_sub(4).min(60);
     let help_height = area.height.saturating_sub(4).min(12);
     let rect = Rect::new(
@@ -2933,11 +2936,7 @@ impl SelectionOverlay {
     }
 }
 
-fn render_selection_overlay(
-    frame: &mut ratatui::Frame<'_>,
-    area: Rect,
-    selection: &SelectionOverlay,
-) {
+fn render_selection_overlay(frame: &mut Frame<'_>, area: Rect, selection: &SelectionOverlay) {
     let overlay_width = area.width.saturating_sub(6).min(60);
     let overlay_height = area.height.saturating_sub(6).min(16);
     let rect = Rect::new(

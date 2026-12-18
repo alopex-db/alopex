@@ -1,9 +1,11 @@
 //! Table view widget for TUI.
 
-use ratatui::layout::{Constraint, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, Borders, Cell, Row as TuiRow, Table, TableState};
-use ratatui::Frame;
+use ratatui_core::layout::{Constraint, Rect};
+use ratatui_core::style::{Color, Modifier, Style};
+use ratatui_core::terminal::Frame;
+use ratatui_widgets::block::Block;
+use ratatui_widgets::borders::Borders;
+use ratatui_widgets::table::{Cell, Row as TuiRow, Table, TableState};
 
 use crate::models::{Column, Row, Value};
 
