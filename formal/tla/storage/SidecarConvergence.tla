@@ -12,9 +12,9 @@
 (*      "append"   : append sections, sync, append Metadata + SectionIndex *)
 (*                   + FileFooter at the end, sync (CouchDB couch_file /   *)
 (*                   couch_bt_engine commit_data, OpenBSD ldapd btree.c    *)
-(*                   btree_txn_commit); an open takes the newest valid     *)
-(*                   footer from the end (couch_file find_header,          *)
-(*                   btree.c btree_read_meta);                             *)
+(*                   btree_txn_commit); an open after a crash takes the    *)
+(*                   footer at the end, else the one at the length the     *)
+(*                   sidecar recorded (SQLite wal.c commit frame size);    *)
 (*      "freelist" : write into free blocks, sync, write the header into   *)
 (*                   the inactive of two slots, sync; blocks freed since   *)
 (*                   the last header are reused only after the next header *)
@@ -39,7 +39,8 @@ CONSTANTS
     MaxOpens,       \* bound on new-version opens (keeps X.alopex finite)
     \* rule switches; TRUE in the safe configs, one switched off per unsafe config
     RFence,             \* R-FENCE: a sidecar without the base tables carries a WAL version v0.8.17 rejects
-    RNewestFooter,      \* R-A-SCAN: open takes the newest valid footer from the end
+    RBaseFallback,      \* R-A-OPEN: with lsm.wal, the footer at the end, else the one at the base length the sidecar recorded
+    RBaseRerecord,      \* R-A-OPEN: an open that used the footer at the end records that end as the new base
     RSyncBeforeFooter,  \* R-A-SYNC1 / R-B-SYNC1: sync data before the footer/header
     RSyncBeforePrune,   \* R-PRUNE: lsm.wal is removed only after X.alopex is synced
     RDeferredReuse      \* R-B-REUSE: freed blocks wait for the next synced header
@@ -64,6 +65,7 @@ VARIABLES
     wal,        \* items in lsm.wal (written and synced on commit)
     walEx,      \* lsm.wal exists on media (removal is followed by a directory sync)
     walNew,     \* lsm.wal carries the version v0.8.17 rejects
+    walBase,    \* length of X.alopex recorded in the new sidecar when it was created (0: none)
     sideTabs,   \* tables in sidecar sst/ listed by checkpoint.meta (durable)
     dropped,    \* container tables superseded by a compaction (in checkpoint.meta)
     tabItems,   \* table id -> items (fixed when the table is written)
@@ -82,7 +84,7 @@ VARIABLES
     lastOpen,       \* [who, res, vis, need = items acknowledged when it opened]
     clean           \* the last process ended by a completed close
 
-vars == <<alive, phase, acked, mem, wal, walEx, walNew, sideTabs, dropped, tabItems,
+vars == <<alive, phase, acked, mem, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems,
           nextTab, contC, contD, baseLive, placed, blkC, blkD, hdrC, hdrD, pendFree,
           faults, opens, lastOpen, clean>>
 
@@ -93,12 +95,16 @@ FooterOK(c, p) ==
     \* magic, footer CRC and file_size = p's end are all modeled by "a footer record at p"
     p >= 1 /\ p <= Len(c) /\ c[p].k = "foot"
 LiveOK(c, L) == \A e \in L : e[1] <= Len(c) /\ c[e[1]] = Sec(e[2])
-\* R-A-SCAN: the newest valid footer from the end; without it only the last record is tried
+\* Which footer an open uses. Without lsm.wal: the footer at the exact end (the
+\* shipped reader). With lsm.wal (R-A-OPEN): the footer at the exact end if it is
+\* valid, else the footer that ends at the base length the sidecar recorded when it
+\* was created (SQLite wal.c: a commit frame carries the database size and content
+\* past it is not used). A footer that is valid but names a damaged section is an
+\* error, never a reason to fall back (single-file-convergence.md D4).
 FooterPos(c) ==
-    IF RNewestFooter
-    THEN LET ps == {p \in 1..Len(c) : FooterOK(c, p)}
-         IN IF ps = {} THEN 0 ELSE CHOOSE p \in ps : \A q \in ps : q <= p
-    ELSE IF FooterOK(c, Len(c)) THEN Len(c) ELSE 0
+    IF FooterOK(c, Len(c)) THEN Len(c)
+    ELSE IF RBaseFallback /\ walEx /\ walBase > 0 /\ FooterOK(c, walBase) THEN walBase
+    ELSE 0
 \* the existing v0.8.8-v0.8.17 reader: footer at the exact end, sections by the index
 OldAppendRead(c) ==
     IF FooterOK(c, Len(c)) /\ LiveOK(c, c[Len(c)].live)
@@ -126,7 +132,7 @@ LiveTabs(L) == {e[2] : e \in L}
 (********************************* init ***********************************)
 Init ==
     /\ alive = FALSE /\ phase = "run"
-    /\ acked = {0} /\ mem = {} /\ wal = {} /\ walEx = FALSE /\ walNew = FALSE
+    /\ acked = {0} /\ mem = {} /\ wal = {} /\ walEx = FALSE /\ walNew = FALSE /\ walBase = 0
     /\ sideTabs = {} /\ dropped = {}
     /\ tabItems = [t \in Tab |-> IF t = 1 THEN {0} ELSE {}]
     /\ nextTab = 2
@@ -143,9 +149,12 @@ Init ==
 
 (************************* new-version process ****************************)
 \* Open: lsm.wal exists -> the sidecar is authoritative (D7) together with the
-\* container's newest valid footer; otherwise open the container in place and
+\* container footer chosen by R-A-OPEN; otherwise open the container in place and
 \* create a fresh sidecar, durably, before the first commit (R-FENCE: its WAL
 \* version is one v0.8.17 rejects; wal-overflow-format.md "Format activation").
+\* R-A-OPEN: the sidecar records the container length L whose footer this open
+\* used; an open that finds a valid footer at the exact end records that end
+\* again (after R-A-REWRITE's rename the old L no longer names a footer).
 Open ==
     /\ ~alive /\ opens < MaxOpens
     /\ opens' = opens + 1
@@ -157,17 +166,18 @@ Open ==
                   /\ baseLive' = r.live
                   /\ mem' = wal \ ItemsOf(sideTabs \cup LiveTabs(r.live))
                   /\ IF walEx
-                     THEN UNCHANGED <<walEx, walNew, wal, sideTabs, dropped>>
-                     ELSE /\ walEx' = TRUE /\ walNew' = RFence /\ wal' = {}
+                     THEN /\ walBase' = IF RBaseRerecord /\ FooterOK(contC, Len(contC)) THEN Len(contC) ELSE walBase
+                          /\ UNCHANGED <<walEx, walNew, wal, sideTabs, dropped>>
+                     ELSE /\ walEx' = TRUE /\ walNew' = RFence /\ wal' = {} /\ walBase' = Len(contC)
                           /\ sideTabs' = {} /\ dropped' = {}
-             ELSE UNCHANGED <<alive, phase, baseLive, mem, walEx, walNew, wal, sideTabs, dropped>>
+             ELSE UNCHANGED <<alive, phase, baseLive, mem, walEx, walNew, walBase, wal, sideTabs, dropped>>
     /\ placed' = {} /\ clean' = FALSE
     /\ UNCHANGED <<acked, tabItems, nextTab, contC, contD, blkC, blkD, hdrC, hdrD, pendFree, faults>>
 
 Write(i) ==
     /\ alive /\ phase = "run" /\ i \notin acked /\ i \notin wal
     /\ wal' = wal \cup {i} /\ mem' = mem \cup {i} /\ acked' = acked \cup {i}
-    /\ UNCHANGED <<alive, phase, walEx, walNew, sideTabs, dropped, tabItems, nextTab, contC, contD,
+    /\ UNCHANGED <<alive, phase, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab, contC, contD,
                    baseLive, placed, blkC, blkD, hdrC, hdrD, pendFree, faults, opens, lastOpen, clean>>
 
 \* Flush: MemTable -> a synced SST in sidecar sst/, then checkpoint.meta (shipped
@@ -176,7 +186,7 @@ Flush ==
     /\ alive /\ phase = "run" /\ mem # {} /\ nextTab <= MaxTab
     /\ tabItems' = [tabItems EXCEPT ![nextTab] = mem]
     /\ sideTabs' = sideTabs \cup {nextTab} /\ nextTab' = nextTab + 1 /\ mem' = {}
-    /\ UNCHANGED <<alive, phase, acked, wal, walEx, walNew, dropped, contC, contD, baseLive, placed,
+    /\ UNCHANGED <<alive, phase, acked, wal, walEx, walNew, walBase, dropped, contC, contD, baseLive, placed,
                    blkC, blkD, hdrC, hdrD, pendFree, faults, opens, lastOpen, clean>>
 
 \* Compaction: merge two live tables into a new sidecar SST; checkpoint.meta records
@@ -194,14 +204,14 @@ Compact ==
                           THEN pendFree \cup {e[1] : e \in {x \in baseLive : x[2] \in {a, b}}}
                           ELSE pendFree
     /\ nextTab' = nextTab + 1
-    /\ UNCHANGED <<alive, phase, acked, mem, wal, walEx, walNew, contC, contD, baseLive, placed,
+    /\ UNCHANGED <<alive, phase, acked, mem, wal, walEx, walNew, walBase, contC, contD, baseLive, placed,
                    blkC, blkD, hdrC, hdrD, faults, opens, lastOpen, clean>>
 
 \* Close begins: flush what is left (only when the MemTable is empty here)
 CloseBegin ==
     /\ alive /\ phase = "run" /\ mem = {}
     /\ phase' = "sec"
-    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab,
+    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab,
                    contC, contD, baseLive, placed, blkC, blkD, hdrC, hdrD, pendFree, faults, opens, lastOpen, clean>>
 
 NewLive ==
@@ -216,21 +226,21 @@ AppSec ==
     /\ \E t \in sideTabs \ LiveTabs(placed) :
           /\ contC' = Append(contC, Sec(t))
           /\ placed' = placed \cup {<<Len(contC) + 1, t>>}
-    /\ UNCHANGED <<alive, phase, acked, mem, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab,
+    /\ UNCHANGED <<alive, phase, acked, mem, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab,
                    contD, baseLive, blkC, blkD, hdrC, hdrD, pendFree, faults, opens, lastOpen, clean>>
 \* R-A-SYNC1: sync the sections before the footer is written
 AppSync1 ==
     /\ Method = "append" /\ alive /\ phase = "sec" /\ LiveTabs(placed) = sideTabs
     /\ contD' = IF RSyncBeforeFooter THEN contC ELSE contD
     /\ phase' = "foot"
-    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab,
+    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab,
                    contC, baseLive, placed, blkC, blkD, hdrC, hdrD, pendFree, faults, opens, lastOpen, clean>>
 \* R-A-FOOT: Metadata + SectionIndex + FileFooter appended at the end (one record here)
 AppFoot ==
     /\ Method = "append" /\ alive /\ phase = "foot"
     /\ contC' = Append(contC, Foot(NewLive))
     /\ phase' = "sync2"
-    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab,
+    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab,
                    contD, baseLive, placed, blkC, blkD, hdrC, hdrD, pendFree, faults, opens, lastOpen, clean>>
 
 \* R-A-REWRITE: reclaim dead sections with the shipped full convergence (write
@@ -248,7 +258,7 @@ AppRewrite ==
            c == [j \in 1..n |-> Sec(q[j])] \o <<Foot({<<j, q[j]>> : j \in 1..n})>>
        IN contC' = c /\ contD' = c
     /\ phase' = "pruneWal"
-    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab,
+    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab,
                    baseLive, placed, blkC, blkD, hdrC, hdrD, pendFree, faults, opens, lastOpen, clean>>
 
 (*** freelist method ***)
@@ -266,13 +276,13 @@ FlWrite ==
     /\ \E t \in sideTabs \ LiveTabs(placed), b \in FreeBlocks :
           /\ blkC' = [blkC EXCEPT ![b] = t]
           /\ placed' = placed \cup {<<b, t>>}
-    /\ UNCHANGED <<alive, phase, acked, mem, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab,
+    /\ UNCHANGED <<alive, phase, acked, mem, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab,
                    contC, contD, baseLive, blkD, hdrC, hdrD, pendFree, faults, opens, lastOpen, clean>>
 FlSync1 ==
     /\ Method = "freelist" /\ alive /\ phase = "sec" /\ LiveTabs(placed) = sideTabs
     /\ blkD' = IF RSyncBeforeFooter THEN blkC ELSE blkD
     /\ phase' = "foot"
-    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab,
+    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab,
                    contC, contD, baseLive, placed, blkC, hdrC, hdrD, pendFree, faults, opens, lastOpen, clean>>
 \* R-B-HDR: the header goes to the slot that is not the newest
 FlHdr ==
@@ -280,7 +290,7 @@ FlHdr ==
     /\ LET s == IF NewestHdr(hdrC) = 1 THEN 2 ELSE 1 IN
        hdrC' = [hdrC EXCEPT ![s] = [iter |-> hdrC[NewestHdr(hdrC)].iter + 1, map |-> NewLive, ok |-> TRUE]]
     /\ phase' = "sync2"
-    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab,
+    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab,
                    contC, contD, baseLive, placed, blkC, blkD, hdrD, pendFree, faults, opens, lastOpen, clean>>
 
 \* sync of X.alopex after the footer/header; for freelist, pending blocks become free
@@ -289,7 +299,7 @@ Sync2 ==
     /\ contD' = contC /\ blkD' = blkC /\ hdrD' = hdrC
     /\ pendFree' = {}
     /\ phase' = "pruneWal"
-    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab,
+    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab,
                    contC, baseLive, placed, blkC, hdrC, faults, opens, lastOpen, clean>>
 
 \* R-PRUNE: remove lsm.wal (then a directory sync, prune_sidecar), the commit
@@ -298,7 +308,7 @@ PruneWal ==
     /\ alive
     /\ \/ phase = "pruneWal"
        \/ (~RSyncBeforePrune /\ phase = "sync2")
-    /\ walEx' = FALSE /\ walNew' = FALSE /\ wal' = {}
+    /\ walEx' = FALSE /\ walNew' = FALSE /\ walBase' = 0 /\ wal' = {}
     /\ phase' = "pruneRest"
     /\ UNCHANGED <<alive, acked, mem, sideTabs, dropped, tabItems, nextTab, contC, contD, baseLive,
                    placed, blkC, blkD, hdrC, hdrD, pendFree, faults, opens, lastOpen, clean>>
@@ -306,12 +316,12 @@ PruneRest ==
     /\ alive /\ phase = "pruneRest"
     /\ sideTabs' = {} /\ dropped' = {}
     /\ phase' = "done"
-    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, tabItems, nextTab, contC, contD, baseLive,
+    /\ UNCHANGED <<alive, acked, mem, wal, walEx, walNew, walBase, tabItems, nextTab, contC, contD, baseLive,
                    placed, blkC, blkD, hdrC, hdrD, pendFree, faults, opens, lastOpen, clean>>
 CloseEnd ==
     /\ alive /\ phase = "done"
     /\ alive' = FALSE /\ phase' = "run" /\ clean' = TRUE /\ placed' = {} /\ baseLive' = {}
-    /\ UNCHANGED <<acked, mem, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab, contC, contD,
+    /\ UNCHANGED <<acked, mem, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab, contC, contD,
                    blkC, blkD, hdrC, hdrD, pendFree, faults, opens, lastOpen>>
 
 (******************************** faults **********************************)
@@ -320,7 +330,7 @@ Kill ==
     /\ alive' = FALSE /\ phase' = "run" /\ mem' = {} /\ placed' = {} /\ baseLive' = {}
     /\ pendFree' = {}
     /\ faults' = faults + 1
-    /\ UNCHANGED <<acked, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab, contC, contD,
+    /\ UNCHANGED <<acked, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab, contC, contD,
                    blkC, blkD, hdrC, hdrD, opens, lastOpen, clean>>
 
 \* power loss: what was not synced may be kept, lost or torn (record/block grain)
@@ -344,7 +354,7 @@ Power ==
                  /\ \A s \in 1..2 : hdrD[s] = hdrC[s] => nh[s] = hdrD[s]
                  /\ hdrC' = nh /\ hdrD' = nh
             /\ UNCHANGED <<contC, contD>>
-    /\ UNCHANGED <<acked, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab, opens, lastOpen, clean>>
+    /\ UNCHANGED <<acked, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab, opens, lastOpen, clean>>
 
 (************************* v0.8.17 opens the files *************************)
 \* v0.8.17: lsm.wal present -> the sidecar alone is authoritative unless the WAL
@@ -359,7 +369,7 @@ OldOpen ==
               ELSE [who |-> "old", res |-> "ok", vis |-> ItemsOf(sideTabs) \cup wal, need |-> acked]
          ELSE IF Method = "freelist" THEN [who |-> "old", res |-> "fenced", vis |-> {}, need |-> acked]
               ELSE LET r == OldAppendRead(contC) IN [who |-> "old", res |-> r.res, vis |-> r.vis, need |-> acked]
-    /\ UNCHANGED <<clean, alive, phase, acked, mem, wal, walEx, walNew, sideTabs, dropped, tabItems, nextTab,
+    /\ UNCHANGED <<clean, alive, phase, acked, mem, wal, walEx, walNew, walBase, sideTabs, dropped, tabItems, nextTab,
                    contC, contD, baseLive, placed, blkC, blkD, hdrC, hdrD, pendFree, faults, opens>>
 
 Next ==
