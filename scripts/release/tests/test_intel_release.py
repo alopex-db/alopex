@@ -258,7 +258,7 @@ class IndependentIntelWorkflowTests(unittest.TestCase):
         self.assertEqual(re.findall(r"^            target_triple: (\S+)", python["macos"], re.M), ["aarch64-apple-darwin"])
         self.assertIn("needs: [ci-gate, build-release]", core["create-release"])
         self.assertIn(
-            "needs: [linux, macos, windows, japanese-bundle, sdist]",
+            "needs: [core-closure, linux, macos, windows, japanese-bundle, sdist]",
             python["candidate-release"],
         )
         self.assertIn('name: japanese-bundle-${{ matrix.target }}', python["japanese-bundle"])
@@ -285,7 +285,7 @@ class IndependentIntelWorkflowTests(unittest.TestCase):
         self.assertIn("cargo run --locked --release --target x86_64-apple-darwin --manifest-path intel-consumer/Cargo.toml", build)
         self.assertIn("verify_python_vector_api.py", build)
         self.assertNotIn("ALLOW_LOCAL_BUILD: \"1\"", build)
-        self.assertIn("needs: [intel-qualify]", publish)
+        self.assertIn("needs: [core-closure, intel-qualify]", publish)
         self.assertIn("needs.intel-qualify.result == 'skipped' && inputs.intel_artifact_run_id != ''", publish)
         self.assertIn("run-id: ${{ inputs.intel_artifact_run_id || github.run_id }}", publish)
         self.assertIn("--run-id \"$QUALIFICATION_RUN_ID\"", publish)

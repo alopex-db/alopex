@@ -71,6 +71,7 @@ original run/attempt and verifier identity.
 | `alopex-py-release.yml:windows` | RC Qualification | qualified Windows wheels |
 | `alopex-py-release.yml:japanese-bundle` | RC Qualification | verified offline Japanese analyzer bundles for Linux, macOS, and Windows |
 | `alopex-py-release.yml:sdist` | RC Qualification | qualified source distribution |
+| `alopex-py-release.yml:core-closure` | Release Identity | originating Core run and its frozen closure decision for Python publication |
 | `alopex-py-release.yml:candidate-release` | RC Qualification | immutable qualified wheel, sdist, and three-target Japanese bundle attachment |
 | `alopex-py-release.yml:publish-pypi` | Stable Delivery | exact wheel/sdist publication |
 | `alopex-py-release.yml:github-release` | Stable Delivery | exact wheel/sdist and Japanese bundle promotion |
@@ -130,7 +131,7 @@ original run/attempt and verifier identity.
 | `release-process.yml:parser-host` | Development CI | four native hosts: parser regression tests, real shared/static archives, strict target verification and native load smoke |
 | `release-process.yml:parser-manifest` | Development CI | complete four-target manifest and downloadable development assets tied to the workflow source SHA and run; not release qualification |
 | `release-process.yml:state-model` | Development CI | legal transition model result |
-| `release.yml:ci-gate` | Stable Delivery | immutable tag and exact-SHA CI identity check |
+| `release.yml:ci-gate` | Stable Delivery | immutable tag, exact-SHA CI identity, and run-bound release issue closure decision |
 | `release.yml:build-release` | RC Qualification | qualified CLI and parser assets |
 | `release.yml:create-release` | RC Qualification | immutable RC GitHub asset attachment |
 | `release.yml:package-crates` | RC Qualification | exact `.crate` archives and API metadata |
