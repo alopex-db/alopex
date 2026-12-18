@@ -246,6 +246,9 @@ impl HnswCacheState {
         // Beginning a transaction only retains the current observation view.
         // Copy-on-write on membership changes keeps old transactions attached
         // to their original metrics, including replacement under the same name.
+        if self.observation.entries.is_empty() {
+            return self.counters.clone();
+        }
         self.observation.clone()
     }
     pub(crate) fn stats(&self, limit_bytes: u64) -> HnswCacheStats {
@@ -282,6 +285,23 @@ struct Observation {
     counters: Arc<Counters>,
     entries: HashMap<String, EntryMetadata>,
 }
+// An empty snapshot can only update aggregate counters. Holding those directly
+// avoids copying the empty observation when the first graph is published.
+impl HnswCacheObserver for Counters {
+    fn hit(&self, _name: &str, _shared: bool) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+    fn miss(&self) {
+        Counters::miss(self);
+    }
+    fn loaded(&self, elapsed_ns: u64) {
+        Counters::loaded(self, elapsed_ns);
+    }
+    fn oversize(&self, name: &str, bytes: u64, limit: u64) {
+        Counters::oversize(self, name, bytes, limit);
+    }
+}
+
 impl HnswCacheObserver for Observation {
     fn hit(&self, name: &str, shared: bool) {
         self.counters.hits.fetch_add(1, Ordering::Relaxed);
@@ -386,7 +406,11 @@ mod observation_tests {
         cache.clear();
         assert!(Arc::ptr_eq(&empty, &cache.observer()));
 
+        let original = Arc::as_ptr(&cache.observation);
         cache.insert("a".into(), graph("a"));
+        assert_eq!(original, Arc::as_ptr(&cache.observation));
+        empty.hit("a", true);
+        assert_eq!(cache.stats(u64::MAX).indexes[0].hits, 0);
         let current = cache.observer();
         assert!(!Arc::ptr_eq(&empty, &current));
         assert!(Arc::ptr_eq(&current, &cache.observer()));
@@ -394,7 +418,7 @@ mod observation_tests {
         current.miss();
         current.loaded(7);
         let stats = cache.stats(u64::MAX);
-        assert_eq!((stats.hits, stats.misses, stats.load_ns_total), (1, 1, 7));
+        assert_eq!((stats.hits, stats.misses, stats.load_ns_total), (2, 1, 7));
         assert_eq!(stats.indexes[0].hits, 1);
         assert!(Arc::ptr_eq(&current, &cache.observer()));
     }

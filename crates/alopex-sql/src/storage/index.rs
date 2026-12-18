@@ -128,6 +128,30 @@ impl<'a, 'txn, T: KVTransaction<'txn>> IndexStorage<'a, 'txn, T> {
         Ok(IndexScanIterator::new(inner, index_id))
     }
 
+    /// Fetch only the first matching row IDs when the backend offers a snapshot cursor.
+    pub(crate) fn first_row_ids_from(
+        &mut self,
+        start: &SqlValue,
+        inclusive: bool,
+        limit: usize,
+    ) -> Result<Vec<u64>> {
+        let (lo, hi) = self.range_bounds(Some(start), None, inclusive, true)?;
+        if let Some(mut cursor) = self.txn.scan_range_cursor(&lo, &hi)? {
+            let mut ids = Vec::new();
+            while ids.len() < limit {
+                let Some((key, _)) = cursor.next_entry()? else {
+                    break;
+                };
+                ids.push(extract_row_id(&key, self.index_id)?);
+            }
+            cursor.close()?;
+            return Ok(ids);
+        }
+        self.range_scan(Some(start), None, inclusive, true)?
+            .take(limit)
+            .collect()
+    }
+
     fn lookup_internal(&mut self, values: &[SqlValue]) -> Result<Vec<u64>> {
         let prefix = self.value_prefix(values)?;
         let iter = self.txn.scan_prefix(&prefix)?;
