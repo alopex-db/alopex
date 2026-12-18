@@ -66,7 +66,7 @@ class Inputs(unittest.TestCase):
         self.assertLess(precheckout.index("'GITHUB_ENV'"),
                         precheckout.index("pathlib.Path(tempfile.gettempdir())"))
         self.assertIn("with os.scandir(area) as entries:", precheckout)
-        self.assertIn("timeout=60 if privileged else 10", precheckout)
+        self.assertIn("timeout=60 if privileged or category == 'HOME' else 10", precheckout)
         self.assertIn("if info.st_uid == os.getuid() or 'alopex' in entry.name.lower():",
                       precheckout)
         self.assertNotIn("('TMP', pathlib.Path('/tmp'))", precheckout)

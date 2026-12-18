@@ -22,7 +22,7 @@ sys.path.insert(0, str(HERE))
 from four_case_diagnostic import acquire, acquisition, entrypoint, qualification  # noqa: E402
 
 BASE_PATH = HERE / "hosted_test_env_qualification.py"
-BASE_SHA256 = "3dc17c070106d3bde9b5c166ceeb9e7f6c462ed1fd8fbb4901e38d62db937148"
+BASE_SHA256 = "fe14b5e726f04a50560dd9c660357900de9d58b390ffc0c0bedc5d44f6ba0ca8"
 LOCK_RELATIVE = Path("alopex-712-lock/lock.json")
 
 

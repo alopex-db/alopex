@@ -245,7 +245,7 @@ def checkout_growth(private):
             str(DU_BINARY), "-sk" if path == docker_root else "-skL", "--", str(path)]
         result = subprocess.run(args, stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True,
-                                timeout=60 if path == docker_root else 10, check=False)
+                                timeout=60 if path in (docker_root, Path.home()) else 10, check=False)
         fields = result.stdout.strip().split("\t")
         require(result.returncode == 0 and not result.stderr and len(fields) == 2 and
                 fields[0].isascii() and fields[0].isdecimal() and fields[1] == str(path),
