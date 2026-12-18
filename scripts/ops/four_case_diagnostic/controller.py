@@ -316,14 +316,13 @@ def run_current_job(manifest_path, manifest_digest, *, repo, runner_temp,
             stage_pair=stage_pair, on_complete=on_complete, completed=completed)
     except BaseException as error:
         code = error.args[0] if type(error) is ValueError and error.args else "INTERNAL"
-        if code == "MISSING_PIN":
-            sources = {Path(__file__).with_name(name) for name in (
-                "controller.py", "entrypoint.py", "qualification.py",
-                "docs_stage.py", "stage_pair.py", "attestor.py")}
-            sites = [[Path(frame.filename).name, frame.lineno]
-                     for frame in traceback.extract_tb(error.__traceback__)
-                     if Path(frame.filename) in sources]
-            print(json.dumps({"case": "SQL_MATRIX_PIN_CHECK", "sites": sites[-3:]}))
+        sources = {Path(__file__).with_name(name) for name in (
+            "controller.py", "entrypoint.py", "qualification.py", "supervisor.py",
+            "docs_stage.py", "stage_pair.py", "attestor.py", "evidence_assembly.py")}
+        sites = [[Path(frame.filename).name, frame.lineno]
+                 for frame in traceback.extract_tb(error.__traceback__)
+                 if Path(frame.filename) in sources]
+        print(json.dumps({"case": "SQL_MATRIX_FAILURE_SITE", "sites": sites[-4:]}))
         allowed = {"MISSING_PIN", "PRIVATE_MANIFEST", "SAME_JOB", "QUALIFICATION",
                    "QUALIFICATION_BINDING", "POLICY", "CLEANUP", "IDENTITY",
                    "OPERATOR_IDENTITY", "OUTPUT_STATE", "PAIR_STAGE", "PAIR_FAILED"}

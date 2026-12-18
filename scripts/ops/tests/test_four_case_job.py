@@ -418,6 +418,10 @@ class FourCaseJobTests(unittest.TestCase):
         self.assertEqual(job._matrix_outcome(private, self.env), {
             "matrix_status": "failed", "matrix_error_code": "INCOMPLETE",
             "completed_pairs": None})
+        save_failure("INTERNAL", 2)
+        self.assertEqual(job._matrix_outcome(private, self.env), {
+            "matrix_status": "failed", "matrix_error_code": "INTERNAL",
+            "completed_pairs": 2})
         save_failure("PAIR_FAILED", 7)
         self.assertEqual(job._matrix_outcome(private, self.env), {
             "matrix_status": "failed", "matrix_error_code": "PAIR_FAILED",

@@ -210,7 +210,7 @@ def _matrix_outcome(private, environment):
                     "assets_digest": accepted["assets_digest"]}
         allowed = {"MISSING_PIN", "PRIVATE_MANIFEST", "SAME_JOB", "QUALIFICATION",
                    "QUALIFICATION_BINDING", "POLICY", "CLEANUP", "IDENTITY",
-                   "OPERATOR_IDENTITY", "OUTPUT_STATE", "PAIR_STAGE", "PAIR_FAILED"}
+                   "OPERATOR_IDENTITY", "OUTPUT_STATE", "PAIR_STAGE", "PAIR_FAILED", "INTERNAL"}
         if receipt.get("status") == "failed" and receipt.get("error_code") in allowed:
             verified = controller.verify_failed_receipt(
                 private, run_attempt=environment["GITHUB_RUN_ATTEMPT"])
