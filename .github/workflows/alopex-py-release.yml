@@ -25,7 +25,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: 5e8220b4eef9c64edf1882f7fcf13de9193a3691
+          ref: 7ec4b39d5438a38d9aa9e05aeead8d0ee4b0c06e
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -48,8 +48,8 @@ jobs:
           version="$(sed -n 's/^version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)"
           [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "ALOPEX_VERSION=${version}" >> "${GITHUB_ENV}"
-          test "$(git rev-parse HEAD)" = "5e8220b4eef9c64edf1882f7fcf13de9193a3691"
-          test "$(git rev-parse HEAD^{tree})" = "59052ff5c1ea3f213f3e3e0fb1215b6a02eb39d7"
+          test "$(git rev-parse HEAD)" = "7ec4b39d5438a38d9aa9e05aeead8d0ee4b0c06e"
+          test "$(git rev-parse HEAD^{tree})" = "adef2289ba1e2443b4c949b5446940c7fd600499"
           echo "PARSER_MANIFEST=scripts/release/parser-primary/parser-vendor-manifest-v0.8.18.json" >> "$GITHUB_ENV"
       - name: Stage candidate-pinned Windows parser libraries
         env:
@@ -90,7 +90,7 @@ jobs:
       - name: Checkout release parser tool
         uses: actions/checkout@v4
         with:
-          ref: 5e8220b4eef9c64edf1882f7fcf13de9193a3691
+          ref: 7ec4b39d5438a38d9aa9e05aeead8d0ee4b0c06e
           path: .release-tools
           sparse-checkout: scripts/release/retarget_python_parser_source.py
           sparse-checkout-cone-mode: false
@@ -127,6 +127,14 @@ jobs:
           python scripts/release/release_storage.py --log artifacts/python-release/smoke.jsonl \
             --additional-bytes 2000000000 -- \
             python scripts/release/verify_python_rc.py --kind windows
+      - name: Verify WAL overflow against the distribution wheel
+        run: |
+          set -euo pipefail
+          wheels=(dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          sha256sum "${wheels[0]}"
+          python -m pip install --force-reinstall "${wheels[0]}" pytest
+          python -m pytest -q crates/alopex-py/tests/test_wal_overflow.py
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
