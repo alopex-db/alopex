@@ -19,7 +19,7 @@ class FinalJoinWorkflowTests(unittest.TestCase):
     def test_final_join_is_required_after_public_surfaces(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
         block = self.job(text, "final-release-join")
-        self.assertIn("needs: [publish-pypi, github-release]", block)
+        self.assertIn("needs: [core-closure, publish-pypi, github-release]", block)
         self.assertIn("contents: read", block)
         self.assertIn("actions: read", block)
         self.assertIn('actions/runs/${CORE_RUN_ID}', block)
@@ -51,7 +51,7 @@ class FinalJoinWorkflowTests(unittest.TestCase):
         self.assertNotIn("target_sha:", text)
         self.assertNotIn("release_tag:", text)
         self.assertNotIn("repair_forward:", text)
-        self.assertIn("ref: ${{ inputs.source_ref || github.ref }}", text)
+        self.assertIn("ref: ${{ needs.core-closure.outputs.source_sha }}", text)
         self.assertIn('PYTHON_HEAD_SHA="$(git rev-parse HEAD)"', text)
         self.assertIn("PYTHON_TAG_NAME: ${{ inputs.source_ref || github.ref_name }}", text)
         self.assertIn("PYTHON_HEAD_SHA=%s", text)
@@ -77,7 +77,7 @@ class FinalJoinWorkflowTests(unittest.TestCase):
         self.assertNotIn("prepare-python-repair", text)
         for job in ("linux", "macos", "windows", "sdist"):
             job_block = text.split(f"  {job}:", maxsplit=1)[1]
-            self.assertNotIn("needs:", job_block.split("    steps:", maxsplit=1)[0])
+            self.assertIn("needs: [core-closure]", job_block.split("    steps:", maxsplit=1)[0])
 
     def test_join_records_independent_core_and_python_identities(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")

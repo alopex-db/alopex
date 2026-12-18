@@ -49,7 +49,68 @@ env:
   PIP_NO_CACHE_DIR: '1'
 
 jobs:
+  core-closure:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      closure: ${{ steps.verify.outputs.result }}
+      source_sha: ${{ steps.verify.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.core_tag || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Identify originating Core release workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CORE_RUN: ${{ inputs.core_run_id }}
+          CORE_TAG: ${{ inputs.core_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$CORE_RUN" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CORE_RUN" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg tag "$CORE_TAG" --arg sha "$(git rev-parse HEAD)" '
+              .repository.full_name == $repo and .head_repository.full_name == $repo and
+              .path == ".github/workflows/release.yml" and
+              ((.head_branch == $tag and .head_sha == $sha and (.event == "push" or .event == "workflow_dispatch")) or
+               (.head_branch == "main" and .event == "workflow_dispatch"))' >/dev/null
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$CORE_RUN/jobs?per_page=100" |
+            jq -se 'any(.[].jobs[]; .name == "Approved source evidence" and .conclusion == "success")' >/dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-closure-${{ inputs.core_run_id }}
+          run-id: ${{ inputs.core_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/closure
+      - id: verify
+        env:
+          REQUESTED_SOURCE: ${{ inputs.source_ref || github.ref_name }}
+          CORE_TAG: ${{ inputs.core_tag || github.ref_name }}
+          CORE_RUN: ${{ inputs.core_run_id }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          result="$(jq -ce . "$RUNNER_TEMP/closure/result.json")"
+          source_sha="$(git rev-parse HEAD)"
+          case "$MODE" in
+            qualification|intel) expected_tag="$CORE_TAG" ;;
+            promotion) expected_tag="alopex-py-$CORE_TAG" ;;
+            *) exit 1 ;;
+          esac
+          test "$REQUESTED_SOURCE" = "$expected_tag"
+          test "$(git rev-parse --verify --end-of-options "refs/tags/${expected_tag}^{commit}")" = "$source_sha"
+          test "$GITHUB_SHA" = "$source_sha"
+          version="${CORE_TAG#v}"
+          RELEASE_CLOSURE_RESULT="$result" RELEASE_CLOSURE_TAG="$CORE_TAG" RELEASE_CLOSURE_RUN_ID="$CORE_RUN" \
+            python3 scripts/release/frozen_closure.py --version "${version%%-rc.*}" --sha "$source_sha"
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
+
   linux:
+    needs: [core-closure]
     timeout-minutes: 90
     name: linux (${{ matrix.target }})
     if: ${{ inputs.mode == 'qualification' }}
@@ -67,7 +128,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -217,6 +278,7 @@ jobs:
 
 
   macos:
+    needs: [core-closure]
     timeout-minutes: 90
     name: macos (${{ matrix.target }})
     if: ${{ inputs.mode == 'qualification' }}
@@ -232,7 +294,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -378,6 +440,7 @@ jobs:
 
 
   windows:
+    needs: [core-closure]
     timeout-minutes: 90
     name: windows (x86_64)
     if: ${{ inputs.mode == 'qualification' }}
@@ -386,7 +449,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -529,6 +592,7 @@ jobs:
 
 
   japanese-bundle:
+    needs: [core-closure]
     timeout-minutes: 90
     name: Japanese offline bundle (${{ matrix.target }})
     if: ${{ inputs.mode == 'qualification' }}
@@ -550,7 +614,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v5
         with:
@@ -605,6 +669,7 @@ jobs:
           if-no-files-found: error
 
   sdist:
+    needs: [core-closure]
     timeout-minutes: 30
     name: sdist
     if: ${{ inputs.mode == 'qualification' }}
@@ -613,7 +678,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -671,26 +736,28 @@ jobs:
   candidate-release:
     name: Attach qualified Python and Japanese artifacts
     runs-on: ubuntu-latest
-    needs: [linux, macos, windows, japanese-bundle, sdist]
+    needs: [core-closure, linux, macos, windows, japanese-bundle, sdist]
     if: ${{ inputs.mode == 'qualification' }}
     permissions:
-      issues: read
       contents: write
     steps:
-      - name: Enforce release issue closure from trusted controller
+      - name: Check out verifier from the Core release source
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ needs.core-closure.outputs.source_sha }}
           path: release-controller
           fetch-depth: 0
           persist-credentials: false
-      - name: Stop before release side effects
+      - name: Verify frozen Core closure decision
         env:
-          GH_TOKEN: ${{ github.token }}
+          RELEASE_CLOSURE_RESULT: ${{ needs.core-closure.outputs.closure }}
+          RELEASE_CLOSURE_TAG: ${{ inputs.core_tag || github.ref_name }}
+          RELEASE_CLOSURE_RUN_ID: ${{ inputs.core_run_id }}
           CLOSURE_TAG: ${{ inputs.core_tag || github.ref_name }}
         run: |
           set -euo pipefail
-          cp -R release-controller "${RUNNER_TEMP}/release-controller"
+          mkdir -p "${RUNNER_TEMP}/release-controller/scripts/release"
+          cp release-controller/scripts/release/frozen_closure.py "${RUNNER_TEMP}/release-controller/scripts/release/"
           echo "RELEASE_TRUSTED_CONTROLLER=${RUNNER_TEMP}/release-controller" >> "$GITHUB_ENV"
           closure_version="${CLOSURE_TAG}"
           closure_version="${closure_version#alopex-py-}"
@@ -699,10 +766,13 @@ jobs:
           echo "RELEASE_TARGET_VERSION=$closure_version" >> "$GITHUB_ENV"
           source_sha="$(git -C release-controller rev-parse "${CLOSURE_TAG}^{commit}")"
           echo "RELEASE_TARGET_SHA=$source_sha" >> "$GITHUB_ENV"
-          python3 "${RUNNER_TEMP}/release-controller/scripts/release/live_gate.py" --version "$closure_version" --sha "$source_sha"
+          python3 "${RUNNER_TEMP}/release-controller/scripts/release/frozen_closure.py" --version "$closure_version" --sha "$source_sha"
+          echo "RELEASE_CLOSURE_RESULT=$RELEASE_CLOSURE_RESULT" >> "$GITHUB_ENV"
+          echo "RELEASE_CLOSURE_TAG=$RELEASE_CLOSURE_TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_CLOSURE_RUN_ID=$RELEASE_CLOSURE_RUN_ID" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -727,29 +797,32 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" --tag "${CORE_TAG}" --directory release-assets
 
   publish-pypi:
+    needs: [core-closure]
     name: publish-pypi
     runs-on: ubuntu-latest
     if: ${{ inputs.mode == 'promotion' }}
     environment: pypi
     permissions:
-      issues: read
       id-token: write
       contents: read
     steps:
-      - name: Enforce release issue closure from trusted controller
+      - name: Check out verifier from the Core release source
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ needs.core-closure.outputs.source_sha }}
           path: release-controller
           fetch-depth: 0
           persist-credentials: false
-      - name: Stop before release side effects
+      - name: Verify frozen Core closure decision
         env:
-          GH_TOKEN: ${{ github.token }}
+          RELEASE_CLOSURE_RESULT: ${{ needs.core-closure.outputs.closure }}
+          RELEASE_CLOSURE_TAG: ${{ inputs.core_tag || github.ref_name }}
+          RELEASE_CLOSURE_RUN_ID: ${{ inputs.core_run_id }}
           CLOSURE_TAG: ${{ inputs.core_tag || github.ref_name }}
         run: |
           set -euo pipefail
-          cp -R release-controller "${RUNNER_TEMP}/release-controller"
+          mkdir -p "${RUNNER_TEMP}/release-controller/scripts/release"
+          cp release-controller/scripts/release/frozen_closure.py "${RUNNER_TEMP}/release-controller/scripts/release/"
           echo "RELEASE_TRUSTED_CONTROLLER=${RUNNER_TEMP}/release-controller" >> "$GITHUB_ENV"
           closure_version="${CLOSURE_TAG}"
           closure_version="${closure_version#alopex-py-}"
@@ -758,7 +831,10 @@ jobs:
           echo "RELEASE_TARGET_VERSION=$closure_version" >> "$GITHUB_ENV"
           source_sha="$(git -C release-controller rev-parse "${CLOSURE_TAG}^{commit}")"
           echo "RELEASE_TARGET_SHA=$source_sha" >> "$GITHUB_ENV"
-          python3 "${RUNNER_TEMP}/release-controller/scripts/release/live_gate.py" --version "$closure_version" --sha "$source_sha"
+          python3 "${RUNNER_TEMP}/release-controller/scripts/release/frozen_closure.py" --version "$closure_version" --sha "$source_sha"
+          echo "RELEASE_CLOSURE_RESULT=$RELEASE_CLOSURE_RESULT" >> "$GITHUB_ENV"
+          echo "RELEASE_CLOSURE_TAG=$RELEASE_CLOSURE_TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_CLOSURE_RUN_ID=$RELEASE_CLOSURE_RUN_ID" >> "$GITHUB_ENV"
       - name: Download qualified candidate artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -780,27 +856,30 @@ jobs:
           skip-existing: true
 
   github-release:
+    needs: [core-closure]
     name: github-release
     runs-on: ubuntu-latest
     if: ${{ inputs.mode == 'promotion' }}
     permissions:
-      issues: read
       contents: write
     steps:
-      - name: Enforce release issue closure from trusted controller
+      - name: Check out verifier from the Core release source
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ needs.core-closure.outputs.source_sha }}
           path: release-controller
           fetch-depth: 0
           persist-credentials: false
-      - name: Stop before release side effects
+      - name: Verify frozen Core closure decision
         env:
-          GH_TOKEN: ${{ github.token }}
+          RELEASE_CLOSURE_RESULT: ${{ needs.core-closure.outputs.closure }}
+          RELEASE_CLOSURE_TAG: ${{ inputs.core_tag || github.ref_name }}
+          RELEASE_CLOSURE_RUN_ID: ${{ inputs.core_run_id }}
           CLOSURE_TAG: ${{ inputs.core_tag || github.ref_name }}
         run: |
           set -euo pipefail
-          cp -R release-controller "${RUNNER_TEMP}/release-controller"
+          mkdir -p "${RUNNER_TEMP}/release-controller/scripts/release"
+          cp release-controller/scripts/release/frozen_closure.py "${RUNNER_TEMP}/release-controller/scripts/release/"
           echo "RELEASE_TRUSTED_CONTROLLER=${RUNNER_TEMP}/release-controller" >> "$GITHUB_ENV"
           closure_version="${CLOSURE_TAG}"
           closure_version="${closure_version#alopex-py-}"
@@ -809,11 +888,14 @@ jobs:
           echo "RELEASE_TARGET_VERSION=$closure_version" >> "$GITHUB_ENV"
           source_sha="$(git -C release-controller rev-parse "${CLOSURE_TAG}^{commit}")"
           echo "RELEASE_TARGET_SHA=$source_sha" >> "$GITHUB_ENV"
-          python3 "${RUNNER_TEMP}/release-controller/scripts/release/live_gate.py" --version "$closure_version" --sha "$source_sha"
+          python3 "${RUNNER_TEMP}/release-controller/scripts/release/frozen_closure.py" --version "$closure_version" --sha "$source_sha"
+          echo "RELEASE_CLOSURE_RESULT=$RELEASE_CLOSURE_RESULT" >> "$GITHUB_ENV"
+          echo "RELEASE_CLOSURE_TAG=$RELEASE_CLOSURE_TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_CLOSURE_RUN_ID=$RELEASE_CLOSURE_RUN_ID" >> "$GITHUB_ENV"
       - name: Checkout tagged source
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - name: Download qualified candidate artifacts
         env:
           GH_TOKEN: ${{ github.token }}
@@ -848,7 +930,7 @@ jobs:
   final-release-join:
     name: final-release-join
     runs-on: ubuntu-latest
-    needs: [publish-pypi, github-release]
+    needs: [core-closure, publish-pypi, github-release]
     if: ${{ inputs.mode == 'promotion' && always() && needs.publish-pypi.result == 'success' && needs.github-release.result == 'success' }}
     permissions:
       contents: read
@@ -858,7 +940,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
 
       - name: Resolve exact core and Python workflow identities
         env:
@@ -1014,6 +1096,7 @@ jobs:
           if-no-files-found: error
 
   intel-qualify:
+    needs: [core-closure]
     name: Qualify optional Intel artifacts
     if: ${{ inputs.mode == 'intel' && inputs.intel_artifact_run_id == '' }}
     runs-on: macos-15-intel
@@ -1030,7 +1113,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ inputs.core_tag }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -1154,15 +1237,14 @@ jobs:
 
   intel-publish:
     name: Publish verified optional Intel artifacts
-    needs: [intel-qualify]
-    if: ${{ always() && inputs.mode == 'intel' && (needs.intel-qualify.result == 'success' || (needs.intel-qualify.result == 'skipped' && inputs.intel_artifact_run_id != '')) }}
+    needs: [core-closure, intel-qualify]
+    if: ${{ always() && needs.core-closure.result == 'success' && inputs.mode == 'intel' && (needs.intel-qualify.result == 'success' || (needs.intel-qualify.result == 'skipped' && inputs.intel_artifact_run_id != '')) }}
     runs-on: ubuntu-latest
     environment: pypi
     concurrency:
       group: optional-intel-publish-${{ inputs.core_tag }}
       cancel-in-progress: false
     permissions:
-      issues: read
       contents: write
       actions: read
       id-token: write
@@ -1170,20 +1252,23 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       QUALIFICATION_RUN_ID: ${{ inputs.intel_artifact_run_id || github.run_id }}
     steps:
-      - name: Enforce release issue closure from trusted controller
+      - name: Check out verifier from the Core release source
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ needs.core-closure.outputs.source_sha }}
           path: release-controller
           fetch-depth: 0
           persist-credentials: false
-      - name: Stop before release side effects
+      - name: Verify frozen Core closure decision
         env:
-          GH_TOKEN: ${{ github.token }}
+          RELEASE_CLOSURE_RESULT: ${{ needs.core-closure.outputs.closure }}
+          RELEASE_CLOSURE_TAG: ${{ inputs.core_tag || github.ref_name }}
+          RELEASE_CLOSURE_RUN_ID: ${{ inputs.core_run_id }}
           CLOSURE_TAG: ${{ inputs.core_tag || github.ref_name }}
         run: |
           set -euo pipefail
-          cp -R release-controller "${RUNNER_TEMP}/release-controller"
+          mkdir -p "${RUNNER_TEMP}/release-controller/scripts/release"
+          cp release-controller/scripts/release/frozen_closure.py "${RUNNER_TEMP}/release-controller/scripts/release/"
           echo "RELEASE_TRUSTED_CONTROLLER=${RUNNER_TEMP}/release-controller" >> "$GITHUB_ENV"
           closure_version="${CLOSURE_TAG}"
           closure_version="${closure_version#alopex-py-}"
@@ -1192,11 +1277,14 @@ jobs:
           echo "RELEASE_TARGET_VERSION=$closure_version" >> "$GITHUB_ENV"
           source_sha="$(git -C release-controller rev-parse "${CLOSURE_TAG}^{commit}")"
           echo "RELEASE_TARGET_SHA=$source_sha" >> "$GITHUB_ENV"
-          python3 "${RUNNER_TEMP}/release-controller/scripts/release/live_gate.py" --version "$closure_version" --sha "$source_sha"
+          python3 "${RUNNER_TEMP}/release-controller/scripts/release/frozen_closure.py" --version "$closure_version" --sha "$source_sha"
+          echo "RELEASE_CLOSURE_RESULT=$RELEASE_CLOSURE_RESULT" >> "$GITHUB_ENV"
+          echo "RELEASE_CLOSURE_TAG=$RELEASE_CLOSURE_TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_CLOSURE_RUN_ID=$RELEASE_CLOSURE_RUN_ID" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: ${{ inputs.core_tag }}
+          ref: ${{ needs.core-closure.outputs.source_sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
