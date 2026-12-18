@@ -1,137 +1,41 @@
-name: Windows candidate wheel qualification
+name: Verify frozen Windows wheel WAL behavior
 on: workflow_dispatch
-defaults:
-  run:
-    shell: bash
-
-env:
-  NIM_SQL_PARSER_DIR: crates/alopex-sql/nim-sql-parser
-  CARGO_TARGET_DIR: ${{ github.workspace }}/target
-  CARGO_INCREMENTAL: '0'
-  CARGO_BUILD_JOBS: '2'
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
-  PYTHONDONTWRITEBYTECODE: '1'
-  PIP_NO_CACHE_DIR: '1'
-
+permissions:
+  contents: read
+  actions: read
 jobs:
-  windows:
-    timeout-minutes: 90
-    name: windows (x86_64)
-    permissions:
-      contents: read
+  wal:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           ref: e8b1279ae22d5fc6851e3639b05115cb5eaa05c7
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Inventory Python qualification host
-        run: python scripts/release/release_storage.py --log artifacts/python-release/before.jsonl
-      - name: Checkout pinned maturin action
-        uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          repository: PyO3/maturin-action
-          ref: e83996d129638aa358a18fbd1dfb82f0b0fb5d3b
-          path: .maturin-action
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - name: Resolve source release version
+          artifact-ids: '17199812681'
+          run-id: '50235211946'
+          github-token: ${{ github.token }}
+          path: supplied
+      - name: Verify and install exact wheel and exercise WAL
         shell: bash
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's/^version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)"
-          [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          echo "ALOPEX_VERSION=${version}" >> "${GITHUB_ENV}"
-          test "$(git rev-parse HEAD)" = "e8b1279ae22d5fc6851e3639b05115cb5eaa05c7"
-          test "$(git rev-parse HEAD^{tree})" = "787db2dc41fbd5ea75a843770218da1c57a4efba"
-          echo "PARSER_MANIFEST=scripts/release/parser-primary/parser-vendor-manifest-v0.8.18.json" >> "$GITHUB_ENV"
-      - name: Stage candidate-pinned Windows parser libraries
         env:
-          GH_TOKEN: ${{ github.token }}
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
         run: |
           set -euo pipefail
-          mkdir .core-parser-assets
-          archive=alopex-parser-v0.8.17-contract-0.28.0-x86_64-pc-windows-msvc.tar.gz
-          gh release download v0.8.17 --repo alopex-db/alopex --pattern "$archive" --dir .core-parser-assets
-          echo "93e68dc0a94cce45b555e8074e49217cef0e57dc5b5b27cb208f72f125c353ed  .core-parser-assets/$archive" | sha256sum -c
-          python - <<'PY'
-          import hashlib, json, os, tarfile
-          from pathlib import Path
-          root = Path('.core-parser-assets')
-          version = os.environ['ALOPEX_VERSION']
-          manifest = json.loads(Path(os.environ['PARSER_MANIFEST']).read_text())
-          target = 'x86_64-pc-windows-msvc'
-          asset = next(item for item in manifest['assets'] if item['target'] == target)
-          with tarfile.open(next(root.glob('*.tar.gz')), 'r:gz') as handle:
-              members = {m.name: handle.extractfile(m).read() for m in handle.getmembers() if m.isfile()}
-          library = members[asset['library']['path']]
-          static_library = members[asset['static_library']['path']]
-          assert hashlib.sha256(library).hexdigest() == asset['library']['sha256']
-          assert hashlib.sha256(static_library).hexdigest() == asset['static_library']['sha256']
-          destination = Path('crates/alopex-sql/nim-sql-parser/vendor') / target
-          destination.mkdir(parents=True, exist_ok=True)
-          name = Path(asset['library']['path']).name
-          static_name = Path(asset['static_library']['path']).name
-          (destination / name).write_bytes(library)
-          (destination / static_name).write_bytes(static_library)
-          (destination / 'CONTRACT_VERSION').write_bytes(b'0.28.0\n')
-          (destination / 'SHA256SUMS').write_bytes(f"{asset['library']['sha256']}  {name}\n{asset['static_library']['sha256']}  {static_name}\n".encode())
-          Path('crates/alopex-py/python/alopex/native').mkdir(parents=True, exist_ok=True)
-          Path('crates/alopex-py/python/alopex/native', name).write_bytes(library)
-          Path('crates/alopex-py/python/alopex/native/CONTRACT_VERSION').write_bytes(b'0.28.0\n')
-          Path('crates/alopex-py/python/alopex/native/SHA256SUMS').write_bytes(f"{asset['library']['sha256']}  {name}\n".encode())
-          PY
-      - name: Checkout release parser tool
-        uses: actions/checkout@v4
-        with:
-          ref: e8b1279ae22d5fc6851e3639b05115cb5eaa05c7
-          path: .release-tools
-          sparse-checkout: scripts/release/retarget_python_parser_source.py
-          sparse-checkout-cone-mode: false
-      - name: Bind source parser pins to release assets
-        run: |
-          python .release-tools/scripts/release/retarget_python_parser_source.py \
-            --manifest "${PARSER_MANIFEST}" \
-            --vendor-dir crates/alopex-sql/nim-sql-parser/vendor \
-            --build-support crates/alopex-sql/build_support.rs
-      - name: Build wheels
-        timeout-minutes: 60
-        env:
-          INPUT_TOKEN: ${{ github.token }}
-        run: python scripts/release/bounded_maturin.py --kind windows
-      - name: Inspect Windows wheel contents
-        shell: bash
-        run: |
-          set -euo pipefail
-          wheel="$(find dist -maxdepth 1 -name '*.whl' -print -quit)"
-          test -n "$wheel"
-          library_sha="$(python - <<'PY'
-          import json, os
-          from pathlib import Path
-          version = os.environ['ALOPEX_VERSION']
-          manifest = json.loads(Path(os.environ['PARSER_MANIFEST']).read_text())
-          print(next(a['library']['sha256'] for a in manifest['assets'] if a['target'] == 'x86_64-pc-windows-msvc'))
-          PY
-          )"
-          python scripts/release/verify_wheel_contents.py "$wheel" --require-nim-dll \
-            --expected-library-sha256 "$library_sha" --expected-contract-version 0.28.0 \
-            --expected-loader-path alopex/native/alopex_sql_parser.dll
-      - name: Exercise Windows wheel APIs without external DLL overrides
-        run: |
-          python scripts/release/release_storage.py --log artifacts/python-release/smoke.jsonl \
-            --additional-bytes 2000000000 -- \
-            python scripts/release/verify_python_rc.py --kind windows
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: wheels-windows-x86_64
-          path: dist/*
-      - name: Clean regenerable Python qualification outputs
-        if: always()
-        run: python scripts/release/cleanup_rc_build.py --kind python
+          test "$(git rev-parse HEAD^{tree})" = 787db2dc41fbd5ea75a843770218da1c57a4efba
+          mapfile -t wheels < <(find supplied -type f -name '*.whl')
+          test "${#wheels[@]}" = 1
+          echo "be29aeade56c0beb0680f021ef57cd8d808d6ebb54ad197cf754dea9ade177c9  ${wheels[0]}" | sha256sum -c
+          python -m venv .wal-venv
+          py=.wal-venv/Scripts/python
+          "$py" -m pip install --no-cache-dir pytest==8.4.2
+          "$py" -m pip install --no-index --no-deps "${wheels[0]}"
+          "$py" -c 'from alopex import _alopex, WalOverflowOptions; assert not hasattr(_alopex,"_arm_wal_test_fault") and WalOverflowOptions.writes_supported()'
+          "$py" -m pytest -q -s --tb=no -p no:cacheprovider crates/alopex-py/tests/test_wal_overflow.py > wal-test.log
+          grep -E '^15 passed(, [0-9]+ warnings?)? in ' wal-test.log
