@@ -112,11 +112,22 @@ class StagePairTests(unittest.TestCase):
         manifest = {"package_files": package,
                     "docs_files": {"subject_identity.py": harness_digest},
                     "product_files": {"subject_identity.py": harness_digest}}
+        import shutil
+        import subprocess
+        import sys
+        source = Path(__file__).resolve().parents[2] / "performance"
+        for name in (controller.SQL_FIXTURE, "parity_v0811_gate.py", "parity_v0811_measure.py"):
+            target = product_root / "scripts/performance" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / name, target)
+            manifest["product_files"][name] = hashlib.sha256(target.read_bytes()).hexdigest()
         bundle = root / "bundle"
         files = stage_pair._extra_bundle(
             manifest, self.config, self.proof, {"platform": "linux/amd64"},
             bundle, Mock(), repo=repo, runner_temp=runner_temp)
-        self.assertEqual(len(files), 13)
+        self.assertEqual(len(files), 16)
+        subprocess.run([sys.executable, "-B", "-c", "import parity_v0811_measure"],
+                       cwd=bundle / "product/scripts/performance", check=True)
         self.assertEqual(json.loads((bundle / "stage.json").read_text())["files"], files)
         (package_root / "four_case_diagnostic/worker.py").write_text("# changed\n")
         with self.assertRaisesRegex(ValueError, "MISSING_PIN"):
@@ -140,6 +151,24 @@ class StagePairTests(unittest.TestCase):
             stage_pair._extra_bundle(
                 manifest, self.config, self.proof, {"platform": "linux/amd64"},
                 root / "open-docs", Mock(), repo=repo, runner_temp=runner_temp)
+
+    def test_successful_exit_survives_collector_recovery(self):
+        import sys
+        backend = Path(__file__).resolve().parents[2] / "test-env"
+        with patch.object(sys, "path", [str(backend), *sys.path]):
+            from lifecycle import Run
+            from envctl import recover
+        run = Run(str(self.output), "pair").create({})
+        run.transition("running")
+        state = {"Running": False, "ExitCode": 0, "OOMKilled": False}
+        for invalid in ({"Running": True}, {"ExitCode": 1}, {"OOMKilled": True}):
+            with self.assertRaisesRegex(ValueError, "PAIR_FAILED"):
+                stage_pair.record_successful_stop(run, dict(state, **invalid))
+            self.assertEqual(run.load().record["phase"], "running")
+        stage_pair.record_successful_stop(run, state)
+        recover(run.load(), None)
+        self.assertEqual(run.record["phase"], "stopped")
+        self.assertFalse((run.root / "failure.json").exists())
 
     def test_secondary_receipt_and_removal_errors_preserve_primary(self):
         primary = ValueError("MISSING_PIN")
