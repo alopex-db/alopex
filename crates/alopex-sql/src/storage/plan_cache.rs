@@ -2,7 +2,8 @@
 //!
 //! The key is the statement text, the catalog allocation, the memory policy,
 //! and the copy-security configuration. A hit still recomputes a schema
-//! fingerprint, so DDL and index changes plan again.
+//! fingerprint of the referenced tables and any view the planner inlined, so
+//! DDL, index changes, and a dropped or rolled-back view plan again.
 
 use std::collections::VecDeque;
 use std::hash::Hasher;
@@ -110,8 +111,9 @@ pub(crate) fn plan_with_cache<C: Catalog + ?Sized>(
         }
         return Ok(plans);
     }
-    let plans = plan_sql_for_routing_with_read_options(catalog, sql, copy_security, memory)?;
-    let table_names = referenced_tables(&plans);
+    let (plans, view_names) =
+        plan_sql_for_routing_with_read_options(catalog, sql, copy_security, memory)?;
+    let table_names = invalidation_tables(&plans, &view_names);
     let fingerprint = schema_fingerprint(catalog, &table_names);
     let shared = Arc::new(plans);
     remember(key, fingerprint, table_names, Arc::clone(&shared));
@@ -166,6 +168,17 @@ fn remember(
         table_names,
         plans,
     });
+}
+
+fn invalidation_tables(plans: &[PlannedStatement], views: &[String]) -> Vec<String> {
+    let mut names = referenced_tables(plans);
+    for name in views {
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.clone());
+        }
+    }
+    names.sort();
+    names
 }
 
 fn referenced_tables(plans: &[PlannedStatement]) -> Vec<String> {
@@ -409,5 +422,62 @@ mod tests {
         let error = plan_with_cache(empty_id, sql, None, None, &*empty_guard)
             .expect_err("a different catalog must not reuse the plan");
         assert!(error.to_string().contains("cache_users"), "{error}");
+    }
+
+    #[test]
+    fn dropped_view_is_not_served_from_the_cache() {
+        let catalog = Arc::new(RwLock::new(sample_catalog()));
+        let catalog_id = Arc::as_ptr(&catalog) as usize;
+        let statement = crate::Parser::parse_sql(
+            &crate::AlopexDialect,
+            "CREATE VIEW cache_names AS SELECT id, v FROM cache_users",
+        )
+        .expect("parse")
+        .pop()
+        .expect("statement");
+        let table = {
+            let guard = catalog.read().expect("catalog");
+            let plan = crate::Planner::new(&*guard)
+                .plan(&statement)
+                .expect("plan view");
+            let crate::LogicalPlan::CreateView { table, .. } = plan else {
+                panic!("CREATE VIEW did not produce a view plan");
+            };
+            table
+        };
+        catalog
+            .write()
+            .expect("catalog")
+            .create_table(table)
+            .expect("insert view");
+
+        let sql = "SELECT id, v FROM cache_names";
+        let before = counts(catalog_id);
+        let guard = catalog.read().expect("catalog");
+        let first = plan_with_cache(catalog_id, sql, None, None, &*guard).expect("first plan");
+        let second = plan_with_cache(catalog_id, sql, None, None, &*guard).expect("cached plan");
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        let names: Vec<_> = first[0]
+            .table_references()
+            .iter()
+            .map(|reference| reference.table_name.as_str())
+            .collect();
+        assert!(names.contains(&"cache_users"), "{names:?}");
+        assert!(!names.contains(&"cache_names"), "{names:?}");
+        let (hits, misses) = counts(catalog_id);
+        assert_eq!(misses, before.1 + 1);
+        assert_eq!(hits, before.0 + 1);
+        drop(guard);
+
+        catalog
+            .write()
+            .expect("catalog")
+            .drop_table("cache_names")
+            .expect("drop view");
+        let guard = catalog.read().expect("catalog");
+        let error = plan_with_cache(catalog_id, sql, None, None, &*guard)
+            .expect_err("dropped view must not be served from the cache");
+        assert!(error.to_string().contains("cache_names"), "{error}");
     }
 }

@@ -996,6 +996,8 @@ def test_private_binder_is_not_re_exported_as_public_api():
 
 
 def test_unix_socket_keeps_one_http_connection():
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("Unix domain sockets are not available")
     import os
     import tempfile
 
