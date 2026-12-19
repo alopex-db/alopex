@@ -911,7 +911,7 @@ async fn execute_classified_session_statements(
     let sql = sql.to_string();
     let (sender, response_rx) = tokio::sync::oneshot::channel();
     let response_tx = TimedSqlSender(sender);
-    tokio::spawn(async move {
+    let coordinator = async move {
         let mut response_tx = Some(response_tx);
         let lifecycle_candidates = match table_lifecycle_candidates(&state, &planned) {
             Ok(candidates) => candidates,
@@ -950,9 +950,21 @@ async fn execute_classified_session_statements(
             operation => operation,
         };
         let execution_started = trace_id.map(|_| Instant::now());
+        // A later statement can observe the catalog after earlier ones run.
+        // Reuse the routed plan only when this request has one statement.
+        let plans = if planned.len() == 1 {
+            Some(
+                planned
+                    .into_iter()
+                    .map(|statement| statement.plan)
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let execution_outcome = {
             let execution =
-                handle.execute_multi_with_operation_and_trace(&sql, &operation, trace_id);
+                handle.execute_plans_with_operation_and_trace(plans, &sql, &operation, trace_id);
             tokio::pin!(execution);
             match wait_for_sql_deadline(execution.as_mut(), deadline).await {
                 SqlDeadline::TimedOut { started: false } => {
@@ -1039,8 +1051,8 @@ async fn execute_classified_session_statements(
             let _ = response_tx.send(completion);
         }
         drop(operation);
-    });
-    let result = await_sql_coordinator_response_until(response_rx, deadline).await?;
+    };
+    let result = await_detached_coordinator(coordinator, response_rx, deadline).await?;
     Ok((result, diagnostics))
 }
 
@@ -1118,7 +1130,7 @@ async fn execute_non_session_statements_with_routing_inner(
     let schema_mutation = mutates_catalog(&sql);
     let (sender, response_rx) = tokio::sync::oneshot::channel();
     let response_tx = TimedSqlSender(sender);
-    tokio::spawn(async move {
+    let coordinator = async move {
         let setup_started = Instant::now();
         let mut response_tx = Some(response_tx);
         let catalog_txn_operation = if schema_mutation {
@@ -1235,8 +1247,19 @@ async fn execute_non_session_statements_with_routing_inner(
             return;
         }
         let execution_started = Instant::now();
+        // A later statement can observe the catalog after earlier ones run.
+        // Reuse the routed plan only when this request has one statement.
+        let execution = if routing_plan.planned.len() == 1 {
+            let plans = routing_plan
+                .planned
+                .into_iter()
+                .map(|statement| statement.plan)
+                .collect();
+            txn.async_execute_plans_with_trace(plans, &sql, trace_id)
+        } else {
+            txn.async_execute_multi_with_trace(&sql, trace_id)
+        };
         let execution_outcome = {
-            let execution = txn.async_execute_multi_with_trace(&sql, trace_id);
             tokio::pin!(execution);
             match wait_for_sql_deadline(execution.as_mut(), deadline).await {
                 SqlDeadline::TimedOut { started: false } => {
@@ -1393,8 +1416,8 @@ async fn execute_non_session_statements_with_routing_inner(
                 let _ = barrier.await;
             }
         }
-    });
-    await_sql_coordinator_response_until(response_rx, deadline).await
+    };
+    await_detached_coordinator(coordinator, response_rx, deadline).await
 }
 
 fn cleanup_result(result: &Result<()>) -> String {
@@ -1414,22 +1437,31 @@ impl<T> TimedSqlSender<T> {
     }
 }
 
-async fn await_sql_coordinator_response_until<T>(
-    mut response_rx: tokio::sync::oneshot::Receiver<(tokio::time::Instant, Result<T>)>,
+async fn await_detached_coordinator<F, T>(
+    work: F,
+    response_rx: tokio::sync::oneshot::Receiver<(tokio::time::Instant, Result<T>)>,
     deadline: tokio::time::Instant,
-) -> Result<T> {
+) -> Result<T>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+    T: Send + 'static,
+{
+    let wait = alopex_core::async_runtime::await_or_detach(work, response_rx);
+    tokio::pin!(wait);
     tokio::select! {
         biased;
-        response = &mut response_rx => {
-            let (completed_at, result) = response.map_err(|_| {
-                ServerError::Internal("SQL coordinator stopped before responding".into())
-            })?;
+        response = &mut wait => {
+            let Some((completed_at, result)) = response else {
+                return Err(ServerError::Internal(
+                    "SQL coordinator stopped before responding".into(),
+                ));
+            };
             if completed_at > deadline {
                 Err(ServerError::Timeout("query timeout".into()))
             } else {
                 result
             }
-        },
+        }
         _ = tokio::time::sleep_until(deadline) => Err(ServerError::Timeout("query timeout".into())),
     }
 }
@@ -3294,7 +3326,7 @@ mod tests {
         tokio::time::advance(Duration::from_millis(completed_ms)).await;
         TimedSqlSender(sender).send(Ok(1)).unwrap();
         tokio::time::advance(Duration::from_millis(observed_ms - completed_ms)).await;
-        await_sql_coordinator_response_until(receiver, start + Duration::from_millis(10)).await
+        await_detached_coordinator(async {}, receiver, start + Duration::from_millis(10)).await
     }
 
     #[tokio::test(start_paused = true)]
@@ -3334,7 +3366,8 @@ mod tests {
             tokio::sync::oneshot::channel::<(tokio::time::Instant, Result<()>)>();
         drop(sender);
         assert!(matches!(
-            await_sql_coordinator_response_until(
+            await_detached_coordinator(
+                async {},
                 receiver,
                 tokio::time::Instant::now() + Duration::from_millis(10)
             )
@@ -3359,12 +3392,34 @@ mod tests {
         TimedSqlSender(sender).send(Ok(1)).unwrap();
         tokio::time::advance(Duration::from_millis(50)).await;
         assert_eq!(
-            await_sql_coordinator_response_until(receiver, start + Duration::from_millis(10))
+            await_detached_coordinator(async {}, receiver, start + Duration::from_millis(10))
                 .await
                 .unwrap(),
             1
         );
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn coordinator_response_detaches_the_remainder() {
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        let work = async move {
+            TimedSqlSender(response_tx).send(Ok(1u8)).expect("response");
+            gate_rx.await.expect("gate");
+            done_tx.send(2u8).expect("done");
+        };
+        let result = await_detached_coordinator(
+            work,
+            response_rx,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("response");
+        assert_eq!(result, 1);
+        gate_tx.send(()).expect("open gate");
+        assert_eq!(done_rx.await.expect("remainder"), 2);
     }
 
     fn done_stream_item() -> EncodedStreamFrame {

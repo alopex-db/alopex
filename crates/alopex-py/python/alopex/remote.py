@@ -276,11 +276,26 @@ def _unwrap_tagged_sql_value(value: Mapping[str, Any]) -> Any:
     return [_narrow_to_f32(_require_finite_number("Vector", item)) for item in inner]
 
 
-def _unwrap_declared_scalar(value: Any, type_name: str) -> Any:
-    """Accept one bare JSON scalar for a column type declared by the server."""
+def _scalar_kind(type_name: Optional[str]) -> Optional[str]:
+    """Column kind once per result, not once per cell."""
+    if not isinstance(type_name, str):
+        return None
     kind = type_name.split("(", 1)[0].strip().upper()
     if kind == "DOUBLE PRECISION":
-        kind = "DOUBLE"
+        return "DOUBLE"
+    return kind
+
+
+def _unwrap_declared_scalar(value: Any, type_name: str) -> Any:
+    """Accept one bare JSON scalar for a column type declared by the server."""
+    kind = _scalar_kind(type_name)
+    if kind is None:
+        raise _protocol_error(f"bare SQL value is not valid for {type_name}: {value!r}")
+    return _unwrap_scalar_kind(value, type_name, kind)
+
+
+def _unwrap_scalar_kind(value: Any, type_name: str, kind: str) -> Any:
+    """Accept one bare JSON scalar whose kind was already parsed."""
     if kind in ("INTEGER", "BIGINT", "TIMESTAMP"):
         if isinstance(value, bool) or not isinstance(value, int):
             raise _protocol_error(
@@ -354,7 +369,12 @@ def _rows_to_dicts(
         return []
     if not isinstance(rows, list):
         raise _protocol_error(f"'rows' is not a list: {rows!r}")
+    if not rows:
+        return []
     out: List[Dict[str, Any]] = []
+    kinds: Optional[List[Optional[str]]] = None
+    fast_pair = False
+    prepared = False
     for row in rows:
         if not isinstance(row, list):
             raise _protocol_error(f"row is not a list: {row!r}")
@@ -363,19 +383,38 @@ def _rows_to_dicts(
                 f"row has {len(row)} value(s) but the result declares "
                 f"{len(names)} column(s): {row!r}"
             )
-        type_names: Sequence[Optional[str]] = (
-            types if types is not None else [None] * len(names)
-        )
-        if len(type_names) != len(names):
-            raise _protocol_error(
-                f"column types ({len(type_names)}) do not match column names "
-                f"({len(names)})"
-            )
+        if not prepared:
+            if types is not None and len(types) != len(names):
+                raise _protocol_error(
+                    f"column types ({len(types)}) do not match column names "
+                    f"({len(names)})"
+                )
+            if types is not None:
+                kinds = [_scalar_kind(type_name) for type_name in types]
+                fast_pair = (
+                    kinds == ["INTEGER", "DOUBLE"]
+                    and len(names) == 2
+                    and names[0] != names[1]
+                )
+            prepared = True
         # Column order and last-wins duplicate handling match the embedded
         # PyDict::set_item loop in embedded/sql.rs::execution_result_to_py.
-        record: Dict[str, Any] = {}
-        for name, value, type_name in zip(names, row, type_names):
-            record[name] = _unwrap_sql_value(value, type_name)
+        if fast_pair:
+            record = {
+                names[0]: _unwrap_scalar_kind(row[0], types[0] or "INTEGER", "INTEGER"),
+                names[1]: _unwrap_scalar_kind(row[1], types[1] or "DOUBLE", "DOUBLE"),
+            }
+        elif kinds is None:
+            record = {}
+            for name, value in zip(names, row):
+                record[name] = _unwrap_sql_value(value)
+        else:
+            record = {}
+            for name, value, type_name, kind in zip(names, row, types, kinds):
+                if kind is None:
+                    record[name] = _unwrap_sql_value(value)
+                else:
+                    record[name] = _unwrap_scalar_kind(value, type_name or kind, kind)
         out.append(record)
     return out
 
@@ -853,9 +892,9 @@ class _HttpTransport:
         if body is not None:
             lines.append(f"Content-Length: {len(body)}")
         payload = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
-        sock.sendall(payload)
         if body:
-            sock.sendall(body)
+            payload += body
+        sock.sendall(payload)
 
     def _read_plain(self, sock: socket.socket) -> Tuple[int, bytes, bool]:
         header = self._read_until(sock, b"\r\n\r\n")

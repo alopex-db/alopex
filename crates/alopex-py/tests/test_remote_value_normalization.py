@@ -83,6 +83,24 @@ def test_declared_scalar_values_follow_the_column_type():
         assert raised.value.code == "ALOPEX-PY203"
 
 
+def test_two_column_integer_double_scalars_keep_order_and_types():
+    rows = _rows_to_dicts(
+        ["id", "value"],
+        [[1, 0.5], [2, 2]],
+        ["INTEGER", "DOUBLE"],
+    )
+    assert rows == [{"id": 1, "value": 0.5}, {"id": 2, "value": 2.0}]
+    assert type(rows[0]["id"]) is int
+    assert type(rows[0]["value"]) is float
+    with pytest.raises(AlopexError) as raised:
+        _rows_to_dicts(["id", "value"], [[True, 0.5]], ["INTEGER", "DOUBLE"])
+    assert raised.value.code == "ALOPEX-PY203"
+
+
+def test_duplicate_integer_double_names_keep_the_last_value():
+    assert _rows_to_dicts(["v", "v"], [[1, 0.5]], ["INTEGER", "DOUBLE"]) == [{"v": 0.5}]
+
+
 def test_python_scalar_subclasses_keep_existing_fallback_contract():
     class IntValue(int):
         pass

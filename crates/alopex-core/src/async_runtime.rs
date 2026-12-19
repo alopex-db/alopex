@@ -112,6 +112,83 @@ where
     })
 }
 
+/// Polls `future` on the current task.
+///
+/// Dropping this future before it completes moves the remainder onto the
+/// runtime that was current when it was created. The completed path does not
+/// enter the scheduler.
+#[cfg(feature = "tokio")]
+pub fn resume_on_cancel<F>(future: F) -> ResumeOnCancel<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    ResumeOnCancel {
+        inner: Some(Box::pin(future)),
+        handle: tokio::runtime::Handle::current(),
+    }
+}
+
+/// Future returned by [`resume_on_cancel`].
+#[cfg(feature = "tokio")]
+pub struct ResumeOnCancel<T: Send + 'static> {
+    inner: Option<Pin<Box<dyn Future<Output = T> + Send>>>,
+    handle: tokio::runtime::Handle,
+}
+
+#[cfg(feature = "tokio")]
+impl<T: Send + 'static> Future for ResumeOnCancel<T> {
+    type Output = T;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        let Some(inner) = this.inner.as_mut() else {
+            panic!("resume_on_cancel polled after completion");
+        };
+        match inner.as_mut().poll(cx) {
+            core::task::Poll::Ready(value) => {
+                this.inner = None;
+                core::task::Poll::Ready(value)
+            }
+            core::task::Poll::Pending => core::task::Poll::Pending,
+        }
+    }
+}
+
+#[cfg(feature = "tokio")]
+impl<T: Send + 'static> Drop for ResumeOnCancel<T> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _ = self.handle.spawn(inner);
+        }
+    }
+}
+
+/// Awaits `work` until it finishes or `response` arrives.
+///
+/// `work` runs on the current task. Dropping this future, or observing
+/// `response` first, continues the unfinished work on the runtime instead of
+/// cancelling it.
+#[cfg(feature = "tokio")]
+pub async fn await_or_detach<F, T>(
+    work: F,
+    mut response: tokio::sync::oneshot::Receiver<T>,
+) -> Option<T>
+where
+    F: Future<Output = ()> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut work = core::pin::pin!(resume_on_cancel(work));
+    tokio::select! {
+        biased;
+        _ = &mut work => response.await.ok(),
+        received = &mut response => received.ok(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{BoxFuture, BoxStream, MaybeSend};
@@ -147,5 +224,32 @@ mod tests {
     fn box_future_and_stream_compile() {
         let _future: BoxFuture<'_, u64> = Box::pin(async { 42 });
         let _stream: BoxStream<'_, u64> = Box::pin(OneShot { fired: false });
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn resume_on_cancel_completes_inline() {
+        let value = super::resume_on_cancel(async { 7 }).await;
+        assert_eq!(value, 7);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn dropped_resume_on_cancel_finishes_the_remainder() {
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        {
+            let mut work = core::pin::pin!(super::resume_on_cancel(async move {
+                let _ = gate_rx.await;
+                let _ = sender.send(1);
+            }));
+            tokio::select! {
+                biased;
+                _ = &mut work => panic!("work finished before the gate opened"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        gate_tx.send(()).expect("detached work is still waiting");
+        assert_eq!(receiver.await.expect("detached work sends"), 1);
     }
 }

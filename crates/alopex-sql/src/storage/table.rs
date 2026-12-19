@@ -1,6 +1,6 @@
 use std::marker::PhantomData;
 
-use alopex_core::kv::{KVTransaction, OwnedKVScan};
+use alopex_core::kv::{KVTransaction, OwnedKVScan, VisitError, VisitFlow, VisitSelection};
 use alopex_core::types::{Key, Value};
 
 use crate::catalog::TableMetadata;
@@ -93,8 +93,29 @@ impl<'a, 'txn, T: KVTransaction<'txn>> TableStorage<'a, 'txn, T> {
     /// for `column = expected` treats NULL as not equal, which this count does.
     pub fn count_where_boolean(&mut self, filter: Option<(usize, bool)>) -> Result<i64> {
         let table_id = self.table_id;
-        let prefix = KeyEncoder::table_prefix(table_id);
         let mut count = 0i64;
+        if self.try_visit_rows(|key, value| {
+            Self::ensure_row_key(table_id, key)?;
+            let keep = match filter {
+                None => true,
+                Some((column, expected)) => {
+                    RowCodec::boolean_column_equals(value, column, expected)?
+                }
+            };
+            if keep {
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| StorageError::CorruptedData {
+                        reason: "row count overflow".into(),
+                    })?;
+            }
+            Ok(VisitFlow::Continue(()))
+        })? {
+            return Ok(count);
+        }
+        count = 0;
+
+        let prefix = KeyEncoder::table_prefix(table_id);
         for (key, value) in self.txn.scan_prefix(&prefix)? {
             Self::ensure_row_key(table_id, &key)?;
             let keep = match filter {
@@ -122,8 +143,20 @@ impl<'a, 'txn, T: KVTransaction<'txn>> TableStorage<'a, 'txn, T> {
         ordinals: &[usize],
     ) -> Result<Vec<(u64, Vec<SqlValue>)>> {
         let table_id = self.table_id;
-        let prefix = KeyEncoder::table_prefix(table_id);
         let mut rows = Vec::new();
+        if self.try_visit_rows(|key, value| {
+            let (_, row_id) = Self::ensure_row_key(table_id, key)?;
+            if !RowCodec::boolean_column_equals(value, column, expected)? {
+                return Ok(VisitFlow::Continue(()));
+            }
+            rows.push((row_id, RowCodec::decode_ordinals(value, ordinals)?));
+            Ok(VisitFlow::Continue(()))
+        })? {
+            return Ok(rows);
+        }
+        rows.clear();
+
+        let prefix = KeyEncoder::table_prefix(table_id);
         for (key, value) in self.txn.scan_prefix(&prefix)? {
             let (_, row_id) = Self::ensure_row_key(table_id, &key)?;
             if !RowCodec::boolean_column_equals(&value, column, expected)? {
@@ -132,6 +165,50 @@ impl<'a, 'txn, T: KVTransaction<'txn>> TableStorage<'a, 'txn, T> {
             rows.push((row_id, RowCodec::decode_ordinals(&value, ordinals)?));
         }
         Ok(rows)
+    }
+
+    /// `Ok(true)` when the visitor saw the whole range. `Ok(false)` asks the
+    /// caller to use `scan_prefix`, which still applies a write set and records
+    /// read-write conflicts. Tombstones never reach `accept`.
+    fn try_visit_rows(
+        &mut self,
+        mut accept: impl FnMut(&[u8], &[u8]) -> Result<VisitFlow>,
+    ) -> Result<bool> {
+        let prefix = KeyEncoder::table_prefix(self.table_id);
+        let end = KeyEncoder::table_prefix_end(self.table_id);
+        let mut stored = None;
+        let mut visitor = |key: &[u8], value: Option<&[u8]>| {
+            let Some(value) = value else {
+                return Ok(VisitFlow::Continue(()));
+            };
+            match accept(key, value) {
+                Ok(flow) => Ok(flow),
+                Err(err) => {
+                    stored = Some(err);
+                    Ok(VisitFlow::Break(()))
+                }
+            }
+        };
+        match self
+            .txn
+            .visit_entries(VisitSelection::Range(&prefix, &end), true, &mut visitor)
+        {
+            Ok(_) => match stored {
+                Some(err) => Err(err),
+                None => Ok(true),
+            },
+            Err(
+                VisitError::Unsupported
+                | VisitError::MemoryDenied
+                | VisitError::AdmissionDenied { .. },
+            ) => Ok(false),
+            Err(VisitError::Storage(err)) => Err(StorageError::from(err)),
+            Err(VisitError::Visitor) => {
+                Err(stored.unwrap_or_else(|| StorageError::CorruptedData {
+                    reason: "row visit failed".into(),
+                }))
+            }
+        }
     }
 
     fn ensure_row_key(table_id: u32, key: &[u8]) -> Result<(u32, u64)> {
@@ -293,8 +370,8 @@ impl<'a> Iterator for TableScanIterator<'a> {
 mod tests {
     use super::*;
     use crate::planner::types::ResolvedType;
-    use alopex_core::kv::KVStore;
     use alopex_core::kv::memory::MemoryKV;
+    use alopex_core::kv::{KVStore, KVTransaction};
     use alopex_core::types::TxnMode;
 
     fn sample_table_meta(table_id: u32) -> TableMetadata {
@@ -492,6 +569,72 @@ mod tests {
             .map(|res| res.unwrap().0)
             .collect();
         assert_eq!(rows, vec![1]);
+    }
+
+    fn bench_table_meta(table_id: u32) -> TableMetadata {
+        TableMetadata::new(
+            "bench",
+            vec![
+                crate::catalog::ColumnMetadata::new("id", ResolvedType::Integer)
+                    .with_primary_key(true)
+                    .with_not_null(true),
+                crate::catalog::ColumnMetadata::new("value", ResolvedType::Double)
+                    .with_not_null(true),
+                crate::catalog::ColumnMetadata::new("enabled", ResolvedType::Boolean)
+                    .with_not_null(true),
+            ],
+        )
+        .with_table_id(table_id)
+    }
+
+    fn bench_row(id: i32, value: f64, enabled: bool) -> Vec<SqlValue> {
+        vec![
+            SqlValue::Integer(id),
+            SqlValue::Double(value),
+            SqlValue::Boolean(enabled),
+        ]
+    }
+
+    #[test]
+    fn read_write_boolean_count_uses_the_write_set() {
+        let store = MemoryKV::new();
+        let meta = bench_table_meta(7);
+        let mut txn = store.begin(TxnMode::ReadWrite).unwrap();
+        {
+            let mut table = TableStorage::new(&mut txn, &meta);
+            table.insert(1, &bench_row(1, 1.0, true)).unwrap();
+            table.insert(2, &bench_row(2, 2.0, false)).unwrap();
+            assert_eq!(table.count_where_boolean(Some((2, true))).unwrap(), 1);
+        }
+        txn.commit_self().unwrap();
+    }
+
+    #[test]
+    fn read_only_boolean_visit_keeps_order_and_skips_deleted_rows() {
+        let store = MemoryKV::new();
+        let meta = bench_table_meta(7);
+        let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+        {
+            let mut table = TableStorage::new(&mut writer, &meta);
+            table.insert(3, &bench_row(3, 3.0, true)).unwrap();
+            table.insert(1, &bench_row(1, 1.5, true)).unwrap();
+            table.insert(2, &bench_row(2, 2.5, false)).unwrap();
+            table.insert(4, &bench_row(4, 4.0, true)).unwrap();
+            table.delete(4).unwrap();
+        }
+        writer.commit_self().unwrap();
+
+        let mut reader = store.begin(TxnMode::ReadOnly).unwrap();
+        let mut table = TableStorage::new(&mut reader, &meta);
+        assert_eq!(table.count_where_boolean(None).unwrap(), 3);
+        assert_eq!(table.count_where_boolean(Some((2, true))).unwrap(), 2);
+        assert_eq!(
+            table.collect_where_boolean(2, true, &[0, 1]).unwrap(),
+            vec![
+                (1, vec![SqlValue::Integer(1), SqlValue::Double(1.5)]),
+                (3, vec![SqlValue::Integer(3), SqlValue::Double(3.0)]),
+            ]
+        );
     }
 
     #[test]

@@ -274,7 +274,7 @@ impl ServerState {
     ) -> BoxFuture<'static, Result<()>> {
         let state = Arc::clone(self);
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        let task = async move {
             let operation = handle.lock_operation().await;
             let _catalog_txn_guard = match handle.take_catalog_txn_guard(&operation).await {
                 Some(guard) => guard,
@@ -324,13 +324,15 @@ impl ServerState {
             if let Err(Err(err)) = response_tx.send(result) {
                 tracing::error!(error = %err, "detached session finalization failed");
             }
-        });
+        };
         Box::pin(async move {
-            response_rx.await.map_err(|_| {
-                ServerError::Internal(
-                    "session finalization coordinator stopped before responding".into(),
-                )
-            })?
+            alopex_core::async_runtime::await_or_detach(task, response_rx)
+                .await
+                .ok_or_else(|| {
+                    ServerError::Internal(
+                        "session finalization coordinator stopped before responding".into(),
+                    )
+                })?
         })
     }
 
