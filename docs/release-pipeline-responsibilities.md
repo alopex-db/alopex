@@ -59,6 +59,7 @@ original run/attempt and verifier identity.
 | `alopex-performance.yml:s04_inspect` | Extended Verification | read-only selected-host Docker endpoint and CLI inspection for #684; encrypted private receipt, no container creation or performance qualification |
 | `alopex-performance.yml:s04_socket_inventory` | Extended Verification | read-only selected Unix socket path, ACL, context and daemon metadata for #684; encrypted private receipt before any S04 connection, without performance qualification |
 | `alopex-performance.yml:public_native_build` | Extended Verification | #712 exact-source native server and wheel build with verified public asset export |
+| `alopex-performance.yml:performance_pilot` | Extended Verification | one-sample preliminary #712 SQL or #684 begin measurement with stage breakdown; it does not start the formal comparison |
 | `alopex-py-release.yml:linux` | RC Qualification | qualified Linux wheels |
 | `alopex-py-release.yml:macos` | RC Qualification | qualified macOS wheels |
 | `alopex-py-release.yml:windows` | RC Qualification | qualified Windows wheels |

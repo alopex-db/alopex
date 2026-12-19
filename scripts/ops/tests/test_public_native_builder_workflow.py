@@ -13,6 +13,7 @@ OLD_JOBS = ("s04_socket_inventory", "inventory", "qualification",
             "wal_cost_682", "s04_inspect")
 CONTROLLER_SELECTOR_SHA256 = "fb7f9c0acfc32a279a9f100b509a840b8c86c4895308ca3e7021d0f232950397"
 NEW_GUARD = " && !inputs.public_native_build_mode"
+PILOT_GUARD = " && !inputs.performance_pilot_mode"
 ADMISSION_GUARD = "!inputs.hnsw_release_admission_mode && "
 MEASURE_GUARD = "!inputs.hnsw_release_measure_mode && "
 
@@ -46,10 +47,11 @@ class PublicNativeBuilderWorkflow(unittest.TestCase):
             match = re.search(r"^    if: (.+)$", job(self.text, name), re.M)
             self.assertIsNotNone(match, name)
             self.assertEqual(match.group(1).count(NEW_GUARD), 1, name)
+            self.assertEqual(match.group(1).count(PILOT_GUARD), 1, name)
             self.assertEqual(match.group(1).count(ADMISSION_GUARD), 1, name)
             self.assertEqual(match.group(1).count(MEASURE_GUARD), 1, name)
             self.assertTrue(match.group(1).startswith("${{ " + ADMISSION_GUARD + MEASURE_GUARD), name)
-            selectors.append(match.group(1).replace(NEW_GUARD, "").replace(ADMISSION_GUARD, "").replace(MEASURE_GUARD, ""))
+            selectors.append(match.group(1).replace(PILOT_GUARD, "").replace(NEW_GUARD, "").replace(ADMISSION_GUARD, "").replace(MEASURE_GUARD, ""))
         self.assertEqual(hashlib.sha256("\n".join(selectors).encode()).hexdigest(),
                          CONTROLLER_SELECTOR_SHA256)
         self.assertIn("\npermissions:\n  contents: read\n  actions: read\n", self.text)
@@ -63,7 +65,8 @@ class PublicNativeBuilderWorkflow(unittest.TestCase):
         for mode in ("qualification_mode", "sql_four_case_mode", "sql_final_mode",
                      "hnsw_release_admission_mode", "hnsw_release_measure_mode",
                      "wal_cost_mode", "sql_diagnostic_mode", "s04_inspect_mode",
-                     "s04_socket_inventory_mode", "s04_capture_mode"):
+                     "s04_socket_inventory_mode", "s04_capture_mode",
+                     "performance_pilot_mode"):
             self.assertIn("!inputs." + mode, selector)
         for field in ("public_native_build_mode", "public_native_runner_label",
                       "public_native_build_config"):

@@ -118,6 +118,11 @@ on:
         description: Base64 of exact public final SQL lock bytes
         required: false
         type: string
+      performance_pilot_mode:
+        description: One-sample preliminary #712 or #684 measurement; not the formal comparison
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -129,7 +134,7 @@ concurrency:
 
 jobs:
   hnsw_release_admission:
-    if: ${{ inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.issue_number == '681' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.sql_final_mode && !inputs.public_native_build_mode }}
+    if: ${{ inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.issue_number == '681' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.sql_final_mode && !inputs.public_native_build_mode && !inputs.performance_pilot_mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -729,7 +734,7 @@ jobs:
         run: python3 -B scripts/performance/issue681_hosted_identity.py
   # stage-budget / early-stop: 120m soft budget + precondition fixture once per scale + HostStorageGuard 40 GB stop
   hnsw_release_measure:
-    if: ${{ inputs.hnsw_release_measure_mode && !inputs.hnsw_release_admission_mode && inputs.issue_number == '681' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.sql_final_mode && !inputs.public_native_build_mode }}
+    if: ${{ inputs.hnsw_release_measure_mode && !inputs.hnsw_release_admission_mode && inputs.issue_number == '681' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.sql_final_mode && !inputs.public_native_build_mode && !inputs.performance_pilot_mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:
@@ -1338,7 +1343,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   s04_socket_inventory:
-    if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.s04_socket_inventory_mode && inputs.issue_number == '684' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode }}
+    if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.s04_socket_inventory_mode && inputs.issue_number == '684' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode && !inputs.performance_pilot_mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -1513,7 +1518,7 @@ jobs:
           compression-level: 0
           retention-days: 7
   inventory:
-    if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode }}
+    if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode && !inputs.performance_pilot_mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -1535,7 +1540,7 @@ jobs:
           compression-level: 0
           retention-days: 7
   qualification:
-    if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.qualification_mode && !inputs.wal_cost_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && ((inputs.issue_number == '804' && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.sql_diagnostic_mode && !inputs.s04_capture_mode) || (inputs.issue_number == '712' && !inputs.s04_capture_mode && ((inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.sql_diagnostic_mode) || (inputs.sql_final_mode && !inputs.sql_four_case_mode && !inputs.sql_diagnostic_mode) || (inputs.sql_diagnostic_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode))) || (inputs.issue_number == '684' && inputs.s04_capture_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.sql_diagnostic_mode)) && !inputs.public_native_build_mode }}
+    if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.qualification_mode && !inputs.wal_cost_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && ((inputs.issue_number == '804' && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.sql_diagnostic_mode && !inputs.s04_capture_mode) || (inputs.issue_number == '712' && !inputs.s04_capture_mode && ((inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.sql_diagnostic_mode) || (inputs.sql_final_mode && !inputs.sql_four_case_mode && !inputs.sql_diagnostic_mode) || (inputs.sql_diagnostic_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode))) || (inputs.issue_number == '684' && inputs.s04_capture_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.sql_diagnostic_mode)) && !inputs.public_native_build_mode && !inputs.performance_pilot_mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -1976,7 +1981,7 @@ jobs:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 -B scripts/ops/diagnostic_entrypoint.py
   wal_cost_682:
-    if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.wal_cost_mode && inputs.issue_number == '682' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode }}
+    if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.wal_cost_mode && inputs.issue_number == '682' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode && !inputs.performance_pilot_mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -2150,7 +2155,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   s04_inspect:
-    if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.s04_inspect_mode && inputs.issue_number == '684' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode }}
+    if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.s04_inspect_mode && inputs.issue_number == '684' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode && !inputs.performance_pilot_mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -2276,7 +2281,7 @@ jobs:
           compression-level: 0
           retention-days: 7
   public_native_build:
-    if: ${{ inputs.public_native_build_mode && inputs.issue_number == '712' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.sql_final_mode && !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode }}
+    if: ${{ inputs.public_native_build_mode && inputs.issue_number == '712' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.sql_final_mode && !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && !inputs.performance_pilot_mode }}
     runs-on: ${{ inputs.public_native_runner_label }}
     timeout-minutes: 210
     steps:
@@ -2364,3 +2369,28 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+
+  performance_pilot:
+    if: ${{ inputs.performance_pilot_mode && (inputs.issue_number == '712' || inputs.issue_number == '684') && !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Run one-sample preliminary measurement
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_CONTROLLER_SHA: ${{ inputs.expected_controller_sha }}
+          ISSUE_NUMBER: ${{ inputs.issue_number }}
+        run: python3 -B scripts/ops/performance_pilot.py run --issue "$ISSUE_NUMBER" --public "$RUNNER_TEMP/performance-pilot-public.json"
+      - name: Upload public preliminary record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-pilot-public
+          path: ${{ runner.temp }}/performance-pilot-public.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
