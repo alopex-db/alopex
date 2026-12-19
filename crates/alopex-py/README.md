@@ -92,7 +92,7 @@ for db in (embedded, remote):
     db.execute_sql("INSERT INTO items (id, name) VALUES (?, ?)", [1, "alpha"])
     assert db.execute_sql("SELECT id, name FROM items") == [{"id": 1, "name": "alpha"}]
 
-with remote.begin() as txn:          # サーバーセッション（/session/begin）
+with remote.begin() as txn:          # 最初の文でサーバーセッションを開く
     txn.execute_sql("INSERT INTO items (id, name) VALUES (2, 'beta')")
     txn.commit()
 

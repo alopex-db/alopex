@@ -22,9 +22,7 @@ use crate::executor::{
     ExecutionResult, ExecutorError, Result as ExecResult, Row, bulk, copy_format, ddl, dml, query,
 };
 use crate::parser::Parser;
-use crate::planner::{
-    LogicalPlan, PlannedStatement, Planner, plan_sql_for_routing_with_read_options,
-};
+use crate::planner::{LogicalPlan, PlannedStatement, Planner};
 use crate::storage::bridge::HnswTxnEntry;
 use crate::storage::error::{Result as StorageResult, StorageError};
 use crate::storage::{KeyEncoder, RowCodec};
@@ -198,13 +196,16 @@ where
         let sql = sql.to_string();
         let copy_security = self.copy_security.clone();
         let memory_policy = self.memory_policy.clone();
+        // The catalog arc is a trait object. Keep the data address and drop the vtable.
+        let catalog_id = Arc::as_ptr(&catalog) as *const () as usize;
         Box::pin(async move {
             let guard = catalog.read().expect("catalog lock poisoned");
-            plan_sql_for_routing_with_read_options(
-                &*guard,
+            super::plan_cache::plan_with_cache(
+                catalog_id,
                 &sql,
                 copy_security.as_ref(),
                 memory_policy.as_ref(),
+                &*guard,
             )
         })
     }

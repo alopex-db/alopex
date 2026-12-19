@@ -82,6 +82,11 @@ pub struct SqlResponse {
     pub results: Vec<SqlResultResponse>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub routing_diagnostics: Vec<RoutingDiagnostics>,
+    /// Set when this response created the session named by `Alopex-Begin-Session`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 fn wants_scalar_sql_values(headers: &axum::http::HeaderMap) -> bool {
@@ -89,6 +94,15 @@ fn wants_scalar_sql_values(headers: &axum::http::HeaderMap) -> bool {
         .get("alopex-sql-values")
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("scalar"))
+}
+
+/// The Python client sends this on the first statement of a transaction it
+/// has not yet opened. The session id in the body is the one `begin()` minted.
+fn wants_begin_session(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("alopex-begin-session")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == "1")
 }
 
 /// Opt-in response for `Alopex-Sql-Values: scalar`.
@@ -188,7 +202,10 @@ impl Serialize for ScalarStatements<'_> {
 impl Serialize for ScalarSqlResponse {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let diagnostics = !self.inner.routing_diagnostics.is_empty();
-        let mut state = serializer.serialize_struct("SqlResponse", 5 + usize::from(diagnostics))?;
+        let session_fields = usize::from(self.inner.session_id.is_some())
+            + usize::from(self.inner.expires_at.is_some());
+        let mut state = serializer
+            .serialize_struct("SqlResponse", 5 + usize::from(diagnostics) + session_fields)?;
         state.serialize_field("columns", &self.inner.last_result.columns)?;
         state.serialize_field("rows", &ScalarRows(&self.inner.last_result.rows))?;
         state.serialize_field("affected_rows", &self.inner.last_result.affected_rows)?;
@@ -196,6 +213,12 @@ impl Serialize for ScalarSqlResponse {
         state.serialize_field("values", "scalar")?;
         if diagnostics {
             state.serialize_field("routing_diagnostics", &self.inner.routing_diagnostics)?;
+        }
+        if let Some(session_id) = &self.inner.session_id {
+            state.serialize_field("session_id", session_id)?;
+        }
+        if let Some(expires_at) = &self.inner.expires_at {
+            state.serialize_field("expires_at", expires_at)?;
         }
         state.end()
     }
@@ -451,7 +474,8 @@ pub async fn handle(
 
     let trace_id = sql_timing_id(&ctx.correlation_id);
     let started = Instant::now();
-    let result = execute_non_streaming(state.clone(), &request, &ctx).await;
+    let result =
+        execute_non_streaming(state.clone(), &request, &ctx, wants_begin_session(&headers)).await;
     log_sql_timing(trace_id, "execute_and_map", started.elapsed());
     let response_started = Instant::now();
     let memory_policy = state.effective_memory_policy();
@@ -684,6 +708,7 @@ pub(crate) async fn execute_non_streaming(
     state: Arc<ServerState>,
     request: &SqlRequest,
     ctx: &RequestContext,
+    begin_session: bool,
 ) -> Result<SqlResponse> {
     let start = Instant::now();
     let sql = request.sql.as_str();
@@ -692,11 +717,27 @@ pub(crate) async fn execute_non_streaming(
         state.lifecycle_state.check_write_allowed()?;
     }
 
+    let opened = if begin_session {
+        match open_client_session(&state, request.session_id.as_deref()).await {
+            Ok(opened) => Some(opened),
+            Err(err) => {
+                state.metrics.record_query(start.elapsed(), false);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+    let session_id_text = opened
+        .as_ref()
+        .map(|(session_id, _)| session_id.to_string())
+        .or_else(|| request.session_id.clone());
+
     let exec_result: Result<(
         Vec<alopex_sql::executor::ExecutionResult>,
         Vec<RoutingDiagnostics>,
     )> = async {
-        if let Some(session_id) = &request.session_id {
+        if let Some(session_id) = session_id_text.as_deref() {
             let session_id = session_id
                 .parse::<SessionId>()
                 .map_err(|_| ServerError::BadRequest("invalid session_id".into()))?;
@@ -723,6 +764,20 @@ pub(crate) async fn execute_non_streaming(
     let exec_result = match exec_result {
         Ok(result) => result,
         Err(err) => {
+            if let Some((session_id, _)) = &opened {
+                if let Err(rollback_err) = state
+                    .finalize_session(
+                        session_id,
+                        crate::server::SessionFinalizationAction::Rollback,
+                    )
+                    .await
+                {
+                    tracing::error!(
+                        error = %rollback_err,
+                        "begin_session rollback failed after SQL error"
+                    );
+                }
+            }
             state.metrics.record_query(start.elapsed(), false);
             return Err(err);
         }
@@ -737,7 +792,11 @@ pub(crate) async fn execute_non_streaming(
     state.metrics.record_query(start.elapsed(), true);
 
     let map_started = Instant::now();
-    let response = map_execution_results(exec_result.0, exec_result.1);
+    let mut response = map_execution_results(exec_result.0, exec_result.1);
+    if let Some((session_id, expires_at)) = &opened {
+        response.session_id = Some(session_id.to_string());
+        response.expires_at = Some(chrono::DateTime::<chrono::Utc>::from(*expires_at).to_rfc3339());
+    }
     log_sql_timing(
         sql_timing_id(&ctx.correlation_id),
         "result_map",
@@ -3089,7 +3148,24 @@ fn map_execution_results(
         last_result,
         results,
         routing_diagnostics,
+        session_id: None,
+        expires_at: None,
     }
+}
+
+async fn open_client_session(
+    state: &Arc<ServerState>,
+    session_id: Option<&str>,
+) -> Result<(SessionId, std::time::SystemTime)> {
+    let raw = session_id
+        .ok_or_else(|| ServerError::BadRequest("begin_session requires session_id".into()))?;
+    let session_id = raw
+        .parse::<SessionId>()
+        .map_err(|_| ServerError::BadRequest("invalid session_id".into()))?;
+    state
+        .session_manager
+        .create_and_begin_with_id(session_id)
+        .await
 }
 
 fn map_execution_result(exec_result: alopex_sql::executor::ExecutionResult) -> SqlResultResponse {
@@ -3277,6 +3353,8 @@ mod tests {
                 affected_rows: None,
             }],
             routing_diagnostics: Vec::new(),
+            session_id: None,
+            expires_at: None,
         };
         let json = serde_json::to_string(&ScalarSqlResponse::new(response)).unwrap();
         assert!(json.contains("\"values\":\"scalar\""));
@@ -3291,6 +3369,8 @@ mod tests {
             },
             results: Vec::new(),
             routing_diagnostics: Vec::new(),
+            session_id: None,
+            expires_at: None,
         };
         let tagged_json = serde_json::to_string(&tagged).unwrap();
         assert!(tagged_json.contains("\"Integer\""));
@@ -3303,8 +3383,25 @@ mod tests {
             },
             results: Vec::new(),
             routing_diagnostics: Vec::new(),
+            session_id: None,
+            expires_at: None,
         };
         assert!(serde_json::to_vec(&ScalarSqlResponse::new(non_finite)).is_err());
+
+        let begun = SqlResponse {
+            last_result: SqlResultResponse {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                affected_rows: Some(1),
+            },
+            results: Vec::new(),
+            routing_diagnostics: Vec::new(),
+            session_id: Some("11111111-1111-1111-1111-111111111111".into()),
+            expires_at: Some("2026-12-20T00:00:00+00:00".into()),
+        };
+        let begun_json = serde_json::to_string(&ScalarSqlResponse::new(begun)).unwrap();
+        assert!(begun_json.contains("\"session_id\":\"11111111-1111-1111-1111-111111111111\""));
+        assert!(begun_json.contains("\"expires_at\":\"2026-12-20T00:00:00+00:00\""));
     }
 
     #[test]
@@ -5393,7 +5490,7 @@ mod tests {
         };
         tokio::time::timeout(
             Duration::from_secs(3),
-            execute_non_streaming(state.clone(), &request, &ctx),
+            execute_non_streaming(state.clone(), &request, &ctx, false),
         )
         .await
         .unwrap()
@@ -5447,7 +5544,7 @@ mod tests {
         };
         tokio::time::timeout(
             Duration::from_secs(3),
-            execute_non_streaming(state.clone(), &session_request, &ctx),
+            execute_non_streaming(state.clone(), &session_request, &ctx, false),
         )
         .await
         .unwrap()
