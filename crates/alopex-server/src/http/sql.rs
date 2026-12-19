@@ -1448,6 +1448,7 @@ impl<T> TimedSqlSender<T> {
     }
 }
 
+#[cfg(test)]
 async fn await_detached_coordinator<F, T>(
     work: F,
     response_rx: tokio::sync::oneshot::Receiver<(tokio::time::Instant, Result<T>)>,
