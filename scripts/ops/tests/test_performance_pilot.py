@@ -54,6 +54,14 @@ class GateTests(unittest.TestCase):
         with self.assertRaises(pilot.PilotFailure):
             pilot.client_stages(broken)
 
+    def test_pinned_postgres_install_allows_the_runner_downgrade(self):
+        command = pilot.postgres_install_command()
+        self.assertEqual(pilot.PG_VERSION, "16.14-1.pgdg24.04+1")
+        self.assertIn("--allow-downgrades", command)
+        for name in ("postgresql-16", "postgresql-client-16", "libpq5"):
+            self.assertIn(f"{name}={pilot.PG_VERSION}", command)
+        self.assertNotIn("--allow-remove-essential", command)
+
 
 class SqlOracleTests(unittest.TestCase):
     def test_four_case_results_match_the_formal_fixture(self):

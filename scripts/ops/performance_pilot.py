@@ -363,6 +363,19 @@ def require_hosted():
         raise PilotFailure("CONTROLLER")
 
 
+def postgres_install_command():
+    """Pin PostgreSQL 16.14 even when the runner already has a newer build.
+
+    ubuntu-24.04 images ship a later postgresql-16, so this install is a
+    downgrade and apt refuses it unless --allow-downgrades is set. The
+    measurement still checks that postgres --version reports 16.14.
+    """
+    pinned = [f"{name}={PG_VERSION}" for name in ("postgresql-16", "postgresql-client-16", "libpq5")]
+    return ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a", "apt-get",
+            "install", "-y", "--allow-downgrades", "--no-install-recommends", *pinned,
+            "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
+
+
 def install_postgres(work):
     key = Path(work) / "pgdg.asc"
     payload = urllib.request.urlopen(PGDG_KEY_URL, timeout=30).read()
@@ -379,12 +392,11 @@ def install_postgres(work):
         "Components: main\n"
         "Signed-By: /etc/apt/keyrings/pgdg-pilot.asc\n")
     subprocess.check_call(["sudo", "-n", "cp", str(source), "/etc/apt/sources.list.d/pgdg-pilot.sources"])
-    apt = ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get"]
+    apt = ["sudo", "-n", "env", "DEBIAN_FRONTEND=noninteractive", "NEEDRESTART_MODE=a", "apt-get"]
     subprocess.check_call([*apt, "update"])
-    subprocess.check_call([*apt, "install", "-y", "--no-install-recommends",
-                           f"postgresql-16={PG_VERSION}",
-                           f"postgresql-client-16={PG_VERSION}",
-                           f"libpq5={PG_VERSION}"])
+    # The image cluster can hold the binaries the downgrade replaces.
+    subprocess.call(["sudo", "-n", "pg_ctlcluster", "16", "main", "stop"])
+    subprocess.check_call(postgres_install_command())
     version = subprocess.check_output(["/usr/lib/postgresql/16/bin/postgres", "--version"], text=True)
     if version.split()[2] != "16.14":
         raise PilotFailure("POSTGRES")
