@@ -13,7 +13,7 @@ OLD_JOBS = ("s04_socket_inventory", "inventory", "qualification",
             "wal_cost_682", "s04_inspect")
 CONTROLLER_SELECTOR_SHA256 = "fb7f9c0acfc32a279a9f100b509a840b8c86c4895308ca3e7021d0f232950397"
 NEW_GUARD = " && !inputs.public_native_build_mode"
-PILOT_GUARD = " && !inputs.performance_pilot_mode"
+PILOT_GUARD = " && inputs.wal_quick != 'v0818-performance-pilot'"
 ADMISSION_GUARD = "!inputs.hnsw_release_admission_mode && "
 MEASURE_GUARD = "!inputs.hnsw_release_measure_mode && "
 
@@ -61,12 +61,12 @@ class PublicNativeBuilderWorkflow(unittest.TestCase):
         entry = job(self.text, "public_native_build")
         selector = re.search(r"^    if: (.+)$", entry, re.M).group(1)
         self.assertIn("inputs.public_native_build_mode", selector)
+        self.assertIn("inputs.wal_quick != 'v0818-performance-pilot'", selector)
         self.assertIn("inputs.issue_number == '712'", selector)
         for mode in ("qualification_mode", "sql_four_case_mode", "sql_final_mode",
                      "hnsw_release_admission_mode", "hnsw_release_measure_mode",
                      "wal_cost_mode", "sql_diagnostic_mode", "s04_inspect_mode",
-                     "s04_socket_inventory_mode", "s04_capture_mode",
-                     "performance_pilot_mode"):
+                     "s04_socket_inventory_mode", "s04_capture_mode"):
             self.assertIn("!inputs." + mode, selector)
         for field in ("public_native_build_mode", "public_native_runner_label",
                       "public_native_build_config"):

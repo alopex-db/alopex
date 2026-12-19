@@ -123,8 +123,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         document = json.loads(parsed.stdout)
         trigger = document.get("on") or document.get("true") or {}
         inputs_map = trigger["workflow_dispatch"]["inputs"]
-        self.assertLessEqual(len(inputs_map), 26)
-        self.assertIn("performance_pilot_mode", inputs_map)
+        self.assertLessEqual(len(inputs_map), 25)
         jobs = document["jobs"]
         wal_job = jobs["wal_cost_682"]
         self.assertIn("expected_wal_cost_source_tree", workflow)
