@@ -9,17 +9,60 @@ use crate::types::{Key, TxnMode, Value};
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use futures_core::stream::Stream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 const IDLE_WORKER_CAP: usize = 4;
 
 type IdleWorkers = Arc<Mutex<Vec<tokio::sync::mpsc::Sender<Command>>>>;
+
+struct WorkerExits {
+    live: Mutex<usize>,
+    done: Condvar,
+    /// Test-only pause while the worker still holds its store clone.
+    release_delay: Duration,
+}
+
+impl WorkerExits {
+    fn new(release_delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            live: Mutex::new(0),
+            done: Condvar::new(),
+            release_delay,
+        })
+    }
+
+    fn enter(self: &Arc<Self>) -> WorkerExitGuard {
+        *self.live.lock().expect("worker exit count poisoned") += 1;
+        WorkerExitGuard(Arc::clone(self))
+    }
+
+    fn wait_idle(&self) {
+        let mut live = self.live.lock().expect("worker exit count poisoned");
+        while *live > 0 {
+            live = self.done.wait(live).expect("worker exit count poisoned");
+        }
+    }
+}
+
+struct WorkerExitGuard(Arc<WorkerExits>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut live = self.0.live.lock().expect("worker exit count poisoned");
+        *live = live.saturating_sub(1);
+        if *live == 0 {
+            self.0.done.notify_all();
+        }
+    }
+}
 
 /// Async adapter for a synchronous [`KVStore`].
 pub struct AsyncKVStoreAdapter<S> {
     store: Arc<S>,
     default_mode: TxnMode,
     idle: IdleWorkers,
+    exits: Arc<WorkerExits>,
 }
 
 impl<S> AsyncKVStoreAdapter<S> {
@@ -35,10 +78,19 @@ impl<S> AsyncKVStoreAdapter<S> {
 
     /// Wraps a shared synchronous store with an explicit default mode.
     pub fn from_arc(store: Arc<S>, default_mode: TxnMode) -> Self {
+        Self::from_arc_with_release_delay(store, default_mode, Duration::ZERO)
+    }
+
+    fn from_arc_with_release_delay(
+        store: Arc<S>,
+        default_mode: TxnMode,
+        release_delay: Duration,
+    ) -> Self {
         Self {
             store,
             default_mode,
             idle: Arc::new(Mutex::new(Vec::new())),
+            exits: WorkerExits::new(release_delay),
         }
     }
 
@@ -52,13 +104,25 @@ impl<S> AsyncKVStoreAdapter<S> {
     {
         let store = Arc::clone(&self.store);
         let idle = Arc::clone(&self.idle);
+        let exits = Arc::clone(&self.exits);
         Box::pin(async move {
             if let Some(adapter) = recycle_worker(&idle, mode).await {
                 return Ok(adapter);
             }
             let (command_tx, command_rx) = tokio::sync::mpsc::channel(32);
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-            tokio::task::spawn_blocking(move || run_worker(store, mode, command_rx, ready_tx));
+            let held_store = Arc::clone(&store);
+            let release_delay = exits.release_delay;
+            let guard = exits.enter();
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                run_worker(held_store, mode, command_rx, ready_tx);
+                if !release_delay.is_zero() {
+                    std::thread::sleep(release_delay);
+                }
+                // Release the store clone before the exit guard notifies.
+                drop(store);
+            });
 
             match ready_rx.await {
                 Ok(Ok(())) => Ok(AsyncKVTransactionAdapter::with_idle(command_tx, idle)),
@@ -66,6 +130,20 @@ impl<S> AsyncKVStoreAdapter<S> {
                 Err(_) => Err(Error::TxnClosed),
             }
         })
+    }
+}
+
+impl<S> Drop for AsyncKVStoreAdapter<S> {
+    fn drop(&mut self) {
+        // Parked workers still own a store clone, and that clone owns the
+        // directory lock. Wake them, then return only after they exit.
+        let mut parked = match self.idle.lock() {
+            Ok(parked) => parked,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        parked.clear();
+        drop(parked);
+        self.exits.wait_idle();
     }
 }
 
@@ -668,6 +746,29 @@ mod tests {
             .expect("thread id");
         assert_eq!(*first_id, *second_id);
         second.async_rollback().await.expect("second rollback");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_adapter_waits_until_parked_workers_release_the_store() {
+        let store = Arc::new(crate::kv::memory::MemoryKV::new());
+        let weak = Arc::downgrade(&store);
+        let adapter = AsyncKVStoreAdapter::from_arc_with_release_delay(
+            store,
+            TxnMode::ReadWrite,
+            std::time::Duration::from_millis(200),
+        );
+        let txn = adapter.begin_async().await.expect("begin");
+        txn.async_commit().await.expect("commit");
+        let started = std::time::Instant::now();
+        drop(adapter);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(150),
+            "drop returned before the parked worker released the store"
+        );
+        assert!(
+            weak.upgrade().is_none(),
+            "a parked worker still held the store"
+        );
     }
 
     #[tokio::test]

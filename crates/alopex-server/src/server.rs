@@ -321,6 +321,8 @@ impl ServerState {
                 }
             };
             drop(operation);
+            drop(_catalog_txn_guard);
+            drop(state);
             if let Err(Err(err)) = response_tx.send(result) {
                 tracing::error!(error = %err, "detached session finalization failed");
             }
