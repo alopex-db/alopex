@@ -1,9 +1,9 @@
 ------------------------------ MODULE SidecarConvergence ------------------------------
 (***************************************************************************)
-(* FM-STORAGE-003 r18: the v0.8.8 sidecar + convergence method            *)
+(* FM-STORAGE-003 r19: the v0.8.8 sidecar + convergence method            *)
 (* (alopex docs/single-file-convergence.md) with the #920 changes of the  *)
 (* design document alopex-db/docs design/storage-layer-boundaries-        *)
-(* design.md r18:                                                          *)
+(* design.md r19:                                                          *)
 (*                                                                         *)
 (*  - reads stay in X.alopex after open (no rehydrate copy, D13(A)); the   *)
 (*    sidecar X.alopex.d/ holds lsm.wal, sst/, checkpoint.meta and a       *)
@@ -19,8 +19,11 @@
 (*    deletes its inputs once that name is durable (R-PUB);                *)
 (*  - close and converge() hold the commit lock (shipped commit_lock),     *)
 (*    append the tables that are not yet in X.alopex, then Metadata +      *)
-(*    SectionIndex, sync, footer, sync; converge() then records the new    *)
-(*    end in the manifest and the process goes on; after close, Drop       *)
+(*    SectionIndex and the footer, then one sync (R-PRUNE); a rewrite      *)
+(*    renames X.alopex.tmp and syncs the directory. close returns success  *)
+(*    only then; converge() first records the new end as L in the          *)
+(*    manifest and returns once that is durable, and the process goes on   *)
+(*    (r19: ReturnAfterDurable); after close, Drop                         *)
 (*    removes lsm.wal only if X.alopex is still current (shipped D6), else *)
 (*    converges again; then the rest (shipped D8 order);                   *)
 (*  - with lsm.wal, open uses only footer positions the sidecar recorded   *)
@@ -82,7 +85,9 @@ CONSTANTS
     RKeepInputs,    \* R-PUB: replaced tables are deleted only after the manifest is durable
     RKeepUnc,       \* R-UNC: the table of an undecided ingestion is kept until recovery decides
     RDecideDurable, \* R-UNC: recovery decides an undecided record only once lsm.wal holding it is synced
-    RStage          \* R-STAGE: open removes its own X.alopex.tmp left by an interrupted rewrite
+    RStage,         \* R-STAGE: open removes its own X.alopex.tmp left by an interrupted rewrite
+    RReturnDurable  \* R-PRUNE, R-CONV, §3.3.1: close returns once X.alopex and its name are
+                    \* durable; converge() once L names the new end durably
 
 ASSUME InitKind \in {"x", "v2", "fresh"} /\ RSync1 \in {"idx", "sec", "none"}
 
@@ -117,6 +122,7 @@ VARIABLES
     cmp,            \* the running Compaction: [in, out]
     cv,             \* the running close steps belong to converge()
     csAck,          \* what was acknowledged when close or converge() returned
+    ret,            \* "close" or "conv" from that return until the next convergence; else "no"
     tabItems, tabIng, \* table contents; TRUE = ingested (rows stored with ts 0)
     sst,            \* sst/ files that exist (synced when created)
     man,            \* the manifest
@@ -134,11 +140,11 @@ VARIABLES
     errs
 
 vars == <<alive, phase, opened, nextTs, nextTab, acked, unc, mem, pre, vlive, locX, baseFoot,
-          flushSeq, fT, fTs, cmp, cv, csAck, tabItems, tabIng, sst, man, ckpt, wal, walVer,
+          flushSeq, fT, fTs, cmp, cv, csAck, ret, tabItems, tabIng, sst, man, ckpt, wal, walVer,
           contC, contD, placed, kills, powers, opens, olds, recErr, clean,
           manD, ckptD, walVerD, walD, walGen, walGenD, pend, xNameD, xPrevC, xPrevD, tmp, errs>>
 nameVars == <<manD, ckptD, walVerD, walD, walGen, walGenD, pend, xNameD, xPrevC, xPrevD, tmp, errs>>
-txVars == <<unc, cv, csAck>>
+txVars == <<unc, cv, csAck, ret>>
 
 ----------------------------------------------------------------------------------------
 (* reading *)
@@ -190,7 +196,7 @@ OldRead ==
 ----------------------------------------------------------------------------------------
 Init ==
     /\ alive = FALSE /\ phase = "run" /\ opened = FALSE
-    /\ unc = {} /\ cv = FALSE /\ csAck = {}
+    /\ unc = {} /\ cv = FALSE /\ csAck = {} /\ ret = "no"
     /\ mem = {} /\ pre = {} /\ vlive = {} /\ locX = {} /\ baseFoot = 0
     /\ flushSeq = <<>> /\ fT = 0 /\ fTs = 0 /\ cmp = [in |-> {}, out |-> 0]
     /\ tabIng = [t \in Tab |-> FALSE]
@@ -254,7 +260,7 @@ OpenNoWal ==
             /\ baseFoot' = Len(contC)
             /\ nextTs' = Conv0(contC) + 1
             /\ mem' = {} /\ pre' = {}
-            /\ Decide({}) /\ csAck' = csAck
+            /\ Decide({}) /\ csAck' = csAck /\ ret' = ret
             /\ ResetProc /\ OpenNameStep
             /\ UNCHANGED <<nextTab, tabItems, tabIng, sst, man, ckpt, wal, walVer,
                            contC, contD, kills, powers, olds, recErr>>
@@ -306,7 +312,7 @@ OpenWal ==
                /\ nextTs' = Max2(Start, MaxTsOf(rp)) + 1
                \* R-PUB: a replayed record is decided once the open's sync made it durable
                /\ IF ROpenDirSync /\ RDecideDurable THEN UNCHANGED <<acked, unc>> ELSE Decide(rp)
-               /\ csAck' = csAck
+               /\ csAck' = csAck /\ ret' = ret
                /\ IF RRerecord /\ p > 0 /\ p # man.L
                   THEN phase' = "rerec" /\ opened' = FALSE
                   ELSE phase' = "run" /\ opened' = TRUE
@@ -338,7 +344,7 @@ OpenV2 ==
           /\ vlive' = set /\ locX' = {} /\ baseFoot' = 0
           /\ mem' = rp /\ pre' = {}
           /\ nextTs' = Max2(ckpt, MaxTsOf(rp)) + 1
-          /\ Decide({}) /\ csAck' = csAck
+          /\ Decide({}) /\ csAck' = csAck /\ ret' = ret
           /\ ResetProc /\ OpenNameStep
           /\ UNCHANGED <<nextTab, tabItems, tabIng, sst, man, ckpt, wal, walVer,
                          contC, contD, kills, powers, olds, recErr>>
@@ -429,7 +435,7 @@ IngestFail ==
     /\ sst' = IF RKeepUnc THEN sst \cup {nextTab} ELSE sst
     /\ nextTs' = nextTs + 1 /\ nextTab' = nextTab + 1
     /\ phase' = "stop" /\ opened' = FALSE /\ errs' = errs + 1
-    /\ UNCHANGED <<alive, acked, mem, pre, vlive, locX, baseFoot, flushSeq, fT, fTs, cmp, cv, csAck,
+    /\ UNCHANGED <<alive, acked, mem, pre, vlive, locX, baseFoot, flushSeq, fT, fTs, cmp, cv, csAck, ret,
                    man, ckpt, walVer, contC, contD, placed, kills, powers, opens, olds, recErr, clean,
                    manD, ckptD, walVerD, walD, walGen, walGenD, pend, xNameD, xPrevC, xPrevD, tmp>>
 
@@ -525,7 +531,7 @@ CompactDel ==
 (* close and converge(); both hold the commit lock until they return *)
 CloseBegin ==
     /\ Idle
-    /\ phase' = "close" /\ cv' = FALSE
+    /\ phase' = "close" /\ cv' = FALSE /\ ret' = "no"
     /\ UNCHANGED <<alive, opened, nextTs, nextTab, acked, mem, pre, vlive, locX, baseFoot, flushSeq, fT, fTs, cmp,
                    tabItems, tabIng, sst, man, ckpt, wal, walVer, contC, contD, placed, kills, powers, opens, olds, recErr, clean,
                    nameVars, unc, csAck>>
@@ -534,19 +540,25 @@ CloseBegin ==
 CvBegin ==
     /\ Conv /\ Idle
     /\ cv' = TRUE
-    /\ IF RConverge THEN phase' = "close" /\ UNCHANGED csAck
-                    ELSE phase' = "rebase" /\ csAck' = acked
+    /\ IF RConverge THEN phase' = "close" /\ csAck' = csAck /\ ret' = "no"
+                    ELSE phase' = "rebase" /\ csAck' = acked /\ ret' = "conv"
     /\ UNCHANGED <<alive, opened, nextTs, nextTab, acked, mem, pre, vlive, locX, baseFoot, flushSeq, fT, fTs, cmp,
                    tabItems, tabIng, sst, man, ckpt, wal, walVer, contC, contD, placed, kills, powers, opens, olds, recErr, clean,
                    nameVars, unc>>
 Flushed == alive /\ Calm /\ phase = "close" /\ mem = {} /\ pre = {} /\ flushSeq = <<>>
 \* where close or converge() returns: Drop's pruning, or converge's re-basing
 Ret == IF cv THEN "rebase" ELSE "pruneWal"
+\* the return of close (and, with RReturnDurable off, the early return of
+\* converge() that r18 modelled): csAck is what X.alopex must hold from here on
+RetAt(durable) ==
+    IF (~cv /\ durable) \/ (~RReturnDurable /\ RConverge)
+    THEN csAck' = acked /\ ret' = (IF cv THEN "conv" ELSE "close")
+    ELSE UNCHANGED <<csAck, ret>>
 \* shipped D6: nothing changed since the chosen footer, which is durable: no write
 CloseNoop ==
     /\ Flushed /\ baseFoot > 0 /\ baseFoot = Len(contC) /\ placed = {}
     /\ vlive = Ids(contC[baseFoot].live) /\ vlive = locX /\ contD = contC
-    /\ phase' = Ret /\ csAck' = acked
+    /\ phase' = Ret /\ RetAt(TRUE)
     /\ UNCHANGED <<alive, opened, nextTs, nextTab, acked, mem, pre, vlive, locX, baseFoot, flushSeq, fT, fTs, cmp,
                    tabItems, tabIng, sst, man, ckpt, wal, walVer, contC, contD, placed, kills, powers, opens, olds, recErr, clean,
                    nameVars, unc, cv>>
@@ -586,11 +598,12 @@ AppFoot ==
     /\ phase' = "sync2"
     /\ UNCHANGED <<alive, opened, nextTs, nextTab, acked, mem, pre, vlive, locX, baseFoot, flushSeq, fT, fTs, cmp,
                    tabItems, tabIng, sst, man, ckpt, wal, walVer, contD, placed, kills, powers, opens, olds, recErr, clean, nameVars, txVars>>
-\* close or converge() returns success here (X.alopex complete and durable)
+\* R-PRUNE (1): after the footer X.alopex is synced; close returns success here
+\* (X.alopex complete and durable); converge() goes on to record L (R-CONV)
 Sync2 ==
     /\ alive /\ phase = "sync2"
     /\ contD' = IF RSyncBeforePrune THEN contC ELSE contD
-    /\ phase' = Ret /\ csAck' = acked
+    /\ phase' = Ret /\ RetAt(TRUE)
     /\ UNCHANGED <<alive, opened, nextTs, nextTab, acked, mem, pre, vlive, locX, baseFoot, flushSeq, fT, fTs, cmp,
                    tabItems, tabIng, sst, man, ckpt, wal, walVer, contC, placed, kills, powers, opens, olds, recErr, clean,
                    nameVars, unc, cv>>
@@ -619,11 +632,20 @@ RwRename ==
     /\ xPrevC' = (IF xNameD THEN contC ELSE xPrevC)
     /\ xPrevD' = (IF xNameD THEN contD ELSE xPrevD)
     /\ contC' = RwCont /\ contD' = RwCont /\ tmp' = FALSE /\ xNameD' = FALSE /\ pend' = {"x"}
-    /\ phase' = Ret /\ csAck' = acked
+    /\ phase' = IF RReturnDurable THEN "rwsync" ELSE Ret
+    /\ IF RReturnDurable THEN UNCHANGED <<csAck, ret>> ELSE RetAt(TRUE)
     /\ baseFoot' = Len(RwCont) /\ locX' = vlive
     /\ UNCHANGED <<alive, opened, nextTs, nextTab, acked, mem, pre, vlive, flushSeq, fT, fTs, cmp,
                    tabItems, tabIng, sst, man, ckpt, wal, walVer, placed, kills, powers, opens, olds, recErr, clean,
                    manD, ckptD, walVerD, walD, walGen, walGenD, errs, unc, cv>>
+\* R-PRUNE (1), R-A-REWRITE: close returns once the rename is durable (the
+\* directory sync of "x" has run)
+RwSynced ==
+    /\ alive /\ Calm /\ phase = "rwsync" /\ xNameD
+    /\ phase' = Ret /\ RetAt(TRUE)
+    /\ UNCHANGED <<alive, opened, nextTs, nextTab, acked, mem, pre, vlive, locX, baseFoot, flushSeq, fT, fTs, cmp,
+                   tabItems, tabIng, sst, man, ckpt, wal, walVer, contC, contD, placed, kills, powers, opens, olds, recErr, clean,
+                   nameVars, unc, cv>>
 \* R-CONV: converge() goes on running: the new end becomes L once X.alopex and
 \* its name are durable; the sst/ copies of tables now read from X.alopex are
 \* deleted only after that manifest is durable (R-PUB)
@@ -634,10 +656,18 @@ Rebase ==
             /\ pend' = {"man"}
             /\ baseFoot' = Len(contC) /\ locX' = vlive /\ placed' = {}
        ELSE UNCHANGED <<man, pend, baseFoot, locX, placed>>
-    /\ phase' = "run" /\ cv' = FALSE
+    /\ phase' = "cvret"
     /\ UNCHANGED <<alive, opened, nextTs, nextTab, acked, mem, pre, vlive, flushSeq, fT, fTs, cmp,
                    tabItems, tabIng, sst, ckpt, wal, walVer, contC, contD, kills, powers, opens, olds, recErr, clean,
-                   manD, ckptD, walVerD, walD, walGen, walGenD, xNameD, xPrevC, xPrevD, tmp, errs, unc, csAck>>
+                   manD, ckptD, walVerD, walD, walGen, walGenD, xNameD, xPrevC, xPrevD, tmp, errs, txVars>>
+\* R-CONV: converge() returns once the manifest that names the new end as L is durable
+CvRet ==
+    /\ alive /\ Calm /\ phase = "cvret"
+    /\ phase' = "run" /\ cv' = FALSE
+    /\ IF RReturnDurable /\ RConverge THEN csAck' = acked /\ ret' = "conv" ELSE UNCHANGED <<csAck, ret>>
+    /\ UNCHANGED <<alive, opened, nextTs, nextTab, acked, mem, pre, vlive, locX, baseFoot, flushSeq, fT, fTs, cmp,
+                   tabItems, tabIng, sst, man, ckpt, wal, walVer, contC, contD, placed, kills, powers, opens, olds, recErr, clean,
+                   nameVars, unc>>
 RebaseDel ==
     /\ Conv /\ alive /\ phase = "run" /\ (RKeepInputs => pend = {}) /\ (sst \cap locX) # {}
     /\ sst' = sst \ locX
@@ -651,9 +681,10 @@ RebaseDel ==
 DropReconverge ==
     /\ alive /\ Calm /\ phase = "pruneWal" /\ (mem # {} \/ pre # {})
     /\ phase' = IF RAtL /\ RRerecord /\ baseFoot # man.L THEN "rerec" ELSE "close"
+    /\ ret' = "no"
     /\ UNCHANGED <<alive, opened, nextTs, nextTab, acked, mem, pre, vlive, locX, baseFoot, flushSeq, fT, fTs, cmp,
                    tabItems, tabIng, sst, man, ckpt, wal, walVer, contC, contD, placed, kills, powers, opens, olds, recErr, clean,
-                   nameVars, txVars>>
+                   nameVars, unc, cv, csAck>>
 PruneWal ==
     /\ alive /\ phase = "pruneWal" /\ (RSyncBeforePrune => pend = {})
     /\ (RDropCurrent => (mem = {} /\ pre = {}))
@@ -666,7 +697,7 @@ PruneRest ==
     /\ alive /\ phase = "pruneRest" /\ (RPruneOrder => pend = {})
     /\ sst' = {} /\ man' = NoMan /\ ckpt' = 0 /\ manD' = NoMan /\ ckptD' = 0
     /\ alive' = FALSE /\ opened' = FALSE /\ phase' = "run" /\ clean' = TRUE /\ pend' = {}
-    /\ mem' = {} /\ pre' = {} /\ vlive' = {} /\ locX' = {} /\ placed' = {} /\ cv' = FALSE
+    /\ mem' = {} /\ pre' = {} /\ vlive' = {} /\ locX' = {} /\ placed' = {} /\ cv' = FALSE /\ ret' = "no"
     /\ UNCHANGED <<nextTs, nextTab, acked, unc, csAck, baseFoot, flushSeq, fT, fTs, cmp, tabItems, tabIng,
                    wal, walVer, contC, contD, kills, powers, opens, olds, recErr,
                    walVerD, walD, walGen, walGenD, xNameD, xPrevC, xPrevD, tmp, errs>>
@@ -691,7 +722,7 @@ SyncDir ==
     /\ pend' = {}
     /\ UNCHANGED <<alive, phase, opened, nextTs, nextTab, mem, pre, vlive, locX, baseFoot, flushSeq, fT, fTs, cmp,
                    tabItems, tabIng, sst, man, ckpt, wal, walVer, contC, contD, placed, kills, powers, opens, olds, recErr, clean,
-                   walGen, tmp, errs, cv, csAck>>
+                   walGen, tmp, errs, cv, csAck, ret>>
 \* an I/O error at a sync: the writer stops (shipped poison) and keeps everything
 SyncPoint == pend # {} \/ phase \in {"idxsync", "sync2", "rwren", "rerec"}
 ErrStop ==
@@ -703,7 +734,7 @@ ErrStop ==
 Down == /\ alive' = FALSE /\ opened' = FALSE /\ phase' = "run"
         /\ mem' = {} /\ pre' = {} /\ vlive' = {} /\ locX' = {} /\ placed' = {}
         /\ flushSeq' = <<>> /\ fT' = 0 /\ cmp' = [in |-> {}, out |-> 0] /\ clean' = FALSE
-        /\ pend' = {} /\ cv' = FALSE
+        /\ pend' = {} /\ cv' = FALSE /\ ret' = "no"
 StopEnd ==
     /\ alive /\ phase = "stop"
     /\ Down
@@ -741,7 +772,7 @@ Next ==
     \/ FlushStart \/ FlushMan \/ FlushCkpt \/ FlushReclaim
     \/ CompactStart \/ CompactPublish \/ CompactDel
     \/ CloseBegin \/ CvBegin \/ CloseNoop \/ AppSec \/ AppSync1 \/ AppIdx \/ AppIdxSync \/ AppFoot \/ Sync2
-    \/ RwTmp \/ RwRename \/ Rebase \/ RebaseDel \/ DropReconverge \/ PruneWal \/ PruneRest
+    \/ RwTmp \/ RwRename \/ RwSynced \/ Rebase \/ CvRet \/ RebaseDel \/ DropReconverge \/ PruneWal \/ PruneRest
     \/ SyncDir \/ ErrStop \/ StopEnd \/ Kill \/ Power
 
 Spec == Init /\ [][Next]_vars
@@ -750,6 +781,7 @@ Spec == Init /\ [][Next]_vars
 (* properties *)
 TypeOK == /\ walVer \in {"none", "v2", "new"} /\ nextTs \in 1..(MaxTs + 1) /\ nextTab \in 1..(MaxTab + 1)
           /\ pend \subseteq {"man", "ckpt", "wal", "x"} /\ Cardinality(unc) <= 1
+          /\ ret \in {"no", "close", "conv"}
 \* while running, the in-memory state holds what was acknowledged
 AckedSurvive == alive => ExpOK(View(RowsOf(vlive) \cup RowsOf(pre) \cup mem))
 \* recovery never gives up on a state the design produces
@@ -763,11 +795,15 @@ UniqueRest == FooterOK(contC, Len(contC)) /\ contC[Len(contC)].r = "foot" => Uni
 \* close or converge() returned success: X.alopex on the media, copied alone,
 \* reads what was acknowledged when it returned
 UnitCopyAfterClose ==
-    (alive /\ phase \in {"pruneWal", "pruneRest", "rebase"} /\ "x" \notin pend)
+    (alive /\ ret # "no" /\ "x" \notin pend)
         => (AtRest(contD, FALSE).res = "ok" /\ AtRest(contD, FALSE).vis = View(csAck))
 \* r18: positions never go back: the next commit is after every acknowledged one
 MonoTs == alive => nextTs > MaxTsOf(acked)
 \* r18: a table is owned once (by the manifest's set or by a replayed FileIngest
 \* record, never both); a row is in the MemTable or in a table, not both
 NoDoubleOwn == (alive /\ phase # "mig") => (pre \cap vlive = {} /\ mem \cap RowsOf(vlive) = {})
+\* r19: success is returned only once it holds: X.alopex's name is durable, and
+\* for converge() the durable manifest names the end of X.alopex as L
+ReturnAfterDurable ==
+    (alive /\ ret # "no") => (xNameD /\ "x" \notin pend /\ (ret = "conv" => manD.L = Len(contC)))
 =========================================================================================
