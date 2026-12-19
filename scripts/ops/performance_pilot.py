@@ -79,9 +79,11 @@ def judge_ns(candidate_ns, reference_ns, target_multiplier=TARGET_MULTIPLIER):
 
 
 def rollup(decisions):
-    if not decisions or any(item == "hold" for item in decisions):
+    # A generator is truthy and can be read only once. Materialize first.
+    items = list(decisions)
+    if not items or any(item == "hold" for item in items):
         return "hold"
-    if any(item == "stop" for item in decisions):
+    if any(item == "stop" for item in items):
         return "stop"
     return "start"
 

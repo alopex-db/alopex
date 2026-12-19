@@ -37,6 +37,8 @@ class GateTests(unittest.TestCase):
         self.assertEqual(pilot.rollup(["start", "hold"]), "hold")
         self.assertEqual(pilot.rollup(["start", "stop"]), "stop")
         self.assertEqual(pilot.rollup(["start", "start"]), "start")
+        self.assertEqual(pilot.rollup(item for item in ("start", "stop", "stop")), "stop")
+        self.assertEqual(pilot.rollup(item for item in ("start", "start")), "start")
 
     def test_nested_stages_are_not_added_to_the_outer_sample(self):
         outer = 1_000
