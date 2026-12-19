@@ -103,7 +103,12 @@ def normalize_hnsw(payload: dict[str, object], checksum: str) -> dict[str, objec
 
 
 def _rss_bytes() -> float:
-    return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024)
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if sys.platform == "darwin":
+        return float(peak)
+    if sys.platform.startswith("linux"):
+        return float(peak * 1024)
+    raise RuntimeError("unsupported ru_maxrss unit")
 
 
 def _io_bytes() -> float:
