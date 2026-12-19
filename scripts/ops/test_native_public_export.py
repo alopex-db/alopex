@@ -106,7 +106,7 @@ class PublicExportTests(unittest.TestCase):
             public.verify(self.export, asset_verifier=lambda *_: None)
 
     def test_supported_versions_bind_receipt_and_exact_wheel(self):
-        for version in ("0.8.16", "0.8.17"):
+        for version in ("0.8.16", "0.8.17", "0.8.18"):
             with self.subTest(version=version):
                 self.success(version)
                 self.assertEqual(public.verify(self.export, asset_verifier=lambda *_: None),
