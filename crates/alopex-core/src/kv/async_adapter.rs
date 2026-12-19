@@ -9,12 +9,17 @@ use crate::types::{Key, TxnMode, Value};
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use futures_core::stream::Stream;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+const IDLE_WORKER_CAP: usize = 4;
+
+type IdleWorkers = Arc<Mutex<Vec<tokio::sync::mpsc::Sender<Command>>>>;
 
 /// Async adapter for a synchronous [`KVStore`].
 pub struct AsyncKVStoreAdapter<S> {
     store: Arc<S>,
     default_mode: TxnMode,
+    idle: IdleWorkers,
 }
 
 impl<S> AsyncKVStoreAdapter<S> {
@@ -25,10 +30,7 @@ impl<S> AsyncKVStoreAdapter<S> {
 
     /// Wraps a synchronous store with an explicit default transaction mode.
     pub fn with_mode(store: S, default_mode: TxnMode) -> Self {
-        Self {
-            store: Arc::new(store),
-            default_mode,
-        }
+        Self::from_arc(Arc::new(store), default_mode)
     }
 
     /// Wraps a shared synchronous store with an explicit default mode.
@@ -36,6 +38,7 @@ impl<S> AsyncKVStoreAdapter<S> {
         Self {
             store,
             default_mode,
+            idle: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -48,13 +51,17 @@ impl<S> AsyncKVStoreAdapter<S> {
         S: KVStore + Send + Sync + 'static,
     {
         let store = Arc::clone(&self.store);
+        let idle = Arc::clone(&self.idle);
         Box::pin(async move {
+            if let Some(adapter) = recycle_worker(&idle, mode).await {
+                return Ok(adapter);
+            }
             let (command_tx, command_rx) = tokio::sync::mpsc::channel(32);
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             tokio::task::spawn_blocking(move || run_worker(store, mode, command_rx, ready_tx));
 
             match ready_rx.await {
-                Ok(Ok(())) => Ok(AsyncKVTransactionAdapter::new(command_tx)),
+                Ok(Ok(())) => Ok(AsyncKVTransactionAdapter::with_idle(command_tx, idle)),
                 Ok(Err(err)) => Err(err),
                 Err(_) => Err(Error::TxnClosed),
             }
@@ -79,12 +86,24 @@ where
 /// Async adapter for a synchronous [`KVTransaction`].
 pub struct AsyncKVTransactionAdapter {
     command_tx: tokio::sync::mpsc::Sender<Command>,
+    idle: Option<IdleWorkers>,
 }
 
 impl AsyncKVTransactionAdapter {
-    /// Wraps a synchronous transaction worker.
+    /// Wraps a synchronous transaction worker that exits when the sender drops.
+    #[cfg(test)]
     fn new(command_tx: tokio::sync::mpsc::Sender<Command>) -> Self {
-        Self { command_tx }
+        Self {
+            command_tx,
+            idle: None,
+        }
+    }
+
+    fn with_idle(command_tx: tokio::sync::mpsc::Sender<Command>, idle: IdleWorkers) -> Self {
+        Self {
+            command_tx,
+            idle: Some(idle),
+        }
     }
 }
 
@@ -203,27 +222,11 @@ impl<'txn> AsyncKVTransaction<'txn> for AsyncKVTransactionAdapter {
     }
 
     fn async_commit(self) -> BoxFuture<'txn, Result<()>> {
-        let command_tx = self.command_tx;
-        Box::pin(async move {
-            let (respond_to, response) = tokio::sync::oneshot::channel();
-            command_tx
-                .send(Command::Commit { respond_to })
-                .await
-                .map_err(|_| Error::TxnClosed)?;
-            response.await.map_err(|_| Error::TxnClosed)?
-        })
+        finish_worker(self, true)
     }
 
     fn async_rollback(self) -> BoxFuture<'txn, Result<()>> {
-        let command_tx = self.command_tx;
-        Box::pin(async move {
-            let (respond_to, response) = tokio::sync::oneshot::channel();
-            command_tx
-                .send(Command::Rollback { respond_to })
-                .await
-                .map_err(|_| Error::TxnClosed)?;
-            response.await.map_err(|_| Error::TxnClosed)?
-        })
+        finish_worker(self, false)
     }
 }
 
@@ -260,6 +263,67 @@ enum Command {
     Rollback {
         respond_to: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    Recycle {
+        mode: TxnMode,
+        ready: tokio::sync::oneshot::Sender<Result<()>>,
+    },
+}
+
+fn finish_worker(
+    adapter: AsyncKVTransactionAdapter,
+    commit: bool,
+) -> BoxFuture<'static, Result<()>> {
+    let command_tx = adapter.command_tx;
+    let idle = adapter.idle;
+    Box::pin(async move {
+        let (respond_to, response) = tokio::sync::oneshot::channel();
+        let command = if commit {
+            Command::Commit { respond_to }
+        } else {
+            Command::Rollback { respond_to }
+        };
+        command_tx
+            .send(command)
+            .await
+            .map_err(|_| Error::TxnClosed)?;
+        let result = response.await.map_err(|_| Error::TxnClosed)?;
+        if result.is_ok() {
+            park_worker(idle, command_tx);
+        }
+        result
+    })
+}
+
+async fn recycle_worker(idle: &IdleWorkers, mode: TxnMode) -> Option<AsyncKVTransactionAdapter> {
+    let sender = idle.lock().expect("idle worker pool poisoned").pop()?;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    if sender
+        .send(Command::Recycle {
+            mode,
+            ready: ready_tx,
+        })
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    match ready_rx.await {
+        Ok(Ok(())) => Some(AsyncKVTransactionAdapter::with_idle(
+            sender,
+            Arc::clone(idle),
+        )),
+        _ => None,
+    }
+}
+
+fn park_worker(idle: Option<IdleWorkers>, sender: tokio::sync::mpsc::Sender<Command>) {
+    let Some(idle) = idle else {
+        return;
+    };
+    let mut pool = idle.lock().expect("idle worker pool poisoned");
+    if pool.len() < IDLE_WORKER_CAP {
+        pool.push(sender);
+    }
 }
 
 fn run_worker<S>(
@@ -270,111 +334,144 @@ fn run_worker<S>(
 ) where
     S: KVStore,
 {
-    let mut txn = match store.begin(mode) {
-        Ok(txn) => {
-            let _ = ready_tx.send(Ok(()));
-            Some(txn)
-        }
-        Err(err) => {
-            let _ = ready_tx.send(Err(err));
-            return;
-        }
-    };
-    let mut closed = false;
-
-    while let Some(command) = command_rx.blocking_recv() {
-        match command {
-            Command::WorkerTask { task, respond_to } => {
-                let result = match txn.as_mut() {
-                    Some(transaction) => {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(transaction)))
+    let mut mode = mode;
+    let mut ready_tx = Some(ready_tx);
+    loop {
+        let mut txn = match store.begin(mode) {
+            Ok(txn) => {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Ok(()));
+                }
+                Some(txn)
+            }
+            Err(err) => {
+                if let Some(tx) = ready_tx.take() {
+                    let _ = tx.send(Err(err));
+                }
+                return;
+            }
+        };
+        let mut ended = false;
+        let mut fatal = false;
+        while let Some(command) = command_rx.blocking_recv() {
+            match command {
+                Command::WorkerTask { task, respond_to } => {
+                    let result = match txn.as_mut() {
+                        Some(transaction) => {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                task(transaction)
+                            }))
                             .map_err(|_| Error::TxnClosed)
+                        }
+                        None => Err(Error::TxnClosed),
+                    };
+                    let failed = result.is_err();
+                    let _ = respond_to.send(result);
+                    if failed {
+                        // A failed callback may have changed the transaction.
+                        // Roll it back once and do not reuse the worker.
+                        fatal = true;
+                        break;
                     }
-                    None => Err(Error::TxnClosed),
-                };
-                let failed = result.is_err();
-                let _ = respond_to.send(result);
-                if failed {
-                    // A failed callback may have changed the transaction. Close it
-                    // and let the worker perform its explicit rollback below.
+                }
+                Command::Get { key, respond_to } => {
+                    let result = (|| {
+                        let txn = txn.as_mut().ok_or(Error::TxnClosed)?;
+                        txn.get(&key)
+                    })();
+                    let _ = respond_to.send(result);
+                }
+                Command::Put {
+                    key,
+                    value,
+                    respond_to,
+                } => {
+                    let result = (|| {
+                        let txn = txn.as_mut().ok_or(Error::TxnClosed)?;
+                        txn.put(key, value)
+                    })();
+                    let _ = respond_to.send(result);
+                }
+                Command::Delete { key, respond_to } => {
+                    let result = (|| {
+                        let txn = txn.as_mut().ok_or(Error::TxnClosed)?;
+                        txn.delete(key)
+                    })();
+                    let _ = respond_to.send(result);
+                }
+                Command::ScanPrefix { prefix, sender } => {
+                    let result = (|| -> Result<()> {
+                        let txn = txn.as_mut().ok_or(Error::TxnClosed)?;
+                        let iter = txn.scan_prefix(&prefix)?;
+                        for item in iter {
+                            if sender.blocking_send(Ok(item)).is_err() {
+                                return Ok(());
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = result {
+                        let _ = sender.blocking_send(Err(err));
+                    }
+                }
+                Command::SearchKeys {
+                    request,
+                    cancellation,
+                    respond_to,
+                } => {
+                    let result = (|| {
+                        let txn = txn.as_mut().ok_or(Error::TxnClosed)?;
+                        txn.search_keys_with_cancellation(&request, &cancellation)
+                    })();
+                    let _ = respond_to.send(result);
+                }
+                Command::Commit { respond_to } => {
+                    let result = match txn.take() {
+                        Some(txn) => txn.commit_self(),
+                        None => Err(Error::TxnClosed),
+                    };
+                    let ok = result.is_ok();
+                    let _ = respond_to.send(result);
+                    if ok {
+                        ended = true;
+                    } else {
+                        fatal = true;
+                    }
+                    break;
+                }
+                Command::Rollback { respond_to } => {
+                    let result = match txn.take() {
+                        Some(txn) => txn.rollback_self(),
+                        None => Err(Error::TxnClosed),
+                    };
+                    let ok = result.is_ok();
+                    let _ = respond_to.send(result);
+                    if ok {
+                        ended = true;
+                    } else {
+                        fatal = true;
+                    }
+                    break;
+                }
+                Command::Recycle { ready, .. } => {
+                    let _ = ready.send(Err(Error::TxnClosed));
+                    fatal = true;
                     break;
                 }
             }
-            Command::Get { key, respond_to } => {
-                let result = (|| {
-                    let txn = txn.as_mut().ok_or(Error::TxnClosed)?;
-                    txn.get(&key)
-                })();
-                let _ = respond_to.send(result);
-            }
-            Command::Put {
-                key,
-                value,
-                respond_to,
-            } => {
-                let result = (|| {
-                    let txn = txn.as_mut().ok_or(Error::TxnClosed)?;
-                    txn.put(key, value)
-                })();
-                let _ = respond_to.send(result);
-            }
-            Command::Delete { key, respond_to } => {
-                let result = (|| {
-                    let txn = txn.as_mut().ok_or(Error::TxnClosed)?;
-                    txn.delete(key)
-                })();
-                let _ = respond_to.send(result);
-            }
-            Command::ScanPrefix { prefix, sender } => {
-                let result = (|| -> Result<()> {
-                    let txn = txn.as_mut().ok_or(Error::TxnClosed)?;
-                    let iter = txn.scan_prefix(&prefix)?;
-                    for item in iter {
-                        if sender.blocking_send(Ok(item)).is_err() {
-                            return Ok(());
-                        }
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = result {
-                    let _ = sender.blocking_send(Err(err));
-                }
-            }
-            Command::SearchKeys {
-                request,
-                cancellation,
-                respond_to,
-            } => {
-                let result = (|| {
-                    let txn = txn.as_mut().ok_or(Error::TxnClosed)?;
-                    txn.search_keys_with_cancellation(&request, &cancellation)
-                })();
-                let _ = respond_to.send(result);
-            }
-            Command::Commit { respond_to } => {
-                let result = match txn.take() {
-                    Some(txn) => txn.commit_self(),
-                    None => Err(Error::TxnClosed),
-                };
-                let _ = respond_to.send(result);
-                closed = true;
-                break;
-            }
-            Command::Rollback { respond_to } => {
-                let result = match txn.take() {
-                    Some(txn) => txn.rollback_self(),
-                    None => Err(Error::TxnClosed),
-                };
-                let _ = respond_to.send(result);
-                closed = true;
-                break;
-            }
         }
-    }
-
-    if !closed {
-        if let Some(txn) = txn.take() {
-            let _ = txn.rollback_self();
+        if fatal || !ended {
+            if let Some(txn) = txn.take() {
+                let _ = txn.rollback_self();
+            }
+            return;
+        }
+        match command_rx.blocking_recv() {
+            Some(Command::Recycle { mode: next, ready }) => {
+                mode = next;
+                ready_tx = Some(ready);
+            }
+            _ => return,
         }
     }
 }
@@ -548,5 +645,135 @@ mod tests {
             (b"key:1".to_vec(), b"value".to_vec())
         );
         assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reused_worker_keeps_the_same_thread_across_commits() {
+        let store = AsyncKVStoreAdapter::new(crate::kv::memory::MemoryKV::new());
+        let mut first = store.begin_async().await.expect("first begin");
+        let first_id = first
+            .async_worker_task(Box::new(|_| Box::new(std::thread::current().id())))
+            .await
+            .expect("first thread")
+            .downcast::<std::thread::ThreadId>()
+            .expect("thread id");
+        first.async_commit().await.expect("first commit");
+
+        let mut second = store.begin_async().await.expect("second begin");
+        let second_id = second
+            .async_worker_task(Box::new(|_| Box::new(std::thread::current().id())))
+            .await
+            .expect("second thread")
+            .downcast::<std::thread::ThreadId>()
+            .expect("thread id");
+        assert_eq!(*first_id, *second_id);
+        second.async_rollback().await.expect("second rollback");
+    }
+
+    #[tokio::test]
+    async fn recycled_worker_sees_both_committed_puts() {
+        let store = AsyncKVStoreAdapter::new(crate::kv::memory::MemoryKV::new());
+        let mut first = store
+            .begin_async_with_mode(TxnMode::ReadWrite)
+            .await
+            .expect("first begin");
+        first.async_put(b"a", b"1").await.expect("put a");
+        first.async_commit().await.expect("commit a");
+
+        let mut second = store
+            .begin_async_with_mode(TxnMode::ReadWrite)
+            .await
+            .expect("second begin");
+        second.async_put(b"b", b"2").await.expect("put b");
+        second.async_commit().await.expect("commit b");
+
+        let reader = store
+            .begin_async_with_mode(TxnMode::ReadOnly)
+            .await
+            .expect("read");
+        assert_eq!(
+            reader.async_get(b"a").await.expect("get a").as_deref(),
+            Some(b"1".as_slice())
+        );
+        assert_eq!(
+            reader.async_get(b"b").await.expect("get b").as_deref(),
+            Some(b"2".as_slice())
+        );
+        reader.async_rollback().await.expect("rollback");
+    }
+
+    #[tokio::test]
+    async fn dropped_transaction_is_not_recycled_with_its_writes() {
+        let store = AsyncKVStoreAdapter::new(crate::kv::memory::MemoryKV::new());
+        let mut txn = store.begin_async().await.expect("begin");
+        txn.async_put(b"a", b"hidden").await.expect("put");
+        drop(txn);
+
+        let reader = store
+            .begin_async_with_mode(TxnMode::ReadOnly)
+            .await
+            .expect("next");
+        assert_eq!(reader.async_get(b"a").await.expect("get"), None);
+        reader.async_rollback().await.expect("rollback");
+    }
+
+    #[tokio::test]
+    async fn recycle_during_open_transaction_rolls_back_once_and_exits() {
+        let rollbacks = Arc::new(AtomicUsize::new(0));
+        let store = Arc::new(RollbackCountingStore(Arc::clone(&rollbacks)));
+        let (commands, receiver) = tokio::sync::mpsc::channel(32);
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            run_worker(store, TxnMode::ReadWrite, receiver, ready)
+        });
+        started.await.unwrap().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        commands
+            .send(Command::Recycle {
+                mode: TxnMode::ReadOnly,
+                ready: ready_tx,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(ready_rx.await.unwrap(), Err(Error::TxnClosed)));
+        drop(commands);
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker)
+            .await
+            .expect("worker exits")
+            .expect("worker");
+        assert_eq!(rollbacks.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_worker_exits_on_a_non_recycle_command() {
+        let store = Arc::new(crate::kv::memory::MemoryKV::new());
+        let (commands, receiver) = tokio::sync::mpsc::channel(32);
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            run_worker(store, TxnMode::ReadWrite, receiver, ready)
+        });
+        started.await.unwrap().unwrap();
+        let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+        commands
+            .send(Command::Commit {
+                respond_to: commit_tx,
+            })
+            .await
+            .unwrap();
+        commit_rx.await.unwrap().unwrap();
+        let (get_tx, get_rx) = tokio::sync::oneshot::channel();
+        commands
+            .send(Command::Get {
+                key: b"a".to_vec(),
+                respond_to: get_tx,
+            })
+            .await
+            .unwrap();
+        assert!(get_rx.await.is_err());
+        drop(commands);
+        tokio::time::timeout(std::time::Duration::from_secs(2), worker)
+            .await
+            .expect("worker exits")
+            .expect("worker");
     }
 }

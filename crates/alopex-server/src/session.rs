@@ -6,7 +6,7 @@ use alopex_cluster::{AuthenticatedSubject, TableLifecycleEffect};
 use alopex_core::async_runtime::{BoxFuture, BoxStream};
 use alopex_sql::catalog::{IndexMetadata, TableMetadata};
 use alopex_sql::executor::{ExecutionResult, ExecutorError, Row};
-use alopex_sql::planner::PlannedStatement;
+use alopex_sql::planner::{LogicalPlan, PlannedStatement};
 use alopex_sql::storage::erased::ErasedAsyncSqlTransaction;
 use dashmap::DashMap;
 use futures::StreamExt;
@@ -260,6 +260,16 @@ impl TxnHandle {
     pub(crate) fn execute_multi_with_operation_and_trace<'a>(
         &'a self,
         sql: &'a str,
+        operation: &'a tokio::sync::OwnedMutexGuard<()>,
+        trace_id: Option<Uuid>,
+    ) -> BoxFuture<'a, alopex_sql::executor::Result<Vec<ExecutionResult>>> {
+        self.execute_plans_with_operation_and_trace(None, sql, operation, trace_id)
+    }
+
+    pub(crate) fn execute_plans_with_operation_and_trace<'a>(
+        &'a self,
+        plans: Option<Vec<LogicalPlan>>,
+        sql: &'a str,
         _operation: &'a tokio::sync::OwnedMutexGuard<()>,
         trace_id: Option<Uuid>,
     ) -> BoxFuture<'a, alopex_sql::executor::Result<Vec<ExecutionResult>>> {
@@ -279,7 +289,10 @@ impl TxnHandle {
                     operation: "execute_multi".into(),
                     reason: "transaction is closed".into(),
                 })?;
-            txn.execute_multi_with_trace(sql, trace_id).await
+            match plans {
+                Some(plans) => txn.execute_plans_with_trace(plans, sql, trace_id).await,
+                None => txn.execute_multi_with_trace(sql, trace_id).await,
+            }
         })
     }
 

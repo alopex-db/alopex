@@ -83,6 +83,58 @@ def test_declared_scalar_values_follow_the_column_type():
         assert raised.value.code == "ALOPEX-PY203"
 
 
+def test_scalar_mode_keeps_tagged_structured_values_and_json_null():
+    narrowed = 0.10000000149011612
+    rows = _rows_to_dicts(
+        ["id", "at", "payload", "embedding", "label"],
+        [
+            [
+                1,
+                {"Timestamp": 1714791721000000},
+                {"Blob": [0, 255]},
+                {"Vector": [0.5, -1.5, 0.1]},
+                None,
+            ],
+            [2, None, None, None, None],
+        ],
+        ["INTEGER", "TIMESTAMP", "BLOB", "VECTOR(3)", "TEXT"],
+    )
+    assert rows[0] == {
+        "id": 1,
+        "at": 1714791721000000,
+        "payload": b"\x00\xff",
+        "embedding": [0.5, -1.5, narrowed],
+        "label": None,
+    }
+    assert type(rows[0]["id"]) is int
+    assert type(rows[0]["at"]) is int
+    assert rows[1] == {
+        "id": 2,
+        "at": None,
+        "payload": None,
+        "embedding": None,
+        "label": None,
+    }
+
+
+def test_two_column_integer_double_scalars_keep_order_and_types():
+    rows = _rows_to_dicts(
+        ["id", "value"],
+        [[1, 0.5], [2, 2]],
+        ["INTEGER", "DOUBLE"],
+    )
+    assert rows == [{"id": 1, "value": 0.5}, {"id": 2, "value": 2.0}]
+    assert type(rows[0]["id"]) is int
+    assert type(rows[0]["value"]) is float
+    with pytest.raises(AlopexError) as raised:
+        _rows_to_dicts(["id", "value"], [[True, 0.5]], ["INTEGER", "DOUBLE"])
+    assert raised.value.code == "ALOPEX-PY203"
+
+
+def test_duplicate_integer_double_names_keep_the_last_value():
+    assert _rows_to_dicts(["v", "v"], [[1, 0.5]], ["INTEGER", "DOUBLE"]) == [{"v": 0.5}]
+
+
 def test_python_scalar_subclasses_keep_existing_fallback_contract():
     class IntValue(int):
         pass

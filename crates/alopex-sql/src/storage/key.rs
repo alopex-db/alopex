@@ -28,6 +28,11 @@ impl KeyEncoder {
         CanonicalRowKey::table_prefix(table_id)
     }
 
+    /// First key strictly after every row of a table.
+    pub fn table_prefix_end(table_id: u32) -> Vec<u8> {
+        CanonicalRowKey::table_prefix_end(table_id)
+    }
+
     /// Rechecks an encoded primary key against a canonical physical range.
     ///
     /// Secondary-index order is unrelated to a table's primary-key range, so
