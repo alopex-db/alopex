@@ -4,6 +4,10 @@ use core::future::Future;
 use core::pin::Pin;
 use futures_core::stream::Stream;
 #[cfg(feature = "tokio")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "tokio")]
+use std::sync::Arc;
+#[cfg(feature = "tokio")]
 use std::time::Duration;
 
 /// A conditional Send marker trait.
@@ -126,6 +130,26 @@ where
     ResumeOnCancel {
         inner: Some(Box::pin(future)),
         handle: tokio::runtime::Handle::current(),
+        cancel_on_drop: None,
+    }
+}
+
+/// Same as [`resume_on_cancel`], and sets `cancel_on_drop` before the
+/// remainder is moved onto the runtime. The remainder decides whether that
+/// flag aborts work that has not started.
+#[cfg(feature = "tokio")]
+pub fn resume_on_cancel_when<F>(
+    future: F,
+    cancel_on_drop: Arc<AtomicBool>,
+) -> ResumeOnCancel<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    ResumeOnCancel {
+        inner: Some(Box::pin(future)),
+        handle: tokio::runtime::Handle::current(),
+        cancel_on_drop: Some(cancel_on_drop),
     }
 }
 
@@ -134,6 +158,7 @@ where
 pub struct ResumeOnCancel<T: Send + 'static> {
     inner: Option<Pin<Box<dyn Future<Output = T> + Send>>>,
     handle: tokio::runtime::Handle,
+    cancel_on_drop: Option<Arc<AtomicBool>>,
 }
 
 #[cfg(feature = "tokio")]
@@ -162,6 +187,9 @@ impl<T: Send + 'static> Future for ResumeOnCancel<T> {
 impl<T: Send + 'static> Drop for ResumeOnCancel<T> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
+            if let Some(cancel_on_drop) = &self.cancel_on_drop {
+                cancel_on_drop.store(true, Ordering::Release);
+            }
             drop(self.handle.spawn(inner));
         }
     }
@@ -175,13 +203,35 @@ impl<T: Send + 'static> Drop for ResumeOnCancel<T> {
 #[cfg(feature = "tokio")]
 pub async fn await_or_detach<F, T>(
     work: F,
-    mut response: tokio::sync::oneshot::Receiver<T>,
+    response: tokio::sync::oneshot::Receiver<T>,
 ) -> Option<T>
 where
     F: Future<Output = ()> + Send + 'static,
     T: Send + 'static,
 {
-    let mut work = core::pin::pin!(resume_on_cancel(work));
+    await_or_detach_when(work, response, None).await
+}
+
+/// Awaits `work` until it finishes or `response` arrives.
+///
+/// When `cancel_on_drop` is set, dropping this future stores `true` there
+/// before the remainder continues. Work that has not passed its own start
+/// gate can observe the flag and stop. Finalization passes `None` and always
+/// continues.
+#[cfg(feature = "tokio")]
+pub async fn await_or_detach_when<F, T>(
+    work: F,
+    mut response: tokio::sync::oneshot::Receiver<T>,
+    cancel_on_drop: Option<Arc<AtomicBool>>,
+) -> Option<T>
+where
+    F: Future<Output = ()> + Send + 'static,
+    T: Send + 'static,
+{
+    let mut work = core::pin::pin!(match cancel_on_drop {
+        Some(cancel_on_drop) => resume_on_cancel_when(work, cancel_on_drop),
+        None => resume_on_cancel(work),
+    });
     tokio::select! {
         biased;
         _ = &mut work => response.await.ok(),
@@ -251,5 +301,33 @@ mod tests {
         }
         gate_tx.send(()).expect("detached work is still waiting");
         assert_eq!(receiver.await.expect("detached work sends"), 1);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn drop_before_the_start_gate_is_visible_to_the_remainder() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let cancel_on_drop = Arc::new(AtomicBool::new(false));
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let flag = Arc::clone(&cancel_on_drop);
+        let work = async move {
+            let _ = gate_rx.await;
+            let _ = done_tx.send(flag.load(Ordering::Acquire));
+        };
+        let (_response_tx, response_rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let waiting = super::await_or_detach_when(work, response_rx, Some(cancel_on_drop));
+            tokio::pin!(waiting);
+            tokio::select! {
+                biased;
+                _ = &mut waiting => panic!("work finished before the gate opened"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        gate_tx.send(()).expect("detached work is still waiting");
+        assert!(done_rx.await.expect("detached work reports the flag"));
     }
 }

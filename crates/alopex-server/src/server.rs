@@ -325,14 +325,15 @@ impl ServerState {
                 tracing::error!(error = %err, "detached session finalization failed");
             }
         };
+        // Start before the caller polls. A held or dropped future must not
+        // leave commit or rollback waiting behind an in-flight statement.
+        drop(tokio::spawn(task));
         Box::pin(async move {
-            alopex_core::async_runtime::await_or_detach(task, response_rx)
-                .await
-                .ok_or_else(|| {
-                    ServerError::Internal(
-                        "session finalization coordinator stopped before responding".into(),
-                    )
-                })?
+            response_rx.await.map_err(|_| {
+                ServerError::Internal(
+                    "session finalization coordinator stopped before responding".into(),
+                )
+            })?
         })
     }
 

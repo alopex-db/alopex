@@ -911,7 +911,11 @@ async fn execute_classified_session_statements(
     let sql = sql.to_string();
     let (sender, response_rx) = tokio::sync::oneshot::channel();
     let response_tx = TimedSqlSender(sender);
+    let cancel_on_drop = Arc::new(AtomicBool::new(false));
+    let cancel_for_coordinator = Arc::clone(&cancel_on_drop);
     let coordinator = async move {
+        // A caller that stops here has not started the statement.
+        tokio::task::yield_now().await;
         let mut response_tx = Some(response_tx);
         let lifecycle_candidates = match table_lifecycle_candidates(&state, &planned) {
             Ok(candidates) => candidates,
@@ -922,9 +926,10 @@ async fn execute_classified_session_statements(
                 return;
             }
         };
-        if response_tx
-            .as_ref()
-            .is_some_and(|sender| sender.0.is_closed())
+        if cancel_for_coordinator.load(Ordering::Acquire)
+            || response_tx
+                .as_ref()
+                .is_some_and(|sender| sender.0.is_closed())
         {
             drop(operation);
             return;
@@ -1052,7 +1057,8 @@ async fn execute_classified_session_statements(
         }
         drop(operation);
     };
-    let result = await_detached_coordinator(coordinator, response_rx, deadline).await?;
+    let result =
+        await_detached_coordinator_when(coordinator, response_rx, deadline, cancel_on_drop).await?;
     Ok((result, diagnostics))
 }
 
@@ -1130,7 +1136,11 @@ async fn execute_non_session_statements_with_routing_inner(
     let schema_mutation = mutates_catalog(&sql);
     let (sender, response_rx) = tokio::sync::oneshot::channel();
     let response_tx = TimedSqlSender(sender);
+    let cancel_on_drop = Arc::new(AtomicBool::new(false));
+    let cancel_for_coordinator = Arc::clone(&cancel_on_drop);
     let coordinator = async move {
+        // A caller that stops here has not started the statement.
+        tokio::task::yield_now().await;
         let setup_started = Instant::now();
         let mut response_tx = Some(response_tx);
         let catalog_txn_operation = if schema_mutation {
@@ -1238,9 +1248,10 @@ async fn execute_non_session_statements_with_routing_inner(
                 return;
             }
         };
-        if response_tx
-            .as_ref()
-            .is_some_and(|sender| sender.0.is_closed())
+        if cancel_for_coordinator.load(Ordering::Acquire)
+            || response_tx
+                .as_ref()
+                .is_some_and(|sender| sender.0.is_closed())
         {
             let _ = txn.async_rollback().await;
             drop(catalog_txn_operation);
@@ -1417,7 +1428,7 @@ async fn execute_non_session_statements_with_routing_inner(
             }
         }
     };
-    await_detached_coordinator(coordinator, response_rx, deadline).await
+    await_detached_coordinator_when(coordinator, response_rx, deadline, cancel_on_drop).await
 }
 
 fn cleanup_result(result: &Result<()>) -> String {
@@ -1446,7 +1457,27 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
     T: Send + 'static,
 {
-    let wait = alopex_core::async_runtime::await_or_detach(work, response_rx);
+    await_detached_coordinator_when(
+        work,
+        response_rx,
+        deadline,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+}
+
+async fn await_detached_coordinator_when<F, T>(
+    work: F,
+    response_rx: tokio::sync::oneshot::Receiver<(tokio::time::Instant, Result<T>)>,
+    deadline: tokio::time::Instant,
+    cancel_on_drop: Arc<AtomicBool>,
+) -> Result<T>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+    T: Send + 'static,
+{
+    let wait =
+        alopex_core::async_runtime::await_or_detach_when(work, response_rx, Some(cancel_on_drop));
     tokio::pin!(wait);
     tokio::select! {
         biased;
