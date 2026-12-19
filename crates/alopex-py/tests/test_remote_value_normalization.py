@@ -83,6 +83,40 @@ def test_declared_scalar_values_follow_the_column_type():
         assert raised.value.code == "ALOPEX-PY203"
 
 
+def test_scalar_mode_keeps_tagged_structured_values_and_json_null():
+    narrowed = 0.10000000149011612
+    rows = _rows_to_dicts(
+        ["id", "at", "payload", "embedding", "label"],
+        [
+            [
+                1,
+                {"Timestamp": 1714791721000000},
+                {"Blob": [0, 255]},
+                {"Vector": [0.5, -1.5, 0.1]},
+                None,
+            ],
+            [2, None, None, None, None],
+        ],
+        ["INTEGER", "TIMESTAMP", "BLOB", "VECTOR(3)", "TEXT"],
+    )
+    assert rows[0] == {
+        "id": 1,
+        "at": 1714791721000000,
+        "payload": b"\x00\xff",
+        "embedding": [0.5, -1.5, narrowed],
+        "label": None,
+    }
+    assert type(rows[0]["id"]) is int
+    assert type(rows[0]["at"]) is int
+    assert rows[1] == {
+        "id": 2,
+        "at": None,
+        "payload": None,
+        "embedding": None,
+        "label": None,
+    }
+
+
 def test_two_column_integer_double_scalars_keep_order_and_types():
     rows = _rows_to_dicts(
         ["id", "value"],

@@ -295,7 +295,16 @@ def _unwrap_declared_scalar(value: Any, type_name: str) -> Any:
 
 
 def _unwrap_scalar_kind(value: Any, type_name: str, kind: str) -> Any:
-    """Accept one bare JSON scalar whose kind was already parsed."""
+    """Accept one scalar-mode cell whose column kind was already parsed.
+
+    Null, boolean, integer, bigint, float, double, and text arrive as bare
+    JSON. Timestamp, blob, vector, and the other structured variants stay
+    tagged objects, and SQL NULL arrives as JSON null.
+    """
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return _unwrap_tagged_sql_value(value)
     if kind in ("INTEGER", "BIGINT", "TIMESTAMP"):
         if isinstance(value, bool) or not isinstance(value, int):
             raise _protocol_error(
