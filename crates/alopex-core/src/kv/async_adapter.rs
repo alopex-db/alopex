@@ -14,55 +14,55 @@ use std::time::Duration;
 
 const IDLE_WORKER_CAP: usize = 4;
 
-type IdleWorkers = Arc<Mutex<Vec<tokio::sync::mpsc::Sender<Command>>>>;
-
-struct WorkerExits {
-    live: Mutex<usize>,
-    done: Condvar,
-    /// Test-only pause while the worker still holds its store clone.
-    release_delay: Duration,
+struct WorkerDone {
+    finished: Mutex<bool>,
+    cv: Condvar,
 }
 
-impl WorkerExits {
-    fn new(release_delay: Duration) -> Arc<Self> {
+impl WorkerDone {
+    fn new() -> Arc<Self> {
         Arc::new(Self {
-            live: Mutex::new(0),
-            done: Condvar::new(),
-            release_delay,
+            finished: Mutex::new(false),
+            cv: Condvar::new(),
         })
     }
 
-    fn enter(self: &Arc<Self>) -> WorkerExitGuard {
-        *self.live.lock().expect("worker exit count poisoned") += 1;
-        WorkerExitGuard(Arc::clone(self))
+    fn finish(&self) {
+        let mut finished = self.finished.lock().expect("worker finish poisoned");
+        *finished = true;
+        self.cv.notify_all();
     }
 
-    fn wait_idle(&self) {
-        let mut live = self.live.lock().expect("worker exit count poisoned");
-        while *live > 0 {
-            live = self.done.wait(live).expect("worker exit count poisoned");
+    fn wait(&self) {
+        let mut finished = self.finished.lock().expect("worker finish poisoned");
+        while !*finished {
+            finished = self.cv.wait(finished).expect("worker finish poisoned");
         }
     }
 }
 
-struct WorkerExitGuard(Arc<WorkerExits>);
+struct WorkerDoneGuard(Arc<WorkerDone>);
 
-impl Drop for WorkerExitGuard {
+impl Drop for WorkerDoneGuard {
     fn drop(&mut self) {
-        let mut live = self.0.live.lock().expect("worker exit count poisoned");
-        *live = live.saturating_sub(1);
-        if *live == 0 {
-            self.0.done.notify_all();
-        }
+        self.0.finish();
     }
 }
+
+struct ParkedWorker {
+    sender: tokio::sync::mpsc::Sender<Command>,
+    done: Arc<WorkerDone>,
+}
+
+type IdleWorkers = Arc<Mutex<Vec<ParkedWorker>>>;
 
 /// Async adapter for a synchronous [`KVStore`].
 pub struct AsyncKVStoreAdapter<S> {
     store: Arc<S>,
     default_mode: TxnMode,
     idle: IdleWorkers,
-    exits: Arc<WorkerExits>,
+    /// Test-only pause while a worker still holds its store clone.
+    release_delay: Duration,
 }
 
 impl<S> AsyncKVStoreAdapter<S> {
@@ -90,7 +90,7 @@ impl<S> AsyncKVStoreAdapter<S> {
             store,
             default_mode,
             idle: Arc::new(Mutex::new(Vec::new())),
-            exits: WorkerExits::new(release_delay),
+            release_delay,
         }
     }
 
@@ -104,7 +104,7 @@ impl<S> AsyncKVStoreAdapter<S> {
     {
         let store = Arc::clone(&self.store);
         let idle = Arc::clone(&self.idle);
-        let exits = Arc::clone(&self.exits);
+        let release_delay = self.release_delay;
         Box::pin(async move {
             if let Some(adapter) = recycle_worker(&idle, mode).await {
                 return Ok(adapter);
@@ -112,8 +112,8 @@ impl<S> AsyncKVStoreAdapter<S> {
             let (command_tx, command_rx) = tokio::sync::mpsc::channel(32);
             let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
             let held_store = Arc::clone(&store);
-            let release_delay = exits.release_delay;
-            let guard = exits.enter();
+            let done = WorkerDone::new();
+            let guard = WorkerDoneGuard(Arc::clone(&done));
             tokio::task::spawn_blocking(move || {
                 let _guard = guard;
                 run_worker(held_store, mode, command_rx, ready_tx);
@@ -125,7 +125,7 @@ impl<S> AsyncKVStoreAdapter<S> {
             });
 
             match ready_rx.await {
-                Ok(Ok(())) => Ok(AsyncKVTransactionAdapter::with_idle(command_tx, idle)),
+                Ok(Ok(())) => Ok(AsyncKVTransactionAdapter::with_idle(command_tx, idle, done)),
                 Ok(Err(err)) => Err(err),
                 Err(_) => Err(Error::TxnClosed),
             }
@@ -135,15 +135,19 @@ impl<S> AsyncKVStoreAdapter<S> {
 
 impl<S> Drop for AsyncKVStoreAdapter<S> {
     fn drop(&mut self) {
-        // Parked workers still own a store clone, and that clone owns the
-        // directory lock. Wake them, then return only after they exit.
-        let mut parked = match self.idle.lock() {
-            Ok(parked) => parked,
+        // Only workers returned to this pool still hold the directory lock
+        // without an owner. An open transaction keeps its own worker, and
+        // waiting for that worker here cannot finish.
+        let mut guard = match self.idle.lock() {
+            Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        parked.clear();
-        drop(parked);
-        self.exits.wait_idle();
+        let parked = std::mem::take(&mut *guard);
+        drop(guard);
+        for worker in parked {
+            drop(worker.sender);
+            worker.done.wait();
+        }
     }
 }
 
@@ -165,6 +169,7 @@ where
 pub struct AsyncKVTransactionAdapter {
     command_tx: tokio::sync::mpsc::Sender<Command>,
     idle: Option<IdleWorkers>,
+    done: Option<Arc<WorkerDone>>,
 }
 
 impl AsyncKVTransactionAdapter {
@@ -174,13 +179,19 @@ impl AsyncKVTransactionAdapter {
         Self {
             command_tx,
             idle: None,
+            done: None,
         }
     }
 
-    fn with_idle(command_tx: tokio::sync::mpsc::Sender<Command>, idle: IdleWorkers) -> Self {
+    fn with_idle(
+        command_tx: tokio::sync::mpsc::Sender<Command>,
+        idle: IdleWorkers,
+        done: Arc<WorkerDone>,
+    ) -> Self {
         Self {
             command_tx,
             idle: Some(idle),
+            done: Some(done),
         }
     }
 }
@@ -353,6 +364,7 @@ fn finish_worker(
 ) -> BoxFuture<'static, Result<()>> {
     let command_tx = adapter.command_tx;
     let idle = adapter.idle;
+    let done = adapter.done;
     Box::pin(async move {
         let (respond_to, response) = tokio::sync::oneshot::channel();
         let command = if commit {
@@ -366,14 +378,14 @@ fn finish_worker(
             .map_err(|_| Error::TxnClosed)?;
         let result = response.await.map_err(|_| Error::TxnClosed)?;
         if result.is_ok() {
-            park_worker(idle, command_tx);
+            park_worker(idle, command_tx, done);
         }
         result
     })
 }
 
 async fn recycle_worker(idle: &IdleWorkers, mode: TxnMode) -> Option<AsyncKVTransactionAdapter> {
-    let sender = idle.lock().expect("idle worker pool poisoned").pop()?;
+    let ParkedWorker { sender, done } = idle.lock().expect("idle worker pool poisoned").pop()?;
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     if sender
         .send(Command::Recycle {
@@ -383,24 +395,35 @@ async fn recycle_worker(idle: &IdleWorkers, mode: TxnMode) -> Option<AsyncKVTran
         .await
         .is_err()
     {
+        drop(sender);
+        done.wait();
         return None;
     }
     match ready_rx.await {
         Ok(Ok(())) => Some(AsyncKVTransactionAdapter::with_idle(
             sender,
             Arc::clone(idle),
+            done,
         )),
-        _ => None,
+        _ => {
+            drop(sender);
+            done.wait();
+            None
+        }
     }
 }
 
-fn park_worker(idle: Option<IdleWorkers>, sender: tokio::sync::mpsc::Sender<Command>) {
-    let Some(idle) = idle else {
+fn park_worker(
+    idle: Option<IdleWorkers>,
+    sender: tokio::sync::mpsc::Sender<Command>,
+    done: Option<Arc<WorkerDone>>,
+) {
+    let (Some(idle), Some(done)) = (idle, done) else {
         return;
     };
     let mut pool = idle.lock().expect("idle worker pool poisoned");
     if pool.len() < IDLE_WORKER_CAP {
-        pool.push(sender);
+        pool.push(ParkedWorker { sender, done });
     }
 }
 
@@ -769,6 +792,19 @@ mod tests {
             weak.upgrade().is_none(),
             "a parked worker still held the store"
         );
+    }
+
+    #[tokio::test]
+    async fn dropping_the_adapter_leaves_an_open_transaction_running() {
+        let adapter = AsyncKVStoreAdapter::new(crate::kv::memory::MemoryKV::new());
+        let txn = adapter.begin_async().await.expect("begin");
+        let started = std::time::Instant::now();
+        drop(adapter);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "drop waited for a transaction that is still open"
+        );
+        txn.async_rollback().await.expect("rollback");
     }
 
     #[tokio::test]
