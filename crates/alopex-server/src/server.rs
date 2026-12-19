@@ -274,7 +274,7 @@ impl ServerState {
     ) -> BoxFuture<'static, Result<()>> {
         let state = Arc::clone(self);
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        let task = async move {
             let operation = handle.lock_operation().await;
             let _catalog_txn_guard = match handle.take_catalog_txn_guard(&operation).await {
                 Some(guard) => guard,
@@ -321,10 +321,15 @@ impl ServerState {
                 }
             };
             drop(operation);
+            drop(_catalog_txn_guard);
+            drop(state);
             if let Err(Err(err)) = response_tx.send(result) {
                 tracing::error!(error = %err, "detached session finalization failed");
             }
-        });
+        };
+        // Start before the caller polls. A held or dropped future must not
+        // leave commit or rollback waiting behind an in-flight statement.
+        drop(tokio::spawn(task));
         Box::pin(async move {
             response_rx.await.map_err(|_| {
                 ServerError::Internal(
