@@ -554,6 +554,31 @@ impl SessionManager {
         self.create_session_with_subject(None).await
     }
 
+    /// Open a session that is already in a transaction.
+    ///
+    /// The transaction is created before the session is inserted. A factory
+    /// failure therefore leaves no session behind, and `/session/begin` does
+    /// not look the session up again after starting it.
+    pub async fn create_and_begin(&self) -> Result<(SessionId, SystemTime)> {
+        let txn = (self.txn_factory)().await?;
+        let now = SystemTime::now();
+        let id = SessionId::new();
+        let expires_at = now + self.config.ttl;
+        self.sessions.insert(
+            id.clone(),
+            Session {
+                id: id.clone(),
+                authenticated_subject: None,
+                txn_handle: Some(TxnHandle::new(txn)),
+                created_at: now,
+                last_active: now,
+                expires_at,
+                state: SessionState::InTransaction,
+            },
+        );
+        Ok((id, expires_at))
+    }
+
     /// Create a session whose authority is permanently bound to a validated
     /// remote-read delegation subject.
     pub async fn create_authenticated_session(
@@ -839,6 +864,32 @@ mod tests {
                 })
             }),
         )
+    }
+
+    #[tokio::test]
+    async fn create_and_begin_publishes_a_transaction_only_after_the_factory_succeeds() {
+        let failing = manager();
+        assert!(failing.create_and_begin().await.is_err());
+
+        let manager = SessionManager::new(
+            SessionConfig {
+                ttl: Duration::from_secs(60),
+            },
+            Arc::new(|| {
+                Box::pin(async {
+                    Ok(Box::new(TestTransaction {
+                        fail_finalization: false,
+                        idle_gate: None,
+                        query_started: None,
+                    }) as Box<dyn ErasedAsyncSqlTransaction>)
+                })
+            }),
+        );
+        let (id, expires_at) = manager.create_and_begin().await.unwrap();
+        let snapshot = manager.get_session(&id).await.unwrap();
+        assert!(snapshot.has_transaction);
+        assert_eq!(snapshot.state, SessionState::InTransaction);
+        assert!(expires_at > SystemTime::now());
     }
 
     #[tokio::test]

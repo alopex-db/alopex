@@ -1,3 +1,6 @@
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
+
 use crate::ast::ddl::CreateContinuousAggregate;
 use crate::ast::dml::{QueryBody, SetOperation, SetOperator};
 use crate::ast::expr::Expr;
@@ -6,6 +9,69 @@ use crate::error::{ParserError, Result};
 use crate::nim_ffi::{self, OwnedBuffer, ParseResultKind};
 use crate::parser_contract::ensure_linked_parser_contract;
 use serde::Deserialize;
+
+const PARSED_SQL_CACHE_LIMIT: usize = 16;
+const PARSED_SQL_CACHE_MAX_BYTES: usize = 4096;
+
+struct ParsedSqlCache {
+    entries: VecDeque<(String, Vec<Statement>)>,
+}
+
+fn parsed_sql_cache() -> &'static Mutex<ParsedSqlCache> {
+    static CACHE: OnceLock<Mutex<ParsedSqlCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(ParsedSqlCache {
+            entries: VecDeque::new(),
+        })
+    })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static PARSED_SQL_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn parse_cache_hits() -> usize {
+    PARSED_SQL_CACHE_HITS.with(|hits| hits.get())
+}
+
+fn cached_parse(sql: &str) -> Option<Vec<Statement>> {
+    if sql.len() > PARSED_SQL_CACHE_MAX_BYTES {
+        return None;
+    }
+    let cache = parsed_sql_cache()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let hit = cache
+        .entries
+        .iter()
+        .find(|(key, _)| key == sql)
+        .map(|(_, statements)| statements.clone());
+    if hit.is_some() {
+        #[cfg(test)]
+        PARSED_SQL_CACHE_HITS.with(|hits| hits.set(hits.get() + 1));
+    }
+    hit
+}
+
+fn store_parse(sql: &str, statements: &[Statement]) {
+    if sql.len() > PARSED_SQL_CACHE_MAX_BYTES {
+        return;
+    }
+    let mut cache = parsed_sql_cache()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if cache.entries.iter().any(|(key, _)| key == sql) {
+        return;
+    }
+    if cache.entries.len() == PARSED_SQL_CACHE_LIMIT {
+        cache.entries.pop_front();
+    }
+    cache
+        .entries
+        .push_back((sql.to_string(), statements.to_vec()));
+}
 
 const MAX_SQL_INPUT_BYTES: usize = 1_048_576;
 const MAX_MESSAGEPACK_PAYLOAD_BYTES: usize = 1_048_576;
@@ -213,7 +279,12 @@ pub fn parser_contract_version() -> String {
 
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     preflight_input(sql, 0).map_err(parser_error_from_preflight)?;
-    parse_sql_preflighted(sql)
+    if let Some(statements) = cached_parse(sql) {
+        return Ok(statements);
+    }
+    let statements = parse_sql_preflighted(sql)?;
+    store_parse(sql, &statements);
+    Ok(statements)
 }
 
 fn parse_sql_preflighted(sql: &str) -> Result<Vec<Statement>> {
@@ -1049,6 +1120,32 @@ mod input_preflight_tests {
 
         assert!(rendered.contains("linked Nim parser contract 0.5.0"));
         assert!(rendered.contains("linked Nim parser contract 0.28.0"));
+    }
+
+    #[test]
+    fn repeated_short_sql_reuses_the_parsed_statements() {
+        let sql = "SELECT 1";
+        let before = parse_cache_hits();
+        let first = parse_sql(sql).expect("parse");
+        let mid = parse_cache_hits();
+        let second = parse_sql(sql).expect("parse again");
+        assert_eq!(parse_cache_hits(), mid + 1);
+        assert!(mid == before || mid == before + 1);
+        assert_eq!(
+            serde_json::to_string(&first).expect("encode"),
+            serde_json::to_string(&second).expect("encode")
+        );
+
+        let wide = format!("SELECT 1{}", " ".repeat(PARSED_SQL_CACHE_MAX_BYTES));
+        let before = parse_cache_hits();
+        parse_sql(&wide).expect("long select");
+        parse_sql(&wide).expect("long select again");
+        assert_eq!(parse_cache_hits(), before);
+
+        let before = parse_cache_hits();
+        assert!(parse_sql("SELECT FROM").is_err());
+        assert!(parse_sql("SELECT FROM").is_err());
+        assert_eq!(parse_cache_hits(), before);
     }
 
     #[test]

@@ -280,11 +280,14 @@ def test_request_payload_and_api_key_header(stub):
 
 
 def test_opt_in_sql_timing_preserves_rows_and_correlates_each_request(stub):
-    stub.body = _query_body(["n"], [[{"BigInt": 17125}]])
+    # A small integer result can collide with a stage duration when the privacy
+    # check scans the encoded timing record. The sentinel is not a duration.
+    sentinel = "row-sentinel-9f3c"
+    stub.body = _query_body(["n"], [[{"Text": sentinel}]])
     timings = []
     with RemoteDatabase(stub.url, sql_timing_sink=timings.append) as db:
-        assert db.execute_sql("SELECT COUNT(*) FROM private_table") == [{"n": 17125}]
-        assert db.execute_sql("SELECT COUNT(*) FROM private_table") == [{"n": 17125}]
+        assert db.execute_sql("SELECT COUNT(*) FROM private_table") == [{"n": sentinel}]
+        assert db.execute_sql("SELECT COUNT(*) FROM private_table") == [{"n": sentinel}]
     assert len(timings) == 2
     trace_ids = [row["trace_id"] for row in timings]
     assert len(set(trace_ids)) == 2
@@ -307,7 +310,7 @@ def test_opt_in_sql_timing_preserves_rows_and_correlates_each_request(stub):
         assert timing["schema"] == "alopex.sql-client-timing/v1"
         encoded = json.dumps(timing)
         assert "private_table" not in encoded
-        assert "17125" not in encoded
+        assert sentinel not in encoded
         assert stub.url not in encoded
 
 
@@ -342,6 +345,40 @@ def test_default_sql_calls_do_not_add_diagnostic_correlation(stub):
     with RemoteDatabase(stub.url) as db:
         db.execute_sql("SELECT 1")
     assert all(key.lower() != "x-correlation-id" for key in stub.requests[0]["headers"])
+
+
+def test_client_requests_scalar_sql_values(stub):
+    with RemoteDatabase(stub.url) as db:
+        db.execute_sql("SELECT 1")
+    headers = {key.lower(): value for key, value in stub.requests[0]["headers"].items()}
+    assert headers["alopex-sql-values"] == "scalar"
+
+
+def test_scalar_column_values_follow_the_declared_type(stub):
+    stub.body = {
+        "values": "scalar",
+        "columns": [
+            {"name": "id", "data_type": "INTEGER"},
+            {"name": "value", "data_type": "DOUBLE"},
+            {"name": "label", "data_type": "TEXT"},
+            {"name": "enabled", "data_type": "BOOLEAN"},
+            {"name": "score", "data_type": "FLOAT"},
+        ],
+        "rows": [[3, 0.5, "Null", True, 0.1]],
+        "affected_rows": None,
+    }
+    with RemoteDatabase(stub.url) as db:
+        rows = db.execute_sql("SELECT id, value, label, enabled, score FROM bench")
+    assert rows == [{
+        "id": 3,
+        "value": 0.5,
+        "label": "Null",
+        "enabled": True,
+        "score": 0.10000000149011612,
+    }]
+    assert type(rows[0]["id"]) is int
+    assert type(rows[0]["value"]) is float
+    assert type(rows[0]["enabled"]) is bool
 
 
 def test_api_prefix_from_url_path_applies_to_every_endpoint(stub):

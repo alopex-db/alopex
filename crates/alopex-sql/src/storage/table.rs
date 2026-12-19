@@ -87,6 +87,61 @@ impl<'a, 'txn, T: KVTransaction<'txn>> TableStorage<'a, 'txn, T> {
         Ok(())
     }
 
+    /// Count rows, optionally keeping only those whose boolean column matches.
+    ///
+    /// The predicate is a storage-level boolean test. SQL three-valued logic
+    /// for `column = expected` treats NULL as not equal, which this count does.
+    pub fn count_where_boolean(&mut self, filter: Option<(usize, bool)>) -> Result<i64> {
+        let table_id = self.table_id;
+        let prefix = KeyEncoder::table_prefix(table_id);
+        let mut count = 0i64;
+        for (key, value) in self.txn.scan_prefix(&prefix)? {
+            Self::ensure_row_key(table_id, &key)?;
+            let keep = match filter {
+                None => true,
+                Some((column, expected)) => {
+                    RowCodec::boolean_column_equals(&value, column, expected)?
+                }
+            };
+            if keep {
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| StorageError::CorruptedData {
+                        reason: "row count overflow".into(),
+                    })?;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Keep rows whose boolean column matches and decode only `ordinals`.
+    pub fn collect_where_boolean(
+        &mut self,
+        column: usize,
+        expected: bool,
+        ordinals: &[usize],
+    ) -> Result<Vec<(u64, Vec<SqlValue>)>> {
+        let table_id = self.table_id;
+        let prefix = KeyEncoder::table_prefix(table_id);
+        let mut rows = Vec::new();
+        for (key, value) in self.txn.scan_prefix(&prefix)? {
+            let (_, row_id) = Self::ensure_row_key(table_id, &key)?;
+            if !RowCodec::boolean_column_equals(&value, column, expected)? {
+                continue;
+            }
+            rows.push((row_id, RowCodec::decode_ordinals(&value, ordinals)?));
+        }
+        Ok(rows)
+    }
+
+    fn ensure_row_key(table_id: u32, key: &[u8]) -> Result<(u32, u64)> {
+        let (decoded, row_id) = KeyEncoder::decode_row_key(key)?;
+        if decoded != table_id {
+            return Err(StorageError::InvalidKeyFormat);
+        }
+        Ok((decoded, row_id))
+    }
+
     /// Scan all rows in the table.
     pub fn scan(&mut self) -> Result<TableScanIterator<'_>> {
         let prefix = KeyEncoder::table_prefix(self.table_id);
