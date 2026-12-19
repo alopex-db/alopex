@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import zipfile
 
 import linux_begin_pair as pair
 
@@ -30,6 +31,15 @@ class LinuxBeginPairTests(unittest.TestCase):
                 ],
             )
 
+    def test_wheel_metadata_must_match_source_package_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            wheel = Path(directory) / "distribution.whl"
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr("alopex.dist-info/METADATA", "Name: alopex\nVersion: 0.8.17\n")
+            pair.check_wheel_version(wheel, "0.8.17")
+            with self.assertRaisesRegex(ValueError, "distribution identity"):
+                pair.check_wheel_version(wheel, "0.8.18")
+
     def test_reject_rebuilt_baseline(self):
         with self.assertRaisesRegex(ValueError, "baseline build differs"):
             pair.prepare({}, "a" * 40, {"before": "0" * 64})
@@ -45,6 +55,19 @@ class LinuxBeginPairTests(unittest.TestCase):
                 budget=None,
                 deadline=0,
             )
+
+    def test_invalid_last_pair_stops_before_any_cell_runs(self):
+        for failure in ("cell order differs", "invalid staged manifest digest"):
+            cells = [dict(cell, assets_digest="a" * 64) for cell in pair.plan()]
+            if failure == "cell order differs":
+                cells[-2], cells[-1] = cells[-1], cells[-2]
+            else:
+                cells[-1]["assets_digest"] = "bad"
+            with self.subTest(failure=failure), self.assertRaisesRegex(ValueError, failure):
+                pair.execute_admitted_matrix(
+                    {"cells": cells}, {}, None, candidate=None,
+                    candidate_manifest_sha256=None, budget=None, deadline=0,
+                )
 
     def test_cell_cannot_change_the_qualified_environment(self):
         original = {
