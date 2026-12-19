@@ -554,14 +554,20 @@ RetAt(durable) ==
     IF (~cv /\ durable) \/ (~RReturnDurable /\ RConverge)
     THEN csAck' = acked /\ ret' = (IF cv THEN "conv" ELSE "close")
     ELSE UNCHANGED <<csAck, ret>>
-\* shipped D6: nothing changed since the chosen footer, which is durable: no write
+\* the durable manifest already names the current end as L, with nothing to re-base:
+\* converge() has nothing to write (R-CONV)
+CvSettled == man = manD /\ man.L = Len(contC) /\ man.inX = vlive /\ man.rw = 0 /\ man.rwF = Junk
+\* shipped D6: nothing changed since the chosen footer, which is durable: no write.
+\* converge() then writes nothing at all and returns here; close goes on to Drop's pruning
 CloseNoop ==
     /\ Flushed /\ baseFoot > 0 /\ baseFoot = Len(contC) /\ placed = {}
     /\ vlive = Ids(contC[baseFoot].live) /\ vlive = locX /\ contD = contC
-    /\ phase' = Ret /\ RetAt(TRUE)
+    /\ IF cv /\ RConverge /\ CvSettled
+       THEN /\ phase' = "run" /\ cv' = FALSE /\ csAck' = acked /\ ret' = "conv"
+       ELSE /\ phase' = Ret /\ RetAt(TRUE) /\ UNCHANGED cv
     /\ UNCHANGED <<alive, opened, nextTs, nextTab, acked, mem, pre, vlive, locX, baseFoot, flushSeq, fT, fTs, cmp,
                    tabItems, tabIng, sst, man, ckpt, wal, walVer, contC, contD, placed, kills, powers, opens, olds, recErr, clean,
-                   nameVars, unc, cv>>
+                   nameVars, unc>>
 \* R-A-APPEND: append, at the current end, every live table that is not in X.alopex
 AppSec ==
     /\ (Flushed \/ (alive /\ phase = "sec")) /\ baseFoot > 0
