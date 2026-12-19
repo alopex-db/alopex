@@ -10,6 +10,8 @@ Use cases fixed on 2026-12-16 before changing the selector or workflows.
 | UC-965-D | Maintainer composes a release candidate | Exact candidate source and all domain receipts | Run the full OS, compatibility, coverage and release qualification matrix once for the composed source | A short PR receipt never qualifies a release | Candidate aggregate rejects missing/partial jobs |
 | UC-965-E (2026-12-16) | Developer changes Rust, Nim or Python product source, tests or harnesses | Complete base/head diff, package producer inputs, and declared verification domains | Distinguish product behavior, test cases, harness and build inputs in each language; run the owner and affected consumers | A Cargo package root does not turn every contained test into product behavior, and Nim source can produce a shipped library even when excluded from a crate archive | Fixtures for Rust/Nim/Python source, tests, harnesses, manifests and mixed changes; exact domain receipt and job outcomes |
 | UC-965-F (2026-12-16) | Maintainer reviews a process-only main push | Actual before/after and declared domains | Run release/CI contracts and security as applicable, without Rust, Nim or Python product builds | A workflow path or the implementation language of a contract test cannot by itself select a native OS matrix | Reproduce #1020 main diff locally; hosted main push on the correction skips native product jobs |
+| UC-965-G (2026-12-18) | Developer records a local native verification receipt | Requested Rust toolchain, prepared host Nim/Nimble, exact source and profile | Record the compiler and parser tools used by the command, with a passing receipt only when requested and effective toolchains agree | A PATH executable may ignore `RUSTUP_TOOLCHAIN`; a parser probe using different variable names can attest the wrong binary. Fail closed before a passing receipt | Real tool identity check and injected wrong compiler/parser executable cases |
+| UC-965-H (2026-12-18) | Development CI owner evaluates native CLI artifact handoff and build reuse | Exact checkout tree, successful trusted producer job, target environment, build inputs, downloaded CLI bytes and evidence record | Upload the produced CLI on every supported OS; compare independent source/environment/digest expectations in observation mode; account for native and compatibility cost separately | A missing artifact or mismatch prevents reuse and selects normal verification. A PR merge ref or reduced job count alone cannot qualify a release or prove latency gain | Existing #1011 run artifacts and digest, local missing/mismatch fault cases, main integration jobs, baseline versus observed latency and runner time |
 
 ## Routing contract
 
@@ -133,3 +135,33 @@ contracts do not establish that claim and run once at their contract owner.
    correction's actual main push must show the owner contract jobs passing and
    unrelated product matrices skipped. A future eligible published-release
    integration remains #1019's separate positive reuse proof.
+
+## Native build handoff and cost observation (2026-12-18)
+
+The existing #1011 run `49494353895` attempt 3 succeeded and contains all
+three actual CLI files: macOS Mach-O arm64 (36,649,736 bytes), Linux ELF x86-64
+(46,800,576 bytes), and Windows PE x86-64 (43,317,248 bytes). The Linux file's
+SHA-256 is `7bcedcf2730fdf2069b6f1d4ff0c49ae2f6937bcf485a9844e2204139dccd711`,
+matching the separately downloaded build record. That record names the PR merge
+commit `f9fb7f0ab672c9b0584b24521d568fa697d4919c`; its tree is
+`88d4d8ee3c2c62523d4eae3960ecdef2f645bc4c`. The Linux producer was the
+successful Build job in attempt 1; the run's later attempt 3 success and the
+artifact's presence alone would not identify that producer. The observation
+command compares GitHub run, job, commit, and artifact API objects separately
+against the downloaded CLI and a locally checked Git tree. It does not select
+or skip a job. New main integration must establish its own exact-source result.
+
+The historical composed push `3d485497` used 15.9, 36.5, and 56.0 runner
+minutes for Linux, macOS, and Windows native Build respectively (108.4 total).
+Its separate Compatibility push used about 15.2 runner minutes across the six
+executed jobs; the workflow's wall time was about 7 hours because of queueing.
+The #1011 PR run's three native builds used 13.0, 28.1, and 88.6 runner
+minutes (129.7 total) under the older PR route. The process-only `859658f7`
+main push completed CI in about 4.6 minutes with product matrices skipped.
+These are different sources and routing regimes, so they account for cost but
+do not establish a same-source end-to-end latency reduction. Before changing
+build selection, compare a trusted successful producer, actual checkout tree,
+target and build command, and retrieved artifact digest under the same source
+and measure queue delay, critical-path latency, and runner time against a
+comparable normal-build run. Missing or mismatched evidence selects the normal
+build; candidate qualification retains its complete exact-source job set.
