@@ -62,6 +62,27 @@ def test_duplicate_column_does_not_hide_invalid_earlier_value():
     assert raised.value.code == "ALOPEX-PY203"
 
 
+def test_declared_scalar_values_follow_the_column_type():
+    assert _unwrap_sql_value(3, "INTEGER") == 3
+    assert type(_unwrap_sql_value(3, "INTEGER")) is int
+    assert _unwrap_sql_value(2**60, "BIGINT") == 2**60
+    assert _unwrap_sql_value(None, "TEXT") is None
+    assert _unwrap_sql_value("Null", "TEXT") == "Null"
+    assert _unwrap_sql_value(True, "BOOLEAN") is True
+    assert _unwrap_sql_value(0.1, "FLOAT") == 0.10000000149011612
+    assert _unwrap_sql_value(0.5, "DOUBLE") == 0.5
+    assert _rows_to_dicts(
+        ["id", "label"],
+        [[4, "Null"]],
+        ["INTEGER", "TEXT"],
+    ) == [{"id": 4, "label": "Null"}]
+    assert _unwrap_sql_value({"Integer": 1}, "TEXT") == 1
+    for wire in (True, 1.5, "x"):
+        with pytest.raises(AlopexError) as raised:
+            _unwrap_sql_value(wire, "INTEGER")
+        assert raised.value.code == "ALOPEX-PY203"
+
+
 def test_python_scalar_subclasses_keep_existing_fallback_contract():
     class IntValue(int):
         pass

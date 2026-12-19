@@ -15,9 +15,11 @@ D2  ``?`` placeholder expansion is *not* reimplemented here.  It calls the
     comment handling, NUL rejection, and literal rendering cannot drift between
     the two surfaces (a drift here would be an injection-shaped defect).
 D5  The server returns ``SqlValue`` in serde's externally tagged form
-    (``"Null"``, ``{"BigInt": 6}``, ...).  Unwrapping lives in exactly one place
-    (:func:`_unwrap_sql_value`) and refuses unknown tags instead of passing them
-    through silently.
+    (``"Null"``, ``{"BigInt": 6}``, ...).  This client also sends
+    ``Alopex-Sql-Values: scalar`` and, when the body says ``"values": "scalar"``,
+    accepts bare JSON scalars for the declared column type.  Unwrapping lives in
+    exactly one place (:func:`_unwrap_sql_value`) and refuses unknown tags
+    instead of passing them through silently.
 D6  The three-way return shape is decided from the flattened response fields in
     the same order as ``alopex-cli``: non-empty ``columns`` wins, then
     ``affected_rows``, then ``None``.
@@ -211,8 +213,18 @@ def _narrow_to_f32(value: float) -> float:
         ) from exc
 
 
-def _unwrap_sql_value(value: Any) -> Any:
-    """Turn one externally tagged ``SqlValue`` into the embedded Python value."""
+def _unwrap_sql_value(value: Any, type_name: Optional[str] = None) -> Any:
+    """Turn one ``SqlValue`` into the embedded Python value.
+
+    ``type_name`` is set only for a ``values: scalar`` cell. Tagged objects and
+    the unit variant ``"Null"`` keep the previous meaning when it is omitted.
+    """
+    if isinstance(value, dict):
+        return _unwrap_tagged_sql_value(value)
+    if value is None:
+        return None
+    if type_name is not None:
+        return _unwrap_declared_scalar(value, type_name)
     if isinstance(value, str):
         if value == "Null":
             return None
@@ -220,10 +232,12 @@ def _unwrap_sql_value(value: Any) -> Any:
             f"unknown SqlValue unit variant: {value!r} "
             "(the wire form is 'Null' or a single-key object)"
         )
-    if not isinstance(value, dict):
-        raise _protocol_error(
-            f"invalid SqlValue wire form: {type(value).__name__} ({value!r})"
-        )
+    raise _protocol_error(
+        f"invalid SqlValue wire form: {type(value).__name__} ({value!r})"
+    )
+
+
+def _unwrap_tagged_sql_value(value: Mapping[str, Any]) -> Any:
     if len(value) != 1:
         raise _protocol_error(f"SqlValue is not a single-key object: {value!r}")
     ((tag, inner),) = value.items()
@@ -262,6 +276,34 @@ def _unwrap_sql_value(value: Any) -> Any:
     return [_narrow_to_f32(_require_finite_number("Vector", item)) for item in inner]
 
 
+def _unwrap_declared_scalar(value: Any, type_name: str) -> Any:
+    """Accept one bare JSON scalar for a column type declared by the server."""
+    kind = type_name.split("(", 1)[0].strip().upper()
+    if kind == "DOUBLE PRECISION":
+        kind = "DOUBLE"
+    if kind in ("INTEGER", "BIGINT", "TIMESTAMP"):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise _protocol_error(
+                f"{type_name} scalar is not an integer: {value!r}"
+            )
+        return value
+    if kind == "BOOLEAN":
+        if not isinstance(value, bool):
+            raise _protocol_error(f"{type_name} scalar is not a bool: {value!r}")
+        return value
+    if kind in ("TEXT", "VARCHAR", "CHAR"):
+        if not isinstance(value, str):
+            raise _protocol_error(f"{type_name} scalar is not a string: {value!r}")
+        return value
+    if kind in ("FLOAT", "REAL"):
+        return _narrow_to_f32(_require_finite_number(kind, value))
+    if kind == "DOUBLE":
+        return _require_finite_number(kind, value)
+    raise _protocol_error(
+        f"bare SQL value is not valid for {type_name}: {value!r}"
+    )
+
+
 def _require_finite_number(tag: str, inner: Any) -> float:
     if inner is None:
         # serde_json encodes NaN / +-Inf as null, which erases which of the
@@ -290,7 +332,24 @@ def _column_names(body: Mapping[str, Any]) -> List[str]:
     return names
 
 
-def _rows_to_dicts(names: Sequence[str], rows: Any) -> List[Dict[str, Any]]:
+def _column_types(body: Mapping[str, Any]) -> List[Optional[str]]:
+    columns = body.get("columns")
+    if not isinstance(columns, list):
+        raise _protocol_error(f"'columns' is not a list: {columns!r}")
+    types: List[Optional[str]] = []
+    for column in columns:
+        if not isinstance(column, dict):
+            raise _protocol_error(f"invalid column descriptor: {column!r}")
+        data_type = column.get("data_type")
+        types.append(data_type if isinstance(data_type, str) else None)
+    return types
+
+
+def _rows_to_dicts(
+    names: Sequence[str],
+    rows: Any,
+    types: Optional[Sequence[Optional[str]]] = None,
+) -> List[Dict[str, Any]]:
     if rows is None:
         return []
     if not isinstance(rows, list):
@@ -304,11 +363,19 @@ def _rows_to_dicts(names: Sequence[str], rows: Any) -> List[Dict[str, Any]]:
                 f"row has {len(row)} value(s) but the result declares "
                 f"{len(names)} column(s): {row!r}"
             )
+        type_names: Sequence[Optional[str]] = (
+            types if types is not None else [None] * len(names)
+        )
+        if len(type_names) != len(names):
+            raise _protocol_error(
+                f"column types ({len(type_names)}) do not match column names "
+                f"({len(names)})"
+            )
         # Column order and last-wins duplicate handling match the embedded
         # PyDict::set_item loop in embedded/sql.rs::execution_result_to_py.
         record: Dict[str, Any] = {}
-        for name, value in zip(names, row):
-            record[name] = _unwrap_sql_value(value)
+        for name, value, type_name in zip(names, row, type_names):
+            record[name] = _unwrap_sql_value(value, type_name)
         out.append(record)
     return out
 
@@ -316,7 +383,8 @@ def _rows_to_dicts(names: Sequence[str], rows: Any) -> List[Dict[str, Any]]:
 def _result_from_body(body: Mapping[str, Any]) -> SqlResult:
     names = _column_names(body)
     if names:
-        return _rows_to_dicts(names, body.get("rows"))
+        types = _column_types(body) if body.get("values") == "scalar" else None
+        return _rows_to_dicts(names, body.get("rows"), types)
     affected = body.get("affected_rows")
     if affected is None:
         return None
@@ -523,6 +591,8 @@ class _HttpTransport:
         self._idle_reconnect_seconds = idle_reconnect_seconds
         self._lock = threading.RLock()
         self._conn: Optional[_http_client.HTTPConnection] = None
+        self._sock: Optional[socket.socket] = None
+        self._buf = bytearray()
         self._last_used = 0.0
         self._in_flight = False
 
@@ -557,6 +627,13 @@ class _HttpTransport:
             except Exception:
                 pass
             self._conn = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            self._sock = None
+        self._buf.clear()
 
     def _acquire(self, timeout: float) -> _http_client.HTTPConnection:
         if self._conn is not None:
@@ -601,6 +678,7 @@ class _HttpTransport:
         if body is not None:
             headers["Content-Type"] = "application/json"
         headers.setdefault("Accept", "application/json")
+        headers["Alopex-Sql-Values"] = "scalar"
         if not self._keep_alive:
             headers["Connection"] = "close"
         with self._lock:
@@ -615,6 +693,18 @@ class _HttpTransport:
                 self._in_flight = False
 
     def _send(
+        self,
+        method: str,
+        path: str,
+        body: Optional[bytes],
+        headers: Dict[str, str],
+        timeout: float,
+    ) -> Tuple[int, str]:
+        if self._target.scheme == "https":
+            return self._send_https(method, path, body, headers, timeout)
+        return self._send_plain(method, path, body, headers, timeout)
+
+    def _send_https(
         self,
         method: str,
         path: str,
@@ -671,6 +761,198 @@ class _HttpTransport:
             ERROR_CONNECT_FAILED,
             f"could not connect to {self._target.url}: {last}",
         )
+
+    def _acquire_plain(self, timeout: float) -> socket.socket:
+        if self._sock is not None:
+            idle = time.monotonic() - self._last_used
+            stale = self._idle_reconnect_seconds is not None and (
+                idle >= self._idle_reconnect_seconds
+            )
+            if stale:
+                self._drop()
+        if self._sock is None:
+            self._sock = socket.create_connection(
+                (self._target.host, self._target.port), timeout
+            )
+            self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._buf.clear()
+        self._sock.settimeout(timeout)
+        return self._sock
+
+    def _send_plain(
+        self,
+        method: str,
+        path: str,
+        body: Optional[bytes],
+        headers: Dict[str, str],
+        timeout: float,
+    ) -> Tuple[int, str]:
+        attempts = max(1, self._retries + 1)
+        last: Optional[BaseException] = None
+        for _ in range(attempts):
+            try:
+                sock = self._acquire_plain(timeout)
+            except (socket.timeout, TimeoutError) as exc:
+                self._drop()
+                raise _alopex_error(
+                    ERROR_TIMEOUT,
+                    f"connecting to {self._target.url} timed out after {timeout}s",
+                ) from exc
+            except OSError as exc:
+                self._drop()
+                last = exc
+                continue
+            wrote = False
+            try:
+                # Mark the exchange as sent before the first byte. A failure
+                # while writing must not retry, including a partial send (D13).
+                wrote = True
+                self._write_plain(sock, method, path, body, headers)
+                status, raw, should_close = self._read_plain(sock)
+            except (socket.timeout, TimeoutError) as exc:
+                self._drop()
+                raise _alopex_error(
+                    ERROR_TIMEOUT,
+                    f"{method} {path} timed out after {timeout}s "
+                    f"(server {self._target.url})",
+                ) from exc
+            except OSError as exc:
+                self._drop()
+                if not wrote:
+                    last = exc
+                    continue
+                raise _alopex_error(
+                    ERROR_CONNECT_FAILED,
+                    f"{method} {path} failed against {self._target.url} after the "
+                    f"request was sent; it was not retried because Alopex writes "
+                    f"are not idempotent: {exc}",
+                ) from exc
+            self._last_used = time.monotonic()
+            if should_close or not self._keep_alive:
+                self._drop()
+            return status, raw.decode("utf-8", errors="replace")
+        raise _alopex_error(
+            ERROR_CONNECT_FAILED,
+            f"could not connect to {self._target.url}: {last}",
+        )
+
+    def _write_plain(
+        self,
+        sock: socket.socket,
+        method: str,
+        path: str,
+        body: Optional[bytes],
+        headers: Dict[str, str],
+    ) -> None:
+        host = f"[{self._target.host}]" if ":" in self._target.host else self._target.host
+        if self._target.port != 80:
+            host = f"{host}:{self._target.port}"
+        lines = [f"{method} {path} HTTP/1.1", f"Host: {host}"]
+        for key, value in headers.items():
+            lines.append(f"{key}: {value}")
+        if body is not None:
+            lines.append(f"Content-Length: {len(body)}")
+        payload = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+        sock.sendall(payload)
+        if body:
+            sock.sendall(body)
+
+    def _read_plain(self, sock: socket.socket) -> Tuple[int, bytes, bool]:
+        header = self._read_until(sock, b"\r\n\r\n")
+        lines = header.split(b"\r\n")
+        if not lines or not lines[0]:
+            raise OSError("empty HTTP status line")
+        parts = lines[0].decode("latin-1").split(" ", 2)
+        if len(parts) < 2:
+            raise OSError(f"invalid HTTP status line: {lines[0]!r}")
+        try:
+            status = int(parts[1])
+        except ValueError as exc:
+            raise OSError(f"invalid HTTP status: {lines[0]!r}") from exc
+        headers: Dict[str, str] = {}
+        for line in lines[1:]:
+            if not line:
+                continue
+            name, sep, value = line.partition(b":")
+            if not sep:
+                raise OSError(f"invalid HTTP header: {line!r}")
+            headers[name.decode("latin-1").strip().lower()] = (
+                value.decode("latin-1").strip()
+            )
+        connection = headers.get("connection", "").lower()
+        should_close = "close" in connection or parts[0] == "HTTP/1.0" and (
+            "keep-alive" not in connection
+        )
+        if "chunked" in headers.get("transfer-encoding", "").lower():
+            raw = self._read_chunked(sock)
+        elif "content-length" in headers:
+            try:
+                length = int(headers["content-length"])
+            except ValueError as exc:
+                raise OSError("invalid Content-Length") from exc
+            raw = self._read_exact(sock, length)
+        else:
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                self._buf.extend(chunk)
+            raw = bytes(self._buf)
+            self._buf.clear()
+            should_close = True
+        return status, raw, should_close
+
+    def _read_until(self, sock: socket.socket, marker: bytes) -> bytes:
+        while marker not in self._buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise OSError("connection closed before the HTTP headers")
+            self._buf.extend(chunk)
+            if len(self._buf) > 1024 * 1024:
+                raise OSError("HTTP headers exceed 1 MiB")
+        index = self._buf.find(marker)
+        header = bytes(self._buf[:index])
+        del self._buf[: index + len(marker)]
+        return header
+
+    def _read_exact(self, sock: socket.socket, length: int) -> bytes:
+        while len(self._buf) < length:
+            chunk = sock.recv(max(4096, length - len(self._buf)))
+            if not chunk:
+                raise OSError("connection closed before the HTTP body")
+            self._buf.extend(chunk)
+        body = bytes(self._buf[:length])
+        del self._buf[:length]
+        return body
+
+    def _read_line(self, sock: socket.socket) -> bytes:
+        while b"\n" not in self._buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise OSError("connection closed during a chunked body")
+            self._buf.extend(chunk)
+        index = self._buf.find(b"\n")
+        line = bytes(self._buf[:index])
+        del self._buf[: index + 1]
+        return line[:-1] if line.endswith(b"\r") else line
+
+    def _read_chunked(self, sock: socket.socket) -> bytes:
+        chunks: List[bytes] = []
+        while True:
+            line = self._read_line(sock)
+            size_text = line.split(b";", 1)[0].strip()
+            try:
+                size = int(size_text, 16)
+            except ValueError as exc:
+                raise OSError(f"invalid chunk size: {line!r}") from exc
+            if size == 0:
+                while self._read_line(sock):
+                    pass
+                break
+            chunks.append(self._read_exact(sock, size))
+            if self._read_exact(sock, 2) != b"\r\n":
+                raise OSError("chunk is missing its trailing CRLF")
+        return b"".join(chunks)
 
 
 # ---------------------------------------------------------------------------

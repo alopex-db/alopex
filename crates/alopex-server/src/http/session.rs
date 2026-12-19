@@ -80,10 +80,8 @@ pub async fn distributed_read_owner(
 }
 
 async fn begin_session(state: Arc<ServerState>) -> Result<SessionBeginResponse> {
-    let session_id = state.session_manager.create_session().await?;
-    state.session_manager.begin_transaction(&session_id).await?;
-    let snapshot = state.session_manager.get_session(&session_id).await?;
-    let expires_at = chrono::DateTime::<chrono::Utc>::from(snapshot.expires_at);
+    let (session_id, expires_at) = state.session_manager.create_and_begin().await?;
+    let expires_at = chrono::DateTime::<chrono::Utc>::from(expires_at);
     Ok(SessionBeginResponse {
         session_id: session_id.to_string(),
         expires_at: expires_at.to_rfc3339(),

@@ -27,7 +27,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use bincode::Options;
 use futures::StreamExt;
-use serde::{Deserialize, Serialize};
+use serde::ser::{SerializeSeq, SerializeStruct};
+use serde::{Deserialize, Serialize, Serializer};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
@@ -81,6 +82,123 @@ pub struct SqlResponse {
     pub results: Vec<SqlResultResponse>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub routing_diagnostics: Vec<RoutingDiagnostics>,
+}
+
+fn wants_scalar_sql_values(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("alopex-sql-values")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("scalar"))
+}
+
+/// Opt-in response for `Alopex-Sql-Values: scalar`.
+///
+/// Flat columns, rows, and affected_rows stay. Row cells that have a bare JSON
+/// form are written that way. `results` keeps per-statement columns and
+/// affected_rows, and does not repeat the row payload. Callers that omit the
+/// header still receive the tagged `SqlResponse`.
+struct ScalarSqlResponse {
+    inner: SqlResponse,
+}
+
+impl ScalarSqlResponse {
+    fn new(mut inner: SqlResponse) -> Self {
+        for result in &mut inner.results {
+            result.rows.clear();
+        }
+        Self { inner }
+    }
+}
+
+struct ScalarValue<'a>(&'a alopex_sql::storage::SqlValue);
+
+impl Serialize for ScalarValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use alopex_sql::storage::SqlValue;
+        match self.0 {
+            SqlValue::Null => serializer.serialize_none(),
+            SqlValue::Boolean(value) => serializer.serialize_bool(*value),
+            SqlValue::Integer(value) => serializer.serialize_i32(*value),
+            SqlValue::BigInt(value) => serializer.serialize_i64(*value),
+            SqlValue::Float(value) => {
+                if !value.is_finite() {
+                    return Err(serde::ser::Error::custom("non-finite SQL float"));
+                }
+                serializer.serialize_f32(*value)
+            }
+            SqlValue::Double(value) => {
+                if !value.is_finite() {
+                    return Err(serde::ser::Error::custom("non-finite SQL float"));
+                }
+                serializer.serialize_f64(*value)
+            }
+            SqlValue::Text(value) => serializer.serialize_str(value),
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+struct ScalarRow<'a>(&'a [alopex_sql::storage::SqlValue]);
+
+impl Serialize for ScalarRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut row = serializer.serialize_seq(Some(self.0.len()))?;
+        for value in self.0 {
+            row.serialize_element(&ScalarValue(value))?;
+        }
+        row.end()
+    }
+}
+
+struct ScalarRows<'a>(&'a [Vec<alopex_sql::storage::SqlValue>]);
+
+impl Serialize for ScalarRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut rows = serializer.serialize_seq(Some(self.0.len()))?;
+        for row in self.0 {
+            rows.serialize_element(&ScalarRow(row))?;
+        }
+        rows.end()
+    }
+}
+
+struct ScalarStatement<'a>(&'a SqlResultResponse);
+
+impl Serialize for ScalarStatement<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut state = serializer.serialize_struct("SqlResult", 2)?;
+        state.serialize_field("columns", &self.0.columns)?;
+        state.serialize_field("affected_rows", &self.0.affected_rows)?;
+        state.end()
+    }
+}
+
+struct ScalarStatements<'a>(&'a [SqlResultResponse]);
+
+impl Serialize for ScalarStatements<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut results = serializer.serialize_seq(Some(self.0.len()))?;
+        for result in self.0 {
+            results.serialize_element(&ScalarStatement(result))?;
+        }
+        results.end()
+    }
+}
+
+impl Serialize for ScalarSqlResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let diagnostics = !self.inner.routing_diagnostics.is_empty();
+        let mut state = serializer.serialize_struct("SqlResponse", 5 + usize::from(diagnostics))?;
+        state.serialize_field("columns", &self.inner.last_result.columns)?;
+        state.serialize_field("rows", &ScalarRows(&self.inner.last_result.rows))?;
+        state.serialize_field("affected_rows", &self.inner.last_result.affected_rows)?;
+        state.serialize_field("results", &ScalarStatements(&self.inner.results))?;
+        state.serialize_field("values", "scalar")?;
+        if diagnostics {
+            state.serialize_field("routing_diagnostics", &self.inner.routing_diagnostics)?;
+        }
+        state.end()
+    }
 }
 
 /// Explicit remote-read entry point. The coordinator registration is kept
@@ -317,6 +435,7 @@ pub(crate) fn log_sql_inner_timing(trace_id: Option<Uuid>, stage: &'static str, 
 pub async fn handle(
     Extension(state): Extension<Arc<ServerState>>,
     Extension(ctx): Extension<RequestContext>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<SqlRequest>,
 ) -> Response {
     if request.sql.trim().is_empty() {
@@ -337,12 +456,23 @@ pub async fn handle(
     let response_started = Instant::now();
     let memory_policy = state.effective_memory_policy();
     let response = match result {
-        Ok(response) => json_response_with_output_limit(
-            response,
-            state.config.max_response_size,
-            &memory_policy,
-            &ctx,
-        ),
+        Ok(response) => {
+            if wants_scalar_sql_values(&headers) {
+                json_response_with_output_limit(
+                    ScalarSqlResponse::new(response),
+                    state.config.max_response_size,
+                    &memory_policy,
+                    &ctx,
+                )
+            } else {
+                json_response_with_output_limit(
+                    response,
+                    state.config.max_response_size,
+                    &memory_policy,
+                    &ctx,
+                )
+            }
+        }
         Err(err) => error_response(err, &ctx),
     };
     log_sql_timing(trace_id, "response_build", response_started.elapsed());
@@ -3054,6 +3184,66 @@ mod tests {
     use tracing_subscriber::prelude::*;
 
     #[test]
+    fn scalar_sql_response_writes_each_row_once_as_bare_json() {
+        use alopex_sql::storage::SqlValue;
+
+        let row = vec![
+            SqlValue::Integer(1),
+            SqlValue::Double(0.5),
+            SqlValue::Null,
+            SqlValue::Text("Null".into()),
+            SqlValue::Boolean(true),
+            SqlValue::Blob(vec![1, 2]),
+        ];
+        let response = SqlResponse {
+            last_result: SqlResultResponse {
+                columns: vec![ColumnInfoResponse {
+                    name: "id".into(),
+                    data_type: "INTEGER".into(),
+                }],
+                rows: vec![row.clone()],
+                affected_rows: None,
+            },
+            results: vec![SqlResultResponse {
+                columns: vec![ColumnInfoResponse {
+                    name: "id".into(),
+                    data_type: "INTEGER".into(),
+                }],
+                rows: vec![row],
+                affected_rows: None,
+            }],
+            routing_diagnostics: Vec::new(),
+        };
+        let json = serde_json::to_string(&ScalarSqlResponse::new(response)).unwrap();
+        assert!(json.contains("\"values\":\"scalar\""));
+        assert!(json.contains("[1,0.5,null,\"Null\",true,{\"Blob\":[1,2]}]"));
+        assert_eq!(json.matches("0.5").count(), 1);
+        assert!(!json.contains("\"Integer\""));
+        let tagged = SqlResponse {
+            last_result: SqlResultResponse {
+                columns: Vec::new(),
+                rows: vec![vec![SqlValue::Integer(1)]],
+                affected_rows: None,
+            },
+            results: Vec::new(),
+            routing_diagnostics: Vec::new(),
+        };
+        let tagged_json = serde_json::to_string(&tagged).unwrap();
+        assert!(tagged_json.contains("\"Integer\""));
+        assert!(!tagged_json.contains("\"values\""));
+        let non_finite = SqlResponse {
+            last_result: SqlResultResponse {
+                columns: Vec::new(),
+                rows: vec![vec![SqlValue::Double(f64::NAN)]],
+                affected_rows: None,
+            },
+            results: Vec::new(),
+            routing_diagnostics: Vec::new(),
+        };
+        assert!(serde_json::to_vec(&ScalarSqlResponse::new(non_finite)).is_err());
+    }
+
+    #[test]
     fn batch_effects_preserve_earlier_schema_and_write_statements() {
         let effects =
             SqlEffects::classify("CREATE TABLE t (id INT); INSERT INTO t VALUES (1); SELECT 1");
@@ -3438,6 +3628,7 @@ mod tests {
                 correlation_id: diagnostic_id.into(),
                 actor: None,
             }),
+            axum::http::HeaderMap::new(),
             Json(SqlRequest {
                 sql: sql.into(),
                 session_id: Some(session_id.to_string()),
@@ -3491,6 +3682,7 @@ mod tests {
                     correlation_id: correlation_id.into(),
                     actor: None,
                 }),
+                axum::http::HeaderMap::new(),
                 Json(SqlRequest {
                     sql: sql.into(),
                     session_id: Some(session_id.to_string()),
@@ -4272,6 +4464,7 @@ mod tests {
                 correlation_id: "non-session-fts-json".into(),
                 actor: None,
             }),
+            axum::http::HeaderMap::new(),
             Json(SqlRequest {
                 sql: "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1"
                     .into(),
@@ -4300,6 +4493,7 @@ mod tests {
                 correlation_id: "non-session-fts-stream".into(),
                 actor: None,
             }),
+            axum::http::HeaderMap::new(),
             Json(SqlRequest {
                 sql: "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1"
                     .into(),
@@ -4330,6 +4524,7 @@ mod tests {
                 correlation_id: "non-session-fts-stream-owned-cursor".into(),
                 actor: None,
             }),
+            axum::http::HeaderMap::new(),
             Json(SqlRequest {
                 sql: "SELECT row_id FROM FTS_SEARCH('docs','body','token') ORDER BY rank DESC LIMIT 1"
                     .into(),
