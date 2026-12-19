@@ -162,7 +162,7 @@ impl<T: Send + 'static> Future for ResumeOnCancel<T> {
 impl<T: Send + 'static> Drop for ResumeOnCancel<T> {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            let _ = self.handle.spawn(inner);
+            drop(self.handle.spawn(inner));
         }
     }
 }
