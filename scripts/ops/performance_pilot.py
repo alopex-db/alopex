@@ -645,7 +645,7 @@ def run_begin(public, work):
         subject = subjects[cell["subject"]]
         cell_dir = work / "cells" / cell["id"]
         cell_dir.mkdir(parents=True)
-        database = cell_dir / "items.db"
+        database = cell_dir / "db.alopex"
         _probe(subject["python"], probe, database, cell["rows"], cell["indexes"], "seed",
                "rw", "noop", 1, subject["library"])
         operations = []
