@@ -258,20 +258,37 @@ def probe_loopback():
         probe.bind(("127.0.0.1", 0))
 
 
+CANDIDATE_EXPECTATION_PATCHES = (
+    HERE / "1012-candidate-expectations.patch",
+    HERE / "712-candidate-expectations.patch",
+)
+
+
 @contextmanager
 def candidate_expectations(source, enabled):
-    """Apply the two #1012 expectations only while probing the candidate wheel."""
+    """Apply candidate-only expectation patches while probing the candidate wheel.
+
+    The #1012 patch adjusts two DataFrame results. The #712 patch adjusts the
+    remote session tests to a client-minted id and a begin that waits for the
+    first statement. The archived 0.8.15 tests stay unchanged for the old wheel.
+    """
     if not enabled:
         yield None
         return
-    patch = HERE / "1012-candidate-expectations.patch"
     env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(source.resolve().parent))
     command = ["git", "apply", "--no-index"]
-    subprocess.run([*command, str(patch)], cwd=source, env=env, check=True)
+    for patch in CANDIDATE_EXPECTATION_PATCHES:
+        subprocess.run([*command, str(patch)], cwd=source, env=env, check=True)
+    digest = hashlib.sha256()
+    for patch in CANDIDATE_EXPECTATION_PATCHES:
+        digest.update(patch.read_bytes())
     try:
-        yield hashlib.sha256(patch.read_bytes()).hexdigest()
+        yield digest.hexdigest()
     finally:
-        subprocess.run([*command, "--reverse", str(patch)], cwd=source, env=env, check=True)
+        for patch in reversed(CANDIDATE_EXPECTATION_PATCHES):
+            subprocess.run(
+                [*command, "--reverse", str(patch)], cwd=source, env=env, check=True
+            )
 
 
 def replay(source, report, *, candidate=False):
