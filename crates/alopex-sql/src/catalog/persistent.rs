@@ -994,6 +994,15 @@ impl CatalogOverlay {
             || !self.dropped_indexes.is_empty()
     }
 
+    /// Whether publication adds or removes catalog objects.
+    pub fn has_changes(&self) -> bool {
+        self.has_deletions()
+            || !self.added_catalogs.is_empty()
+            || !self.added_namespaces.is_empty()
+            || !self.added_tables.is_empty()
+            || !self.added_indexes.is_empty()
+    }
+
     pub fn add_catalog(&mut self, meta: CatalogMeta) {
         self.dropped_catalogs.remove(&meta.name);
         self.added_catalogs.insert(meta.name.clone(), meta);

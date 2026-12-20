@@ -3,7 +3,7 @@
 use crate::async_runtime::{BoxFuture, BoxStream};
 use crate::error::{Error, Result};
 use crate::kv::async_kv::{AsyncKVStore, AsyncKVTransaction};
-use crate::kv::async_kv::{WorkerTask, WorkerTaskResult};
+use crate::kv::async_kv::{FinishingWorkerTask, WorkerFinish, WorkerTask, WorkerTaskResult};
 use crate::kv::{KVStore, KVTransaction, KeySearchCancellation, KeySearchPage, KeySearchRequest};
 use crate::types::{Key, TxnMode, Value};
 use core::pin::Pin;
@@ -129,6 +129,90 @@ impl<S> AsyncKVStoreAdapter<S> {
                 Ok(Err(err)) => Err(err),
                 Err(_) => Err(Error::TxnClosed),
             }
+        })
+    }
+
+    /// Begins, runs, and commits or rolls back on one parked worker command.
+    ///
+    /// The task must not finish the transaction itself. The worker applies the
+    /// returned [`WorkerFinish`] and parks the thread only when that finish
+    /// succeeds.
+    pub fn autocommit_worker_task<'a>(
+        &'a self,
+        mode: TxnMode,
+        task: FinishingWorkerTask,
+    ) -> BoxFuture<'a, Result<WorkerTaskResult>>
+    where
+        S: KVStore + Send + Sync + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        let idle = Arc::clone(&self.idle);
+        let release_delay = self.release_delay;
+        Box::pin(async move {
+            let mut task = Some(task);
+            if let Some(worker) = pop_idle_worker(&idle) {
+                if worker.sender.is_closed() {
+                    drop(worker.sender);
+                    worker.done.wait();
+                } else {
+                    let sender = worker.sender.clone();
+                    let response = match sender.reserve().await {
+                        Ok(permit) => {
+                            let (respond_to, response) = tokio::sync::oneshot::channel();
+                            permit.send(Command::Autocommit {
+                                mode,
+                                task: task.take().expect("autocommit task"),
+                                respond_to,
+                            });
+                            Some(response)
+                        }
+                        Err(_) => None,
+                    };
+                    drop(sender);
+                    if let Some(response) = response {
+                        let result = response.await.map_err(|_| Error::TxnClosed)?;
+                        if result.is_ok() {
+                            park_worker(Some(idle), worker.sender, Some(worker.done));
+                        } else {
+                            drop(worker.sender);
+                            worker.done.wait();
+                        }
+                        return result;
+                    }
+                    drop(worker.sender);
+                    worker.done.wait();
+                }
+            }
+            let task = task.take().expect("autocommit task");
+            let (command_tx, command_rx) = tokio::sync::mpsc::channel(32);
+            let done = WorkerDone::new();
+            let guard = WorkerDoneGuard(Arc::clone(&done));
+            let held_store = Arc::clone(&store);
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                run_worker_parked(held_store, command_rx);
+                if !release_delay.is_zero() {
+                    std::thread::sleep(release_delay);
+                }
+                drop(store);
+            });
+            let (respond_to, response) = tokio::sync::oneshot::channel();
+            command_tx
+                .send(Command::Autocommit {
+                    mode,
+                    task,
+                    respond_to,
+                })
+                .await
+                .map_err(|_| Error::TxnClosed)?;
+            let result = response.await.map_err(|_| Error::TxnClosed)?;
+            if result.is_ok() {
+                park_worker(Some(idle), command_tx, Some(done));
+            } else {
+                drop(command_tx);
+                done.wait();
+            }
+            result
         })
     }
 }
@@ -356,6 +440,12 @@ enum Command {
         mode: TxnMode,
         ready: tokio::sync::oneshot::Sender<Result<()>>,
     },
+    /// Begin, run, and finish without an open transaction on the worker.
+    Autocommit {
+        mode: TxnMode,
+        task: FinishingWorkerTask,
+        respond_to: tokio::sync::oneshot::Sender<Result<WorkerTaskResult>>,
+    },
 }
 
 fn finish_worker(
@@ -424,6 +514,80 @@ fn park_worker(
     let mut pool = idle.lock().expect("idle worker pool poisoned");
     if pool.len() < IDLE_WORKER_CAP {
         pool.push(ParkedWorker { sender, done });
+    }
+}
+
+fn pop_idle_worker(idle: &IdleWorkers) -> Option<ParkedWorker> {
+    idle.lock().expect("idle worker pool poisoned").pop()
+}
+
+fn run_autocommit<S>(
+    store: &S,
+    mode: TxnMode,
+    task: FinishingWorkerTask,
+    respond_to: tokio::sync::oneshot::Sender<Result<WorkerTaskResult>>,
+) -> bool
+where
+    S: KVStore,
+{
+    let mut txn = match store.begin(mode) {
+        Ok(txn) => txn,
+        Err(err) => {
+            let _ = respond_to.send(Err(err));
+            return false;
+        }
+    };
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| task(&mut txn)));
+    match caught {
+        Err(_) => {
+            let _ = txn.rollback_self();
+            let _ = respond_to.send(Err(Error::TxnClosed));
+            false
+        }
+        Ok((WorkerFinish::Commit, result)) => match txn.commit_self() {
+            Ok(()) => {
+                let _ = respond_to.send(Ok(result));
+                true
+            }
+            Err(err) => {
+                let _ = respond_to.send(Err(err));
+                false
+            }
+        },
+        Ok((WorkerFinish::Rollback, result)) => match txn.rollback_self() {
+            Ok(()) => {
+                let _ = respond_to.send(Ok(result));
+                true
+            }
+            Err(err) => {
+                let _ = respond_to.send(Err(err));
+                false
+            }
+        },
+    }
+}
+
+fn run_worker_parked<S>(store: Arc<S>, mut command_rx: tokio::sync::mpsc::Receiver<Command>)
+where
+    S: KVStore,
+{
+    while let Some(command) = command_rx.blocking_recv() {
+        match command {
+            Command::Recycle { mode, ready } => {
+                run_worker(store, mode, command_rx, ready);
+                return;
+            }
+            Command::Autocommit {
+                mode,
+                task,
+                respond_to,
+            } => {
+                if !run_autocommit(store.as_ref(), mode, task, respond_to) {
+                    return;
+                }
+            }
+            _ => return,
+        }
     }
 }
 
@@ -559,6 +723,11 @@ fn run_worker<S>(
                     fatal = true;
                     break;
                 }
+                Command::Autocommit { respond_to, .. } => {
+                    let _ = respond_to.send(Err(Error::TxnClosed));
+                    fatal = true;
+                    break;
+                }
             }
         }
         if fatal || !ended {
@@ -567,12 +736,24 @@ fn run_worker<S>(
             }
             return;
         }
-        match command_rx.blocking_recv() {
-            Some(Command::Recycle { mode: next, ready }) => {
-                mode = next;
-                ready_tx = Some(ready);
+        loop {
+            match command_rx.blocking_recv() {
+                Some(Command::Recycle { mode: next, ready }) => {
+                    mode = next;
+                    ready_tx = Some(ready);
+                    break;
+                }
+                Some(Command::Autocommit {
+                    mode: auto_mode,
+                    task,
+                    respond_to,
+                }) => {
+                    if !run_autocommit(store.as_ref(), auto_mode, task, respond_to) {
+                        return;
+                    }
+                }
+                _ => return,
             }
-            _ => return,
         }
     }
 }
@@ -912,5 +1093,51 @@ mod tests {
             .await
             .expect("worker exits")
             .expect("worker");
+    }
+
+    #[tokio::test]
+    async fn autocommit_reuses_one_thread_and_persists_only_commits() {
+        let store = AsyncKVStoreAdapter::new(crate::kv::memory::MemoryKV::new());
+        let first = store
+            .autocommit_worker_task(
+                TxnMode::ReadWrite,
+                Box::new(|txn| {
+                    txn.put(b"a".to_vec(), b"1".to_vec()).expect("put");
+                    (WorkerFinish::Commit, Box::new(std::thread::current().id()))
+                }),
+            )
+            .await
+            .expect("commit autocommit");
+        let first_id = first
+            .downcast::<std::thread::ThreadId>()
+            .expect("thread id");
+        let second = store
+            .autocommit_worker_task(
+                TxnMode::ReadWrite,
+                Box::new(|txn| {
+                    txn.put(b"b".to_vec(), b"2".to_vec()).expect("put");
+                    (
+                        WorkerFinish::Rollback,
+                        Box::new(std::thread::current().id()),
+                    )
+                }),
+            )
+            .await
+            .expect("rollback autocommit");
+        let second_id = second
+            .downcast::<std::thread::ThreadId>()
+            .expect("thread id");
+        assert_eq!(*first_id, *second_id);
+
+        let reader = store
+            .begin_async_with_mode(TxnMode::ReadOnly)
+            .await
+            .expect("read");
+        assert_eq!(
+            reader.async_get(b"a").await.expect("get a").as_deref(),
+            Some(b"1".as_slice())
+        );
+        assert_eq!(reader.async_get(b"b").await.expect("get b"), None);
+        reader.async_rollback().await.expect("rollback");
     }
 }

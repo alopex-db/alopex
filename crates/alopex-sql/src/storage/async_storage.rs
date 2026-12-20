@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use uuid::Uuid;
 
 use alopex_core::async_runtime::{BoxFuture, BoxStream, MaybeSend};
-use alopex_core::kv::async_kv::AsyncKVTransaction;
+use alopex_core::kv::async_adapter::AsyncKVStoreAdapter;
+use alopex_core::kv::async_kv::{AsyncKVTransaction, WorkerFinish};
 use alopex_core::kv::{
     KVStore, KVTransaction, KeySearchCancellation, KeySearchPage, KeySearchRequest,
 };
@@ -881,6 +883,115 @@ where
                     })
                 })
         })
+    }
+}
+
+/// Outcome of one begin/execute/finish worker command.
+pub enum OneRoundAutocommit {
+    /// The worker committed or rolled back before the caller cancelled it.
+    Finished(ExecResult<Vec<ExecutionResult>>),
+    /// The cancel flag was set before commit, and the worker rolled back.
+    Cancelled,
+}
+
+/// Plan SQL for routing without opening a KV transaction.
+pub fn plan_statements_for_routing(
+    catalog: &Arc<RwLock<dyn Catalog + Send + Sync>>,
+    sql: &str,
+    memory: Option<&MemoryPolicy>,
+    copy_security: Option<&bulk::CopySecurityConfig>,
+) -> ExecResult<Vec<PlannedStatement>> {
+    let catalog_id = Arc::as_ptr(catalog) as *const () as usize;
+    let guard = catalog.read().expect("catalog lock poisoned");
+    super::plan_cache::plan_with_cache(catalog_id, sql, copy_security, memory, &*guard)
+}
+
+/// Cancel flag and optional diagnostic id for one autocommit worker command.
+pub struct OneRoundControl {
+    /// Diagnostic correlation, when stage timing is enabled.
+    pub trace_id: Option<Uuid>,
+    /// Set when the deadline expires after the worker command has started.
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Execute already planned statements and finish them on one worker command.
+pub async fn autocommit_planned_statements<S>(
+    store: &AsyncKVStoreAdapter<S>,
+    catalog: Arc<RwLock<dyn Catalog + Send + Sync>>,
+    plans: Vec<LogicalPlan>,
+    mode: TxnMode,
+    memory_policy: Option<MemoryPolicy>,
+    copy_security: Option<bulk::CopySecurityConfig>,
+    control: OneRoundControl,
+) -> ExecResult<OneRoundAutocommit>
+where
+    S: KVStore + Send + Sync + 'static,
+{
+    let OneRoundControl { trace_id, cancel } = control;
+    let read_security = copy_security.clone();
+    let copy_for_worker = read_security.clone().unwrap_or_default();
+    let dispatch_started = trace_id.map(|_| Instant::now());
+    let response = store
+        .autocommit_worker_task(
+            mode,
+            Box::new(move |raw| {
+                let _diagnostic_guard = trace_id.map(|id| DiagnosticTraceGuard::enter(Some(id)));
+                if trace_id.is_some() {
+                    log_diagnostic_stage("worker_dispatch", dispatch_started);
+                }
+                let mut worker = WorkerSqlTransaction::<WorkerStore<'_>>::from_inner(
+                    WorkerTransaction { raw },
+                    mode,
+                    HashMap::new(),
+                    memory_policy,
+                );
+                let result = run_worker_query(
+                    &mut worker,
+                    &catalog,
+                    WorkerQuery::Plans(plans),
+                    mode,
+                    &copy_for_worker,
+                    read_security.as_ref(),
+                );
+                let (finish, outcome) = if cancel.load(Ordering::Acquire) {
+                    let _ = worker.rollback_hnsw();
+                    (WorkerFinish::Rollback, OneRoundAutocommit::Cancelled)
+                } else {
+                    match result {
+                        Ok(rows) => match worker.commit_hnsw() {
+                            Ok(()) => {
+                                (WorkerFinish::Commit, OneRoundAutocommit::Finished(Ok(rows)))
+                            }
+                            Err(error) => {
+                                let _ = worker.rollback_hnsw();
+                                (
+                                    WorkerFinish::Rollback,
+                                    OneRoundAutocommit::Finished(Err(ExecutorError::Storage(
+                                        error,
+                                    ))),
+                                )
+                            }
+                        },
+                        Err(error) => {
+                            let _ = worker.rollback_hnsw();
+                            (
+                                WorkerFinish::Rollback,
+                                OneRoundAutocommit::Finished(Err(error)),
+                            )
+                        }
+                    }
+                };
+                (finish, Box::new(outcome))
+            }),
+        )
+        .await
+        .map_err(|error| ExecutorError::Storage(StorageError::from(error)))?;
+    match response.downcast::<OneRoundAutocommit>() {
+        Ok(outcome) => Ok(*outcome),
+        Err(_) => Err(ExecutorError::InvalidOperation {
+            operation: "autocommit".into(),
+            reason: "invalid transaction worker response".into(),
+        }),
     }
 }
 
