@@ -1,0 +1,16 @@
+# FM-SQL-SKETCH-001 inventory
+
+- Purpose: verify, at design time for alopex-db/alopex#1042 R6, that merging partial sketch states across ranges in a distributed read gives the state built from the table at the read fence, under failover, repeated delivery and failed ranges, for both merge classes of the design study
+- Design source: alopex-db/docs `design/probabilistic-sketch-implementation-study.md` §4.4 and §7.1, rules R-COVER, R-FENCE, R-RANGE-ONCE, R-ALL-RANGES, R-FAIL-CLOSED (same names in the model; R-COVER is switched by the `Owner` fixture, the other four by one constant each)
+- Precedents the actions copy (the shipped v0.8 distributed read, alopex@dd48f16): the planner's complete, non-overlapping range coverage (`crates/alopex-cluster/src/distributed_read/planner.rs`, `IncompleteOrOverlappingCoverage`), the immutable `ReadFence` shared by every target and `compatible_failover` (same file L52-L106), the assembler's one input per expected range (`crates/alopex-sql/src/distributed_read/assembler.rs` L325-L342, `DuplicateRange`), and `prepare`, which needs every expected range and discards everything on an error (same file L344-L362); the merge classes follow docs#61 `01-techniques.md` §0 (lossless merge versus fully mergeable)
+- Target implementation: none yet; the sketch functions of #1042 start after the design review
+- Invariants: `TypeOK`, `UnionExact` (union class: HLL, CPC ICON, MinHash, Bloom), `CountExact` (additive class: KLL, REQ, Count-Min, top-K, reservoir; the count of rows the state summarizes, which KLL's error bound is relative to), `FailedNoResult`
+- Tool: TLA+ (TLC v1.7.4 as pinned in `.github/workflows/ci.yml`), because the question is about the order of commits, replication, fence issue, attempts, failover, repeated delivery and prepare
+- Model/config: `formal/tla/sql/SketchPartialMerge.tla` with `SketchPartialMerge.cfg` (every rule on, both classes) and `SketchPartialMergeUnionOnly.cfg` (R-RANGE-ONCE and R-COVER off, union class only: shows that the union class does not rely on them, so only the additive class needs them)
+- Rule ablations: `formal/tla/sql/unsafe/SketchPartialMerge_*.cfg`, 5 configs, one rule off each; each must give a counterexample
+- Scenario: `formal/scenarios/FM-SQL-SKETCH-001.md`
+- Verification: `java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4 -config <cfg> SketchPartialMerge.tla` from `formal/tla/sql`; ablations with `-workers 1`
+- Evidence: `formal/evidence/FM-SQL-SKETCH-001_20261220_summary.md`
+- Status: draft (design stage; becomes active when the implementation lands and the scenario table names its tests)
+- Change policy: change the model in the same change as the rules in the design study, keep the rule names the same in both, reproduce a reported hole as a counterexample before changing a rule, and rerun every config including the ablations
+- Not covered: the bytes of a sketch, its accuracy and the error bound itself (implementation tests); precision mismatch between states; the retry of a whole query with a new assembler (a fresh state); cancellation; the coordinator's memory budget; more than two ranges, two replicas, three rows, three commits, two attempts per range and two accepted inputs per range; liveness
