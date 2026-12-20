@@ -269,10 +269,14 @@ impl AlopexService for AlopexServiceImpl {
             correlation_id: ctx.correlation_id.clone(),
             actor: ctx.actor.clone(),
         };
-        let result =
-            crate::http::sql::execute_non_streaming(self.state.clone(), &http_request, &http_ctx)
-                .await
-                .map_err(|err| map_status(err, &ctx.correlation_id))?;
+        let result = crate::http::sql::execute_non_streaming(
+            self.state.clone(),
+            &http_request,
+            &http_ctx,
+            false,
+        )
+        .await
+        .map_err(|err| map_status(err, &ctx.correlation_id))?;
 
         // Each statement is represented by one result-set message. This keeps
         // empty result sets and DDL/DML status results observable, while also

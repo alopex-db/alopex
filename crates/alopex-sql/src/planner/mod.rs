@@ -792,7 +792,7 @@ pub(crate) fn plan_sql_for_routing_with_read_options<C: Catalog + ?Sized>(
     sql: &str,
     copy_security: Option<&crate::executor::bulk::CopySecurityConfig>,
     memory: Option<&crate::executor::MemoryPolicy>,
-) -> Result<Vec<PlannedStatement>, crate::executor::ExecutorError> {
+) -> Result<(Vec<PlannedStatement>, Vec<String>), crate::executor::ExecutorError> {
     let routing_error = |error: SqlError| crate::executor::ExecutorError::InvalidOperation {
         operation: "async_plan_for_routing".into(),
         reason: error.to_string(),
@@ -802,28 +802,31 @@ pub(crate) fn plan_sql_for_routing_with_read_options<C: Catalog + ?Sized>(
     if let Some(planned) = plan_table_name_batch(catalog, &statements)
         .map_err(|error| routing_error(SqlError::from(error)))?
     {
-        return Ok(planned);
+        return Ok((planned, Vec::new()));
     }
-    statements
-        .iter()
-        .map(|statement| {
-            let planner = match copy_security {
-                Some(config) => Planner::with_copy_security(catalog, config.clone()),
-                None => Planner::new(catalog),
-            }
-            .with_memory_policy(memory);
-            let plan = planner.plan(statement).map_err(|error| match error {
-                PlannerError::ResourceExhausted { .. } => error.into(),
-                other => routing_error(SqlError::from(other)),
-            })?;
-            let routing_input = routing_input_for_plan(statement, &plan)
-                .map_err(|error| routing_error(SqlError::from(error)))?;
-            Ok(PlannedStatement {
-                plan,
-                routing_input,
-            })
-        })
-        .collect()
+    let mut plans = Vec::with_capacity(statements.len());
+    let mut views = Vec::new();
+    for statement in &statements {
+        let planner = match copy_security {
+            Some(config) => Planner::with_copy_security(catalog, config.clone()),
+            None => Planner::new(catalog),
+        }
+        .with_memory_policy(memory);
+        let plan = planner.plan(statement).map_err(|error| match error {
+            PlannerError::ResourceExhausted { .. } => error.into(),
+            other => routing_error(SqlError::from(other)),
+        })?;
+        views.extend(planner.expanded_view_names());
+        let routing_input = routing_input_for_plan(statement, &plan)
+            .map_err(|error| routing_error(SqlError::from(error)))?;
+        plans.push(PlannedStatement {
+            plan,
+            routing_input,
+        });
+    }
+    views.sort();
+    views.dedup();
+    Ok((plans, views))
 }
 
 /// Plan a parsed statement without executing it, returning SQL-owned routing input.
@@ -1549,6 +1552,11 @@ pub struct Planner<'a, C: Catalog + ?Sized> {
     type_checker: TypeChecker<'a, C>,
     copy_security: Option<crate::executor::bulk::CopySecurityConfig>,
     read_memory_limit: Option<u64>,
+    /// Views inlined into this plan. The plan itself names only the base
+    /// tables, so a cache that fingerprints those tables would keep serving
+    /// the expanded plan after the view is rolled back or dropped.
+    #[cfg(feature = "tokio")]
+    expanded_views: std::cell::RefCell<Vec<String>>,
 }
 
 impl<'a, C: Catalog + ?Sized> Planner<'a, C> {
@@ -1560,6 +1568,8 @@ impl<'a, C: Catalog + ?Sized> Planner<'a, C> {
             type_checker: TypeChecker::new(catalog),
             copy_security: None,
             read_memory_limit: None,
+            #[cfg(feature = "tokio")]
+            expanded_views: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -1574,6 +1584,7 @@ impl<'a, C: Catalog + ?Sized> Planner<'a, C> {
             type_checker: TypeChecker::new(catalog),
             copy_security: Some(copy_security),
             read_memory_limit: None,
+            expanded_views: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -1585,6 +1596,8 @@ impl<'a, C: Catalog + ?Sized> Planner<'a, C> {
             type_checker: TypeChecker::new(catalog).with_parameters(parameters),
             copy_security: None,
             read_memory_limit: None,
+            #[cfg(feature = "tokio")]
+            expanded_views: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -1595,6 +1608,15 @@ impl<'a, C: Catalog + ?Sized> Planner<'a, C> {
     ) -> Self {
         self.read_memory_limit = memory.and_then(crate::executor::MemoryPolicy::limit_bytes);
         self
+    }
+
+    /// Catalog names of views inlined by the most recent [`Planner::plan`] call.
+    #[cfg(feature = "tokio")]
+    pub(crate) fn expanded_view_names(&self) -> Vec<String> {
+        let mut names = self.expanded_views.borrow().clone();
+        names.sort();
+        names.dedup();
+        names
     }
 
     /// Plan a SQL statement.
@@ -3921,6 +3943,8 @@ impl<'a, C: Catalog + ?Sized> Planner<'a, C> {
                 }
                 let table = self.name_resolver.resolve_table(name, *span)?.clone();
                 if table.table_type == TableType::View {
+                    #[cfg(feature = "tokio")]
+                    self.expanded_views.borrow_mut().push(table.name.clone());
                     let definition = table
                         .properties
                         .get(crate::catalog::VIEW_DEFINITION_PROPERTY)

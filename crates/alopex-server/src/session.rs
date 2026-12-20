@@ -573,22 +573,38 @@ impl SessionManager {
     /// failure therefore leaves no session behind, and `/session/begin` does
     /// not look the session up again after starting it.
     pub async fn create_and_begin(&self) -> Result<(SessionId, SystemTime)> {
+        self.create_and_begin_with_id(SessionId::new()).await
+    }
+
+    /// Open a transaction session under a caller-chosen id.
+    ///
+    /// The id is the one the Python client minted in `begin()` so the first
+    /// statement can create the session without a separate round trip. An id
+    /// that is already present is rejected and the unused transaction is
+    /// rolled back; the existing session stays as it was.
+    pub async fn create_and_begin_with_id(&self, id: SessionId) -> Result<(SessionId, SystemTime)> {
         let txn = (self.txn_factory)().await?;
         let now = SystemTime::now();
-        let id = SessionId::new();
         let expires_at = now + self.config.ttl;
-        self.sessions.insert(
-            id.clone(),
-            Session {
-                id: id.clone(),
-                authenticated_subject: None,
-                txn_handle: Some(TxnHandle::new(txn)),
-                created_at: now,
-                last_active: now,
-                expires_at,
-                state: SessionState::InTransaction,
-            },
-        );
+        let mut displaced = None;
+        match self.sessions.entry(id.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => displaced = Some(txn),
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                slot.insert(Session {
+                    id: id.clone(),
+                    authenticated_subject: None,
+                    txn_handle: Some(TxnHandle::new(txn)),
+                    created_at: now,
+                    last_active: now,
+                    expires_at,
+                    state: SessionState::InTransaction,
+                });
+            }
+        }
+        if let Some(txn) = displaced {
+            let _ = txn.rollback_boxed().await;
+            return Err(ServerError::Conflict("session id already exists".into()));
+        }
         Ok((id, expires_at))
     }
 
@@ -903,6 +919,18 @@ mod tests {
         assert!(snapshot.has_transaction);
         assert_eq!(snapshot.state, SessionState::InTransaction);
         assert!(expires_at > SystemTime::now());
+
+        let chosen = SessionId::new();
+        let (adopted, _) = manager
+            .create_and_begin_with_id(chosen.clone())
+            .await
+            .unwrap();
+        assert_eq!(adopted, chosen);
+        assert!(manager.get_session(&chosen).await.unwrap().has_transaction);
+
+        let conflict = manager.create_and_begin_with_id(chosen).await.unwrap_err();
+        assert!(matches!(conflict, ServerError::Conflict(_)));
+        assert!(manager.get_session(&adopted).await.unwrap().has_transaction);
     }
 
     #[tokio::test]

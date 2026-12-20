@@ -135,6 +135,19 @@ def test_duplicate_integer_double_names_keep_the_last_value():
     assert _rows_to_dicts(["v", "v"], [[1, 0.5]], ["INTEGER", "DOUBLE"]) == [{"v": 0.5}]
 
 
+def test_integer_double_subclass_rows_keep_the_scalar_fallback():
+    class IntValue(int):
+        pass
+
+    rows = _rows_to_dicts(
+        ["id", "value"],
+        [[IntValue(3), 1.5]],
+        ["INTEGER", "DOUBLE"],
+    )
+    assert rows == [{"id": IntValue(3), "value": 1.5}]
+    assert type(rows[0]["id"]) is IntValue
+
+
 def test_python_scalar_subclasses_keep_existing_fallback_contract():
     class IntValue(int):
         pass

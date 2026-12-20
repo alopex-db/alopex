@@ -409,10 +409,21 @@ def _rows_to_dicts(
         # Column order and last-wins duplicate handling match the embedded
         # PyDict::set_item loop in embedded/sql.rs::execution_result_to_py.
         if fast_pair:
-            record = {
-                names[0]: _unwrap_scalar_kind(row[0], types[0] or "INTEGER", "INTEGER"),
-                names[1]: _unwrap_scalar_kind(row[1], types[1] or "DOUBLE", "DOUBLE"),
-            }
+            left = row[0]
+            right = row[1]
+            # Builtin int/float skip the per-cell kind walk. bool is its own
+            # type, so it still falls through and raises. Subclasses, None,
+            # and tagged objects keep the existing unwrapper. A JSON integer
+            # in a DOUBLE column becomes a float.
+            if type(left) is int and type(right) is float:
+                record = {names[0]: left, names[1]: right}
+            elif type(left) is int and type(right) is int:
+                record = {names[0]: left, names[1]: float(right)}
+            else:
+                record = {
+                    names[0]: _unwrap_scalar_kind(left, types[0] or "INTEGER", "INTEGER"),
+                    names[1]: _unwrap_scalar_kind(right, types[1] or "DOUBLE", "DOUBLE"),
+                }
         elif kinds is None:
             record = {}
             for name, value in zip(names, row):
@@ -519,7 +530,7 @@ def resolve_connect_target(
     # A single-letter scheme is a Windows drive letter, not a URL scheme.
     scheme = parts.scheme.lower() if len(parts.scheme) > 1 else ""
 
-    if scheme in ("http", "https"):
+    if scheme in ("http", "https", "unix"):
         return (TARGET_REMOTE, target)
 
     for option in options:
@@ -543,7 +554,7 @@ def resolve_connect_target(
     if scheme:
         raise _invalid_target(
             f"unsupported connection scheme {scheme!r}: expected http, https, "
-            "file, a filesystem path, or ':memory:'"
+            "unix, file, a filesystem path, or ':memory:'"
         )
     if target == ":memory:":
         return (TARGET_MEMORY, target)
@@ -553,15 +564,35 @@ def resolve_connect_target(
 class _Target:
     """A validated http(s) endpoint plus the API prefix carried in its path."""
 
-    __slots__ = ("scheme", "host", "port", "prefix", "url")
+    __slots__ = ("scheme", "host", "port", "prefix", "url", "unix_path")
 
     def __init__(self, url: str, *, insecure: bool, api_prefix: Optional[str]) -> None:
         if not isinstance(url, str) or not url.strip():
             raise _invalid_target("server URL must be a non-empty string")
         parts = urlsplit(url.strip())
+        if parts.scheme == "unix":
+            # `unix:///absolute/path` keeps the socket path in `path` and has no
+            # host. The API prefix is not part of that path.
+            socket_path = url2pathname(parts.path)
+            if not socket_path.startswith("/"):
+                raise _invalid_target(
+                    f"unix URL needs an absolute socket path, got {url!r}"
+                )
+            self.scheme = "unix"
+            self.host = "localhost"
+            self.port = 80
+            self.unix_path = socket_path
+            prefix = "" if api_prefix is None else api_prefix
+            prefix = prefix.rstrip("/")
+            if prefix and not prefix.startswith("/"):
+                prefix = "/" + prefix
+            self.prefix = prefix
+            self.url = f"unix://{socket_path}{prefix}"
+            return
+        self.unix_path = None
         if parts.scheme not in ("http", "https"):
             raise _invalid_target(
-                f"server URL must use http:// or https://, got {url!r}"
+                f"server URL must use http://, https://, or unix://, got {url!r}"
             )
         if not parts.hostname:
             raise _invalid_target(f"server URL has no host: {url!r}")
@@ -713,10 +744,13 @@ class _HttpTransport:
         *,
         timeout: Optional[float] = None,
         _trace_id: Optional[str] = None,
+        _begin_session: bool = False,
     ) -> Tuple[int, str]:
         effective = self._timeout if timeout is None else float(timeout)
         body = None if payload is None else json.dumps(payload).encode("utf-8")
         headers = dict(self._headers)
+        if _begin_session:
+            headers["Alopex-Begin-Session"] = "1"
         if _trace_id is not None:
             # Override only this request, even if the configured key used other case.
             for key in list(headers):
@@ -819,10 +853,20 @@ class _HttpTransport:
             if stale:
                 self._drop()
         if self._sock is None:
-            self._sock = socket.create_connection(
-                (self._target.host, self._target.port), timeout
-            )
-            self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if self._target.scheme == "unix":
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(timeout)
+                try:
+                    sock.connect(self._target.unix_path)
+                except OSError:
+                    sock.close()
+                    raise
+                self._sock = sock
+            else:
+                self._sock = socket.create_connection(
+                    (self._target.host, self._target.port), timeout
+                )
+                self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self._buf.clear()
         self._sock.settimeout(timeout)
         return self._sock
@@ -1009,7 +1053,14 @@ class _HttpTransport:
 
 
 class RemoteTransaction:
-    """A server session transaction (``/session/begin`` … ``/commit``).
+    """A server session transaction.
+
+    ``begin()`` mints ``session_id`` locally and does not call the server.
+    The first statement sends ``Alopex-Begin-Session: 1`` with that id, and
+    the server opens the transaction in the same request. Later statements,
+    ``commit``, and ``rollback`` use ``/session/{id}/...`` only after that
+    open has happened. ``commit`` or ``rollback`` before any statement stays
+    local.
 
     The server always opens sessions read-write and has no read-only mode, so
     :meth:`RemoteDatabase.begin` refuses ``TxnMode.READ_ONLY`` rather than
@@ -1025,6 +1076,10 @@ class RemoteTransaction:
         self._session_id = session_id
         self._expires_at = expires_at
         self._state = "active"
+        # True once a statement request has been sent for this id. Rollback
+        # before that would be a request for a session the server never opened.
+        self._opened = False
+        self._begin_sent = False
 
     @property
     def session_id(self) -> str:
@@ -1032,7 +1087,7 @@ class RemoteTransaction:
 
     @property
     def expires_at(self) -> Optional[str]:
-        """RFC 3339 expiry reported by ``/session/begin`` (remote only)."""
+        """RFC 3339 expiry from the response that opened the session, if any."""
         return self._expires_at
 
     @property
@@ -1053,18 +1108,45 @@ class RemoteTransaction:
         timeout: Optional[float] = None,
     ) -> SqlResult:
         self._ensure_active()
-        return self._database._execute_sql(
-            sql, params, session_id=self._session_id, timeout=timeout
-        )
+        opening = not self._opened
+
+        def mark_sent() -> None:
+            if opening:
+                self._begin_sent = True
+
+        try:
+            result = self._database._execute_sql(
+                sql,
+                params,
+                session_id=self._session_id,
+                timeout=timeout,
+                begin_session=opening,
+                on_send=mark_sent,
+            )
+        except Exception:
+            if opening and self._begin_sent:
+                # The server may have opened the session before the error
+                # reached us. Drop it so a retry can create the same id again.
+                self._begin_sent = False
+                self._database._end_session_quietly(self._session_id)
+            raise
+        if self._begin_sent:
+            self._opened = True
+            echoed = self._database._last_expires_at
+            if isinstance(echoed, str):
+                self._expires_at = echoed
+        return result
 
     def commit(self) -> None:
         self._ensure_active()
-        self._database._session_action(self._session_id, "commit")
+        if self._opened:
+            self._database._session_action(self._session_id, "commit")
         self._state = "committed"
 
     def rollback(self) -> None:
         self._ensure_active()
-        self._database._session_action(self._session_id, "rollback")
+        if self._opened:
+            self._database._session_action(self._session_id, "rollback")
         self._state = "rolled_back"
 
     def __enter__(self) -> "RemoteTransaction":
@@ -1096,7 +1178,8 @@ class RemoteTransaction:
         if self._state != "active":
             return
         self._state = "rolled_back"
-        self._database._end_session_quietly(self._session_id)
+        if self._opened or self._begin_sent:
+            self._database._end_session_quietly(self._session_id)
 
     def _ensure_active(self) -> None:
         if self._state != "active":
@@ -1263,6 +1346,7 @@ class RemoteDatabase:
         self._transactions: "weakref.WeakSet[RemoteTransaction]" = weakref.WeakSet()
         # Sessions whose rollback could not be sent yet (see _end_session_quietly).
         self._pending_rollbacks: List[str] = []
+        self._last_expires_at: Optional[str] = None
 
     # -- construction --------------------------------------------------------
 
@@ -1306,11 +1390,12 @@ class RemoteDatabase:
         return self._execute_sql(sql, params, session_id=None, timeout=timeout)
 
     def begin(self, mode: Optional[Any] = None) -> RemoteTransaction:
-        """Open a server session transaction.
+        """Start a server session transaction without a network round trip.
 
-        ``TxnMode.READ_ONLY`` is refused: the server opens every session
-        read-write and quietly upgrading the mode would be a correctness
-        accident (D10).
+        The id is local until the first statement. That statement creates the
+        server session. ``TxnMode.READ_ONLY`` is refused: the server opens
+        every session read-write and quietly upgrading the mode would be a
+        correctness accident (D10).
         """
         self._ensure_open()
         if _is_read_only(mode):
@@ -1319,18 +1404,7 @@ class RemoteDatabase:
                 "server sessions are always read-write and refusing is safer "
                 "than silently upgrading a read-only transaction",
             )
-        body = self._request_json(
-            "POST", self._target.path("/session/begin"), None, context="session begin"
-        )
-        session_id = body.get("session_id") if isinstance(body, dict) else None
-        if not isinstance(session_id, str) or not session_id:
-            raise _protocol_error(
-                f"/session/begin returned no session_id: {str(body)[:200]!r}"
-            )
-        expires_at = body.get("expires_at")
-        txn = RemoteTransaction(
-            self, session_id, expires_at if isinstance(expires_at, str) else None
-        )
+        txn = RemoteTransaction(self, str(uuid.uuid4()), None)
         self._transactions.add(txn)
         return txn
 
@@ -1394,6 +1468,8 @@ class RemoteDatabase:
         *,
         session_id: Optional[str],
         timeout: Optional[float],
+        begin_session: bool = False,
+        on_send: Optional[Any] = None,
     ) -> SqlResult:
         self._ensure_open()
         sink = self._sql_timing_sink
@@ -1408,19 +1484,30 @@ class RemoteDatabase:
             timing["bind_ns"] = time.perf_counter_ns() - started
             trace_id = str(uuid.uuid4())
             timing["trace_id"] = trace_id
-        request = {"sql": bound, "session_id": session_id, "streaming": False}
-        if timing is None:
-            body = self._request_json(
-                "POST", self._sql_path, request, context="sql", timeout=timeout
-            )
         else:
-            body = self._request_json(
-                "POST", self._sql_path, request, context="sql", timeout=timeout,
-                _timing=timing,
-                _trace_id=trace_id,
-            )
+            trace_id = None
+        request = {"sql": bound, "session_id": session_id, "streaming": False}
+        if on_send is not None:
+            on_send()
+        body = self._request_json(
+            "POST",
+            self._sql_path,
+            request,
+            context="sql",
+            timeout=timeout,
+            _timing=timing,
+            _trace_id=trace_id,
+            _begin_session=begin_session,
+        )
         if not isinstance(body, dict):
             raise _protocol_error(f"sql response is not an object: {str(body)[:200]!r}")
+        echoed = body.get("session_id")
+        if begin_session and echoed is not None and echoed != session_id:
+            raise _protocol_error(
+                f"sql response session_id {echoed!r} does not match {session_id!r}"
+            )
+        expires_at = body.get("expires_at")
+        self._last_expires_at = expires_at if isinstance(expires_at, str) else None
         diagnostics = body.get("routing_diagnostics")
         self._last_routing_diagnostics = (
             list(diagnostics) if isinstance(diagnostics, list) else []
@@ -1491,14 +1578,17 @@ class RemoteDatabase:
         timeout: Optional[float] = None,
         _timing: Optional[Dict[str, Any]] = None,
         _trace_id: Optional[str] = None,
+        _begin_session: bool = False,
     ) -> Any:
         transport_started = time.perf_counter_ns() if _timing is not None else 0
-        if _trace_id is None:
-            status, text = self._transport.request(method, path, payload, timeout=timeout)
-        else:
-            status, text = self._transport.request(
-                method, path, payload, timeout=timeout, _trace_id=_trace_id
-            )
+        status, text = self._transport.request(
+            method,
+            path,
+            payload,
+            timeout=timeout,
+            _trace_id=_trace_id,
+            _begin_session=_begin_session,
+        )
         if _timing is not None:
             _timing["transport_ns"] = time.perf_counter_ns() - transport_started
             _timing["response_chars"] = len(text)

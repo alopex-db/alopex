@@ -346,6 +346,9 @@ pub fn error_response(err: ServerError, ctx: &RequestContext) -> Response {
 }
 
 fn make_trace_span<B>(request: &axum::http::Request<B>) -> Span {
+    if !tracing::enabled!(tracing::Level::INFO) {
+        return Span::none();
+    }
     let correlation_id = request
         .extensions()
         .get::<RequestContext>()

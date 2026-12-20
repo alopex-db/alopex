@@ -1,0 +1,157 @@
+--- a/crates/alopex-py/tests/test_remote_client.py
++++ b/crates/alopex-py/tests/test_remote_client.py
+@@ -286,25 +286,44 @@
+ 
+ 
+ def test_api_prefix_from_url_path_applies_to_every_endpoint(stub):
+-    stub.body = {"session_id": "sess-1", "expires_at": "2026-01-01T00:00:00Z"}
+     with RemoteDatabase(stub.url + "/api/v1") as db:
+         assert db.sql_path == "/api/v1/sql"
+         txn = db.begin()
+-        assert stub.requests[-1]["path"] == "/api/v1/session/begin"
+-        stub.body = {"columns": [], "rows": [], "affected_rows": None}
++        assert stub.requests == []
++        session_id = txn.session_id
++        stub.body = {
++            "columns": [],
++            "rows": [],
++            "affected_rows": 1,
++            "session_id": session_id,
++        }
++        txn.execute_sql("INSERT INTO t VALUES (1)")
++        opening = stub.requests[-1]
++        assert opening["path"] == "/api/v1/sql"
++        assert opening["body"]["session_id"] == session_id
++        headers = {key.lower(): value for key, value in opening["headers"].items()}
++        assert headers["alopex-begin-session"] == "1"
++        stub.body = {"success": True}
+         txn.commit()
+-        assert stub.requests[-1]["path"] == "/api/v1/session/sess-1/commit"
++        assert stub.requests[-1]["path"] == f"/api/v1/session/{session_id}/commit"
+ 
+ 
+ def test_session_id_is_attached_inside_a_transaction(stub):
+-    stub.body = {"session_id": "sess-9", "expires_at": None}
+     with RemoteDatabase(stub.url) as db:
+         txn = db.begin()
+-        stub.body = {"columns": [], "rows": [], "affected_rows": 1}
++        session_id = txn.session_id
++        stub.body = {
++            "columns": [],
++            "rows": [],
++            "affected_rows": 1,
++            "session_id": session_id,
++        }
+         assert txn.execute_sql("INSERT INTO t VALUES (1)") == 1
+-        assert stub.requests[-1]["body"]["session_id"] == "sess-9"
++        assert stub.requests[-1]["body"]["session_id"] == session_id
++        headers = {key.lower(): value for key, value in stub.requests[-1]["headers"].items()}
++        assert headers["alopex-begin-session"] == "1"
+     # 未完了のまま close すると D21 のロールバックが最後のリクエストになる。
+-    assert stub.requests[-1]["path"] == "/session/sess-9/rollback"
++    assert stub.requests[-1]["path"] == f"/session/{session_id}/rollback"
+ 
+ 
+ def test_placeholder_expansion_reuses_the_embedded_binder(stub):
+@@ -549,16 +568,21 @@
+     修正前は close() が接続を落とすだけで、放置された書き込みトランザクション
+     がサーバー側に残り、session id を知っていれば後から commit できた。
+     """
+-    stub.body = {"session_id": "sess-leak", "expires_at": None}
+     db = RemoteDatabase(stub.url)
+     txn = db.begin()
+-    stub.body = {"columns": [], "rows": [], "affected_rows": 1}
++    session_id = txn.session_id
++    stub.body = {
++        "columns": [],
++        "rows": [],
++        "affected_rows": 1,
++        "session_id": session_id,
++    }
+     txn.execute_sql("INSERT INTO t VALUES (1)")
+ 
+     db.close()
+ 
+     rollbacks = [r for r in stub.requests if r["path"].endswith("/rollback")]
+-    assert [r["path"] for r in rollbacks] == ["/session/sess-leak/rollback"]
++    assert [r["path"] for r in rollbacks] == [f"/session/{session_id}/rollback"]
+     assert txn.status["state"] == "rolled_back"
+     with pytest.raises(AlopexError) as raised:
+         txn.commit()
+@@ -571,16 +595,21 @@
+ 
+ def test_dropping_a_transaction_rolls_it_back(stub):
+     """D21: ファイナライザが PyTransaction::drop と同じ後始末をする（回帰）。"""
+-    stub.body = {"session_id": "sess-gc", "expires_at": None}
+     db = RemoteDatabase(stub.url)
+     txn = db.begin()
+-    stub.body = {"columns": [], "rows": [], "affected_rows": 1}
++    session_id = txn.session_id
++    stub.body = {
++        "columns": [],
++        "rows": [],
++        "affected_rows": 1,
++        "session_id": session_id,
++    }
+     txn.execute_sql("INSERT INTO t VALUES (1)")
+ 
+     del txn
+     gc.collect()
+ 
+-    assert stub.requests[-1]["path"] == "/session/sess-gc/rollback"
++    assert stub.requests[-1]["path"] == f"/session/{session_id}/rollback"
+     # 回収済みなので close() が二重にロールバックすることはない。
+     db.close()
+     assert len([r for r in stub.requests if r["path"].endswith("/rollback")]) == 1
+@@ -604,21 +633,27 @@
+     `__del__` が走ると同一コネクション上で 2 つのやり取りが混ざる。混ざる
+     代わりに保留し、close() で流し切る。
+     """
+-    stub.body = {"session_id": "sess-busy", "expires_at": None}
+     db = RemoteDatabase(stub.url)
+     txn = db.begin()
+-    stub.body = {"columns": [], "rows": [], "affected_rows": None}
++    session_id = txn.session_id
++    stub.body = {
++        "columns": [],
++        "rows": [],
++        "affected_rows": 1,
++        "session_id": session_id,
++    }
++    txn.execute_sql("INSERT INTO t VALUES (1)")
+ 
+     db._transport._in_flight = True
+     try:
+         txn._rollback_quietly()
+-        assert db._pending_rollbacks == ["sess-busy"]
++        assert db._pending_rollbacks == [session_id]
+         assert not [r for r in stub.requests if r["path"].endswith("/rollback")]
+     finally:
+         db._transport._in_flight = False
+ 
+     db.close()
+-    assert stub.requests[-1]["path"] == "/session/sess-busy/rollback"
++    assert stub.requests[-1]["path"] == f"/session/{session_id}/rollback"
+     assert db._pending_rollbacks == []
+ 
+ 
+@@ -683,10 +718,17 @@
+ 
+ 
+ def test_session_begin_without_session_id_is_a_protocol_error(stub):
+-    stub.body = {"expires_at": None}
+     with RemoteDatabase(stub.url) as db:
++        txn = db.begin()
++        assert stub.requests == []
++        stub.body = {
++            "columns": [],
++            "rows": [],
++            "affected_rows": 1,
++            "session_id": "not-the-client-id",
++        }
+         with pytest.raises(AlopexError) as raised:
+-            db.begin()
++            txn.execute_sql("INSERT INTO t VALUES (1)")
+     assert raised.value.code == "ALOPEX-PY203"
+ 
+ 

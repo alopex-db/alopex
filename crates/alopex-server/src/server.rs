@@ -16,6 +16,7 @@ use alopex_sql::catalog::{Catalog, CatalogError, PersistentCatalog};
 use alopex_sql::executor::bulk::CopySecurityConfig;
 use alopex_sql::storage::async_storage::AsyncTxnBridge;
 use alopex_sql::storage::erased::ErasedAsyncSqlTransaction;
+use axum::serve::ListenerExt;
 use tokio::sync::{broadcast, Semaphore};
 use tracing::info;
 
@@ -66,6 +67,8 @@ pub struct ServerState {
     pub(crate) catalog_ddl_order_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) catalog_txn_gate: Arc<tokio::sync::RwLock<()>>,
     pub(crate) memory_policy_override: Arc<RwLock<Option<MemoryControlPolicy>>>,
+    /// `ALOPEX_MEMORY_*` read once at startup. A later override still wins.
+    env_memory_policy: MemoryControlPolicy,
 }
 
 #[derive(Clone, Copy)]
@@ -125,12 +128,14 @@ impl Server {
         let distributed_read_registry = DistributedReadRegistry::new();
 
         let memory_policy_override = Arc::new(RwLock::new(None));
+        let env_memory_policy = MemoryControlPolicy::from_env();
         let txn_factory = build_txn_factory(
             async_store.clone(),
             catalog.clone(),
             metrics.clone(),
             config.copy_security_config()?,
             memory_policy_override.clone(),
+            env_memory_policy.clone(),
         );
         let session_manager = Arc::new(SessionManager::new(
             SessionConfig {
@@ -180,6 +185,7 @@ impl Server {
             catalog_ddl_order_gate: Arc::new(tokio::sync::Mutex::new(())),
             catalog_txn_gate: Arc::new(tokio::sync::RwLock::new(())),
             memory_policy_override,
+            env_memory_policy,
         });
         let weak_state = Arc::downgrade(&state);
         state
@@ -603,7 +609,9 @@ impl ServerState {
         {
             return policy.with_metrics(self.metrics.clone());
         }
-        MemoryControlPolicy::from_env_with_metrics(self.metrics.clone())
+        self.env_memory_policy
+            .clone()
+            .with_metrics(self.metrics.clone())
     }
 
     pub async fn begin_sql_txn(
@@ -686,6 +694,7 @@ fn build_txn_factory(
     metrics: Metrics,
     copy_security: CopySecurityConfig,
     memory_policy_override: Arc<RwLock<Option<MemoryControlPolicy>>>,
+    env_memory_policy: MemoryControlPolicy,
 ) -> TransactionFactory {
     Arc::new(move || {
         let store = store.clone();
@@ -693,6 +702,7 @@ fn build_txn_factory(
         let metrics = metrics.clone();
         let copy_security = copy_security.clone();
         let memory_policy_override = memory_policy_override.clone();
+        let env_memory_policy = env_memory_policy.clone();
         Box::pin(async move {
             let txn = store.begin_async().await?;
             let mut bridge: AsyncTxnBridge<'static, AsyncKVTransactionAdapter> =
@@ -701,7 +711,7 @@ fn build_txn_factory(
                 let guard = memory_policy_override.read().ok();
                 match guard.and_then(|g| g.clone()) {
                     Some(policy) => policy.with_metrics(metrics).sql_policy(),
-                    None => MemoryControlPolicy::from_env_with_metrics(metrics).sql_policy(),
+                    None => env_memory_policy.with_metrics(metrics).sql_policy(),
                 }
             };
             bridge.set_memory_policy(policy);
@@ -742,18 +752,96 @@ async fn run_http(
             .await
             .map_err(|err| ServerError::Internal(err.to_string()))?;
     } else {
+        let unix_shutdown = shutdown.resubscribe();
         let shutdown_signal = async move {
             let _ = shutdown.recv().await;
         };
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(ServerError::Io)?;
+        let unix_app = app.clone();
+        let unix_path = state.config.http_unix_socket.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let unix_task = tokio::spawn(async move {
+            serve_http_unix(unix_path, unix_app, unix_shutdown, ready_tx).await
+        });
+        match ready_rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(err),
+            Err(err) => return Err(ServerError::Internal(err.to_string())),
+        }
+        axum::serve(
+            listener.tap_io(|stream| {
+                let _ = stream.set_nodelay(true);
+            }),
+            app.into_make_service(),
+        )
+        .with_graceful_shutdown(shutdown_signal)
+        .await
+        .map_err(|err| ServerError::Internal(err.to_string()))?;
+        match unix_task.await {
+            Ok(result) => result?,
+            Err(err) => return Err(ServerError::Internal(err.to_string())),
+        }
+    }
+    Ok(())
+}
+
+async fn serve_http_unix(
+    path: Option<std::path::PathBuf>,
+    app: axum::Router,
+    mut shutdown: broadcast::Receiver<()>,
+    ready: tokio::sync::oneshot::Sender<Result<()>>,
+) -> Result<()> {
+    let Some(path) = path else {
+        let _ = ready.send(Ok(()));
+        let _ = shutdown.recv().await;
+        return Ok(());
+    };
+    #[cfg(not(unix))]
+    {
+        let _ = (path, app);
+        return Err(ServerError::InvalidConfig(
+            "http_unix_socket is supported only on Unix".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        let listener = match tokio::net::UnixListener::bind(&path) {
+            Ok(listener) => listener,
+            Err(err) => {
+                let err = ServerError::Io(err);
+                let _ = ready.send(Err(ServerError::Internal(err.to_string())));
+                return Err(ServerError::Internal("http_unix_socket bind failed".into()));
+            }
+        };
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)) {
+            let _ = ready.send(Err(err.into()));
+            return Err(ServerError::Internal(
+                "http_unix_socket permissions failed".into(),
+            ));
+        }
+        let _ = ready.send(Ok(()));
+        let shutdown_signal = async move {
+            let _ = shutdown.recv().await;
+        };
         axum::serve(listener, app.into_make_service())
             .with_graceful_shutdown(shutdown_signal)
             .await
             .map_err(|err| ServerError::Internal(err.to_string()))?;
+        Ok(())
     }
-    Ok(())
 }
 
 async fn run_admin(
@@ -784,7 +872,9 @@ async fn run_admin(
             .await
             .map_err(ServerError::Io)?;
         axum::serve(
-            listener,
+            listener.tap_io(|stream| {
+                let _ = stream.set_nodelay(true);
+            }),
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(shutdown_signal)

@@ -23,6 +23,11 @@ const MAX_QUERY_TIMEOUT_MS: u128 = 300_000;
 pub struct ServerConfig {
     /// HTTP bind address.
     pub http_bind: SocketAddr,
+    /// Optional HTTP listener on a Unix domain socket.
+    ///
+    /// Local clients use this the way PostgreSQL uses a socket directory.
+    /// `http_bind` stays open either way.
+    pub http_unix_socket: Option<PathBuf>,
     /// gRPC bind address.
     pub grpc_bind: SocketAddr,
     /// Admin bind address.
@@ -71,6 +76,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             http_bind: "127.0.0.1:8080".parse().unwrap(),
+            http_unix_socket: None,
             grpc_bind: "127.0.0.1:9090".parse().unwrap(),
             admin_bind: "127.0.0.1:8081".parse().unwrap(),
             admin_allowlist: Vec::new(),

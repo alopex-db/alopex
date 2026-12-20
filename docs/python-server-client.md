@@ -22,6 +22,7 @@ for db in (embedded, remote):
 | Target | Result |
 | --- | --- |
 | `http://host:port`, `https://host:port` | `alopex.RemoteDatabase` |
+| `unix:///absolute/socket` | `alopex.RemoteDatabase` on a local socket |
 | `:memory:` (the default) | `Database.open_in_memory()` |
 | `file:///path/db`, `/path/db`, `db` | `Database.open(path)` |
 | `s3://bucket/prefix` | `NotImplementedError` (`ALOPEX-PY204`) |
@@ -32,7 +33,9 @@ A URL with no port gets 80 or 443 from its scheme. An explicit `:0` is a
 config value must not silently redirect the client to port 80.
 
 A URL path becomes the API prefix, so `http://host:8080/api/v1` posts to
-`/api/v1/sql` and `/api/v1/session/...`.
+`/api/v1/sql` and `/api/v1/session/...`. A `unix://` path is the socket file,
+not that prefix. The server opens it when `http_unix_socket` is set, and TCP
+`http_bind` stays open for remote clients.
 
 Options passed to `connect()` belong to the surface the target selects. Server
 options (`api_key`, `timeout`, ...) on an embedded target are a `ValueError`;
@@ -95,9 +98,12 @@ reason, rather than failing as a missing attribute:
 
 ## Transactions
 
-`begin()` opens a server session (`POST /session/begin`), attaches its
-`session_id` to every `/sql` request, and finishes with
-`/session/{id}/commit` or `/session/{id}/rollback`. `RemoteTransaction` is a
+`begin()` mints `session_id` locally and does not call the server. The first
+statement sends that id with `Alopex-Begin-Session: 1`, and the server opens
+the transaction in that same `/sql` request. Later statements send the id
+without the header. `commit` and `rollback` call `/session/{id}/commit` or
+`/session/{id}/rollback` only after a statement has been sent; before that
+they change only the local handle. `RemoteTransaction` is a
 context manager and rolls back on an incomplete exit, like the embedded
 `Transaction`. Server sessions expire after the server's `session_ttl`
 (300 seconds by default); the expiry surfaces as `AlopexError` with the server's

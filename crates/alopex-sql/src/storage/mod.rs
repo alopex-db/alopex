@@ -7,6 +7,8 @@ pub mod erased;
 pub mod error;
 pub mod index;
 pub mod key;
+#[cfg(feature = "tokio")]
+mod plan_cache;
 pub mod range_read;
 pub mod table;
 pub mod value;
