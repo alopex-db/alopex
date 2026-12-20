@@ -129,7 +129,9 @@ impl HnswIndex {
     /// Pointer identity of the parts `clone_for_read` shares.
     ///
     /// Order: name, graph, storage name, statistics, compaction condvar, compaction mutex.
-    #[cfg(test)]
+    /// The only caller is the non-wasm test module. Wasm builds deny unused
+    /// methods, so this stays out of that target.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn read_share_ptrs(&self) -> (usize, usize, usize, usize, usize, usize) {
         (
             Arc::as_ptr(&self.name) as *const () as usize,
