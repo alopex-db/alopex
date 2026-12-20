@@ -5212,16 +5212,27 @@ mod tests {
         });
         drop(catalog_gate);
 
+        // Rollback runs on the caller that polls it. The catalog gates stay
+        // with the session DDL until that poll, so the non-session DDL cannot
+        // be awaited ahead of finalization.
         tokio::time::timeout(Duration::from_secs(10), async {
-            session_ddl
-                .await
-                .expect("session DDL task")
-                .expect("session DDL result");
-            non_session_ddl
-                .await
-                .expect("non-session DDL task")
-                .expect("non-session DDL result");
-            finalization.await.expect("session rollback");
+            tokio::join!(
+                async {
+                    session_ddl
+                        .await
+                        .expect("session DDL task")
+                        .expect("session DDL result");
+                },
+                async {
+                    non_session_ddl
+                        .await
+                        .expect("non-session DDL task")
+                        .expect("non-session DDL result");
+                },
+                async {
+                    finalization.await.expect("session rollback");
+                },
+            )
         })
         .await
         .expect("consistent lock ordering must avoid a deadlock");
