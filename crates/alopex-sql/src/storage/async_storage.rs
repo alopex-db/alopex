@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -21,7 +21,7 @@ use crate::catalog::{Catalog, TableMetadata};
 use crate::dialect::AlopexDialect;
 use crate::executor::memory::MemoryPolicy;
 use crate::executor::{
-    bulk, copy_format, ddl, dml, query, ExecutionResult, ExecutorError, Result as ExecResult, Row,
+    ExecutionResult, ExecutorError, Result as ExecResult, Row, bulk, copy_format, ddl, dml, query,
 };
 use crate::parser::Parser;
 use crate::planner::{LogicalPlan, PlannedStatement, Planner};
@@ -29,7 +29,7 @@ use crate::storage::bridge::HnswTxnEntry;
 use crate::storage::error::{Result as StorageResult, StorageError};
 use crate::storage::{KeyEncoder, RowCodec};
 
-use futures::{stream::StreamExt, Stream};
+use futures::{Stream, stream::StreamExt};
 
 mod worker;
 use worker::{WorkerStore, WorkerTransaction};
@@ -2150,9 +2150,9 @@ mod diagnostic_tests {
     use super::*;
     use crate::catalog::MemoryCatalog;
     use crate::storage::erased::ErasedAsyncSqlTransaction;
+    use alopex_core::kv::AsyncKVStore;
     use alopex_core::kv::async_adapter::AsyncKVStoreAdapter;
     use alopex_core::kv::memory::MemoryKV;
-    use alopex_core::kv::AsyncKVStore;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tracing::{Event, Subscriber};
     use tracing_subscriber::layer::{Context, Layer};
@@ -2225,9 +2225,9 @@ mod ctas_tests {
     use super::*;
     use crate::catalog::MemoryCatalog;
     use crate::storage::SqlValue;
+    use alopex_core::kv::AsyncKVStore;
     use alopex_core::kv::async_adapter::AsyncKVStoreAdapter;
     use alopex_core::kv::memory::MemoryKV;
-    use alopex_core::kv::AsyncKVStore;
 
     #[tokio::test]
     async fn ctas_and_dml_plans_recheck_inherited_read_security() {
