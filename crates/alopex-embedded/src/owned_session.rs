@@ -518,6 +518,13 @@ impl OwnedEmbeddedTransaction {
             None
         };
         let journal = self.journal.take();
+        let publishable = self
+            .sql_hnsw
+            .values()
+            .any(|entry| entry.is_publishable_load());
+        let gate_skippable =
+            self.hnsw_indices.is_empty() && !publishable && !self.overlay.has_deletions();
+        let mut proved_empty = false;
         self.session
             .with_transaction(|transaction| {
                 let mut transaction = alopex_core::kv::any::AnyKVTransaction::Owned(
@@ -549,10 +556,38 @@ impl OwnedEmbeddedTransaction {
                             .map_err(Error::Core);
                     }
                 }
+                if preparation.is_ok() && gate_skippable {
+                    let mut saw_write = false;
+                    proved_empty = transaction.visit_pending_write_keys(&mut |_| saw_write = true)
+                        && !saw_write;
+                }
                 Ok(())
             })
             .map_err(Error::Core)?;
         preparation?;
+
+        if gate_skippable && proved_empty {
+            self.session.commit().map_err(Error::Core)?;
+            let overlay = std::mem::take(&mut self.overlay);
+            if overlay.has_changes() {
+                let mut catalog = self.db.sql_catalog.write().expect("catalog lock poisoned");
+                catalog.apply_overlay(overlay);
+            }
+            self.hnsw_indices.clear();
+            self.savepoints.clear();
+            if self.catalog_modified {
+                self.db.invalidate_table_info_cache();
+            }
+            if self.vector_cache_invalidated {
+                let mut cache = self
+                    .db
+                    .vector_cache
+                    .write()
+                    .expect("vector cache lock poisoned");
+                *cache = None;
+            }
+            return Ok(());
+        }
 
         let overlay = std::mem::take(&mut self.overlay);
         let catalog_deleted = overlay.has_deletions();
@@ -622,6 +657,19 @@ impl OwnedEmbeddedTransaction {
 
     /// Roll back the owned transaction once.
     pub fn rollback(&mut self) -> Result<()> {
+        let idle = self.hnsw_indices.is_empty()
+            && !self
+                .sql_hnsw
+                .values()
+                .any(|entry| entry.is_publishable_load());
+        if idle {
+            self.session.rollback().map_err(Error::Core)?;
+            self.hnsw_indices.clear();
+            self.sql_hnsw.clear();
+            self.savepoints.clear();
+            self.overlay = CatalogOverlay::default();
+            return Ok(());
+        }
         let (_, reusable) = self
             .session
             .rollback_with_observer(|transaction| {

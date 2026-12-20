@@ -6,9 +6,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use alopex_cluster::{
-    CatalogTableRef, CatalogTableSnapshot, PlacementCatalog, PlanId, QueryRouter,
-    QueryRoutingRequest, QueryTableReference, QueryTableReferenceAccess, QueryTableReferenceSource,
-    RequestId, RoutingDecisionKind, RoutingDiagnostics, TableLifecycleEffect, TableRef,
+    CatalogTableRef, CatalogTableSnapshot, ClusterStatusSnapshot, PlacementCatalog, PlanId,
+    QueryRouter, QueryRoutingRequest, QueryTableReference, QueryTableReferenceAccess,
+    QueryTableReferenceSource, RequestId, RoutingDecisionKind, RoutingDiagnostics,
+    StableDiagnosticCode, TableLifecycleEffect, TableRef,
 };
 use alopex_core::kv::async_adapter::AsyncKVTransactionAdapter;
 use alopex_core::kv::{KVStore, KVTransaction};
@@ -19,7 +20,7 @@ use alopex_sql::catalog::{IndexMetadata, TableMetadata};
 use alopex_sql::planner::{
     LogicalPlan, PlannedStatement, TableReference, TableReferenceAccess, TableReferenceSource,
 };
-use alopex_sql::storage::async_storage::AsyncTxnBridge;
+use alopex_sql::storage::async_storage::{AsyncTxnBridge, OneRoundAutocommit};
 use alopex_sql::storage::AsyncSqlTransaction;
 use alopex_sql::AlopexDialect;
 use axum::extract::{Extension, Path};
@@ -1249,6 +1250,24 @@ async fn execute_non_session_statements_with_routing_inner(
                 }
             }
         };
+        if !schema_mutation && !cancel_for_coordinator.load(Ordering::Acquire) {
+            if let Some(completion) = one_round_autocommit(
+                &state,
+                &sql,
+                &correlation_id,
+                trace_id,
+                deadline,
+                Arc::clone(&cancel_for_coordinator),
+            )
+            .await
+            {
+                drop(catalog_txn_operation);
+                if let Some(response_tx) = response_tx.take() {
+                    let _ = response_tx.send(completion);
+                }
+                return;
+            }
+        }
         let mut txn = match wait_until_deadline(
             deadline,
             state.begin_sql_txn_with_mode(sql_transaction_mode(is_write_sql(&sql))),
@@ -1869,42 +1888,186 @@ fn route_planned_sql(
     correlation_id: &str,
 ) -> Result<RoutingPlan> {
     let cluster_snapshot = state.cluster_status_snapshot()?;
+    if cluster_snapshot.placement.placements.is_empty() {
+        return Ok(absent_placement_plan(
+            &cluster_snapshot,
+            planned,
+            correlation_id,
+        ));
+    }
     let placement_catalog = PlacementCatalog::from_view(cluster_snapshot.placement);
     let membership = cluster_snapshot.membership;
     let catalog_snapshot = catalog_table_snapshot(state, cluster_snapshot.identity.update_epoch)?;
     let router = QueryRouter::new(&placement_catalog, &membership);
 
     let mut diagnostics = Vec::with_capacity(planned.len());
-    let trace_id = sql_timing_id(correlation_id);
     for (index, statement) in planned.iter().enumerate() {
         let plan_id = PlanId::new(format!("{correlation_id}:{index}"));
         let request = query_routing_request(plan_id, statement, &catalog_snapshot);
         let diagnostic = router.route(request);
-        if let Some(trace_id) = trace_id.filter(|_| index < 16) {
-            let route = match diagnostic.decision {
-                RoutingDecisionKind::LocalOnly => "local_only",
-                RoutingDecisionKind::FutureDistributedExecutionRequired => {
-                    "future_distributed_required"
-                }
-                RoutingDecisionKind::ScatterGatherSimulated => "scatter_gather_simulated",
-            };
-            let root = match &statement.plan {
-                LogicalPlan::Aggregate { .. } => "aggregate",
-                LogicalPlan::Sort { .. } => "sort",
-                LogicalPlan::Filter { .. } => "filter",
-                LogicalPlan::Scan { .. } => "scan",
-                LogicalPlan::Limit { .. } => "limit",
-                LogicalPlan::Project { .. } => "project",
-                _ => "other",
-            };
-            tracing::info!(target: "alopex_sql_private_inner", %trace_id,
-                statement_index = index, route, root, "sql diagnostic route");
-        }
+        trace_planned_route(correlation_id, index, statement, &diagnostic);
         diagnostics.push(diagnostic);
     }
     Ok(RoutingPlan {
         planned,
         diagnostics,
+    })
+}
+
+fn absent_placement_plan(
+    snapshot: &ClusterStatusSnapshot,
+    planned: Vec<PlannedStatement>,
+    correlation_id: &str,
+) -> RoutingPlan {
+    let update_epoch = snapshot
+        .placement
+        .update_epoch
+        .max(snapshot.membership.update_epoch)
+        .max(snapshot.identity.update_epoch);
+    let diagnostics = planned
+        .iter()
+        .enumerate()
+        .map(|(index, statement)| {
+            let reason = if statement.table_references().is_empty() {
+                StableDiagnosticCode::PlanningInputUnavailable
+            } else {
+                StableDiagnosticCode::PlacementAbsent
+            };
+            let diagnostic = RoutingDiagnostics::new(
+                RoutingDecisionKind::LocalOnly,
+                reason,
+                PlanId::new(format!("{correlation_id}:{index}")),
+                update_epoch,
+            );
+            trace_planned_route(correlation_id, index, statement, &diagnostic);
+            diagnostic
+        })
+        .collect();
+    RoutingPlan {
+        planned,
+        diagnostics,
+    }
+}
+
+fn trace_planned_route(
+    correlation_id: &str,
+    index: usize,
+    statement: &PlannedStatement,
+    diagnostic: &RoutingDiagnostics,
+) {
+    let Some(trace_id) = sql_timing_id(correlation_id).filter(|_| index < 16) else {
+        return;
+    };
+    let route = match diagnostic.decision {
+        RoutingDecisionKind::LocalOnly => "local_only",
+        RoutingDecisionKind::FutureDistributedExecutionRequired => "future_distributed_required",
+        RoutingDecisionKind::ScatterGatherSimulated => "scatter_gather_simulated",
+    };
+    let root = match &statement.plan {
+        LogicalPlan::Aggregate { .. } => "aggregate",
+        LogicalPlan::Sort { .. } => "sort",
+        LogicalPlan::Filter { .. } => "filter",
+        LogicalPlan::Scan { .. } => "scan",
+        LogicalPlan::Limit { .. } => "limit",
+        LogicalPlan::Project { .. } => "project",
+        _ => "other",
+    };
+    tracing::info!(target: "alopex_sql_private_inner", %trace_id,
+        statement_index = index, route, root, "sql diagnostic route");
+}
+
+async fn one_round_autocommit(
+    state: &Arc<ServerState>,
+    sql: &str,
+    correlation_id: &str,
+    trace_id: Option<Uuid>,
+    deadline: tokio::time::Instant,
+    cancel: Arc<AtomicBool>,
+) -> Option<
+    Result<(
+        Vec<alopex_sql::executor::ExecutionResult>,
+        Vec<RoutingDiagnostics>,
+    )>,
+> {
+    if deadline <= tokio::time::Instant::now() {
+        return Some(Err(ServerError::Timeout("query timeout".into())));
+    }
+    let copy_security = match state.config.copy_security_config() {
+        Ok(config) => config,
+        Err(error) => return Some(Err(error)),
+    };
+    let memory = state.effective_memory_policy().sql_policy();
+    let planned = match alopex_sql::storage::async_storage::plan_statements_for_routing(
+        &state.catalog,
+        sql,
+        memory.as_ref(),
+        Some(&copy_security),
+    ) {
+        Ok(planned) => planned,
+        Err(error) => return Some(Err(ServerError::Sql(error.into()))),
+    };
+    if planned.len() != 1 {
+        return None;
+    }
+    let plan_started = Instant::now();
+    let routing = match route_planned_sql(state, planned, correlation_id) {
+        Ok(plan) => plan,
+        Err(error) => return Some(Err(error)),
+    };
+    if let Some(diagnostic) = future_distributed_diagnostic(&routing.diagnostics) {
+        return Some(Err(future_distributed_error(diagnostic)));
+    }
+    match table_lifecycle_candidates(state, &routing.planned) {
+        Ok(candidates) if candidates.is_empty() => {}
+        Ok(_) => return None,
+        Err(error) => return Some(Err(error)),
+    }
+    log_sql_timing(trace_id, "route_plan", plan_started.elapsed());
+    if cancel.load(Ordering::Acquire) || deadline <= tokio::time::Instant::now() {
+        return Some(Err(ServerError::Timeout("query timeout".into())));
+    }
+    let diagnostics = routing.diagnostics;
+    let plans = routing
+        .planned
+        .into_iter()
+        .map(|statement| statement.plan)
+        .collect();
+    let mode = sql_transaction_mode(is_write_sql(sql));
+    let execution_started = Instant::now();
+    let execution = alopex_sql::storage::async_storage::autocommit_planned_statements(
+        state.async_store.as_ref(),
+        Arc::clone(&state.catalog),
+        plans,
+        mode,
+        memory,
+        Some(copy_security),
+        alopex_sql::storage::async_storage::OneRoundControl {
+            trace_id,
+            cancel: Arc::clone(&cancel),
+        },
+    );
+    tokio::pin!(execution);
+    let result = match wait_for_sql_deadline(execution.as_mut(), deadline).await {
+        SqlDeadline::TimedOut { started: false } => {
+            return Some(Err(ServerError::Timeout("query timeout".into())));
+        }
+        SqlDeadline::TimedOut { started: true } => {
+            cancel.store(true, Ordering::Release);
+            execution.await
+        }
+        SqlDeadline::Completed(result) => result,
+    };
+    log_sql_timing(trace_id, "execute_multi", execution_started.elapsed());
+    let after_deadline = tokio::time::Instant::now() > deadline;
+    Some(match result {
+        Ok(OneRoundAutocommit::Cancelled) => Err(ServerError::Timeout("query timeout".into())),
+        Ok(OneRoundAutocommit::Finished(Ok(rows))) => Ok((rows, diagnostics)),
+        Ok(OneRoundAutocommit::Finished(Err(_))) if after_deadline => {
+            Err(ServerError::Timeout("query timeout".into()))
+        }
+        Ok(OneRoundAutocommit::Finished(Err(error))) => Err(ServerError::Sql(error.into())),
+        Err(_) if after_deadline => Err(ServerError::Timeout("query timeout".into())),
+        Err(error) => Err(ServerError::Sql(error.into())),
     })
 }
 

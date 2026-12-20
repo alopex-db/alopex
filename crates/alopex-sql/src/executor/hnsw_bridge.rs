@@ -186,6 +186,14 @@ impl HnswBridge {
         k: usize,
         ef_search: Option<usize>,
     ) -> Result<KnnSearchResult> {
+        // An empty graph has no hits. Skip the load so rollback does not drop it.
+        if txn
+            .hnsw_node_count(index_name)
+            .map_err(ExecutorError::from)?
+            == 0
+        {
+            return Ok((Vec::new(), SearchStats::default(), ef_search.unwrap_or(0)));
+        }
         let index = txn.hnsw_entry(index_name).map_err(ExecutorError::from)?;
         let (results, stats, effective_ef) = index
             .search_with_effective_ef(query, k, ef_search)

@@ -18,6 +18,28 @@ pub type WorkerTask = Box<
         + 'static,
 >;
 
+/// How a fused begin/execute command finishes the transaction it opened.
+#[cfg(feature = "tokio")]
+pub enum WorkerFinish {
+    /// Commit after the task returns.
+    Commit,
+    /// Roll back after the task returns.
+    Rollback,
+}
+
+/// An owned operation that begins, runs, and finishes on one worker command.
+///
+/// The task must not commit or roll back the transaction. The worker applies
+/// [`WorkerFinish`] after the task returns.
+#[cfg(feature = "tokio")]
+pub type FinishingWorkerTask = Box<
+    dyn for<'txn> FnOnce(
+            &mut dyn crate::kv::KVTransaction<'txn>,
+        ) -> (WorkerFinish, WorkerTaskResult)
+        + Send
+        + 'static,
+>;
+
 /// Async version of [`KVStore`].
 pub trait AsyncKVStore: MaybeSend {
     /// The async transaction type for this store.
