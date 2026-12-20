@@ -56,15 +56,15 @@ pub fn validate_ef_search(ef_search: usize) -> Result<()> {
 /// - `search` で top-k 近傍検索
 /// - `compact` で削除済みノードを物理除去
 pub struct HnswIndex {
-    name: String,
+    name: Arc<str>,
     graph: Arc<RwLock<HnswGraph>>,
     storage: HnswStorage,
     on_search: Option<SearchCallback>,
     on_insert: Option<InsertCallback>,
-    stats_cache: HnswStats,
+    stats_cache: Arc<HnswStats>,
     compacting: AtomicBool,
-    compact_condvar: Condvar,
-    compact_mutex: Mutex<()>,
+    compact_condvar: Arc<Condvar>,
+    compact_mutex: Arc<Mutex<()>>,
 }
 
 impl HnswIndex {
@@ -109,19 +109,36 @@ impl HnswIndex {
     ///
     /// Callers must not stage writes through the returned handle. Write
     /// transactions must fork an owned graph so an uncommitted graph cannot leak
-    /// into a shared query cache.
+    /// into a shared query cache. The name, statistics, storage name, and
+    /// compaction wait objects are shared too, so a transaction begin does not
+    /// allocate them again for every cached index.
     pub fn clone_for_read(&self) -> Self {
         Self {
-            name: self.name.clone(),
+            name: Arc::clone(&self.name),
             graph: Arc::clone(&self.graph),
             storage: self.storage.clone(),
             on_search: None,
             on_insert: None,
-            stats_cache: self.stats_cache.clone(),
+            stats_cache: Arc::clone(&self.stats_cache),
             compacting: AtomicBool::new(self.compacting.load(Ordering::Relaxed)),
-            compact_condvar: Condvar::new(),
-            compact_mutex: Mutex::new(()),
+            compact_condvar: Arc::clone(&self.compact_condvar),
+            compact_mutex: Arc::clone(&self.compact_mutex),
         }
+    }
+
+    /// Pointer identity of the parts `clone_for_read` shares.
+    ///
+    /// Order: name, graph, storage name, statistics, compaction condvar, compaction mutex.
+    #[cfg(test)]
+    pub(crate) fn read_share_ptrs(&self) -> (usize, usize, usize, usize, usize, usize) {
+        (
+            Arc::as_ptr(&self.name) as *const () as usize,
+            Arc::as_ptr(&self.graph) as usize,
+            Arc::as_ptr(&self.storage.index_name) as *const () as usize,
+            Arc::as_ptr(&self.stats_cache) as usize,
+            Arc::as_ptr(&self.compact_condvar) as usize,
+            Arc::as_ptr(&self.compact_mutex) as usize,
+        )
     }
 
     /// ベクトルを挿入または更新する（既存キーは上書き）。
@@ -129,7 +146,7 @@ impl HnswIndex {
         self.wait_for_compaction("upsert")?;
         let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
         let node_id = graph.upsert(key, vector, metadata)?;
-        self.stats_cache = graph.refresh_statistics();
+        self.stats_cache = Arc::new(graph.refresh_statistics());
 
         if let Some(callback) = &self.on_insert {
             let insert_stats = self.build_insert_stats(&graph, node_id);
@@ -170,7 +187,7 @@ impl HnswIndex {
         if all_new {
             graph.prune_overfull_neighbors();
         }
-        self.stats_cache = graph.refresh_statistics();
+        self.stats_cache = Arc::new(graph.refresh_statistics());
         Ok(())
     }
 
@@ -221,7 +238,7 @@ impl HnswIndex {
         let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
         let deleted = graph.delete(key)?;
         if deleted {
-            self.stats_cache = graph.refresh_statistics();
+            self.stats_cache = Arc::new(graph.refresh_statistics());
         }
         Ok(deleted)
     }
@@ -254,7 +271,7 @@ impl HnswIndex {
 
     /// 現在の統計情報を返す。
     pub fn stats(&self) -> HnswStats {
-        self.stats_cache.clone()
+        HnswStats::clone(&self.stats_cache)
     }
 
     /// コンパクションを実行する（論理削除されたノードを物理削除）。
@@ -279,7 +296,7 @@ impl HnswIndex {
         {
             let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
             *graph = working_graph;
-            self.stats_cache = graph.refresh_statistics();
+            self.stats_cache = Arc::new(graph.refresh_statistics());
         }
         self.compacting.store(false, Ordering::Release);
         self.compact_condvar.notify_all();
@@ -363,7 +380,7 @@ impl HnswIndex {
         let deleted = graph.delete(key)?;
         if deleted {
             state.record_delete(node_id);
-            self.stats_cache = graph.refresh_statistics();
+            self.stats_cache = Arc::new(graph.refresh_statistics());
         }
         Ok(deleted)
     }
@@ -387,7 +404,7 @@ impl HnswIndex {
         )?;
         graph.persisted_metadata = Some(metadata);
         graph.dirty_nodes.clear();
-        self.stats_cache = graph.refresh_statistics();
+        self.stats_cache = Arc::new(graph.refresh_statistics());
         state.clear();
         Ok(())
     }
@@ -397,7 +414,7 @@ impl HnswIndex {
         if let Some(snapshot) = state.snapshot.take() {
             let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
             *graph = snapshot;
-            self.stats_cache = graph.refresh_statistics();
+            self.stats_cache = Arc::new(graph.refresh_statistics());
         }
         state.clear();
         Ok(())
@@ -425,17 +442,17 @@ impl HnswIndex {
     }
 
     pub(crate) fn from_parts(name: &str, storage: HnswStorage, mut graph: HnswGraph) -> Self {
-        let stats_cache = graph.refresh_statistics();
+        let stats_cache = Arc::new(graph.refresh_statistics());
         Self {
-            name: name.to_string(),
+            name: Arc::<str>::from(name),
             graph: Arc::new(RwLock::new(graph)),
             storage,
             on_search: None,
             on_insert: None,
             stats_cache,
             compacting: AtomicBool::new(false),
-            compact_condvar: Condvar::new(),
-            compact_mutex: Mutex::new(()),
+            compact_condvar: Arc::new(Condvar::new()),
+            compact_mutex: Arc::new(Mutex::new(())),
         }
     }
 
