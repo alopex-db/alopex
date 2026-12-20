@@ -295,7 +295,7 @@
           "path": "deps/sudo_1.9.15p5-3ubuntu5.24.04.4_amd64.deb",
           "sha256": "deaf622cdfa623d3efca7b797e38ceae461769b2ec427e8ecd8e6c0fcb745f3c",
           "size": 948984,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/s/sudo/sudo_1.9.15p5-3ubuntu5.24.04.4_amd64.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/s/sudo/sudo_1.9.15p5-3ubuntu5.24.04.4_amd64.deb"
         },
         {
           "path": "deps/libedit2_3.1-20230828-1build1_amd64.deb",
@@ -337,7 +337,7 @@
           "path": "deps/python3-setuptools_68.1.2-2ubuntu1.2_all.deb",
           "sha256": "27ede03d8c5046c30cf1dcdc8835708408d27bdd3561e881b5d66656e6ff23e7",
           "size": 396614,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/s/setuptools/python3-setuptools_68.1.2-2ubuntu1.2_all.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/s/setuptools/python3-setuptools_68.1.2-2ubuntu1.2_all.deb"
         },
         {
           "path": "deps/python3-wheel_0.42.0-2_all.deb",
@@ -361,7 +361,7 @@
           "path": "deps/python3-setuptools-whl_68.1.2-2ubuntu1.2_all.deb",
           "sha256": "edfa94cc1f6a33af99cfaf6ebfe35dbcd9c4bdd8555b90c0d8e78479faf5c8f0",
           "size": 716284,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/universe/s/setuptools/python3-setuptools-whl_68.1.2-2ubuntu1.2_all.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/universe/s/setuptools/python3-setuptools-whl_68.1.2-2ubuntu1.2_all.deb"
         },
         {
           "path": "deps/python3.12-venv_3.12.3-1ubuntu0.17_amd64.deb",
