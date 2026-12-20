@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -21,7 +21,7 @@ use crate::catalog::{Catalog, TableMetadata};
 use crate::dialect::AlopexDialect;
 use crate::executor::memory::MemoryPolicy;
 use crate::executor::{
-    ExecutionResult, ExecutorError, Result as ExecResult, Row, bulk, copy_format, ddl, dml, query,
+    bulk, copy_format, ddl, dml, query, ExecutionResult, ExecutorError, Result as ExecResult, Row,
 };
 use crate::parser::Parser;
 use crate::planner::{LogicalPlan, PlannedStatement, Planner};
@@ -29,7 +29,7 @@ use crate::storage::bridge::HnswTxnEntry;
 use crate::storage::error::{Result as StorageResult, StorageError};
 use crate::storage::{KeyEncoder, RowCodec};
 
-use futures::{Stream, stream::StreamExt};
+use futures::{stream::StreamExt, Stream};
 
 mod worker;
 use worker::{WorkerStore, WorkerTransaction};
@@ -163,6 +163,11 @@ where
     /// Restrict file paths used by COPY statements.
     pub fn set_copy_security(&mut self, config: bulk::CopySecurityConfig) {
         self.copy_security = Some(config);
+    }
+
+    /// Replace index state produced while this transaction was opened on a worker.
+    pub async fn replace_hnsw_indices(&self, indices: HashMap<String, HnswTxnEntry>) {
+        self.state.lock().await.hnsw_indices = indices;
     }
 
     /// Attach a memory policy and return the updated bridge.
@@ -992,6 +997,90 @@ where
             operation: "autocommit".into(),
             reason: "invalid transaction worker response".into(),
         }),
+    }
+}
+
+/// An open transaction whose first statement already ran.
+pub struct OpenAndRunStatement {
+    /// The transaction, still open.
+    pub bridge: AsyncTxnBridge<'static, alopex_core::kv::async_adapter::AsyncKVTransactionAdapter>,
+    /// Rows from the statement that opened it.
+    pub rows: Vec<ExecutionResult>,
+}
+
+/// Begin a KV transaction, run one planned batch, and leave that transaction open.
+///
+/// An execution error rolls the new transaction back. A worker panic has already
+/// rolled it back and returns an error without a bridge.
+pub async fn open_and_run_planned_statements<S>(
+    store: &AsyncKVStoreAdapter<S>,
+    catalog: Arc<RwLock<dyn Catalog + Send + Sync>>,
+    plans: Vec<LogicalPlan>,
+    mode: TxnMode,
+    memory_policy: Option<MemoryPolicy>,
+    copy_security: Option<bulk::CopySecurityConfig>,
+    trace_id: Option<Uuid>,
+) -> ExecResult<OpenAndRunStatement>
+where
+    S: KVStore + Send + Sync + 'static,
+{
+    let worker_catalog = Arc::clone(&catalog);
+    let worker_memory = memory_policy.clone();
+    let worker_security = copy_security.clone();
+    let copy_for_worker = worker_security.clone().unwrap_or_default();
+    let dispatch_started = trace_id.map(|_| Instant::now());
+    let (adapter, response) = store
+        .open_and_run_worker_task(
+            mode,
+            Box::new(move |raw| {
+                let _diagnostic_guard = trace_id.map(|id| DiagnosticTraceGuard::enter(Some(id)));
+                if trace_id.is_some() {
+                    log_diagnostic_stage("worker_dispatch", dispatch_started);
+                }
+                let mut worker = WorkerSqlTransaction::<WorkerStore<'_>>::from_inner(
+                    WorkerTransaction { raw },
+                    mode,
+                    HashMap::new(),
+                    worker_memory,
+                );
+                let result = run_worker_query(
+                    &mut worker,
+                    &worker_catalog,
+                    WorkerQuery::Plans(plans),
+                    mode,
+                    &copy_for_worker,
+                    worker_security.as_ref(),
+                );
+                Box::new((result, worker.hnsw_indices))
+            }),
+        )
+        .await
+        .map_err(|error| ExecutorError::Storage(StorageError::from(error)))?;
+    let (result, indices) = *response
+        .downcast::<(
+            ExecResult<Vec<ExecutionResult>>,
+            HashMap<String, HnswTxnEntry>,
+        )>()
+        .map_err(|_| ExecutorError::InvalidOperation {
+            operation: "open_and_run".into(),
+            reason: "invalid transaction worker response".into(),
+        })?;
+    let mut bridge = AsyncTxnBridge::with_catalog(adapter, mode, catalog);
+    if let Some(policy) = memory_policy {
+        bridge.set_memory_policy(Some(policy));
+    }
+    if let Some(security) = copy_security {
+        bridge.set_copy_security(security);
+    }
+    if !indices.is_empty() {
+        bridge.replace_hnsw_indices(indices).await;
+    }
+    match result {
+        Ok(rows) => Ok(OpenAndRunStatement { bridge, rows }),
+        Err(error) => {
+            let _ = bridge.async_rollback().await;
+            Err(error)
+        }
     }
 }
 
@@ -2061,9 +2150,9 @@ mod diagnostic_tests {
     use super::*;
     use crate::catalog::MemoryCatalog;
     use crate::storage::erased::ErasedAsyncSqlTransaction;
-    use alopex_core::kv::AsyncKVStore;
     use alopex_core::kv::async_adapter::AsyncKVStoreAdapter;
     use alopex_core::kv::memory::MemoryKV;
+    use alopex_core::kv::AsyncKVStore;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tracing::{Event, Subscriber};
     use tracing_subscriber::layer::{Context, Layer};
@@ -2136,9 +2225,9 @@ mod ctas_tests {
     use super::*;
     use crate::catalog::MemoryCatalog;
     use crate::storage::SqlValue;
-    use alopex_core::kv::AsyncKVStore;
     use alopex_core::kv::async_adapter::AsyncKVStoreAdapter;
     use alopex_core::kv::memory::MemoryKV;
+    use alopex_core::kv::AsyncKVStore;
 
     #[tokio::test]
     async fn ctas_and_dml_plans_recheck_inherited_read_security() {

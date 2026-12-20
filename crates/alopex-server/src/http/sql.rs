@@ -21,6 +21,7 @@ use alopex_sql::planner::{
     LogicalPlan, PlannedStatement, TableReference, TableReferenceAccess, TableReferenceSource,
 };
 use alopex_sql::storage::async_storage::{AsyncTxnBridge, OneRoundAutocommit};
+use alopex_sql::storage::erased::ErasedAsyncSqlTransaction;
 use alopex_sql::storage::AsyncSqlTransaction;
 use alopex_sql::AlopexDialect;
 use axum::extract::{Extension, Path};
@@ -716,6 +717,13 @@ pub(crate) async fn execute_non_streaming(
     let effects = SqlEffects::classify(sql);
     if effects.write {
         state.lifecycle_state.check_write_allowed()?;
+    }
+
+    if begin_session && !effects.ddl && !effects.catalog_mutation {
+        match open_and_run_fresh_session(&state, request, ctx, start, effects.write).await {
+            OpenAndRunAttempt::Completed(result) => return result,
+            OpenAndRunAttempt::Fallback => {}
+        }
     }
 
     let opened = if begin_session {
@@ -3316,6 +3324,162 @@ fn map_execution_results(
     }
 }
 
+enum OpenAndRunAttempt {
+    Completed(Result<SqlResponse>),
+    Fallback,
+}
+
+/// Begin and run the first statement of a new session on one worker command.
+///
+/// Plan and routing failures return before any KV transaction exists. A batch
+/// or a non-empty table lifecycle stays on the begin-then-execute path.
+async fn open_and_run_fresh_session(
+    state: &Arc<ServerState>,
+    request: &SqlRequest,
+    ctx: &RequestContext,
+    start: Instant,
+    retain_catalog_reader: bool,
+) -> OpenAndRunAttempt {
+    let raw = match request.session_id.as_deref() {
+        Some(raw) => raw,
+        None => {
+            return OpenAndRunAttempt::Completed(Err(ServerError::BadRequest(
+                "begin_session requires session_id".into(),
+            )));
+        }
+    };
+    let session_id = match raw.parse::<SessionId>() {
+        Ok(session_id) => session_id,
+        Err(_) => {
+            return OpenAndRunAttempt::Completed(Err(ServerError::BadRequest(
+                "invalid session_id".into(),
+            )));
+        }
+    };
+    let deadline = tokio::time::Instant::now() + state.config.query_timeout;
+    let copy_security = match state.config.copy_security_config() {
+        Ok(config) => config,
+        Err(error) => return OpenAndRunAttempt::Completed(Err(error)),
+    };
+    let memory = state.effective_memory_policy().sql_policy();
+    let planned = match alopex_sql::storage::async_storage::plan_statements_for_routing(
+        &state.catalog,
+        request.sql.as_str(),
+        memory.as_ref(),
+        Some(&copy_security),
+    ) {
+        Ok(planned) => planned,
+        Err(error) => {
+            state.metrics.record_query(start.elapsed(), false);
+            return OpenAndRunAttempt::Completed(Err(ServerError::Sql(error.into())));
+        }
+    };
+    if planned.len() != 1 {
+        return OpenAndRunAttempt::Fallback;
+    }
+    let trace_id = sql_timing_id(&ctx.correlation_id);
+    let plan_started = Instant::now();
+    let routing = match route_planned_sql(state, planned, &ctx.correlation_id) {
+        Ok(plan) => plan,
+        Err(error) => {
+            state.metrics.record_query(start.elapsed(), false);
+            return OpenAndRunAttempt::Completed(Err(error));
+        }
+    };
+    if let Some(diagnostic) = future_distributed_diagnostic(&routing.diagnostics) {
+        state.metrics.record_query(start.elapsed(), false);
+        return OpenAndRunAttempt::Completed(Err(future_distributed_error(diagnostic)));
+    }
+    match table_lifecycle_candidates(state, &routing.planned) {
+        Ok(candidates) if candidates.is_empty() => {}
+        Ok(_) => return OpenAndRunAttempt::Fallback,
+        Err(error) => {
+            state.metrics.record_query(start.elapsed(), false);
+            return OpenAndRunAttempt::Completed(Err(error));
+        }
+    }
+    log_sql_timing(trace_id, "route_plan", plan_started.elapsed());
+    let catalog_read =
+        match wait_until_deadline(deadline, Arc::clone(&state.catalog_txn_gate).read_owned()).await
+        {
+            SqlDeadline::Completed(guard) => guard,
+            SqlDeadline::TimedOut { .. } => {
+                state.metrics.record_query(start.elapsed(), false);
+                return OpenAndRunAttempt::Completed(Err(ServerError::Timeout(
+                    "query timeout".into(),
+                )));
+            }
+        };
+    let diagnostics = routing.diagnostics;
+    let plans = routing
+        .planned
+        .into_iter()
+        .map(|statement| statement.plan)
+        .collect();
+    // A client session stays writable after its first statement, including a read.
+    let execution = alopex_sql::storage::async_storage::open_and_run_planned_statements(
+        state.async_store.as_ref(),
+        Arc::clone(&state.catalog),
+        plans,
+        TxnMode::ReadWrite,
+        memory,
+        Some(copy_security),
+        trace_id,
+    );
+    tokio::pin!(execution);
+    let opened = match wait_for_sql_deadline(execution.as_mut(), deadline).await {
+        SqlDeadline::TimedOut { started: false } => {
+            drop(catalog_read);
+            state.metrics.record_query(start.elapsed(), false);
+            return OpenAndRunAttempt::Completed(Err(ServerError::Timeout("query timeout".into())));
+        }
+        SqlDeadline::TimedOut { started: true } => {
+            if let Ok(opened) = execution.await {
+                let _ = opened.bridge.async_rollback().await;
+            }
+            drop(catalog_read);
+            state.metrics.record_query(start.elapsed(), false);
+            return OpenAndRunAttempt::Completed(Err(ServerError::Timeout("query timeout".into())));
+        }
+        SqlDeadline::Completed(result) => result,
+    };
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(error) => {
+            drop(catalog_read);
+            state.metrics.record_query(start.elapsed(), false);
+            return OpenAndRunAttempt::Completed(Err(ServerError::Sql(error.into())));
+        }
+    };
+    let handle = TxnHandle::new(Box::new(opened.bridge) as Box<dyn ErasedAsyncSqlTransaction>);
+    if retain_catalog_reader {
+        let operation = handle.lock_operation().await;
+        handle
+            .store_catalog_read_guard(catalog_read, &operation)
+            .await;
+    } else {
+        drop(catalog_read);
+    }
+    let (session_id, expires_at) = match state
+        .session_manager
+        .insert_open_transaction(session_id, handle)
+        .await
+    {
+        Ok(opened) => opened,
+        Err(error) => {
+            state.metrics.record_query(start.elapsed(), false);
+            return OpenAndRunAttempt::Completed(Err(error));
+        }
+    };
+    state.metrics.record_query(start.elapsed(), true);
+    let map_started = Instant::now();
+    let mut response = map_execution_results(opened.rows, diagnostics);
+    response.session_id = Some(session_id.to_string());
+    response.expires_at = Some(chrono::DateTime::<chrono::Utc>::from(expires_at).to_rfc3339());
+    log_sql_timing(trace_id, "result_map", map_started.elapsed());
+    OpenAndRunAttempt::Completed(Ok(response))
+}
+
 async fn open_client_session(
     state: &Arc<ServerState>,
     session_id: Option<&str>,
@@ -5638,6 +5802,179 @@ mod tests {
         assert!(!is_ddl("VALUES (1);"));
         assert!(!is_write_sql("VALUES (1);"));
         assert!(!is_ddl("INSERT INTO items (id) VALUES (1);"));
+    }
+
+    #[tokio::test]
+    async fn fresh_session_insert_stays_open_until_the_client_rolls_back() {
+        use alopex_sql::executor::ExecutionResult;
+        use alopex_sql::storage::SqlValue;
+
+        let temp = tempfile::tempdir().expect("temporary server data");
+        let state = crate::Server::new(crate::config::ServerConfig {
+            data_dir: temp.path().join("data"),
+            audit_log_enabled: false,
+            tracing_enabled: false,
+            metrics_enabled: false,
+            ..crate::config::ServerConfig::default()
+        })
+        .expect("server")
+        .state;
+        execute_non_session_statements_with_routing(
+            state.clone(),
+            "CREATE TABLE perf_items (id INTEGER, label TEXT)",
+            "open-and-run-setup",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("create table");
+        let ctx = RequestContext {
+            actor: None,
+            correlation_id: "open-and-run".into(),
+        };
+        let session_id = SessionId::new();
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            execute_non_streaming(
+                state.clone(),
+                &SqlRequest {
+                    sql: "INSERT INTO perf_items VALUES (3, 'returning')".into(),
+                    session_id: Some(session_id.to_string()),
+                    streaming: false,
+                },
+                &ctx,
+                true,
+            ),
+        )
+        .await
+        .expect("insert timeout")
+        .expect("insert");
+        assert_eq!(
+            response.session_id.as_deref(),
+            Some(session_id.to_string().as_str())
+        );
+        assert!(matches!(
+            response.results.as_slice(),
+            [SqlResultResponse {
+                affected_rows: Some(1),
+                ..
+            }]
+        ));
+        let (visible, _) = execute_session_statements_with_routing(
+            state.clone(),
+            &session_id,
+            "SELECT id FROM perf_items",
+            "open-and-run-read",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("session read");
+        match visible.as_slice() {
+            [ExecutionResult::Query(query)] => {
+                assert_eq!(query.rows, vec![vec![SqlValue::Integer(3)]]);
+            }
+            other => panic!("expected the uncommitted row, got {other:?}"),
+        }
+        let hidden = SessionId::new();
+        let hidden_insert = execute_non_streaming(
+            state.clone(),
+            &SqlRequest {
+                sql: "SELECT id FROM perf_items".into(),
+                session_id: Some(hidden.to_string()),
+                streaming: false,
+            },
+            &ctx,
+            true,
+        )
+        .await
+        .expect("other session");
+        assert!(hidden_insert.results[0].rows.is_empty());
+        state
+            .finalize_session(&hidden, crate::server::SessionFinalizationAction::Rollback)
+            .await
+            .expect("rollback reader");
+        state
+            .finalize_session(
+                &session_id,
+                crate::server::SessionFinalizationAction::Rollback,
+            )
+            .await
+            .expect("rollback writer");
+        let (after, _) = execute_non_session_statements_with_routing(
+            state.clone(),
+            "SELECT id FROM perf_items",
+            "open-and-run-after",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("after rollback");
+        match after.as_slice() {
+            [ExecutionResult::Query(query)] => assert!(query.rows.is_empty()),
+            other => panic!("expected no rows after rollback, got {other:?}"),
+        }
+        let missing_id = SessionId::new();
+        let missing = execute_non_streaming(
+            state.clone(),
+            &SqlRequest {
+                sql: "INSERT INTO missing_items VALUES (1)".into(),
+                session_id: Some(missing_id.to_string()),
+                streaming: false,
+            },
+            &ctx,
+            true,
+        )
+        .await
+        .expect_err("missing table");
+        assert!(matches!(missing, ServerError::Sql(_)));
+        assert!(matches!(
+            state.session_manager.get_session(&missing_id).await,
+            Err(ServerError::NotFound(_))
+        ));
+
+        let occupied = SessionId::new();
+        let kept = execute_non_streaming(
+            state.clone(),
+            &SqlRequest {
+                sql: "INSERT INTO perf_items VALUES (4, 'kept')".into(),
+                session_id: Some(occupied.to_string()),
+                streaming: false,
+            },
+            &ctx,
+            true,
+        )
+        .await
+        .expect("reopen");
+        assert_eq!(
+            kept.session_id.as_deref(),
+            Some(occupied.to_string().as_str())
+        );
+        let conflict = execute_non_streaming(
+            state.clone(),
+            &SqlRequest {
+                sql: "INSERT INTO perf_items VALUES (5, 'conflict')".into(),
+                session_id: Some(occupied.to_string()),
+                streaming: false,
+            },
+            &ctx,
+            true,
+        )
+        .await
+        .expect_err("occupied id");
+        assert!(matches!(conflict, ServerError::Conflict(_)));
+        let (still_there, _) = execute_session_statements_with_routing(
+            state.clone(),
+            &occupied,
+            "SELECT id FROM perf_items",
+            "open-and-run-kept",
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("existing session");
+        match still_there.as_slice() {
+            [ExecutionResult::Query(query)] => {
+                assert_eq!(query.rows, vec![vec![SqlValue::Integer(4)]]);
+            }
+            other => panic!("existing session changed, got {other:?}"),
+        }
     }
 
     #[tokio::test]
