@@ -1,0 +1,50 @@
+# AlopexDB: release notes grouped by Conventional Commits type of each PR title.
+# Only "Merge pull request #N" commits are listed, so one PR = one line.
+[changelog]
+header = ""
+body = '''
+{% if version %}## {{ version }} ({{ timestamp | date(format="%Y-%m-%d") }}){% else %}## Unreleased{% endif %}
+{% for group, items in commits | filter(attribute="merge_commit", value=true) | group_by(attribute="group") %}
+{%- set_global has_pr = false -%}
+{%- for c in items %}{% if c.message is containing("<!--pr-->") %}{% set_global has_pr = true %}{% endif %}{% endfor -%}
+{%- if has_pr %}{% set dev = group is containing("Development") %}
+{% if dev %}<details><summary>{{ group | striptags | trim }}</summary>
+{% else %}### {{ group | striptags | trim }}{% endif %}
+{% for c in items %}{% if c.message is containing("<!--pr-->") %}
+- {% if c.breaking %}**[breaking]** {% endif %}{% if c.scope %}**{{ c.scope }}:** {% endif %}{{ c.message | split(pat="
+") | first | replace(from="<!--pr-->", to="") | trim }}{% endif %}{% endfor %}
+{% if dev %}
+</details>
+{% endif %}{% endif -%}
+{% endfor %}
+'''
+footer = '''
+{% for release in releases %}{% if release.version and release.previous.version %}
+**Full Changelog**: https://github.com/alopex-db/alopex/compare/{{ release.previous.version }}...{{ release.version }}
+{% endif %}{% endfor %}
+'''
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = false
+split_commits = false
+protect_breaking_commits = true
+# Core tags only: skip RC tags and the independent alopex-py-v* tags.
+tag_pattern = "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+sort_commits = "oldest"
+commit_preprocessors = [
+  # "Merge pull request #123 from org/branch\n\n<PR title>" -> "<PR title> ([#123](.../pull/123))"
+  { pattern = '(?s)^Merge pull request #([0-9]+) from \S+\s*\n\s*\n([^\n]+).*$', replace = '${2} (#${1})<!--pr-->' },
+]
+commit_parsers = [
+  { message = "^Merge ", skip = true },
+  # Release/CI/measurement tooling is not a product change even when typed feat/fix.
+  { message = "^(feat|fix)\\((release|ci|ops|perf|performance)\\)", group = "<!-- 5 -->開発・リリース基盤 / Development" },
+  { message = "^feat", group = "<!-- 0 -->新機能 / Features" },
+  { message = "^perf", group = "<!-- 1 -->性能改善 / Performance" },
+  { message = "^fix", group = "<!-- 2 -->バグ修正 / Bug fixes" },
+  { message = "^docs", group = "<!-- 4 -->ドキュメント / Documentation" },
+  { message = "^(test|ci|build|release|chore|refactor|style|revert)", group = "<!-- 5 -->開発・リリース基盤 / Development" },
+  { message = ".*", group = "<!-- 3 -->その他の変更 / Other changes" },
+]
