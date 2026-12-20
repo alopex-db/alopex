@@ -760,11 +760,13 @@ pub(crate) async fn execute_non_streaming(
             )
             .await
         } else {
-            execute_non_session_statements_with_routing(
+            execute_non_session_statements_with_routing_inner(
                 state.clone(),
                 sql,
                 &ctx.correlation_id,
                 state.config.query_timeout,
+                effects,
+                None,
             )
             .await
         }
@@ -1158,8 +1160,15 @@ pub(crate) async fn execute_non_session_statements_with_routing(
     Vec<alopex_sql::executor::ExecutionResult>,
     Vec<RoutingDiagnostics>,
 )> {
-    execute_non_session_statements_with_routing_inner(state, sql, correlation_id, timeout, None)
-        .await
+    execute_non_session_statements_with_routing_inner(
+        state,
+        sql,
+        correlation_id,
+        timeout,
+        SqlEffects::classify(sql),
+        None,
+    )
+    .await
 }
 
 pub(crate) async fn execute_non_session_statements_with_routing_under_catalog_read(
@@ -1172,7 +1181,8 @@ pub(crate) async fn execute_non_session_statements_with_routing_under_catalog_re
     Vec<alopex_sql::executor::ExecutionResult>,
     Vec<RoutingDiagnostics>,
 )> {
-    if mutates_catalog(sql) {
+    let effects = SqlEffects::classify(sql);
+    if effects.catalog_mutation {
         return Err(ServerError::Internal(
             "pre-acquired catalog read guard cannot execute DDL".into(),
         ));
@@ -1182,6 +1192,7 @@ pub(crate) async fn execute_non_session_statements_with_routing_under_catalog_re
         sql,
         correlation_id,
         timeout,
+        effects,
         Some(catalog_read),
     )
     .await
@@ -1192,6 +1203,7 @@ async fn execute_non_session_statements_with_routing_inner(
     sql: &str,
     correlation_id: &str,
     timeout: Duration,
+    effects: SqlEffects,
     catalog_read: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 ) -> Result<(
     Vec<alopex_sql::executor::ExecutionResult>,
@@ -1201,7 +1213,8 @@ async fn execute_non_session_statements_with_routing_inner(
     let trace_id = sql_timing_id(correlation_id);
     let sql = sql.to_string();
     let correlation_id = correlation_id.to_string();
-    let schema_mutation = mutates_catalog(&sql);
+    let schema_mutation = effects.catalog_mutation;
+    let mode = sql_transaction_mode(effects.write);
     let (sender, response_rx) = tokio::sync::oneshot::channel();
     let response_tx = TimedSqlSender(sender);
     let cancel_on_drop = Arc::new(AtomicBool::new(false));
@@ -1261,6 +1274,7 @@ async fn execute_non_session_statements_with_routing_inner(
         if !schema_mutation && !cancel_for_coordinator.load(Ordering::Acquire) {
             if let Some(completion) = one_round_autocommit(
                 &state,
+                mode,
                 &sql,
                 &correlation_id,
                 trace_id,
@@ -1276,11 +1290,7 @@ async fn execute_non_session_statements_with_routing_inner(
                 return;
             }
         }
-        let mut txn = match wait_until_deadline(
-            deadline,
-            state.begin_sql_txn_with_mode(sql_transaction_mode(is_write_sql(&sql))),
-        )
-        .await
+        let mut txn = match wait_until_deadline(deadline, state.begin_sql_txn_with_mode(mode)).await
         {
             SqlDeadline::Completed(Ok(txn)) => txn,
             SqlDeadline::Completed(Err(err)) => {
@@ -1986,6 +1996,7 @@ fn trace_planned_route(
 
 async fn one_round_autocommit(
     state: &Arc<ServerState>,
+    mode: TxnMode,
     sql: &str,
     correlation_id: &str,
     trace_id: Option<Uuid>,
@@ -2040,7 +2051,6 @@ async fn one_round_autocommit(
         .into_iter()
         .map(|statement| statement.plan)
         .collect();
-    let mode = sql_transaction_mode(is_write_sql(sql));
     let execution_started = Instant::now();
     let execution = alopex_sql::storage::async_storage::autocommit_planned_statements(
         state.async_store.as_ref(),

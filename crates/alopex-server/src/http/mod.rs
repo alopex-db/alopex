@@ -203,21 +203,10 @@ pub fn router(state: Arc<ServerState>) -> Router {
             axum::routing::post(sql::cancel_distributed_read),
         );
 
-    let middleware = middleware::from_fn(context_middleware);
-    let connection_middleware = middleware::from_fn(connection_middleware);
-    let admission_middleware = middleware::from_fn(admission_middleware);
-    // `RequestBodyLimitLayer` rewraps the request body as `Limited<Body>`, so
-    // it must be the innermost layer (applied last): the `from_fn`
-    // middlewares above are typed against the plain `axum::extract::Request`
-    // (`Request<Body>`) and would not satisfy `Service<Request<Limited<Body>>>`
-    // if body-limiting ran before them (axum 0.7 middleware is no longer
-    // generic over the body type).
     api.layer(
         ServiceBuilder::new()
             .layer(TraceLayer::new_for_http().make_span_with(make_trace_span))
-            .layer(admission_middleware)
-            .layer(middleware)
-            .layer(connection_middleware)
+            .layer(middleware::from_fn(api_middleware))
             .layer(RequestBodyLimitLayer::new(state.config.max_request_size)),
     )
     .layer(axum::Extension(state))
@@ -227,11 +216,44 @@ pub fn admin_router(state: Arc<ServerState>) -> Router {
     admin::router(state)
 }
 
+async fn api_middleware(
+    axum::extract::Extension(state): axum::extract::Extension<Arc<ServerState>>,
+    mut req: axum::extract::Request,
+    next: middleware::Next,
+) -> Response {
+    let Ok(_permit) = acquire_admission(&state).await else {
+        return queue_overflow_for(&req);
+    };
+    let correlation_id = match attach_context(&state, &mut req) {
+        Ok(id) => id,
+        Err((err, id)) => return auth_error_response(err, &id),
+    };
+    let mut response =
+        connection_middleware(axum::extract::Extension(state.clone()), req, next).await;
+    response
+        .headers_mut()
+        .insert("x-correlation-id", correlation_id);
+    response
+}
+
 pub async fn context_middleware(
     axum::extract::Extension(state): axum::extract::Extension<Arc<ServerState>>,
     mut req: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
+    let correlation_id = match attach_context(&state, &mut req) {
+        Ok(id) => id,
+        Err((err, id)) => return auth_error_response(err, &id),
+    };
+    let mut res = next.run(req).await;
+    res.headers_mut().insert("x-correlation-id", correlation_id);
+    res
+}
+
+fn attach_context(
+    state: &ServerState,
+    req: &mut axum::extract::Request,
+) -> Result<HeaderValue, (AuthError, String)> {
     let correlation_id =
         extract_correlation_id(req.headers()).unwrap_or_else(|| Uuid::new_v4().to_string());
 
@@ -248,21 +270,17 @@ pub async fn context_middleware(
                     details: serde_json::json!({ "error": err.to_string() }),
                 });
             }
-            return auth_error_response(err, &correlation_id);
+            return Err((err, correlation_id));
         }
     };
 
+    let header =
+        HeaderValue::from_str(&correlation_id).unwrap_or_else(|_| HeaderValue::from_static(""));
     req.extensions_mut().insert(RequestContext {
-        correlation_id: correlation_id.clone(),
+        correlation_id,
         actor,
     });
-
-    let mut res = next.run(req).await;
-    let _ = res.headers_mut().insert(
-        "x-correlation-id",
-        HeaderValue::from_str(&correlation_id).unwrap_or_else(|_| HeaderValue::from_static("")),
-    );
-    res
+    Ok(header)
 }
 
 pub async fn connection_middleware(
@@ -281,34 +299,27 @@ pub async fn admission_middleware(
     req: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
-    if let Ok(permit) = state.admission_permits.clone().try_acquire_owned() {
-        let res = next.run(req).await;
-        drop(permit);
-        return res;
-    }
-
-    let queued_now = state.admission_waiters.fetch_add(1, Ordering::AcqRel) + 1;
-    if queued_now > state.config.max_queue_len {
-        state.admission_waiters.fetch_sub(1, Ordering::AcqRel);
-        let correlation_id =
-            extract_correlation_id(req.headers()).unwrap_or_else(|| Uuid::new_v4().to_string());
-        return queue_overflow_response(&correlation_id);
-    }
-    let queue_wait_guard = QueueWaitGuard::new(&state.admission_waiters);
-
-    let permit = match state.admission_permits.clone().acquire_owned().await {
-        Ok(permit) => permit,
-        Err(_) => {
-            let correlation_id =
-                extract_correlation_id(req.headers()).unwrap_or_else(|| Uuid::new_v4().to_string());
-            return queue_overflow_response(&correlation_id);
-        }
+    let Ok(_permit) = acquire_admission(&state).await else {
+        return queue_overflow_for(&req);
     };
-    drop(queue_wait_guard);
+    next.run(req).await
+}
 
-    let res = next.run(req).await;
-    drop(permit);
-    res
+async fn acquire_admission(state: &ServerState) -> Result<tokio::sync::SemaphorePermit<'_>, ()> {
+    if let Ok(permit) = state.admission_permits.try_acquire() {
+        return Ok(permit);
+    }
+    let queued_now = state.admission_waiters.fetch_add(1, Ordering::AcqRel) + 1;
+    let _waiter = QueueWaitGuard::new(&state.admission_waiters);
+    if queued_now > state.config.max_queue_len {
+        return Err(());
+    }
+    state.admission_permits.acquire().await.map_err(|_| ())
+}
+
+fn queue_overflow_for(req: &axum::extract::Request) -> Response {
+    let id = extract_correlation_id(req.headers()).unwrap_or_else(|| Uuid::new_v4().to_string());
+    queue_overflow_response(&id)
 }
 
 fn auth_error_response(err: AuthError, correlation_id: &str) -> Response {
