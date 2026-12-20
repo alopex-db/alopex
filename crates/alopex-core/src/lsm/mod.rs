@@ -2620,7 +2620,9 @@ impl<'a> KVTransaction<'a> for LsmTransaction<'a> {
             return Ok(v.clone());
         }
 
-        self.read_set.insert(key.clone());
+        if self.mode != TxnMode::ReadOnly {
+            self.read_set.insert(key.clone());
+        }
         let entry = self.store.get_visible_at(key, self.start_ts);
         Ok(entry.and_then(|e| e.value))
     }

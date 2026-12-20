@@ -282,7 +282,6 @@ impl ServerState {
         action: SessionFinalizationAction,
     ) -> BoxFuture<'static, Result<()>> {
         let state = Arc::clone(self);
-        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         let task = async move {
             let operation = handle.lock_operation().await;
             let _catalog_txn_guard = match handle.take_catalog_txn_guard(&operation).await {
@@ -332,15 +331,12 @@ impl ServerState {
             drop(operation);
             drop(_catalog_txn_guard);
             drop(state);
-            if let Err(Err(err)) = response_tx.send(result) {
-                tracing::error!(error = %err, "detached session finalization failed");
-            }
+            result
         };
         // Poll on the caller when it awaits. Drop still starts the remainder,
         // including a future that was never polled.
         Box::pin(InlineOrDetach {
             work: Some(Box::pin(task)),
-            response_rx: Some(response_rx),
             handle: tokio::runtime::Handle::current(),
         })
     }
@@ -634,8 +630,7 @@ impl ServerState {
 }
 
 struct InlineOrDetach {
-    work: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    response_rx: Option<tokio::sync::oneshot::Receiver<Result<()>>>,
+    work: Option<BoxFuture<'static, Result<()>>>,
     handle: tokio::runtime::Handle,
 }
 
@@ -644,38 +639,27 @@ impl Future for InlineOrDetach {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let work_done = match this.work.as_mut() {
-            Some(work) => work.as_mut().poll(cx).is_ready(),
-            None => false,
-        };
-        if work_done {
+        let result = this
+            .work
+            .as_mut()
+            .expect("finalization polled after completion")
+            .as_mut()
+            .poll(cx);
+        if result.is_ready() {
             this.work = None;
         }
-        let Some(receiver) = this.response_rx.as_mut() else {
-            return Poll::Ready(Err(ServerError::Internal(
-                "session finalization coordinator stopped before responding".into(),
-            )));
-        };
-        match Pin::new(receiver).poll(cx) {
-            Poll::Ready(Ok(result)) => {
-                this.response_rx = None;
-                Poll::Ready(result)
-            }
-            Poll::Ready(Err(_)) => {
-                this.response_rx = None;
-                Poll::Ready(Err(ServerError::Internal(
-                    "session finalization coordinator stopped before responding".into(),
-                )))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        result
     }
 }
 
 impl Drop for InlineOrDetach {
     fn drop(&mut self) {
         if let Some(work) = self.work.take() {
-            self.handle.spawn(work);
+            self.handle.spawn(async move {
+                if let Err(err) = work.await {
+                    tracing::error!(error = %err, "detached session finalization failed");
+                }
+            });
         }
     }
 }

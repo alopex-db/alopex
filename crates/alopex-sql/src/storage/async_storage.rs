@@ -411,32 +411,22 @@ where
         let operation_gate = self.operation_gate;
         let mode = self.mode;
         Box::pin(async move {
-            let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-            let task = async move {
-                let permit = match operation_gate.acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        let _ = result_tx.send(Err(StorageError::TransactionClosed));
-                        return;
-                    }
-                };
+            alopex_core::async_runtime::resume_on_cancel(async move {
+                let _permit = operation_gate
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| StorageError::TransactionClosed)?;
                 let (txn, hnsw_indices) = {
                     let mut guard = state.lock().await;
-                    let Some(txn) = guard.txn.take() else {
-                        let _ = result_tx.send(Err(StorageError::TransactionClosed));
-                        return;
-                    };
+                    let txn = guard.txn.take().ok_or(StorageError::TransactionClosed)?;
                     let hnsw = std::mem::take(&mut guard.hnsw_indices);
                     (txn, hnsw)
                 };
                 if hnsw_indices.is_empty() {
-                    let result = txn.async_rollback().await.map_err(StorageError::from);
-                    drop(permit);
-                    let _ = result_tx.send(result);
-                    return;
+                    return txn.async_rollback().await.map_err(StorageError::from);
                 }
                 let handle = tokio::runtime::Handle::current();
-                let result = tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     let mut blocking_txn =
                         BlockingSqlTransaction::new(txn, mode, handle, hnsw_indices, None);
                     blocking_txn.rollback_hnsw()?;
@@ -446,14 +436,9 @@ where
                         .map_err(StorageError::from)
                 })
                 .await
-                .map_err(|_| StorageError::TransactionClosed)
-                .and_then(|result| result);
-                drop(permit);
-                let _ = result_tx.send(result);
-            };
-            alopex_core::async_runtime::await_or_detach(task, result_rx)
-                .await
-                .unwrap_or(Err(StorageError::TransactionClosed))
+                .map_err(|_| StorageError::TransactionClosed)?
+            })
+            .await
         })
     }
 }
