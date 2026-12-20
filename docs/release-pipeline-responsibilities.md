@@ -113,6 +113,7 @@ original run/attempt and verifier identity.
 | `parity-performance.yml:selected-inventory` | Extended Verification | private-repository-only read-only selected runner inventory, encrypted private evidence and fixed public outcome; no performance acceptance |
 | `parity-performance.yml:performance` | Extended Verification | exact-SHA public v4 numeric JSON/Markdown and fixed run-status pair; private debug remains on the runner |
 | `parity-performance.yml:retain-run-outcome` | Extended Verification | runner-independent exact-SHA terminal run outcome |
+| `notify-release-site.yml:notify` | Stable Delivery | request a family release-history site rebuild after publication or release workflow completion |
 | `native-evidence-expiry.yml:recipients` | Extended Verification | scheduled read-only recipient certificate renewal-deadline check for candidate and frozen comparator |
 | `public-release-verification.yml:verify` | Post-release Verification | full seventeen-step published-package scenarios tied to public tag and verifier SHA |
 | `public-release-verification.yml:validate-request` | Stable Delivery | select and constrain the branch-scoped Issue 431 recovery route before any publisher runs |
