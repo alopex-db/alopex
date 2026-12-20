@@ -56,7 +56,7 @@ def main():
     parser.add_argument('--indexes', type=int, choices=[0, 1, 2], required=True)
     parser.add_argument('--mode', choices=['ro', 'rw', 'auto'], default='rw')
     parser.add_argument('--operation', choices=['noop', 'query'], default='noop')
-    parser.add_argument('--samples', type=int, choices=[1, 6], default=6)
+    parser.add_argument('--samples', type=int, choices=[1, 2, 6], default=6)
     args = parser.parse_args()
     if sys.platform not in ('linux', 'darwin'):
         parser.error('native Linux or macOS resource observation required')

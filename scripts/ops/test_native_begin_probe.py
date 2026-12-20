@@ -9,6 +9,19 @@ import native_begin_probe as probe
 
 
 class NativeBeginProbeTests(unittest.TestCase):
+    def test_two_sample_pilot_reaches_database_boundary(self):
+        import subprocess
+        import sys
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run([
+                sys.executable, "-S", probe.__file__, "--manual", "--action", "probe",
+                "--path", str(Path(directory) / "items.db"), "--rows", "0",
+                "--indexes", "0", "--samples", "2",
+            ], capture_output=True, text=True)
+        self.assertIn("import alopex", result.stderr)
+        self.assertNotEqual(result.returncode, 2)
+
     def test_linux_lifetime_rss_converts_kib_to_bytes(self):
         with patch.object(probe.sys, "platform", "linux"), \
              patch.object(probe.resource, "getrusage", return_value=SimpleNamespace(ru_maxrss=123)):
@@ -42,6 +55,10 @@ class NativeBeginProbeTests(unittest.TestCase):
                     return None
                 return self.generic_visit(node)
             def visit_Call(self, node):
+                if node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value == "--samples":
+                    for keyword in node.keywords:
+                        if keyword.arg == "choices" and ast.literal_eval(keyword.value) == [1, 2, 6]:
+                            keyword.value = ast.parse("[1, 6]", mode="eval").body
                 if isinstance(node.func, ast.Name) and node.func.id == "peak_rss_bytes":
                     return ast.parse("resource.getrusage(resource.RUSAGE_SELF).ru_maxrss", mode="eval").body
                 return self.generic_visit(node)
