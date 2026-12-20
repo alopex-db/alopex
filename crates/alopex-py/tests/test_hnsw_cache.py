@@ -198,18 +198,20 @@ def test_drop_recreate_index_discards_transaction_graph():
 
 
 @pytest.mark.parametrize('mode', [TxnMode.READ_ONLY, TxnMode.READ_WRITE])
-def test_disabling_cache_drops_empty_transaction_graphs(mode):
+def test_empty_index_search_does_not_load_a_graph(mode):
+    """UC-V0818-684-SKIP-IDLE-HNSW-GATE: an empty graph is not placed in the cache."""
     db = Database.new()
     db.execute_sql('CREATE TABLE items (id INTEGER PRIMARY KEY, e VECTOR(2,L2))')
     db.execute_sql('CREATE INDEX ih ON items (e) USING HNSW')
+    before = db.hnsw_cache_stats()
     assert db.execute_sql(QUERY) == []
-    assert db.hnsw_cache_stats()['entries'] == 1
     tx = db.begin(mode)
     db.set_hnsw_cache_limit(0)
-    assert db.hnsw_cache_stats()['entries'] == 0
-    before = db.hnsw_cache_stats()['misses']
     for _ in range(2):
         assert tx.execute_sql(QUERY) == []
-    assert db.hnsw_cache_stats()['misses'] == before + 2
+    after = db.hnsw_cache_stats()
+    assert after['entries'] == 0
+    assert after['misses'] == before['misses']
+    assert after['hits'] == before['hits']
     tx.rollback()
     db.close()
