@@ -3617,16 +3617,38 @@ struct SqlEffects {
 
 impl SqlEffects {
     fn classify(sql: &str) -> Self {
-        let mut effects = Self::default();
-        if let Ok(statements) = alopex_sql::parser::Parser::parse_sql(&AlopexDialect, sql) {
-            for statement in statements {
-                let schema = classify_statement_schema(&statement.kind);
-                effects.write |= statement.kind.requires_write();
-                effects.ddl |= schema.is_schema_mutation();
-                effects.catalog_mutation |= schema == StatementSchemaClass::SchemaMutation;
-            }
+        // Classification depends only on the exact statement text and the fixed dialect.
+        // Bound retained SQL per executor thread and avoid contention between requests.
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<(String, SqlEffects)>> = const {
+                std::cell::RefCell::new(None)
+            };
         }
-        effects
+        if sql.len() > 4096 {
+            return Self::parse(sql).unwrap_or_default();
+        }
+        LAST.with(|last| {
+            if let Some((_, effects)) = last.borrow().as_ref().filter(|(text, _)| text == sql) {
+                return *effects;
+            }
+            let Some(effects) = Self::parse(sql) else {
+                return Self::default();
+            };
+            last.replace(Some((sql.to_owned(), effects)));
+            effects
+        })
+    }
+
+    fn parse(sql: &str) -> Option<Self> {
+        let statements = alopex_sql::parser::Parser::parse_sql(&AlopexDialect, sql).ok()?;
+        let mut effects = Self::default();
+        for statement in statements {
+            let schema = classify_statement_schema(&statement.kind);
+            effects.write |= statement.kind.requires_write();
+            effects.ddl |= schema.is_schema_mutation();
+            effects.catalog_mutation |= schema == StatementSchemaClass::SchemaMutation;
+        }
+        Some(effects)
     }
 }
 
