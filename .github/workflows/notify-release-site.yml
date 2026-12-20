@@ -1,0 +1,23 @@
+name: Notify release history site
+
+on:
+  release:
+    types: [published, edited, deleted]
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request release history rebuild
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_SITE_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN" || { echo "Missing RELEASES_SITE_DISPATCH_TOKEN" >&2; exit 1; }
+          gh api --method POST repos/alopex-db/alopex-db.github.io/dispatches -f event_type=family-release-published
