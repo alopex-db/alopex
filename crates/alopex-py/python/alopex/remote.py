@@ -868,7 +868,8 @@ class _HttpTransport:
                 )
                 self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self._buf.clear()
-        self._sock.settimeout(timeout)
+        if self._sock.gettimeout() != timeout:
+            self._sock.settimeout(timeout)
         return self._sock
 
     def _send_plain(
@@ -961,25 +962,30 @@ class _HttpTransport:
             status = int(parts[1])
         except ValueError as exc:
             raise OSError(f"invalid HTTP status: {lines[0]!r}") from exc
-        headers: Dict[str, str] = {}
+        connection = b""
+        transfer_encoding = b""
+        content_length = None
         for line in lines[1:]:
             if not line:
                 continue
             name, sep, value = line.partition(b":")
             if not sep:
                 raise OSError(f"invalid HTTP header: {line!r}")
-            headers[name.decode("latin-1").strip().lower()] = (
-                value.decode("latin-1").strip()
-            )
-        connection = headers.get("connection", "").lower()
-        should_close = "close" in connection or parts[0] == "HTTP/1.0" and (
-            "keep-alive" not in connection
+            field = name.strip().lower()
+            if field == b"connection":
+                connection = value.lower()
+            elif field == b"transfer-encoding":
+                transfer_encoding = value.lower()
+            elif field == b"content-length":
+                content_length = value.decode("latin-1").strip()
+        should_close = b"close" in connection or parts[0] == "HTTP/1.0" and (
+            b"keep-alive" not in connection
         )
-        if "chunked" in headers.get("transfer-encoding", "").lower():
+        if b"chunked" in transfer_encoding:
             raw = self._read_chunked(sock)
-        elif "content-length" in headers:
+        elif content_length is not None:
             try:
-                length = int(headers["content-length"])
+                length = int(content_length)
             except ValueError as exc:
                 raise OSError("invalid Content-Length") from exc
             raw = self._read_exact(sock, length)
