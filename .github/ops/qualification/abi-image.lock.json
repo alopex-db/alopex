@@ -289,7 +289,7 @@
           "path": "deps/python3-pkg-resources_68.1.2-2ubuntu1.2_all.deb",
           "sha256": "13caaa69d5ba8b02e90087d4bcef714c0581e591e820804d15d12f582055147a",
           "size": 167914,
-          "url": "https://archive.ubuntu.com/ubuntu/pool/main/s/setuptools/python3-pkg-resources_68.1.2-2ubuntu1.2_all.deb"
+          "url": "https://snapshot.ubuntu.com/ubuntu/20261101T000000Z/pool/main/s/setuptools/python3-pkg-resources_68.1.2-2ubuntu1.2_all.deb"
         },
         {
           "path": "deps/sudo_1.9.15p5-3ubuntu5.24.04.4_amd64.deb",
