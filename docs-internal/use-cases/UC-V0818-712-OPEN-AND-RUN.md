@@ -1,0 +1,11 @@
+# UC-V0818-712-OPEN-AND-RUN: One worker command for a fresh session's first statement
+
+- **Actor:** HTTP client whose first statement on a newly minted session id is a single non-DDL statement with an empty table-lifecycle set. The #712 insert-rollback `INSERT` is this actor. Later statements on that session are not. Non-session autocommit is not this actor.
+- **Purpose:** Begin the KV transaction and run that first statement on one worker command, and leave the transaction open until the client commits or rolls back.
+- **Trigger:** `execute_non_streaming` with `begin_session` for one statement that is not a schema mutation and whose table-lifecycle set is empty.
+- **Inputs:** The client-minted session id, one SQL string, and the catalog as it stands before any session overlay. No KV transaction exists before the worker command.
+- **Expected output:** The same rows, routing diagnostics, and session id as the begin-then-execute path. The transaction stays open. A later rollback on that session undoes the statement. A later statement on the same session uses the existing transaction and is not fused.
+- **Exposure boundary:** The first statement of a new client session. DDL, multi-statement batches, non-empty lifecycle, and an already-open session stay on the existing path. A write keeps the catalog read guard until commit or rollback. Session finalization stays on the inline path. No public API or version change.
+- **Failure behavior:** Plan and routing errors do not open a KV transaction and do not leave a session. A worker panic rolls the new transaction back once and does not insert a session. An execution error rolls the new transaction back and does not return a session id. A session id that is already present rolls back the new transaction and leaves the existing session unchanged. `OpenAndRun` while that worker already has a transaction open is fatal and rolls back once.
+- **Acceptance checks:** The open-and-run put is visible to a later get on the same transaction, invisible to another transaction, and undone by rollback. A second open-and-run reuses the worker thread. A panic rolls back once. Recycle or `OpenAndRun` during the open transaction is fatal. Existing autocommit and recycle tests stay green. No wall-clock assertion in PR CI.
+- **Contract fixed:** 2026-12-20, before the implementation commit.
