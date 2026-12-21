@@ -473,12 +473,12 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn("--prefix none --format '{p}'", audit_job)
         audit_step = audit_job.index("name: Run RustSec audit")
         self.assertLess(tree_guard, audit_step)
-        self.assertIn("remove the RUSTSEC-2026-0235 exception", audit_job)
+        self.assertNotIn("--ignore", audit_job)
         self.assertIn(
             "cargo install cargo-audit --version 0.22.2 --locked", audit_job
         )
         self.assertIn(
-            "cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0235", audit_job
+            "cargo audit --file Cargo.lock", audit_job
         )
         self.assertNotIn("rustsec/audit-check@", audit_job)
         join = workflow.split("  ci-success:", maxsplit=1)[1]
@@ -510,10 +510,45 @@ class CiWorkflowContractTests(unittest.TestCase):
             self.assertIn(argument, workflow)
         self.assertIn("tlc2.TLC formal/tla/sql/SqlTransactionLifecycle.tla", workflow)
 
+    def test_trusted_guard_checks_reachable_versions_in_the_real_cargo_graph(self) -> None:
+        workflow = self.workflow("trusted-security-audit.yml")
+        step = workflow.split("- name: Verify rkyv remains unreachable", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n      - ", 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "src").mkdir()
+            (root / "src/lib.rs").touch()
+            package = root / "dependency"
+            (package / "src").mkdir(parents=True)
+            (package / "src/lib.rs").touch()
+            for name, version, expected in (("rkyv", "0.7.46", 1), ("rkyv", "0.7.47", 1),
+                                            ("rkyv", "0.8.17", 1), ("rkyv-helper", "0.8.17", 0)):
+                with self.subTest(name=name, version=version):
+                    (package / "Cargo.toml").write_text(
+                        f'[package]\nname="{name}"\nversion="{version}"\nedition="2021"\n'
+                    )
+                    (root / "Cargo.toml").write_text(
+                        '[package]\nname="audit-probe"\nversion="1.0.0"\nedition="2021"\n'
+                        '[features]\nprobe=["dep:subject"]\n[target."cfg(windows)".dependencies]\n'
+                        f'subject={{package="{name}",path="dependency",optional=true}}\n'
+                    )
+                    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root,
+                                   check=True, capture_output=True)
+                    result = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True,
+                                            env={**os.environ, "RUNNER_TEMP": directory,
+                                                 "CARGO_NET_OFFLINE": "true"})
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertIn(f"{name} v{version}",
+                                  (root / "alopex-security-dependency-tree.txt").read_text())
+
     def test_trusted_security_audit_uses_base_controller_and_pr_data_only(self) -> None:
         workflow = self.workflow("trusted-security-audit.yml")
         self.assertIn("pull_request_target:", workflow)
-        self.assertIn("branches: [main]", workflow)
+        self.assertIn("branches: [main, integration/v0.8.18-candidate]", workflow)
+        checkout = workflow.split("uses: actions/checkout@", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("ref: ${{ github.sha }}", checkout)
+        self.assertNotIn("github.event.pull_request.", checkout)
+        self.assertIn("if grep -Eq '^rkyv v[0-9]'", workflow)
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review, edited]", workflow)
         self.assertIn("contents: read", workflow)
         self.assertNotIn("pull-requests: write", workflow)
@@ -532,13 +567,15 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn('if not manifest.is_relative_to(root) or not manifest.is_file():', workflow)
         self.assertIn('name: Select trusted dependency duplication policy', workflow)
         self.assertIn('python3 scripts/release/select_trusted_deny_config.py', workflow)
+        self.assertIn('--staged-lock audit-input/Cargo.lock', workflow)
         self.assertIn('--output trusted-deny.toml', workflow)
         self.assertIn('manifest-path: audit-input/Cargo.toml', workflow)
         self.assertIn('arguments: --all-features --locked --config trusted-deny.toml', workflow)
         self.assertIn('uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25', workflow)
         self.assertIn('working-directory: audit-input', workflow)
         self.assertIn("cargo tree --locked --workspace --all-features --target all --prefix none --format '{p}'", workflow)
-        self.assertIn('cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0235', workflow)
+        self.assertIn('run: cargo audit --file Cargo.lock\n', workflow)
+        self.assertNotIn('--ignore RUSTSEC-', workflow)
         self.assertNotIn("continue-on-error", workflow)
 
     def test_clippy_uses_the_release_msrv_toolchain(self) -> None:
