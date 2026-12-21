@@ -472,16 +472,17 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/${{ env.NIM_SQL_PARSER_DIR }}:${{ env.LD_LIBRARY_PATH }}
         run: bash scripts/ci/run-verification.sh isolated-python
 
-      - name: Upload compatibility build metrics
+      - name: Publish compatibility build metrics to job summary
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-metrics-compatibility-${{ runner.os }}-${{ matrix.rust }}
-          path: |
-            artifacts/build-metrics/*.json
-            target/cargo-timings/*.html
-          if-no-files-found: error
-          retention-days: 14
+        shell: bash
+        run: |
+          {
+            echo '### Publish compatibility build metrics to job summary'
+            echo '#### artifacts/build-metrics/*.json'
+            echo '```'
+            cat artifacts/build-metrics/*.json 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   coverage:
     name: Code Coverage
@@ -695,20 +696,18 @@ jobs:
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: python scripts/ci/build_evidence.py capture target/release/alopex cli-build-evidence.json
 
-      - name: Upload hosted Linux CLI build evidence
+      - name: Publish hosted Linux CLI build evidence to job summary
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
-        uses: actions/upload-artifact@v4
-        with:
-          name: cli-build-evidence-linux
-          path: cli-build-evidence.json
-          if-no-files-found: error
+        shell: bash
+        run: |
+          {
+            echo '### Publish hosted Linux CLI build evidence to job summary'
+            echo '#### cli-build-evidence.json'
+            echo '```'
+            cat "cli-build-evidence.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: alopex-${{ matrix.os }}
-          path: target/release/alopex${{ runner.os == 'Windows' && '.exe' || '' }}
-          if-no-files-found: error
 
       - name: Clean Windows validation outputs
         if: always() && runner.os == 'Windows'
@@ -717,13 +716,17 @@ jobs:
           if (Test-Path target) { throw "Windows validation target remains after cleanup" }
           python scripts/compatibility/storage.py --log artifacts/windows-wal/storage-cleanup.jsonl
 
-      - name: Upload Windows WAL source and storage evidence
+      - name: Publish Windows WAL source and storage evidence to job summary
         if: always() && runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-wal-contract
-          path: artifacts/windows-wal/
-          if-no-files-found: error
+        shell: bash
+        run: |
+          {
+            echo '### Publish Windows WAL source and storage evidence to job summary'
+            echo '#### artifacts/windows-wal/*'
+            echo '```'
+            cat artifacts/windows-wal/* 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   v08-release-gate:
     name: v0.8 Implementation Surface Contract (${{ matrix.os }})
@@ -864,16 +867,17 @@ jobs:
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/${{ env.NIM_SQL_PARSER_DIR }}:${{ env.LD_LIBRARY_PATH }}
         run: cargo run --manifest-path crates/alopex-tools/Cargo.toml --bin verify-sql-transaction-failures
-      - name: Upload current implementation build metrics
+      - name: Publish current implementation build metrics to job summary
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-metrics-current-${{ runner.os }}
-          path: |
-            artifacts/build-metrics/*.json
-            target/cargo-timings/*.html
-          if-no-files-found: error
-          retention-days: 14
+        shell: bash
+        run: |
+          {
+            echo '### Publish current implementation build metrics to job summary'
+            echo '#### artifacts/build-metrics/*.json'
+            echo '```'
+            cat artifacts/build-metrics/*.json 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   ci-success:
     name: CI Success

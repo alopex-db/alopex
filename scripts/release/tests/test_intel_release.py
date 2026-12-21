@@ -254,7 +254,8 @@ class IndependentIntelWorkflowTests(unittest.TestCase):
             "needs: [linux, macos, windows, japanese-bundle, sdist]",
             python["candidate-release"],
         )
-        self.assertIn('name: japanese-bundle-${{ matrix.target }}', python["japanese-bundle"])
+        self.assertIn("Attach official Japanese offline bundle to core release", python["japanese-bundle"])
+        self.assertNotIn("upload-artifact", python["japanese-bundle"])
         self.assertIn('test "$(find japanese-bundles -maxdepth 1 -type f | wc -l', python["candidate-release"])
         for state in ("queued", "in_progress", "failure", "cancelled", "success"):
             # GitHub's matrix needs gate requires all matrix children to succeed.
@@ -280,7 +281,9 @@ class IndependentIntelWorkflowTests(unittest.TestCase):
         self.assertNotIn("ALLOW_LOCAL_BUILD: \"1\"", build)
         self.assertIn("needs: [intel-qualify]", publish)
         self.assertIn("needs.intel-qualify.result == 'skipped' && inputs.intel_artifact_run_id != ''", publish)
-        self.assertIn("run-id: ${{ inputs.intel_artifact_run_id || github.run_id }}", publish)
+        self.assertIn("Fetch qualified Intel bundle from git transfer branch", publish)
+        self.assertIn('branch="intel-transfer/${QUALIFICATION_RUN_ID}-${QUALIFICATION_ATTEMPT}"', publish)
+        self.assertNotIn("download-artifact", publish)
         self.assertIn("--run-id \"$QUALIFICATION_RUN_ID\"", publish)
         self.assertIn("skip-existing: false", publish)
         self.assertNotIn("--clobber", publish)

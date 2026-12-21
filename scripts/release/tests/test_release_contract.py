@@ -171,7 +171,7 @@ class ReleaseContractTests(unittest.TestCase):
         self.assertNotIn("dtolnay/rust-toolchain@stable", release)
         self.assertGreaterEqual(release.count("dtolnay/rust-toolchain@1.90.0"), 2)
 
-    def test_release_flattens_downloaded_parser_payloads_before_assembly(self) -> None:
+    def test_release_stages_parser_payloads_on_draft_before_assembly(self) -> None:
         release = (ROOT / ".github/workflows/release.yml").read_text(
             encoding="utf-8"
         )
@@ -184,14 +184,16 @@ class ReleaseContractTests(unittest.TestCase):
         self.assertEqual(len(required_targets), len(set(required_targets)))
         self.assertEqual(len(required_targets), 3)
 
-        self.assertIn("Flatten parser artifact payloads", release)
-        self.assertIn('test "${#parser_records[@]}" -eq 3', release)
-        self.assertIn('test "${#parser_archives[@]}" -eq 3', release)
-        self.assertIn('destination="artifacts/$(basename "$asset")"', release)
-        self.assertIn('test ! -e "$destination"', release)
+        self.assertIn("Attach CLI and parser assets to RC draft release", release)
+        self.assertIn('cp artifacts/parser/*.json artifacts/parser/*.tar.gz "$staging/"', release)
+        self.assertIn("Download staged RC assets from draft release", release)
+        self.assertIn('--pattern "alopex-parser-*.json"', release)
+        self.assertIn('--pattern "alopex-parser-*.tar.gz"', release)
+        self.assertNotIn("upload-artifact", release)
+        self.assertNotIn("download-artifact", release)
         assembly = release.split(
             "- name: Assemble and verify parser manifest", maxsplit=1
-        )[1].split("- name: Create Release", maxsplit=1)[0]
+        )[1].split("- name: Attach parser manifest and envelope", maxsplit=1)[0]
         self.assertIn(
             f'test "${{#records[@]}}" -eq {len(required_targets)}', assembly
         )

@@ -6,8 +6,11 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import resource
 import subprocess
+try:
+    import resource
+except ImportError:  # Windows build jobs attach assets directly too.
+    resource = None
 import tempfile
 
 
@@ -17,17 +20,37 @@ def gh(*args, max_file_size=None):
 
     return subprocess.run(
         ["gh", *args], check=True, capture_output=True, text=True,
-        preexec_fn=limit_file_size if max_file_size is not None else None,
+        preexec_fn=limit_file_size
+        if max_file_size is not None and resource is not None else None,
         timeout=600,
     ).stdout
 
 
+def release_id(repo, tag):
+    try:
+        release = json.loads(gh("api", f"repos/{repo}/releases/tags/{tag}"))
+        return release["id"]
+    except subprocess.CalledProcessError:
+        # Draft releases are not returned by the by-tag endpoint; matrix build
+        # jobs stage assets on the RC draft before it is published.
+        matches = []
+        for page in range(1, 101):
+            batch = json.loads(gh(
+                "api", f"repos/{repo}/releases?per_page=100&page={page}"))
+            matches.extend(r for r in batch if r.get("tag_name") == tag)
+            if len(batch) < 100:
+                break
+        if len(matches) != 1:
+            raise ValueError(
+                f"expected exactly one release for {tag}, found {len(matches)}")
+        return matches[0]["id"]
+
+
 def assets(repo, tag):
-    release = json.loads(gh("api", f"repos/{repo}/releases/tags/{tag}"))
-    release_id = release["id"]
+    release_id_value = release_id(repo, tag)
     result = {}
     for page in range(1, 101):
-        batch = json.loads(gh("api", f"repos/{repo}/releases/{release_id}/assets?per_page=100&page={page}"))
+        batch = json.loads(gh("api", f"repos/{repo}/releases/{release_id_value}/assets?per_page=100&page={page}"))
         for asset in batch:
             name = asset["name"]
             if name in result:

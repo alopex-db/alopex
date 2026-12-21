@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       baseline_attempt:
-        description: 'Exact producing attempt of the baseline artifact'
+        description: 'Exact producing attempt of the baseline report transfer branch'
         required: true
         type: string
       baseline_sha256:
@@ -23,7 +23,7 @@ on:
         required: true
         type: string
       baseline_attempt:
-        description: 'Exact producing attempt of the baseline artifact'
+        description: 'Exact producing attempt of the baseline report transfer branch'
         required: true
         type: string
       baseline_sha256:
@@ -40,12 +40,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
-      contents: read
+      contents: write
       actions: read
     outputs:
       version: ${{ steps.recheck.outputs.version }}
       commit: ${{ steps.recheck.outputs.commit }}
-      report_artifact: ${{ steps.context.outputs.artifact }}
+      report_attempt: ${{ steps.context.outputs.attempt }}
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       REPORT_ROOT: ${{ github.workspace }}/release-verification-output
@@ -57,16 +57,21 @@ jobs:
         with:
           python-version: '3.11'
       - uses: dtolnay/rust-toolchain@1.96.0
-      - name: Bind current artifact identity
+      - name: Bind current report identity
         id: context
         shell: bash
-        run: echo "artifact=release-verification-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.baseline_run_id }}
-          name: release-verification-${{ inputs.baseline_run_id }}-${{ inputs.baseline_attempt }}
-          path: baseline
+        run: echo "attempt=${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      - name: Fetch baseline report from git transfer branch
+        shell: bash
+        env:
+          BASELINE_RUN: ${{ inputs.baseline_run_id }}
+          BASELINE_ATTEMPT: ${{ inputs.baseline_attempt }}
+        run: |
+          set -euo pipefail
+          branch="release-verification-transfer/${BASELINE_RUN}-${BASELINE_ATTEMPT}"
+          git fetch --depth=1 origin "refs/heads/${branch}:refs/remotes/origin/${branch}"
+          mkdir -p baseline
+          git archive "refs/remotes/origin/${branch}" | tar -x -C baseline
       - name: Recheck only the failed Embedded scenario
         id: recheck
         env:
@@ -77,7 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           echo 'Unresolved: Embedded demo only; retain sixteen source-bound passing scenarios.'
-          echo 'Bound: 6 GB additional storage; one serialized target; cleanup after upload.'
+          echo 'Bound: 6 GB additional storage; one serialized target; cleanup after transfer.'
           python3 scripts/compatibility/storage.py --log "${REPORT_ROOT}/storage.jsonl" \
             --additional-bytes 6000000000 -- \
             python3 scripts/release/verify-release/recheck_embedded.py \
@@ -94,13 +99,23 @@ jobs:
             python3 scripts/release/verify-release/report.py finalize --results "${results}"
             python3 scripts/release/verify-release/report.py render --results "${results}" --output-dir "${REPORT_ROOT}"
           fi
-      - name: Retain composed report and focused execution logs
+      - name: Transfer composed report and focused execution logs via git branch
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-verification-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.REPORT_ROOT }}
-          if-no-files-found: error
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="release-verification-transfer/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          transfer="$(mktemp -d)"
+          cp -a "${REPORT_ROOT}/." "$transfer/"
+          git -C "$transfer" init -q -b "$branch"
+          git -C "$transfer" config user.name "github-actions[bot]"
+          git -C "$transfer" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$transfer" add -A
+          git -C "$transfer" commit -q -m "release: verification report for run ${GITHUB_RUN_ID} attempt ${GITHUB_RUN_ATTEMPT}"
+          git -C "$transfer" push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
+          echo "Transferred verification report to branch ${branch}" >> "$GITHUB_STEP_SUMMARY"
       - name: Remove regenerable client build outputs
         if: always()
         shell: bash
@@ -114,7 +129,7 @@ jobs:
       contents: write
       actions: read
     with:
-      artifact_run_id: ${{ github.run_id }}
-      artifact_name: ${{ needs.verify.outputs.report_artifact }}
+      report_run_id: ${{ github.run_id }}
+      report_attempt: ${{ needs.verify.outputs.report_attempt }}
     secrets:
       DOCS_REPO_TOKEN: ${{ secrets.DOCS_REPO_TOKEN }}

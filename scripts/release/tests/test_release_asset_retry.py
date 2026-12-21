@@ -174,15 +174,26 @@ class ReleaseAssetRetryTests(unittest.TestCase):
 
     def test_workflow_uses_guard_after_inventory_validation(self):
         workflow = Path(".github/workflows/alopex-py-release.yml").read_text()
+        # Build jobs attach qualified assets directly to the core release
+        # through the guard; candidate-release only verifies the complete set.
+        for job, end in (("linux", "macos"), ("macos", "windows"),
+                         ("windows", "japanese-bundle"),
+                         ("japanese-bundle", "sdist"), ("sdist", "candidate-release")):
+            block = workflow.split(f"\n  {job}:\n", 1)[1].split(f"\n  {end}:\n", 1)[0]
+            self.assertIn("release_asset_retry.py", block, job)
+            self.assertNotIn("upload-artifact", block, job)
         block = workflow.split("  candidate-release:", 1)[1].split("  publish-pypi:", 1)[0]
-        self.assertLess(block.index("primary_distributions.py"), block.index("release_asset_retry.py"))
-        self.assertNotIn("--clobber", block)
+        self.assertIn("primary_distributions.py", block)
+        self.assertIn("gh release download", block)
         self.assertIn("CORE_TAG: ${{ inputs.core_tag }}", block)
 
     def test_core_workflow_uses_guard_for_rc_and_stable_assets(self):
         workflow = Path(".github/workflows/release.yml").read_text()
-        self.assertEqual(workflow.count("release_asset_retry.py"), 3)
-        self.assertIn("Attach immutable RC assets", workflow)
+        self.assertEqual(workflow.count("release_asset_retry.py"), 4)
+        self.assertIn("Attach CLI and parser assets to RC draft release", workflow)
+        self.assertIn("Attach parser manifest and envelope to RC release", workflow)
+        self.assertNotIn("upload-artifact", workflow)
+        self.assertNotIn("download-artifact", workflow)
         self.assertIn("Attach qualified crate archives", workflow)
         self.assertIn("Attach immutable stable assets", workflow)
         self.assertEqual(workflow.count("overwrite_files: false"), 2)
@@ -199,6 +210,20 @@ class ReleaseAssetRetryTests(unittest.TestCase):
         self.assertIn('test "$(find wheels -maxdepth 1 -name "alopex-fts-japanese-${version}-*.tar.gz"', block)
         self.assertIn("overwrite_files: false", block)
         self.assertNotIn("files: wheels/*", block)
+
+
+    def test_draft_release_resolved_by_listing(self):
+        # Draft releases 404 on the by-tag endpoint; staging on the RC draft
+        # must resolve the release id from the release list instead.
+        def fake_gh(*args, max_file_size=None):
+            if "/tags/" in args[1]:
+                raise subprocess.CalledProcessError(1, args)
+            if "releases?per_page" in args[1]:
+                return json.dumps([{"id": 456, "tag_name": "v1.2.3-rc.1",
+                                    "draft": True}])
+            raise AssertionError(args)
+        with patch.object(retry, "gh", fake_gh):
+            self.assertEqual(retry.release_id("alopex-db/alopex", "v1.2.3-rc.1"), 456)
 
 
 if __name__ == "__main__":

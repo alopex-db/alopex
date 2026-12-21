@@ -1,4 +1,4 @@
-"""The public final SQL mode stays separate from debug and legacy uploads."""
+"""The public final SQL mode stays separate from debug and legacy evidence."""
 from pathlib import Path
 import unittest
 
@@ -32,7 +32,9 @@ class FinalSqlWorkflowTests(unittest.TestCase):
             "      - name: Capture selected CLI wire", 1)[0]
         self.assertIn("steps.final_source_budget.outcome == 'success'", final)
         self.assertIn("steps.final_sql.outcome == 'success'", final)
-        self.assertIn("path: native-final-sql-export/public.json", final)
+        self.assertIn("Publish verified public final SQL comparison to job summary", final)
+        self.assertIn("native-final-sql-export/public.json", final)
+        self.assertNotIn("upload-artifact", final)
         self.assertNotIn(".cms", final)
         self.assertNotIn("native-final-sql-export/\n", final)
 

@@ -233,9 +233,9 @@ class AcceptanceGuardTests(unittest.TestCase):
         self.assertNotIn("CARGO_TARGET_DIR:", pilot_job)
         self.assertLess(pilot_job.index("windows_overflow_public.py pilot"),
                         pilot_job.index("windows_overflow_public.py cleanup"))
-        self.assertEqual(workflow.count("inputs.acceptance_suite == 'full'"), 3)
+        self.assertEqual(workflow.count("inputs.acceptance_suite == 'full'"), 2)
         job = workflow.split("  windows-overflow-public:", 1)[1].split(
-            "  historical-parser:", 1)[0]
+            "  historical-contract:", 1)[0]
         self.assertLess(job.index("Start full-job clock before checkout"),
                         job.index("actions/checkout@v4"))
         self.assertLess(job.index("windows_public_evidence.py admit"),

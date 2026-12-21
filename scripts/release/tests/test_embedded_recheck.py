@@ -169,7 +169,7 @@ class RecheckTests(unittest.TestCase):
             text = (workflows / name).read_text()
             self.assertIn("uses: ./.github/workflows/publish-public-report.yml", text)
             self.assertIn(
-                "artifact_name: ${{ needs.verify.outputs.report_artifact }}", text
+                "report_attempt: ${{ needs.verify.outputs.report_attempt }}", text
             )
         publisher = (workflows / "publish-public-report.yml").read_text()
         self.assertIn("ref: ${{ github.ref }}", publisher)

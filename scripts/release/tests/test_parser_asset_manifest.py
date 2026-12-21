@@ -1438,10 +1438,11 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("package_candidate_crates.py", self.workflow)
         self.assertIn("git archive", self.workflow)
 
-    def test_release_build_verifies_archive_and_native_smoke_before_upload(self) -> None:
+    def test_release_build_verifies_archive_and_native_smoke_before_attach(self) -> None:
         verify = self.workflow.index("verify-target")
-        upload = self.workflow.index("uses: actions/upload-artifact@v4")
-        self.assertLess(verify, upload)
+        attach = self.workflow.index("Attach CLI and parser assets to RC draft release")
+        self.assertLess(verify, attach)
+        self.assertNotIn("uses: actions/upload-artifact", self.workflow)
         self.assertIn("native smoke", self.workflow.lower())
         self.assertIn('envelope="artifacts/parser-assets-v${version}.json"', self.workflow)
 

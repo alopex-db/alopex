@@ -109,8 +109,9 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertEqual(steps[2]["run"],
                          "python3 -B scripts/performance/issue681_hosted_fixture_measure.py")
         self.assertEqual(steps[3]["if"], "success()")
-        self.assertEqual(steps[3]["uses"], "actions/upload-artifact@v4")
-        self.assertEqual(steps[3]["with"]["path"], "${{ runner.temp }}/issue681-public-export/")
+        self.assertEqual(steps[3]["name"], "Publish audited public JSON to job summary")
+        self.assertIn("issue681-public-export", steps[3]["run"])
+        self.assertIn("GITHUB_STEP_SUMMARY", steps[3]["run"])
 
     def test_issue682_wal_cost_is_public_allowlist_and_bounded(self) -> None:
         workflow = self.workflow("alopex-performance.yml")
@@ -161,8 +162,9 @@ class CiWorkflowContractTests(unittest.TestCase):
             },
         )
         self.assertEqual(steps[4]["if"], steps[3]["if"])
-        self.assertEqual(steps[4]["uses"], "actions/upload-artifact@v4")
-        self.assertEqual(steps[4]["with"]["path"], "${{ runner.temp }}/issue682-public-export/issue682-wal-cost-public.json")
+        self.assertEqual(steps[4]["name"], "Publish audited public WAL cost JSON to job summary")
+        self.assertIn("issue682-wal-cost-public.json", steps[4]["run"])
+        self.assertIn("GITHUB_STEP_SUMMARY", steps[4]["run"])
         serialized = json.dumps(wal_job)
         for forbidden in ("private-evidence.cms", "native-evidence-cert.pem", "docker"):
             self.assertNotIn(forbidden, serialized)
@@ -604,7 +606,7 @@ class CiWorkflowContractTests(unittest.TestCase):
     def test_release_verdict_reuses_approved_ci_and_checks_delivery_only(self) -> None:
         workflow = self.workflow("release.yml")
         approval = workflow.split("  ci-gate:", maxsplit=1)[1].split(
-            "\n  build-release:", maxsplit=1
+            "\n  create-rc-draft:", maxsplit=1
         )[0]
 
         self.assertIn("Approved source evidence", approval)
@@ -629,7 +631,10 @@ class CiWorkflowContractTests(unittest.TestCase):
         for target in ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin",
                        "x86_64-pc-windows-msvc"):
             self.assertIn(target, parser_host)
-        self.assertIn('test "${#records[@]}" -eq 3', parser_manifest)
+        self.assertIn("needs: [contract, parser-host, release-reuse]", parser_manifest)
+        self.assertIn("completeness gate", parser_manifest)
+        self.assertNotIn("download-artifact", parser_manifest)
+        self.assertNotIn("upload-artifact", parser_host)
 
     def test_release_process_changes_have_a_short_dedicated_lane(self) -> None:
         process = self.workflow("release-process.yml")

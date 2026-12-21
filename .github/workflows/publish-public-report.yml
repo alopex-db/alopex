@@ -3,17 +3,17 @@ name: Publish retained public report
 on:
   workflow_call:
     inputs:
-      artifact_run_id:
+      report_run_id:
         required: true
         type: string
-      artifact_name:
+      report_attempt:
         required: true
         type: string
     secrets:
       DOCS_REPO_TOKEN:
         required: false
     # Expose the failed phase to the caller so its independent failure recorder
-    # can distinguish artifact, validation, retention and docs-ingestion errors.
+    # can distinguish transfer, validation, retention and docs-ingestion errors.
     outputs:
       failure_stage:
         description: First failed publication phase
@@ -38,14 +38,20 @@ jobs:
           ref: ${{ github.ref }}
           fetch-depth: 0
 
-      - name: Download reviewed verification result
+      - name: Fetch reviewed verification result from git transfer branch
         id: download
-        uses: actions/download-artifact@v4
-        with:
-          name: ${{ inputs.artifact_name }}
-          run-id: ${{ inputs.artifact_run_id }}
-          github-token: ${{ github.token }}
-          path: ${{ env.REPORT_ROOT }}
+        shell: bash
+        env:
+          REPORT_RUN_ID_INPUT: ${{ inputs.report_run_id }}
+          REPORT_ATTEMPT_INPUT: ${{ inputs.report_attempt }}
+        run: |
+          set -euo pipefail
+          [[ "${REPORT_RUN_ID_INPUT}" =~ ^[1-9][0-9]*$ ]]
+          [[ "${REPORT_ATTEMPT_INPUT}" =~ ^[1-9][0-9]*$ ]]
+          branch="release-verification-transfer/${REPORT_RUN_ID_INPUT}-${REPORT_ATTEMPT_INPUT}"
+          git fetch --depth=1 origin "refs/heads/${branch}:refs/remotes/origin/${branch}"
+          mkdir -p "${REPORT_ROOT}"
+          git archive "refs/remotes/origin/${branch}" | tar -x -C "${REPORT_ROOT}"
 
       - name: Select downloaded verification report
         id: select
@@ -83,8 +89,8 @@ jobs:
       - name: Bind report to its actual source run
         id: bind
         env:
-          ARTIFACT_RUN_ID: ${{ inputs.artifact_run_id }}
-          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          ARTIFACT_RUN_ID: ${{ inputs.report_run_id }}
+          ARTIFACT_ATTEMPT: ${{ inputs.report_attempt }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
@@ -96,9 +102,8 @@ jobs:
           payload = json.load(open(sys.argv[1], encoding="utf-8"))
           origin = json.load(open(sys.argv[2], encoding="utf-8"))
           identity = payload["identity"]
-          expected = f"release-verification-{identity['run_id']}-{identity['run_attempt']}"
           assert identity["run_id"] == os.environ["ARTIFACT_RUN_ID"]
-          assert expected == os.environ["ARTIFACT_NAME"]
+          assert str(identity["run_attempt"]) == os.environ["ARTIFACT_ATTEMPT"]
           assert re.fullmatch(r"[0-9a-f]{40}", payload["verifier_commit"])
           assert origin["head_sha"] == payload["verifier_commit"]
           assert origin["head_repository"]["full_name"] == os.environ["GITHUB_REPOSITORY"]
