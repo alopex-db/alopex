@@ -7,6 +7,7 @@ and after its single-file streaming upload. Detailed inventory stays private.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from http.client import IncompleteRead
 import hashlib
 import io
 import json
@@ -16,6 +17,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -73,6 +75,25 @@ def api_request(url: str, token: str):
         "X-GitHub-Api-Version": "2022-11-28",
     })
     return build_opener(NoRedirect()).open(request, timeout=30)
+
+
+def fetch_with_retry(fetch, *args):
+    # A newly uploaded artifact can be temporarily unavailable. Retry only
+    # idempotent reads; each archive attempt obtains its own signed URL.
+    for attempt in range(4):
+        try:
+            return fetch(*args)
+        except HTTPError as error:
+            if error.code not in {404, 408, 500, 502, 503, 504} or attempt == 3:
+                raise
+            error.close()
+        except URLError as error:
+            if not isinstance(error.reason, (ConnectionError, TimeoutError)) or attempt == 3:
+                raise
+        except (ConnectionError, TimeoutError, IncompleteRead):
+            if attempt == 3:
+                raise
+        time.sleep(2 ** attempt)
 
 
 def fetch_metadata(url: str, token: str) -> dict:
@@ -144,7 +165,7 @@ def private_receipt_trace(private, case_id):
         def mark(stage):
             nonlocal classification
             if stage in {"run_metadata", "artifact_metadata", "download"}:
-                classification = "RECEIPT_FETCH"
+                classification = "RECEIPT_FETCH_" + stage.upper()
             elif stage in {"identity", "artifact_identity", "artifact_digest", "artifact_size", "archive_url", "artifact_run"}:
                 classification = "RECEIPT_METADATA"
             elif stage in {"zip_digest", "zip_contents"}:
@@ -179,9 +200,9 @@ def verify_receipt(*, workspace: Path, private: Path, case_id: str,
             or not SHA256.fullmatch(artifact_digest)):
         raise ValueError("RECEIPT")
     mark("run_metadata")
-    run = fetch_metadata(f"{API}/actions/runs/{run_id}", token)
+    run = fetch_with_retry(fetch_metadata, f"{API}/actions/runs/{run_id}", token)
     mark("artifact_metadata")
-    artifact = fetch_metadata(f"{API}/actions/artifacts/{artifact_id}", token)
+    artifact = fetch_with_retry(fetch_metadata, f"{API}/actions/artifacts/{artifact_id}", token)
     repository = run.get("repository")
     head_repository = run.get("head_repository")
     identity = artifact.get("workflow_run")
@@ -219,7 +240,7 @@ def verify_receipt(*, workspace: Path, private: Path, case_id: str,
             or identity.get("head_repository_id") != REPOSITORY_ID):
         raise ValueError("RECEIPT")
     mark("download")
-    archive_bytes = fetch_zip(artifact_id, token)
+    archive_bytes = fetch_with_retry(fetch_zip, artifact_id, token)
     mark("zip_digest")
     if (len(archive_bytes) != artifact["size_in_bytes"]
             or "sha256:" + hashlib.sha256(archive_bytes).hexdigest() != artifact_digest):
@@ -350,6 +371,6 @@ if __name__ == "__main__":
     except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError,
             json.JSONDecodeError,
             subprocess.CalledProcessError,
-            subprocess.TimeoutExpired, HTTPError, URLError, TimeoutError,
+            subprocess.TimeoutExpired, HTTPError, URLError, TimeoutError, IncompleteRead,
             zipfile.BadZipFile, zipfile.LargeZipFile, RuntimeError):
         raise SystemExit("STRESS_UPLOAD_BOUNDARY_REJECTED") from None

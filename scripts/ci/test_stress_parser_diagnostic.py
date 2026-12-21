@@ -24,20 +24,21 @@ class ParserDiagnosticTest(unittest.TestCase):
             watchdog.parent.mkdir(parents=True)
             shutil.copyfile(root / "scripts/compatibility/storage.py", watchdog)
             subprocess.run(["git", "init", "-q", repo], check=True)
-            for budget in (100000000, 0):
-                with self.subTest(budget=budget):
-                    runner = temp / str(budget)
+            for case_id, budget in (("lsan", 100000000), ("lsan", 0),
+                                    ("stress", 100000000), ("stress", 0)):
+                with self.subTest(case_id=case_id, budget=budget):
+                    runner = temp / f"{case_id}-{budget}"
                     runner.mkdir()
                     private = runner / "stress-private"
                     env = {"RUNNER_TEMP": str(runner), "GITHUB_WORKSPACE": str(root),
                            "RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_SHA": sha,
-                           "RUSTUP_TOOLCHAIN": "nightly", "CARGO_TARGET_DIR": str(root / "target")}
+                           "RUSTUP_TOOLCHAIN": "stable" if case_id == "stress" else "nightly", "CARGO_TARGET_DIR": str(root / "target")}
 
                     def local_command(*, command, **kwargs):
                         return ([sys.executable, str(watchdog), "--log", str(private / "inventory"),
                                  "--additional-bytes", str(budget), "--", *command], private / "log")
 
-                    argv = ["guard", "--case", "lsan", "--phase", "parser", "--", "bash",
+                    argv = ["guard", "--case", case_id, "--phase", "parser", "--", "bash",
                             str(root / "scripts/build-nim-parser.sh"), "--backend", "docker",
                             "--output", str(temp / "invalid-basename")]
                     stderr = io.StringIO()
@@ -45,10 +46,10 @@ class ParserDiagnosticTest(unittest.TestCase):
                             guard, "guarded_command", local_command), self.assertRaisesRegex(ValueError, "COMMAND"):
                         guard.main()
                     self.assertEqual(stderr.getvalue().strip(),
-                                     "LSAN_PARSER_BUILD_FAILED" if budget else "LSAN_PARSER_GUARD_FAILED")
+                                     f"{case_id.upper()}_PARSER_BUILD_FAILED" if budget else f"{case_id.upper()}_PARSER_GUARD_FAILED")
 
                     def stages(name):
-                        path = private / f"lsan-parser-{name}.private"
+                        path = private / f"{case_id}-parser-{name}.private"
                         return path.read_text().splitlines() if path.exists() else []
 
                     self.assertEqual(stages("build"), ["setup", "validate_output"] if budget else [])

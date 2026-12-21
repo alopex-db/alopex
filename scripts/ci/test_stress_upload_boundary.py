@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request
 import zipfile
@@ -156,6 +156,24 @@ class UploadBoundaryTests(unittest.TestCase):
                 self.verify_mock_receipt(workspace, private, body,
                                          run, artifact, digest)
 
+    def test_receipt_read_retries_transient_errors_only(self):
+        def http(code):
+            return HTTPError("https://example.invalid", code, "error", {}, None)
+
+        with patch.object(boundary.time, "sleep") as wait:
+            read = Mock(side_effect=[http(404), TimeoutError(), b"archive"])
+            self.assertEqual(boundary.fetch_with_retry(read), b"archive")
+            self.assertEqual([call.args[0] for call in wait.call_args_list], [1, 2])
+            for failure in (http(401), http(403), ValueError("RECEIPT")):
+                read = Mock(side_effect=failure)
+                with self.assertRaises(type(failure)):
+                    boundary.fetch_with_retry(read)
+                self.assertEqual(read.call_count, 1)
+            read = Mock(side_effect=[http(503) for _ in range(4)])
+            with self.assertRaises(HTTPError):
+                boundary.fetch_with_retry(read)
+            self.assertEqual(read.call_count, 4)
+
     def test_zip_fetch_never_redirects_bearer_token(self):
         test = self
         redirect = HTTPError(f"{boundary.API}/actions/artifacts/456/zip", 302,
@@ -268,7 +286,9 @@ class UploadBoundaryTests(unittest.TestCase):
 
     def test_failed_receipt_reports_only_fixed_class(self):
         from contextlib import redirect_stderr
-        for stage, expected in (("run_metadata", "RECEIPT_FETCH"),
+        for stage, expected in (("run_metadata", "RECEIPT_FETCH_RUN_METADATA"),
+                                ("artifact_metadata", "RECEIPT_FETCH_ARTIFACT_METADATA"),
+                                ("download", "RECEIPT_FETCH_DOWNLOAD"),
                                 ("artifact_digest", "RECEIPT_METADATA"),
                                 ("zip_contents", "RECEIPT_ARCHIVE"),
                                 ("receipt_write", "RECEIPT_LOCAL")):
