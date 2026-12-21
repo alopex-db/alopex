@@ -1439,8 +1439,9 @@ class ReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("git archive", self.workflow)
 
     def test_release_build_verifies_archive_and_native_smoke_before_upload(self) -> None:
-        verify = self.workflow.index("verify-target")
-        upload = self.workflow.index("uses: actions/upload-artifact@v4")
+        build = self.workflow.split("\n  build-release:", 1)[1].split("\n  create-release:", 1)[0]
+        verify = build.index("verify-target")
+        upload = build.index("uses: actions/upload-artifact@v4")
         self.assertLess(verify, upload)
         self.assertIn("native smoke", self.workflow.lower())
         self.assertIn('envelope="artifacts/parser-assets-v${version}.json"', self.workflow)

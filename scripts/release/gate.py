@@ -1,20 +1,55 @@
-import argparse,json,sys
-REQUIRED=frozenset((431,682,684,686,892,712,690,915,722,820,921,916,922))
-def check(version,sha,contract,snapshot):
-    if version!='0.8.18' or contract.get('version')!=version:raise ValueError('version mismatch')
-    if len(sha)!=40 or any(c not in '0123456789abcdef' for c in sha):raise ValueError('invalid source')
-    if snapshot.get('source_sha')!=sha:raise ValueError('source mismatch')
-    if set(contract.get('required_issues',[]))!=REQUIRED:raise ValueError('scope omission or alteration')
-    if snapshot.get('complete') is not True:raise ValueError('incomplete API pagination')
-    issues=snapshot.get('issues',[])
-    by={x['number']:x for x in issues}
-    if len(by)!=len(issues):raise ValueError('duplicate issue')
-    for n in REQUIRED:
-        if n not in by or by[n].get('pull_request') or by[n].get('state')!='closed':raise ValueError('required issue not closed: '+str(n))
-    for x in issues:
-        if x.get('milestone')==34 and x.get('state')!='closed' and not x.get('pull_request'):raise ValueError('open milestone issue: '+str(x['number']))
-    return {'version':version,'source_sha':sha,'outcome':'pass'}
-if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--contract',required=True);p.add_argument('--snapshot',required=True);p.add_argument('--version',required=True);p.add_argument('--sha',required=True);a=p.parse_args()
-    try:print(json.dumps(check(a.version,a.sha,json.load(open(a.contract)),json.load(open(a.snapshot)))))
-    except (ValueError,KeyError,TypeError) as e:print('release blocked: '+str(e),file=sys.stderr);sys.exit(1)
+"""Evaluate release issue closure against the reviewed controller's contract."""
+import argparse
+import json
+from pathlib import Path
+import re
+import sys
+
+CONTRACTS = Path(__file__).with_name("issue_closure_contracts.json")
+
+
+def release_contract(version):
+    contract = json.loads(CONTRACTS.read_text()).get(version)
+    if not isinstance(contract, dict):
+        raise ValueError("no reviewed issue contract for release")
+    milestone = contract.get("milestone")
+    required = contract.get("required_issues")
+    if (type(milestone) is not int or milestone < 1 or not isinstance(required, list)
+            or not required or any(type(n) is not int or n < 1 for n in required)
+            or len(required) != len(set(required))):
+        raise ValueError("invalid reviewed issue contract")
+    return {"version": version, "milestone": milestone, "required_issues": required}
+
+
+def check(version, sha, contract, snapshot):
+    if contract != release_contract(version):
+        raise ValueError("release issue contract mismatch")
+    if not re.fullmatch("[0-9a-f]{40}", sha) or snapshot.get("source_sha") != sha:
+        raise ValueError("invalid release source")
+    if snapshot.get("complete") is not True:
+        raise ValueError("incomplete API pagination")
+    issues = snapshot["issues"]
+    by_number = {row["number"]: row for row in issues}
+    if len(by_number) != len(issues):
+        raise ValueError("duplicate issue")
+    for number in contract["required_issues"]:
+        row = by_number.get(number)
+        if not row or row.get("pull_request") or row.get("state") != "closed":
+            raise ValueError(f"required issue not closed: {number}")
+    for row in issues:
+        if row["milestone"] == contract["milestone"] and not row["pull_request"] and row["state"] != "closed":
+            raise ValueError(f"open milestone issue: {row['number']}")
+    return {"version": version, "source_sha": sha, "outcome": "pass"}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    for arg in ("contract", "snapshot", "version", "sha"):
+        parser.add_argument("--" + arg, required=True)
+    args = parser.parse_args()
+    try:
+        result = check(args.version, args.sha, json.loads(Path(args.contract).read_text()),
+                       json.loads(Path(args.snapshot).read_text()))
+        print(json.dumps(result))
+    except (ValueError, KeyError, TypeError) as error:
+        sys.exit(f"release blocked: {error}")

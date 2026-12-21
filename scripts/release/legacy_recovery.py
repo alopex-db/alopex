@@ -45,12 +45,17 @@ def normalize(root, output, run, attempt, inputs, observed=None):
         raise ValueError('legacy verifier mismatch')
     if payload.get('suite', config['suite']) != config['suite']:
         raise ValueError('legacy suite mismatch')
-    # Public purpose and unknown tool environment follow the current producer contract.
+    # The pinned run and input contract attest these identifiers when the old
+    # report did not record them. Environment and purpose are source observations.
+    environment = payload['environment']
+    admitted = {'package_source': {'crates.io / PyPI'}, 'rust': {'1.96', 'unknown'},
+                'nim': {'nimlang/nim:2.2', 'unknown'}, 'python': {'3.11'}}
+    if (any(environment.get(key) not in allowed for key, allowed in admitted.items())
+            or identity.get('responsibility') != 'Stable Delivery / downstream availability'):
+        raise ValueError('legacy observations are not representable by the public receiver')
     payload['verifier_commit'] = config['verifier_commit']
     payload['suite'] = config['suite']
-    payload['environment'] = {'package_source': 'crates.io / PyPI', 'rust': 'unknown',
-                              'nim': 'unknown', 'python': '3.11'}
-    identity['responsibility'] = 'Stable Delivery / downstream availability'
+    payload['environment'] = {key: environment[key] for key in admitted}
     for step in payload['steps']:
         step['log_excerpt'] = []
         step['diagnostics'] = []
