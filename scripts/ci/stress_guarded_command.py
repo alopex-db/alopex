@@ -110,16 +110,18 @@ def fuzz_execution_count(output_path: Path, *, failed: bool = False) -> int | No
     return count if 0 < count <= 2**64 - 1 else None
 
 
-def parser_child(private: Path, command: list[str]) -> int:
+def parser_child(private: Path, case_id: str, command: list[str]) -> int:
     # Let the watchdog finish its final inventory even when the build fails.
     # Only this adapter normalizes the exit status. The parent requires both
     # the watchdog verdict and a successful child marker to accept the build.
-    stage = private / "lsan-parser-build.private"
+    if case_id not in CASES:
+        raise ValueError("ARGUMENT")
+    stage = private / f"{case_id}-parser-build.private"
     with stage.open("xb"):
         pass
     result = subprocess.run(command, env={**os.environ, "ALOPEX_PARSER_STAGE": str(stage)})
     outcome = "build_passed" if result.returncode == 0 else "build_failed"
-    with (private / "lsan-parser-result.private").open("x") as stream:
+    with (private / f"{case_id}-parser-result.private").open("x") as stream:
         stream.write(outcome + "\n")
     return 0
 
@@ -142,9 +144,9 @@ def main() -> None:
     if head != source:
         raise ValueError("SOURCE")
     private = private_directory()
-    diagnose = case_id == "lsan" and phase == "parser"
+    diagnose = phase == "parser"
     if diagnose:
-        command = [sys.executable, __file__, "--parser-child", *command]
+        command = [sys.executable, __file__, "--parser-child", case_id, *command]
     args, output_path = guarded_command(private=private, case_id=case_id,
                                         phase=phase, command=command)
     descriptor = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
@@ -156,13 +158,13 @@ def main() -> None:
         duration_ms = (time.monotonic_ns() - started) // 1_000_000
     if diagnose:
         verdict = "guard_failed" if result.returncode else "guard_passed"
-        with (private / "lsan-parser-guard.private").open("x") as stream:
+        with (private / f"{case_id}-parser-guard.private").open("x") as stream:
             stream.write(verdict + "\n")
         if result.returncode:
-            print("LSAN_PARSER_GUARD_FAILED", file=sys.stderr)
+            print(f"{case_id.upper()}_PARSER_GUARD_FAILED", file=sys.stderr)
             raise ValueError("COMMAND")
-        if (private / "lsan-parser-result.private").read_text() != "build_passed\n":
-            print("LSAN_PARSER_BUILD_FAILED", file=sys.stderr)
+        if (private / f"{case_id}-parser-result.private").read_text() != "build_passed\n":
+            print(f"{case_id.upper()}_PARSER_BUILD_FAILED", file=sys.stderr)
             raise ValueError("COMMAND")
     elif phase == "test":
         if os.environ.get("STRESS_EVIDENCE_MODE") != "public":
@@ -183,7 +185,7 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         if sys.argv[1:2] == ["--parser-child"]:
-            sys.exit(parser_child(private_directory(), sys.argv[2:]))
+            sys.exit(parser_child(private_directory(), sys.argv[2], sys.argv[3:]))
         main()
     except (OSError, ValueError, subprocess.CalledProcessError,
             subprocess.TimeoutExpired):
