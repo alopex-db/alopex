@@ -84,23 +84,27 @@ def run(case_id: str, seconds: int, *, root: Path = ROOT) -> None:
         raise ValueError("SOURCE")
     workspace = root / CASES[case_id]
     relative = CASES[case_id] / "Cargo.lock"
-    before = tracked_lock(root, relative)
-    digest = hashlib.sha256(before).digest()
     try:
-        locked_fetch(workspace)
-    finally:
-        if read_lock(root / relative) != before:
+        before = tracked_lock(root, relative)
+        digest = hashlib.sha256(before).digest()
+        try:
+            locked_fetch(workspace)
+        finally:
+            if read_lock(root / relative) != before:
+                raise ValueError("LOCK")
+        if hashlib.sha256(tracked_lock(root, relative)).digest() != digest:
             raise ValueError("LOCK")
-    if hashlib.sha256(tracked_lock(root, relative)).digest() != digest:
-        raise ValueError("LOCK")
-    env = dict(os.environ, CARGO_NET_OFFLINE="true")
-    try:
-        offline_metadata(workspace, env)
-    finally:
-        if read_lock(root / relative) != before:
+        env = dict(os.environ, CARGO_NET_OFFLINE="true")
+        try:
+            offline_metadata(workspace, env)
+        finally:
+            if read_lock(root / relative) != before:
+                raise ValueError("LOCK")
+        if hashlib.sha256(tracked_lock(root, relative)).digest() != digest:
             raise ValueError("LOCK")
-    if hashlib.sha256(tracked_lock(root, relative)).digest() != digest:
-        raise ValueError("LOCK")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("STRESS_FUZZ_PREFLIGHT_FAILED", file=sys.stderr, flush=True)
+        raise
 
     target = root / "target"
     artifacts = target / "stress-artifacts"
