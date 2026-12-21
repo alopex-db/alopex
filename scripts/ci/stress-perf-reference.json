@@ -1,0 +1,13 @@
+{
+  "perf_mixed_point_latency.json": {
+    "p50_latency_ns": 185217.0,
+    "p95_latency_ns": 266339.0,
+    "p99_latency_ns": 646682.0,
+    "throughput_ops_sec": 7646.408653899459
+  },
+  "perf_sequential_throughput_and_amplification.json": {
+    "space_amplification": 4037.738112781955,
+    "throughput_ops_sec": 8357.804148098552,
+    "write_amplification": 8074.361661654136
+  }
+}
