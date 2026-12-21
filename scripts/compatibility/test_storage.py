@@ -14,6 +14,26 @@ import storage
 
 
 class StorageTest(unittest.TestCase):
+    @patch.dict(os.environ, {"STRESS_PRIVATE_WATCHDOG_REASON": "1"})
+    def test_watchdog_records_distinct_failure_reasons(self):
+        with tempfile.TemporaryDirectory() as name:
+            args = SimpleNamespace(root=[], log=Path(name) / "inventory",
+                                   additional_bytes=0, physical_min_free_bytes=None,
+                                   volume_root=[], timing_output=None,
+                                   command=[sys.executable, "-c", "raise SystemExit(7)"])
+            for budget, inventory, error, reason in (
+                (0, {"allocated_bytes": 0}, storage.StorageBudgetError, "budget stage=reservation"),
+                (1, OSError("unreadable"), OSError, "storage_check stage=initial"),
+                (1, {"allocated_bytes": 0}, SystemExit, "child stage=exit status=7"),
+            ):
+                with self.subTest(reason=reason):
+                    args.additional_bytes = budget
+                    stderr = io.StringIO()
+                    with patch.object(storage, "inventory", side_effect=[inventory, inventory]), redirect_stderr(stderr):
+                        with self.assertRaises(error):
+                            storage._main_with_args(args)
+                    self.assertEqual(stderr.getvalue().strip(), "watchdog_reason=" + reason)
+
     def test_physical_volumes_deduplicates_nested_roots_and_future_target(self):
         with tempfile.TemporaryDirectory(prefix="alopex-storage-test-") as name:
             root = Path(name).resolve()

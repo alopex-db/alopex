@@ -23,6 +23,10 @@ STOP_BYTES = 40_000_000_000
 WINDOWS = os.name == "nt"
 
 
+class StorageBudgetError(RuntimeError):
+    """The measured allocation or reservation exceeded the budget."""
+
+
 class VolumeCoverageError(RuntimeError):
     """A planned write volume could not be measured."""
 
@@ -268,7 +272,7 @@ def check(log=None, extra=(), limit=STOP_BYTES, physical_min_free_bytes=None,
         if any(volume["free_bytes"] < physical_min_free_bytes for volume in volumes):
             raise PhysicalSpaceError("PHYSICAL_SPACE")
     if result["allocated_bytes"] >= limit:
-        raise RuntimeError(
+        raise StorageBudgetError(
             f"Alopex host storage {result['allocated_bytes']} reached stop {limit}"
         )
     return result
@@ -293,16 +297,31 @@ def main():
 
 
 def _main_with_args(args):
-    physical = {"physical_min_free_bytes": args.physical_min_free_bytes,
-                "volume_roots": args.volume_root}
-    initial = check(args.log, args.root, **physical)["allocated_bytes"]
+    def record_reason(message):
+        if os.environ.get("STRESS_PRIVATE_WATCHDOG_REASON") == "1":
+            print(message, file=sys.stderr)
+
+    def inspect_storage(stage, limit=STOP_BYTES):
+        try:
+            return check(args.log, args.root, limit,
+                         physical_min_free_bytes=args.physical_min_free_bytes,
+                         volume_roots=args.volume_root)
+        except (StorageBudgetError, PhysicalSpaceError):
+            record_reason(f"watchdog_reason=budget stage={stage}")
+            raise
+        except Exception:
+            record_reason(f"watchdog_reason=storage_check stage={stage}")
+            raise
+
+    initial = inspect_storage("initial")["allocated_bytes"]
     limit = min(STOP_BYTES, initial + args.additional_bytes)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         print(json.dumps({"allocated_bytes": initial}))
         return
     if args.additional_bytes <= 0 or initial + args.additional_bytes > STOP_BYTES:
-        raise RuntimeError("declared additional storage does not fit below the host stop budget")
+        record_reason("watchdog_reason=budget stage=reservation")
+        raise StorageBudgetError("declared additional storage does not fit below the host stop budget")
     env = dict(
         os.environ,
         CARGO_INCREMENTAL="0",
@@ -312,13 +331,17 @@ def _main_with_args(args):
         PIP_NO_CACHE_DIR="1",
     )
     child_started = time.monotonic()
-    child = subprocess.Popen(command, env=env, start_new_session=os.name != "nt")
+    try:
+        child = subprocess.Popen(command, env=env, start_new_session=os.name != "nt")
+    except OSError:
+        record_reason("watchdog_reason=child stage=start")
+        raise
     try:
         while child.poll() is None:
             try:
                 child.wait(timeout=15)
             except subprocess.TimeoutExpired:
-                check(args.log, args.root, limit, **physical)
+                inspect_storage("running", limit)
         child_seconds = max(0.001, time.monotonic() - child_started)
         timing_output = getattr(args, "timing_output", None)
         if timing_output is not None:
@@ -326,7 +349,7 @@ def _main_with_args(args):
                 json.dumps({"child_seconds": child_seconds}) + "\n",
                 encoding="utf-8",
             )
-        check(args.log, args.root, limit, **physical)
+        inspect_storage("final", limit)
     except BaseException:
         if child.poll() is None:
             if WINDOWS:
@@ -348,6 +371,8 @@ def _main_with_args(args):
                     os.killpg(child.pid, signal.SIGKILL)
                     child.wait()
         raise
+    if child.returncode:
+        record_reason(f"watchdog_reason=child stage=exit status={child.returncode}")
     sys.exit(child.returncode)
 
 
