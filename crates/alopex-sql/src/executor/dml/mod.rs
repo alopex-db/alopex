@@ -189,16 +189,17 @@ where
             .windows(2)
             .all(|ids| ids[0].checked_add(1) == Some(ids[1]));
     let mut storage = txn.table_storage(table);
-    if contiguous {
-        if let Some(mut cursor) =
-            storage.range_scan_cursor(row_ids[0], row_ids[row_ids.len() - 1])?
-        {
-            let mut rows = Vec::with_capacity(row_ids.len());
-            while let Some((row_id, values)) = cursor.next_row()? {
-                rows.push(Row::new(row_id, values));
-            }
-            return Ok(Some(rows));
+    let cursor = if contiguous {
+        storage.range_scan_cursor(row_ids[0], row_ids[row_ids.len() - 1])?
+    } else {
+        None
+    };
+    if let Some(mut cursor) = cursor {
+        let mut rows = Vec::with_capacity(row_ids.len());
+        while let Some((row_id, values)) = cursor.next_row()? {
+            rows.push(Row::new(row_id, values));
         }
+        return Ok(Some(rows));
     }
     let mut rows = Vec::with_capacity(row_ids.len());
     for row_id in row_ids {
