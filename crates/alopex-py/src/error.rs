@@ -32,6 +32,12 @@ pub(crate) fn invalid_operation_err(err: alopex_dataframe::DataFrameError) -> Py
     )
 }
 
+create_exception!(crate::error, SchemaError, PyAlopexError);
+
+pub(crate) fn schema_error(err: impl Display) -> PyErr {
+    with_code(SchemaError::new_err(err.to_string()), GENERIC_ERROR_CODE)
+}
+
 /// A malformed or mismatched Python scan continuation token.
 create_exception!(crate::error, InvalidCursor, PyValueError);
 

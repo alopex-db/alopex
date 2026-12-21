@@ -1056,6 +1056,30 @@
       "evidence": "crates/alopex-py/tests/test_polars_pivot_sum.py#test_pivot_sum_matches_polars",
       "notes": "Supports sum with one named Int64 index, one String header, and one Int64 values column. Other dtypes, aggregations, selectors and multiple keys are pending.",
       "issue": 722
+    },
+    {
+      "api": "DataFrame.drop",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_column_names.py#test_column_name_operations_preserve_schema_order_and_rows",
+      "notes": "Eager ordered column-name projections are covered. Exception classes and performance qualification remain pending."
+    },
+    {
+      "api": "DataFrame.rename",
+      "surface": "DataFrame",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_column_names.py#test_column_name_operations_preserve_schema_order_and_rows",
+      "notes": "Eager ordered column-name projections are covered. Exception classes and performance qualification remain pending."
+    },
+    {
+      "api": "Expr.implode",
+      "surface": "Expr",
+      "status": "not-yet-implemented",
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_implode.py#test_implode_projection",
+      "notes": "Whole-input materialized reduction-only select preserves order and nulls. Grouped, mixed projection and streaming coverage remains incomplete."
     }
   ],
   "entries": [
@@ -1153,11 +1177,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.drop",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_column_names.py#test_column_name_operations_preserve_schema_order_and_rows",
+      "notes": "Eager ordered column-name projections are covered. Exception classes and performance qualification remain pending."
     },
     {
       "surface": "DataFrame",
@@ -1645,11 +1670,12 @@
       "issue": 305
     },
     {
-      "surface": "DataFrame",
       "api": "DataFrame.rename",
+      "surface": "DataFrame",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_eager_column_names.py#test_column_name_operations_preserve_schema_order_and_rows",
+      "notes": "Eager ordered column-name projections are covered. Exception classes and performance qualification remain pending."
     },
     {
       "surface": "DataFrame",
@@ -2808,11 +2834,12 @@
       "issue": 305
     },
     {
-      "surface": "Expr",
       "api": "Expr.implode",
+      "surface": "Expr",
       "status": "not-yet-implemented",
-      "evidence": "docs/parity/README.md",
-      "issue": 305
+      "issue": 722,
+      "evidence": "crates/alopex-py/tests/test_polars_expr_implode.py#test_implode_projection",
+      "notes": "Whole-input materialized reduction-only select preserves order and nulls. Grouped, mixed projection and streaming coverage remains incomplete."
     },
     {
       "surface": "Expr",

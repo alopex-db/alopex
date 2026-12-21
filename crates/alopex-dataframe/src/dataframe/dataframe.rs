@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use arrow::datatypes::{Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 
 use crate::ops::{FillNull, JoinKeys, JoinType, SortOptions};
@@ -111,6 +111,158 @@ impl DataFrame {
             .map(crate::LazyFrame::from_dataframe)
             .collect();
         crate::LazyFrame::concat(lazy_inputs)?.collect()
+    }
+
+    /// Concatenate columns in input order, padding shorter frames with typed nulls.
+    pub fn concat_horizontal(inputs: Vec<Self>) -> Result<Self> {
+        let height = inputs.iter().map(Self::height).max().unwrap_or(0);
+        let mut columns = Vec::new();
+        for frame in inputs {
+            let padding = height - frame.height();
+            for column in frame.columns() {
+                let mut chunks = column.to_arrow();
+                if padding > 0 {
+                    chunks.push(arrow::array::new_null_array(&column.dtype(), padding));
+                }
+                columns.push(Series::from_arrow(column.name(), chunks)?);
+            }
+        }
+        Self::new(columns)
+    }
+
+    /// Stack rows by column name, filling absent fields with typed null arrays.
+    pub fn concat_diagonal(inputs: Vec<Self>) -> Result<Self> {
+        let mut seen = HashSet::new();
+        let mut fields = Vec::new();
+        for frame in &inputs {
+            for field in frame.schema.fields() {
+                if seen.insert(field.name().clone()) {
+                    fields.push(field);
+                }
+            }
+        }
+        let mut columns = Vec::with_capacity(fields.len());
+        for field in fields {
+            let mut dtype = field.data_type();
+            if dtype == &DataType::Utf8
+                && inputs.iter().any(|frame| {
+                    frame
+                        .schema
+                        .field_with_name(field.name())
+                        .is_ok_and(|other| other.data_type() == &DataType::LargeUtf8)
+                })
+            {
+                dtype = &DataType::LargeUtf8;
+            }
+            let mut chunks = Vec::new();
+            for frame in &inputs {
+                if let Ok(index) = frame.schema.index_of(field.name()) {
+                    let source = frame.schema.field(index).data_type();
+                    if source == &DataType::Utf8 && dtype == &DataType::LargeUtf8 {
+                        for batch in frame.batches.iter() {
+                            chunks.push(
+                                arrow::compute::cast(batch.column(index), dtype)
+                                    .map_err(|source| DataFrameError::Arrow { source })?,
+                            );
+                        }
+                        continue;
+                    }
+                    if source != dtype {
+                        return Err(DataFrameError::type_mismatch(
+                            Some(field.name().clone()),
+                            dtype.to_string(),
+                            source.to_string(),
+                        ));
+                    }
+                    chunks.extend(
+                        frame
+                            .batches
+                            .iter()
+                            .map(|batch| batch.column(index).clone()),
+                    );
+                } else {
+                    chunks.push(arrow::array::new_null_array(dtype, frame.height()));
+                }
+            }
+            columns.push(Series::from_arrow(field.name(), chunks)?);
+        }
+        Self::new(columns)
+    }
+
+    /// Resolve untyped null columns in appended frames against the first input.
+    /// Utf8 and LargeUtf8 represent one logical string type; widen offsets when needed.
+    /// Other typed columns and field names must still satisfy the strict concat contract.
+    pub fn concat_with_null_columns(mut inputs: Vec<Self>) -> Result<Self> {
+        let Some(first) = inputs.first() else {
+            return Self::concat(inputs);
+        };
+        let first_schema = first.schema();
+        let target_fields = first_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(idx, field)| {
+                let widen = field.data_type() == &DataType::Utf8
+                    && inputs.iter().skip(1).any(|input| {
+                        input.schema.fields().get(idx).is_some_and(|other| {
+                            field.name() == other.name()
+                                && other.data_type() == &DataType::LargeUtf8
+                        })
+                    });
+                if widen {
+                    Arc::new(field.as_ref().clone().with_data_type(DataType::LargeUtf8))
+                } else {
+                    field.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        let target = Arc::new(Schema::new_with_metadata(
+            target_fields,
+            first_schema.metadata().clone(),
+        ));
+        for frame in &mut inputs {
+            if frame.schema == target || frame.width() != target.fields().len() {
+                continue;
+            }
+            let compatible = frame
+                .schema
+                .fields()
+                .iter()
+                .zip(target.fields())
+                .all(|(src, dst)| {
+                    src == dst
+                        || (src.name() == dst.name()
+                            && ((src.data_type() == &DataType::Null && dst.is_nullable())
+                                || (src.data_type() == &DataType::Utf8
+                                    && dst.data_type() == &DataType::LargeUtf8
+                                    && src.as_ref().clone().with_data_type(DataType::LargeUtf8)
+                                        == **dst)))
+                });
+            if !compatible {
+                continue;
+            }
+            for batch in Arc::make_mut(&mut frame.batches) {
+                let columns = batch
+                    .columns()
+                    .iter()
+                    .zip(target.fields())
+                    .map(|(array, field)| {
+                        if array.data_type() == field.data_type() {
+                            Ok(array.clone())
+                        } else if array.data_type() == &DataType::Null {
+                            Ok(arrow::array::new_null_array(field.data_type(), array.len()))
+                        } else {
+                            arrow::compute::cast(array, field.data_type())
+                                .map_err(|source| DataFrameError::Arrow { source })
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                *batch = RecordBatch::try_new(target.clone(), columns)
+                    .map_err(|source| DataFrameError::Arrow { source })?;
+            }
+            frame.schema = target.clone();
+        }
+        Self::concat(inputs)
     }
 
     /// Alias for `DataFrame::new`.
@@ -382,6 +534,34 @@ mod tests {
             .map(|v| Arc::new(Int32Array::from(v)) as ArrayRef)
             .collect();
         Series::from_arrow(name, arrays).unwrap()
+    }
+
+    #[test]
+    fn diagonal_concat_widens_string_offsets() {
+        use arrow::array::LargeStringArray;
+
+        let narrow: ArrayRef = Arc::new(StringArray::from(vec!["first"]));
+        let wide: ArrayRef = Arc::new(LargeStringArray::from(vec!["second"]));
+        let frames = [narrow, wide]
+            .into_iter()
+            .map(|array| {
+                DataFrame::new(vec![Series::from_arrow("s", vec![array]).unwrap()]).unwrap()
+            })
+            .collect();
+        let result = DataFrame::concat_diagonal(frames).unwrap();
+        let batches = result.to_arrow();
+        let values: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<LargeStringArray>()
+                    .unwrap()
+                    .iter()
+            })
+            .collect();
+        assert_eq!(values, [Some("first"), Some("second")]);
     }
 
     #[test]

@@ -6,6 +6,8 @@
 
 mod error;
 
+pub use alopex_core::dataframe::ExplodeOptions;
+
 /// Eager DataFrame and Series types.
 pub mod dataframe;
 /// Expression DSL used by both eager and lazy APIs.

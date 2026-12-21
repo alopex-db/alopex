@@ -366,11 +366,11 @@ def test_polars_1432_unsupported_options_are_explicitly_rejected():
     with pytest.raises(NotImplementedError):
         DataFrame({"a": ["a", 1]}, strict=False)
     with pytest.raises(NotImplementedError):
-        frame.explode("a", keep_nulls=False)
+        frame.explode("a", "b")
     with pytest.raises(NotImplementedError):
         lit(1, dtype="int64")
     with pytest.raises(NotImplementedError):
-        concat([frame], how="horizontal")
+        concat([frame], how="diagonal_relaxed")
     with pytest.raises(NotImplementedError):
         frame.lazy().collect(background=True)
     with pytest.raises(NotImplementedError):
@@ -594,3 +594,22 @@ def test_series_reductions_and_scalar_fill(frame_derived):
         for kwargs in ({}, {"value": 0, "strategy": "zero"}, {"value": 0, "limit": 2}):
             with pytest.raises(ValueError):
                 series.fill_null(**kwargs)
+
+
+def test_diagonal_concat_string_offset_widths(tmp_path):
+    import alopex as ap
+    import polars as pl
+
+    left = {"k": ["字", None, ""], "a": [1, 2, 3]}
+    right = {"k": ["é", None], "b": [False, True]}
+    path = tmp_path / "wide.parquet"
+    pl.DataFrame(right).write_parquet(path)
+    narrow = ap.DataFrame(left)
+    wide = ap.LazyFrame.scan_parquet(str(path)).collect()
+    inputs = (narrow, wide)
+    refs = (pl.DataFrame(left), pl.read_parquet(path))
+    for order in ((0, 1), (1, 0)):
+        result = ap.concat([inputs[i] for i in order], how="diagonal")
+        reference = pl.concat([refs[i] for i in order], how="diagonal")
+        assert result.to_dict(as_series=False) == reference.to_dict(as_series=False)
+        assert list(result.to_dict(as_series=False)) == reference.columns

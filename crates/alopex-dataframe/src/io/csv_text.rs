@@ -37,6 +37,11 @@ impl<R: BufRead> TextFields<R> {
         }
     }
 
+    pub(super) fn with_column_count(mut self, columns: usize) -> Self {
+        self.header_columns = columns;
+        self
+    }
+
     fn fill(&mut self) -> io::Result<bool> {
         self.line.clear();
         if self.input.read_until(b'\n', &mut self.line)? == 0 {

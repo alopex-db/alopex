@@ -5,14 +5,15 @@
 //! decoder for that group.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Cursor, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow::datatypes::{Schema, SchemaRef};
+use super::csv::csv_format;
+use super::csv_text::{decode_text_fields, TextFields};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use arrow_csv::reader::{Format, ReaderBuilder};
-use regex::Regex;
+use arrow_csv::reader::ReaderBuilder;
 
 use crate::io::options::CsvReadOptions;
 use crate::physical::budget::{ResourceReservation, ResourceScope};
@@ -197,13 +198,27 @@ fn infer_schema_bounded(
         ResourceScope::Source,
         schema_reservation_bytes(frame.bytes.len()),
     )?;
-    let mut reader = BufReader::with_capacity(
-        frame.bytes.len().max(1),
-        Cursor::new(frame.bytes.as_slice()),
+    let reader = TextFields::new(
+        frame.bytes.as_slice(),
+        options.delimiter,
+        options.quote_char.unwrap_or(b'"'),
+        options.has_header,
     );
     let (schema, _) = csv_format(options, options.has_header)?
-        .infer_schema(&mut reader, Some(options.infer_schema_length))
+        .infer_schema(reader, Some(options.infer_schema_length))
         .map_err(|source| DataFrameError::Arrow { source })?;
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if field.data_type() == &DataType::Null {
+                Arc::new(field.as_ref().clone().with_data_type(DataType::Utf8))
+            } else {
+                Arc::clone(field)
+            }
+        })
+        .collect::<Vec<_>>();
+    let schema = Schema::new_with_metadata(fields, schema.metadata().clone());
     drop(frame);
     Ok((Arc::new(schema), schema_reservation))
 }
@@ -214,10 +229,17 @@ fn decode_frame(
     schema: SchemaRef,
     options: &CsvReadOptions,
 ) -> Result<RecordBatch> {
+    let input = TextFields::new(
+        bytes,
+        options.delimiter,
+        options.quote_char.unwrap_or(b'"'),
+        false,
+    )
+    .with_column_count(schema.fields().len());
     let reader = ReaderBuilder::new(schema)
         .with_format(csv_format(options, false)?)
         .with_batch_size(rows.max(1))
-        .build(Cursor::new(bytes))
+        .build(input)
         .map_err(|source| DataFrameError::Arrow { source })?;
     let mut batches = reader;
     let batch = batches
@@ -230,29 +252,7 @@ fn decode_frame(
             "CSV frame decoded to more than one bounded batch",
         ));
     }
-    Ok(batch)
-}
-
-fn csv_format(options: &CsvReadOptions, has_header: bool) -> Result<Format> {
-    let mut format = Format::default()
-        .with_header(has_header)
-        .with_delimiter(options.delimiter);
-    if let Some(quote_char) = options.quote_char {
-        format = format.with_quote(quote_char);
-    }
-    if !options.null_values.is_empty() {
-        let pattern = options
-            .null_values
-            .iter()
-            .map(|value| regex::escape(value))
-            .collect::<Vec<_>>()
-            .join("|");
-        let regex = Regex::new(&format!("^(?:{pattern})$")).map_err(|error| {
-            DataFrameError::configuration("null_values", format!("invalid regex: {error}"))
-        })?;
-        format = format.with_null_regex(regex);
-    }
-    Ok(format)
+    decode_text_fields(batch)
 }
 
 fn validate_options(options: &CsvReadOptions) -> Result<()> {
@@ -338,7 +338,7 @@ fn conservative_decode_upper_bound(raw_bytes: usize, rows: usize, columns: usize
 fn schema_reservation_bytes(raw_bytes: usize) -> u64 {
     u64::try_from(raw_bytes)
         .unwrap_or(u64::MAX)
-        .saturating_mul(2)
+        .saturating_mul(8)
         .saturating_add(128)
 }
 
@@ -732,6 +732,25 @@ mod tests {
             assert!(framer.next_frame(1, &context).unwrap().is_none());
             assert!(framer.next_frame(1, &context).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn bounded_csv_preserves_empty_null_and_escaped_text_across_batches() {
+        use arrow::array::{Array, StringArray};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fields.csv");
+        std::fs::write(&path, b"label\n\"\"\n\n\"x\"\"y\nz\"\n\0abc\nNA\n").unwrap();
+        let mut read = CsvReadOptions::default().with_infer_schema_length(1);
+        read.null_values = vec!["NA".to_owned()];
+        let factory = CsvBatchSourceFactory::new(&path, read);
+        let mut stream = DataFrameStream::from_factory(&factory, options(16 * 1024, 1)).unwrap();
+        for expected in [Some(""), None, Some("x\"y\nz"), Some("\0abc"), None] {
+            let frame = stream.next_batch().unwrap().unwrap();
+            let chunks = frame.column("label").unwrap().to_arrow();
+            let column = chunks[0].as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(column.iter().collect::<Vec<_>>(), vec![expected]);
+        }
+        assert!(stream.next_batch().unwrap().is_none());
     }
 
     #[test]

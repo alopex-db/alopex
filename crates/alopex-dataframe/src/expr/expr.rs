@@ -40,17 +40,17 @@ pub enum Expr {
 /// Supported namespace expression functions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprFunction {
+    /// Convert values to an Arrow logical type, optionally rejecting failed conversions.
+    Cast {
+        dtype: arrow::datatypes::DataType,
+        strict: bool,
+    },
     /// Broadcast a sum to each row sharing one named partition key.
     PartitionSum(String),
     /// Shift rows across the complete input, padding with nulls.
     Shift(i64),
     /// Trailing integer mean with a minimum number of non-null observations.
     RollingMean { window: usize, min_samples: usize },
-    /// Convert values to an Arrow logical type, optionally rejecting failed conversions.
-    Cast {
-        dtype: arrow::datatypes::DataType,
-        strict: bool,
-    },
     /// String namespace function.
     String(StringFunction),
     /// Datetime namespace function.
@@ -184,6 +184,8 @@ pub enum UnaryOperator {
 /// Supported aggregation functions.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum AggFunc {
+    /// Collect input rows into one list, including nulls.
+    Implode,
     /// Sum of non-null values.
     Sum,
     /// Mean of non-null values.
@@ -222,6 +224,8 @@ pub enum ConcatStrNullBehavior {
     Propagate,
     /// Omit null inputs; a row whose inputs are all null remains null.
     Ignore,
+    /// Omit null inputs, yielding an empty string when no input remains.
+    IgnoreWithEmpty,
     /// Replace every null input with this string before concatenation.
     Replace(String),
 }
@@ -328,26 +332,30 @@ impl Expr {
     pub(crate) fn projection_binding(&self) -> Option<(&str, &Expr)> {
         match self {
             Self::Column(name) => Some((name, self)),
+            Self::Literal(_) => Some(("literal", self)),
             Self::Alias { name, expr } => Some((name, expr)),
             Self::Agg { expr, .. } => Some((expr.root_name()?, self)),
             Self::BinaryOp { left, .. } | Self::UnaryOp { expr: left, .. } => {
                 Some((left.root_name()?, self))
             }
+            Self::Function {
+                input,
+                function: ExprFunction::Cast { .. },
+            } => Some((input.root_name()?, self)),
             Self::ConcatStr { inputs, .. } => Some((inputs.first()?.root_name()?, self)),
             Self::Function {
                 input,
                 function:
                     ExprFunction::String(_)
                     | ExprFunction::List(_)
-                    | ExprFunction::Cast { .. }
+                    | ExprFunction::PartitionSum(_)
+                    | ExprFunction::Shift(_)
+                    | ExprFunction::RollingMean { .. }
                     | ExprFunction::Datetime(
                         DatetimeFunction::Format(_)
                         | DatetimeFunction::InTimeZone(_)
                         | DatetimeFunction::CalendarYear,
-                    )
-                    | ExprFunction::PartitionSum(_)
-                    | ExprFunction::Shift(_)
-                    | ExprFunction::RollingMean { .. },
+                    ),
                 ..
             } => Some((input.root_name()?, self)),
             _ => None,
@@ -573,6 +581,14 @@ impl Expr {
     pub fn min(self) -> Expr {
         Expr::Agg {
             func: AggFunc::Min,
+            expr: Box::new(self),
+        }
+    }
+
+    /// Collect values in input order into a single list.
+    pub fn implode(self) -> Expr {
+        Expr::Agg {
+            func: AggFunc::Implode,
             expr: Box::new(self),
         }
     }
