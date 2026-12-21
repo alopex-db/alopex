@@ -215,7 +215,12 @@ fn resolve_join_keys(left: &Schema, right: &Schema, keys: &JoinKeys) -> Result<R
 
         let l_type = left.fields()[l_idx].data_type();
         let r_type = right.fields()[r_idx].data_type();
-        if l_type != r_type {
+        if l_type != r_type
+            && !matches!(
+                (l_type, r_type),
+                (DataType::Utf8, DataType::LargeUtf8) | (DataType::LargeUtf8, DataType::Utf8)
+            )
+        {
             return Err(DataFrameError::type_mismatch(
                 Some(l_name.clone()),
                 l_type.to_string(),
@@ -376,7 +381,11 @@ fn build_join_key(
 fn key_value_from_array(array: &dyn Array, row: usize) -> Result<KeyValue> {
     if array.is_null(row) {
         return Ok(KeyValue::Null {
-            dtype: array.data_type().clone(),
+            dtype: if array.data_type() == &DataType::LargeUtf8 {
+                DataType::Utf8
+            } else {
+                array.data_type().clone()
+            },
         });
     }
 
@@ -468,6 +477,14 @@ fn key_value_from_array(array: &dyn Array, row: usize) -> Result<KeyValue> {
                 .ok_or_else(|| DataFrameError::invalid_operation("bad StringArray downcast"))?
                 .value(row)
                 .to_string(),
+        )),
+        LargeUtf8 => Ok(KeyValue::Utf8(
+            array
+                .as_any()
+                .downcast_ref::<arrow::array::LargeStringArray>()
+                .ok_or_else(|| DataFrameError::invalid_operation("bad LargeStringArray downcast"))?
+                .value(row)
+                .to_owned(),
         )),
         other => Err(DataFrameError::invalid_operation(format!(
             "unsupported join key type {other:?}",

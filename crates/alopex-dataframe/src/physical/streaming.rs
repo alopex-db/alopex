@@ -554,7 +554,7 @@ fn infer_expression_dtype(expression: &Expr, schema: &SchemaRef) -> Result<DataT
                 | Operator::Lt
                 | Operator::Ge
                 | Operator::Le => {
-                    if left != right {
+                    if left != right && left != DataType::Null && right != DataType::Null {
                         return Err(DataFrameError::type_mismatch(
                             None::<String>,
                             left.to_string(),
@@ -593,7 +593,7 @@ fn infer_expression_dtype(expression: &Expr, schema: &SchemaRef) -> Result<DataT
             }
             for input in inputs {
                 let dtype = infer_expression_dtype(input, schema)?;
-                if !matches!(dtype, DataType::Utf8 | DataType::LargeUtf8) {
+                if !matches!(dtype, DataType::Utf8 | DataType::LargeUtf8 | DataType::Null) {
                     return Err(DataFrameError::type_mismatch(
                         None::<String>,
                         "Utf8 or LargeUtf8",
@@ -886,7 +886,8 @@ fn concat_string_value_upper_bound(
             .saturating_mul(u64::try_from(inputs.len()).unwrap_or(u64::MAX))
             .saturating_mul(u64::try_from(value.len()).unwrap_or(u64::MAX)),
         crate::expr::ConcatStrNullBehavior::Propagate
-        | crate::expr::ConcatStrNullBehavior::Ignore => 0,
+        | crate::expr::ConcatStrNullBehavior::Ignore
+        | crate::expr::ConcatStrNullBehavior::IgnoreWithEmpty => 0,
     };
     Ok(input_values
         .saturating_add(separators)
@@ -900,7 +901,7 @@ fn string_value_upper_bound(expression: &Expr, batch: &RecordBatch) -> Result<u6
                 .schema()
                 .index_of(name)
                 .map_err(|_| DataFrameError::column_not_found(name.clone()))?;
-            let array = StringColumn::try_from(batch.column(index))?;
+            let array = StringColumn::concat_input(batch.column(index))?;
             Ok((0..batch.num_rows()).fold(0_u64, |bytes, row| {
                 let len = array.get(row).map_or(0, str::len);
                 bytes.saturating_add(u64::try_from(len).unwrap_or(u64::MAX))

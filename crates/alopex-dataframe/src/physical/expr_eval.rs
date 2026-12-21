@@ -195,7 +195,7 @@ impl<'a> BatchExprEvaluator<'a> {
             .collect::<Result<Vec<_>>>()?;
         let strings = arrays
             .iter()
-            .map(StringColumn::try_from)
+            .map(StringColumn::concat_input)
             .collect::<Result<Vec<_>>>()?;
 
         let rows = self.batch.num_rows();
@@ -256,7 +256,7 @@ fn concat_row_parts(
         } else {
             match null_behavior {
                 ConcatStrNullBehavior::Propagate => return false,
-                ConcatStrNullBehavior::Ignore => continue,
+                ConcatStrNullBehavior::Ignore | ConcatStrNullBehavior::IgnoreWithEmpty => continue,
                 ConcatStrNullBehavior::Replace(value) => value.as_str(),
             }
         };
@@ -266,11 +266,12 @@ fn concat_row_parts(
         append(value);
         included = true;
     }
-    included
+    included || *null_behavior == ConcatStrNullBehavior::IgnoreWithEmpty
 }
 
 /// Borrow either Arrow string offset width without copying the input buffers.
 pub(super) enum StringColumn<'a> {
+    Null,
     Utf8(&'a StringArray),
     LargeUtf8(&'a LargeStringArray),
 }
@@ -294,8 +295,17 @@ impl<'a> TryFrom<&'a ArrayRef> for StringColumn<'a> {
 }
 
 impl<'a> StringColumn<'a> {
+    pub(super) fn concat_input(array: &'a ArrayRef) -> Result<Self> {
+        if array.data_type() == &DataType::Null {
+            Ok(Self::Null)
+        } else {
+            Self::try_from(array)
+        }
+    }
+
     fn byte_len(&self, rows: usize) -> usize {
         match self {
+            Self::Null => 0,
             Self::Utf8(array) => (array.value_offsets()[rows] - array.value_offsets()[0]) as usize,
             Self::LargeUtf8(array) => {
                 (array.value_offsets()[rows] - array.value_offsets()[0]) as usize
@@ -305,6 +315,7 @@ impl<'a> StringColumn<'a> {
 
     pub(super) fn get(&self, row: usize) -> Option<&'a str> {
         match self {
+            Self::Null => None,
             Self::Utf8(values) => values.is_valid(row).then(|| values.value(row)),
             Self::LargeUtf8(values) => values.is_valid(row).then(|| values.value(row)),
         }
@@ -440,6 +451,13 @@ fn scalar_to_array(s: &Scalar, len: usize) -> Result<ArrayRef> {
 fn eval_binary(op: &crate::expr::Operator, lhs: &ArrayRef, rhs: &ArrayRef) -> Result<ArrayRef> {
     use crate::expr::Operator;
 
+    if matches!(
+        op,
+        Operator::Eq | Operator::Neq | Operator::Lt | Operator::Le | Operator::Gt | Operator::Ge
+    ) && (lhs.data_type() == &DataType::Null || rhs.data_type() == &DataType::Null)
+    {
+        return Ok(Arc::new(BooleanArray::new_null(lhs.len())));
+    }
     let l = lhs.as_ref();
     let r = rhs.as_ref();
 
