@@ -139,17 +139,33 @@ def private_receipt_trace(private, case_id):
     path = private / f"{case_id}-receipt-stages.private"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="ascii") as trace:
+        classification = "RECEIPT_SETUP"
+
         def mark(stage):
+            nonlocal classification
+            if stage in {"run_metadata", "artifact_metadata", "download"}:
+                classification = "RECEIPT_FETCH"
+            elif stage in {"identity", "artifact_identity", "artifact_digest", "artifact_size", "archive_url", "artifact_run"}:
+                classification = "RECEIPT_METADATA"
+            elif stage in {"zip_digest", "zip_contents"}:
+                classification = "RECEIPT_ARCHIVE"
+            elif stage in {"local_recheck", "receipt_write"}:
+                classification = "RECEIPT_LOCAL"
             print(stage, file=trace, flush=True)
 
+        succeeded = False
         try:
             yield mark
+            succeeded = True
         except HTTPError as error:
             mark(f"http_{error.code}" if error.code in range(100, 600) else "http_error")
             raise
         except (URLError, TimeoutError):
             mark("transport_error")
             raise
+        finally:
+            if not succeeded:
+                print(classification, file=sys.stderr)
 
 
 def verify_receipt(*, workspace: Path, private: Path, case_id: str,

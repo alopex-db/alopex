@@ -1,4 +1,6 @@
 """Exercise the parser and watchdog processes with a disposable inventory."""
+from contextlib import redirect_stderr
+import io
 import os
 from pathlib import Path
 import shutil
@@ -38,9 +40,13 @@ class ParserDiagnosticTest(unittest.TestCase):
                     argv = ["guard", "--case", "lsan", "--phase", "parser", "--", "bash",
                             str(root / "scripts/build-nim-parser.sh"), "--backend", "docker",
                             "--output", str(temp / "invalid-basename")]
-                    with patch.dict(os.environ, env), patch.object(sys, "argv", argv), patch.object(
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr), patch.dict(os.environ, env), patch.object(sys, "argv", argv), patch.object(
                             guard, "guarded_command", local_command), self.assertRaisesRegex(ValueError, "COMMAND"):
                         guard.main()
+                    self.assertEqual(stderr.getvalue().strip(),
+                                     "LSAN_PARSER_BUILD_FAILED" if budget else "LSAN_PARSER_GUARD_FAILED")
+
                     def stages(name):
                         path = private / f"lsan-parser-{name}.private"
                         return path.read_text().splitlines() if path.exists() else []

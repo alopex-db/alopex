@@ -158,7 +158,11 @@ def main() -> None:
         verdict = "guard_failed" if result.returncode else "guard_passed"
         with (private / "lsan-parser-guard.private").open("x") as stream:
             stream.write(verdict + "\n")
-        if result.returncode or (private / "lsan-parser-result.private").read_text() != "build_passed\n":
+        if result.returncode:
+            print("LSAN_PARSER_GUARD_FAILED", file=sys.stderr)
+            raise ValueError("COMMAND")
+        if (private / "lsan-parser-result.private").read_text() != "build_passed\n":
+            print("LSAN_PARSER_BUILD_FAILED", file=sys.stderr)
             raise ValueError("COMMAND")
     elif phase == "test":
         if os.environ.get("STRESS_EVIDENCE_MODE") != "public":

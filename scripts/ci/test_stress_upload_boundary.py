@@ -266,6 +266,20 @@ class UploadBoundaryTests(unittest.TestCase):
                     workspace=root, runner_temp=root, private=private,
                     case_id="perf", stage="after"), 39_500_000_000)
 
+    def test_failed_receipt_reports_only_fixed_class(self):
+        from contextlib import redirect_stderr
+        for stage, expected in (("run_metadata", "RECEIPT_FETCH"),
+                                ("artifact_digest", "RECEIPT_METADATA"),
+                                ("zip_contents", "RECEIPT_ARCHIVE"),
+                                ("receipt_write", "RECEIPT_LOCAL")):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as temp:
+                stderr = io.StringIO()
+                with redirect_stderr(stderr), self.assertRaises(ValueError):
+                    with boundary.private_receipt_trace(Path(temp), "tsan") as mark:
+                        mark(stage)
+                        raise ValueError("private detail")
+                self.assertEqual(stderr.getvalue(), expected + "\n")
+
     def test_cli_error_is_fixed_without_private_path(self):
         result = subprocess.run([
             sys.executable, str(Path(boundary.__file__)),
