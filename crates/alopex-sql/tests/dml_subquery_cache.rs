@@ -119,6 +119,14 @@ impl<'a> KVTransaction<'a> for CountingTransaction<'a> {
         start: &[u8],
         end: &[u8],
     ) -> CoreResult<Option<Box<dyn OwnedKVScan + 'a>>> {
+        if start.first() == Some(&1) {
+            self.observe(start);
+            let rows: Vec<_> = self.inner.scan_range(start, end)?.collect();
+            return Ok(Some(Box::new(CountingIndexCursor {
+                rows: rows.into_iter(),
+                reads: Arc::new(AtomicUsize::new(0)),
+            })));
+        }
         if start.first() != Some(&2) {
             return Ok(None);
         }
@@ -363,11 +371,17 @@ fn ordinary_select_with_subquery_keeps_bounded_ordered_limit_reads() {
 
 #[test]
 fn ordered_primary_key_limit_only_pulls_offset_and_requested_rows() {
-    let mut fixture = Fixture::new();
+    let fixture = Fixture::new();
     fixture.store.index_cursor_reads.store(0, Ordering::Relaxed);
-    let ExecutionResult::Query(result) =
-        fixture.run("SELECT id FROM hw WHERE id >= 1 ORDER BY id LIMIT 2 OFFSET 3")
-    else {
+    let plan = fixture.plan("SELECT id FROM hw WHERE id >= 1 ORDER BY id LIMIT 2 OFFSET 3");
+    let bridge = alopex_sql::storage::TxnBridge::new(fixture.store.clone());
+    let mut txn = bridge.begin_read().unwrap();
+    let ExecutionResult::Query(result) = alopex_sql::executor::query::execute_query(
+        &mut txn,
+        &*fixture.catalog.read().unwrap(),
+        plan,
+    )
+    .unwrap() else {
         panic!("expected query")
     };
     assert_eq!(
@@ -375,6 +389,8 @@ fn ordered_primary_key_limit_only_pulls_offset_and_requested_rows() {
         vec![vec![SqlValue::Integer(4)], vec![SqlValue::Integer(5)]]
     );
     assert_eq!(fixture.store.index_cursor_reads.load(Ordering::Relaxed), 5);
+    assert_eq!(fixture.scans("hw"), 1);
+    assert!(fixture.store.gets.lock().unwrap().is_empty());
 }
 
 #[test]

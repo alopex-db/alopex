@@ -181,7 +181,25 @@ where
             txn.index_storage(index.index_id, index.unique, index.column_indices.clone());
         storage.first_row_ids_from(start, start_inclusive, max_rows)?
     };
+    // Adjacent physical rows can be read from a single snapshot cursor. Keep
+    // point reads for writes (conflict tracking) and noncontiguous index hits.
+    let contiguous = txn.mode() == alopex_core::types::TxnMode::ReadOnly
+        && row_ids.len() > 1
+        && row_ids
+            .windows(2)
+            .all(|ids| ids[0].checked_add(1) == Some(ids[1]));
     let mut storage = txn.table_storage(table);
+    if contiguous {
+        if let Some(mut cursor) =
+            storage.range_scan_cursor(row_ids[0], row_ids[row_ids.len() - 1])?
+        {
+            let mut rows = Vec::with_capacity(row_ids.len());
+            while let Some((row_id, values)) = cursor.next_row()? {
+                rows.push(Row::new(row_id, values));
+            }
+            return Ok(Some(rows));
+        }
+    }
     let mut rows = Vec::with_capacity(row_ids.len());
     for row_id in row_ids {
         if let Some(values) = storage.get(row_id)? {
