@@ -195,10 +195,13 @@ class PublicHnswEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inventory"):
             self.validate()
 
-    def test_workflow_uploads_only_the_four_enumerated_public_files(self) -> None:
+    def test_workflow_publishes_only_the_four_enumerated_public_files(self) -> None:
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/parity-performance.yml").read_text()
-        upload = workflow.split("name: parity-performance-public-${{ github.run_id }}-${{ github.run_attempt }}", 1)[1].split("if-no-files-found:", 1)[0]
-        members = [line.strip() for line in upload.splitlines() if line.strip().startswith("performance-public/")]
+        publish = workflow.split("Publish parity performance public evidence to job summary", 1)[1].split("  retain-run-outcome:", 1)[0]
+        self.assertNotIn("upload-artifact", publish)
+        members = [line.split("#### ", 1)[1].strip().strip("'")
+                   for line in publish.splitlines()
+                   if "#### performance-public/" in line]
         self.assertEqual(members, [
             "performance-public/benchmark-status.json",
             "performance-public/benchmark-status.md",

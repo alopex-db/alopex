@@ -79,13 +79,13 @@ jobs:
           fi
 
   measure:
-    name: measure in read-only job
+    name: measure and transfer via git branch
     needs: scope
     if: needs.scope.outputs.production == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
-      contents: read
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -273,23 +273,36 @@ jobs:
             "$RUNNER_TEMP/advisory-public/public-record.json" \
             "$RUNNER_TEMP/advisory-debug/diagnostic.json"
 
-      - name: Transfer public record for durable Git storage
+      - name: Transfer measurement evidence via git branch
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: advisory-public-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/advisory-public/public-record.json
-          if-no-files-found: ignore
-          retention-days: 30
-
-      - name: Upload read-only measurement evidence
-        if: always() && steps.public_audit.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: alopex-py-performance-measurement-${{ github.run_id }}-${{ github.run_attempt }}
-          path: performance-artifacts
-          if-no-files-found: warn
-          retention-days: 30
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLIC_AUDIT_OUTCOME: ${{ steps.public_audit.outcome }}
+        run: |
+          set -euo pipefail
+          branch="advisory-transfer/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          transfer="$(mktemp -d)"
+          staged=false
+          if [[ -f "$RUNNER_TEMP/advisory-public/public-record.json" ]]; then
+            cp "$RUNNER_TEMP/advisory-public/public-record.json" "$transfer/public-record.json"
+            staged=true
+          fi
+          if [[ "$PUBLIC_AUDIT_OUTCOME" == "success" && -d performance-artifacts ]]; then
+            mkdir -p "$transfer/performance-artifacts"
+            cp -a performance-artifacts/. "$transfer/performance-artifacts/"
+            staged=true
+          fi
+          if [[ "$staged" != "true" ]]; then
+            echo "No measurement evidence to transfer."
+            exit 0
+          fi
+          git -C "$transfer" init -q -b "$branch"
+          git -C "$transfer" config user.name "github-actions[bot]"
+          git -C "$transfer" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$transfer" add -A
+          git -C "$transfer" commit -q -m "perf: advisory transfer for run ${GITHUB_RUN_ID} attempt ${GITHUB_RUN_ATTEMPT}"
+          git -C "$transfer" push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
+          echo "Transferred measurement evidence to branch ${branch}" >> "$GITHUB_STEP_SUMMARY"
 
   persist:
     name: persist trusted history and notify
@@ -310,13 +323,15 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Download read-only measurement evidence
+      - name: Fetch read-only measurement evidence from git transfer branch
         id: download
         continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: alopex-py-performance-measurement-${{ github.run_id }}-${{ github.run_attempt }}
-          path: performance-artifacts
+        run: |
+          set -euo pipefail
+          branch="advisory-transfer/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git fetch --depth=1 origin "refs/heads/${branch}:refs/remotes/origin/${branch}"
+          mkdir -p performance-artifacts
+          git archive "refs/remotes/origin/${branch}" performance-artifacts | tar -x --strip-components=1 -C performance-artifacts
 
       - name: Validate legacy comparison transfer format
         run: python scripts/performance/advisory_public_evidence.py measurement performance-artifacts
@@ -334,7 +349,7 @@ jobs:
           root = Path("performance-artifacts")
           status_path = root / "measurement-status.json"
           measured = False
-          reason = "artifact_unavailable"
+          reason = "transfer_unavailable"
           notification_ready = False
           if status_path.is_file():
               try:
@@ -521,13 +536,15 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
-      - name: Download public record only
+      - name: Fetch public record from git transfer branch
         id: public_download
         continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: advisory-public-${{ github.run_id }}-${{ github.run_attempt }}
-          path: public-transfer
+        run: |
+          set -euo pipefail
+          branch="advisory-transfer/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git fetch --depth=1 origin "refs/heads/${branch}:refs/remotes/origin/${branch}"
+          mkdir -p public-transfer
+          git show "refs/remotes/origin/${branch}:public-record.json" > public-transfer/public-record.json
       - name: Validate and commit public record only
         if: steps.public_download.outcome == 'success'
         env:
@@ -569,3 +586,22 @@ jobs:
           git show "refs/remotes/origin/advisory-public-records:$destination" > "$RUNNER_TEMP/public-evidence-from-git.json"
           python scripts/performance/advisory_rejection_diagnostic.py validate-public "$RUNNER_TEMP/public-evidence-from-git.json" "$GITHUB_SHA"
           cmp public-transfer/public-record.json "$RUNNER_TEMP/public-evidence-from-git.json"
+
+  cleanup-transfer:
+    name: delete advisory transfer branch after persistence
+    needs: [scope, persist, persist-public-record]
+    if: >-
+      always() && needs.scope.outputs.production == 'true' &&
+      needs.persist.result == 'success' &&
+      (needs.persist-public-record.result == 'success' ||
+       needs.persist-public-record.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Delete transfer branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          branch="advisory-transfer/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" --delete "refs/heads/${branch}" || true

@@ -38,12 +38,12 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
             "VECTOR_SCENARIO_OUTCOME: ${{ steps.vector_scenario.outcome }}", self.verify
         )
 
-    def test_report_identity_and_artifact_follow_producing_attempt(self):
+    def test_report_identity_and_transfer_follow_producing_attempt(self):
         self.assertIn(
-            "report_artifact: ${{ steps.report_context.outputs.artifact }}", self.verify
+            "report_attempt: ${{ steps.report_context.outputs.attempt }}", self.verify
         )
         self.assertIn(
-            "artifact_name: ${{ needs.verify.outputs.report_artifact }}", self.publish
+            "report_attempt: ${{ needs.verify.outputs.report_attempt }}", self.publish
         )
         self.assertIn("REPORT_RUN_ATTEMPT=", self.publish)
         self.assertIn(
@@ -84,7 +84,8 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         fallback = self.text.split("  publish-publication-failure-report:\n", 1)[
             1
         ].split("  notify-publication-failure:\n", 1)[0]
-        self.assertIn("report-publication-recovery-", fallback)
+        self.assertIn("release-verification-transfer/", fallback)
+        self.assertNotIn("upload-artifact", fallback)
         self.assertIn("publication_failure.py prepare", fallback)
         self.assertIn('publication_failure.py" retain', fallback)
         self.assertIn("dispatch_docs_ingestion.py", fallback)
@@ -94,7 +95,7 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("Dispatch docs recovery and wait for receiver", fallback)
         self.assertIn('publication_failure.py" confirm', fallback)
         self.assertIn('publication_failure.py" cleanup', fallback)
-        self.assertLess(fallback.index("Preserve original and publication-failure evidence"), fallback.index("Retain immutable failure branch"))
+        self.assertLess(fallback.index("Prepare separate failure record and bundle"), fallback.index("Retain immutable failure branch"))
         self.assertLess(fallback.index("Verify every public failure bundle byte"), fallback.index("Clean source branches only after public hash confirmation"))
         failure_job = self.text.split("  publish-publication-failure-report:\n", 1)[1].split(
             "  recover-publication:\n", 1
@@ -106,7 +107,7 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("needs.validate-request.result == 'success'", notification_job)
         self.assertIn("needs.publish.result == 'failure'", self.text)
 
-    def test_retained_recovery_artifact_can_replay_without_product_verification(self):
+    def test_retained_recovery_report_can_replay_without_product_verification(self):
         replay = self.text.split("  recover-publication:\n", 1)[1].split(
             "  notify-publication-failure:\n", 1
         )[0]
@@ -115,8 +116,8 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
         self.assertIn("default: candidate", self.text)
         self.assertIn('args+=(--run-id "${RUN_ID}" --run-attempt "${ATTEMPT}"', replay)
         self.assertIn("--record-kind publication_failure", replay)
-        self.assertIn("release-verification-${{ inputs.publication_recovery_run_id }}-${{ inputs.publication_recovery_attempt }}", replay)
-        self.assertIn("path: retained-source-report", replay)
+        self.assertIn("release-verification-transfer/${RUN_ID}-${ATTEMPT}", replay)
+        self.assertIn("mkdir -p retained-source-report", replay)
         self.assertIn("find retained-source-report -type f -name 'v*.json'", replay)
         self.assertIn('"${report_count}" == 1', replay)
         self.assertIn("identity.get(\"run_id\")", replay)
@@ -224,7 +225,8 @@ class PublicReleaseWorkflowContractTests(unittest.TestCase):
             'run.get("path") != ".github/workflows/parity-performance.yml"',
             benchmark,
         )
-        self.assertIn("gh run download", benchmark)
+        self.assertNotIn("gh run download", benchmark)
+        self.assertIn("no longer transferred as an Actions artifact", benchmark)
         self.assertIn("release_hnsw_evidence.py", benchmark)
         self.assertIn("--public-pair", benchmark)
         self.assertIn("already_published=true", benchmark)

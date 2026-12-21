@@ -161,7 +161,9 @@ class RcStorageTests(unittest.TestCase):
             cleanup = block.split("- name: Clean regenerable", 1)[1]
             self.assertIn("if: always()", cleanup)
             self.assertIn("after.jsonl", cleanup)
-            self.assertIn("actions/upload-artifact@v4", cleanup)
+            self.assertIn("Publish", cleanup)
+            self.assertIn("GITHUB_STEP_SUMMARY", cleanup)
+            self.assertNotIn("upload-artifact", cleanup)
         self.assertNotIn("alopex-release-strict-target", workflow)
         self.assertNotIn("alopex-release-package-target", workflow)
         self.assertIn('--target-dir "${CARGO_TARGET_DIR}"', workflow)

@@ -78,7 +78,7 @@ class PublicVerificationCleanupTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.runner / "measured").exists())
 
-    def test_cleanup_and_upload_preserve_identity_and_failure_evidence(self):
+    def test_cleanup_and_transfer_preserve_identity_and_failure_evidence(self):
         expected = {
             "release-verification-v0.8.16/v0.8.16.json": b"original result",
             "release-verification-v0.8.16/v0.8.16.md": b"original markdown",
@@ -96,12 +96,16 @@ class PublicVerificationCleanupTests(unittest.TestCase):
         result = self.run_cleanup()
         self.assertEqual(result.returncode, 0, result.stderr)
         workflow = (ROOT / ".github/workflows/public-release-verification.yml").read_text()
-        upload = workflow.split("      - name: Upload structured result and Markdown\n", 1)[1]
-        paths = upload.split("          path: |\n", 1)[1].split("          if-no-files-found:", 1)[0]
+        transfer = workflow.split(
+            "      - name: Transfer structured result and Markdown via git branch\n", 1
+        )[1]
+        paths = transfer.split("          files=(\n", 1)[1].split("          )\n", 1)[0]
         selected = {
             path.relative_to(self.runner).as_posix()
             for pattern in paths.splitlines()
-            for path in self.runner.glob(pattern.strip().removeprefix("${{ runner.temp }}/"))
+            for path in self.runner.glob(
+                pattern.strip().replace('"', "").removeprefix("${RUNNER_TEMP}/")
+            )
             if path.is_file()
         }
         self.assertEqual(selected, set(expected))

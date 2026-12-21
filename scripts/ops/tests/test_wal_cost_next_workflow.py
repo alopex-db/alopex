@@ -46,14 +46,15 @@ class WorkflowContract(unittest.TestCase):
         order = ['Gate selected source and storage before checkout',
                  'Fetch exact selected source without path output',
                  'Acquire, build, measure, and audit public WAL cost (stage-budget and early-stop)',
-                 'Upload audited public WAL cost JSON artifact']
+                 'Publish audited public WAL cost JSON to job summary']
         self.assertEqual([cost_job.index(value) for value in order],
                          sorted(cost_job.index(value) for value in order))
         self.assertIn('timeout-minutes: 90', cost_job)
         self.assertIn('timeout-minutes: 75', cost_job)
         self.assertIn('python3 -B scripts/performance/issue682_hosted_wal_cost.py', cost_job)
-        self.assertIn('path: ${{ runner.temp }}/issue682-public-export/', cost_job)
-        self.assertIn('if-no-files-found: error', cost_job)
+        self.assertIn('issue682-public-export/issue682-wal-cost-public.json', cost_job)
+        self.assertIn('GITHUB_STEP_SUMMARY', cost_job)
+        self.assertNotIn('upload-artifact', cost_job)
         for forbidden in ('private-evidence.cms', 'native-evidence-cert.pem',
                           'docker', 'fd34ca342617c247a9c711bcf597da8bbef3118f',
                           'exact-a415-wal-cost-input.private.json'):

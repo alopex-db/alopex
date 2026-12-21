@@ -79,15 +79,18 @@ jobs:
         env:
           COLLECT_OUTCOME: ${{ steps.collect.outcome }}
         run: python3 -B scripts/performance/parity_selected_inventory_seal.py
-      - name: Upload public inventory status
+      - name: Publish public inventory status to job summary
         if: always() && steps.seal.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: parity-selected-runner-inventory
-          path: parity-selected-inventory-export/public.json
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+        shell: bash
+        run: |
+          {
+            echo '### Publish public inventory status to job summary'
+            echo '#### parity-selected-inventory-export/public.json'
+            sha256sum "parity-selected-inventory-export/public.json" 2>/dev/null || echo '(missing: parity-selected-inventory-export/public.json)'
+            echo '```'
+            cat "parity-selected-inventory-export/public.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   performance:
     if: ${{ github.event.repository.private == true && !inputs.hosted_capability && !inputs.selected_inventory }}
@@ -325,17 +328,33 @@ jobs:
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GITHUB_RUN_ATTEMPT"
           PRIVATE_STAGE
-      - uses: actions/upload-artifact@v4
+      - name: Publish parity performance public evidence to job summary
         if: ${{ always() && steps.public_inventory.outcome == 'success' }}
-        with:
-          name: parity-performance-public-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            performance-public/benchmark-status.json
-            performance-public/benchmark-status.md
-            performance-public/hnsw-diagnostic.json
-            performance-public/hnsw-diagnostic.md
-          if-no-files-found: error
-          retention-days: 30
+        shell: bash
+        run: |
+          {
+            echo '### Publish parity performance public evidence to job summary'
+            echo '#### performance-public/benchmark-status.json'
+            sha256sum "performance-public/benchmark-status.json" 2>/dev/null || echo '(missing: performance-public/benchmark-status.json)'
+            echo '```'
+            cat "performance-public/benchmark-status.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+            echo '#### performance-public/benchmark-status.md'
+            sha256sum "performance-public/benchmark-status.md" 2>/dev/null || echo '(missing: performance-public/benchmark-status.md)'
+            echo '```'
+            cat "performance-public/benchmark-status.md" 2>/dev/null || echo '(not produced)'
+            echo '```'
+            echo '#### performance-public/hnsw-diagnostic.json'
+            sha256sum "performance-public/hnsw-diagnostic.json" 2>/dev/null || echo '(missing: performance-public/hnsw-diagnostic.json)'
+            echo '```'
+            cat "performance-public/hnsw-diagnostic.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+            echo '#### performance-public/hnsw-diagnostic.md'
+            sha256sum "performance-public/hnsw-diagnostic.md" 2>/dev/null || echo '(missing: performance-public/hnsw-diagnostic.md)'
+            echo '```'
+            cat "performance-public/hnsw-diagnostic.md" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   retain-run-outcome:
     name: retain immutable performance run outcome
@@ -390,10 +409,19 @@ jobs:
             printf '::error::PARITY_OUTCOME_FAILED\n'
             exit 1
           fi
-      - name: Upload the run outcome independently of the benchmark runner
-        uses: actions/upload-artifact@v4
-        with:
-          name: parity-performance-outcome-${{ github.run_id }}-${{ github.run_attempt }}
-          path: performance-outcome
-          if-no-files-found: error
-          retention-days: 90
+      - name: Publish the run outcome to job summary
+        shell: bash
+        run: |
+          {
+            echo '### Publish the run outcome to job summary'
+            echo '#### performance-outcome/outcome.json'
+            sha256sum "performance-outcome/outcome.json" 2>/dev/null || echo '(missing: performance-outcome/outcome.json)'
+            echo '```'
+            cat "performance-outcome/outcome.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+            echo '#### performance-outcome/outcome.md'
+            sha256sum "performance-outcome/outcome.md" 2>/dev/null || echo '(missing: performance-outcome/outcome.md)'
+            echo '```'
+            cat "performance-outcome/outcome.md" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

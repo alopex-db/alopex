@@ -1,5 +1,5 @@
-name: Bounded Stage-2 public evidence upload
-description: Upload one validated public case result
+name: Bounded Stage-2 public evidence publication
+description: Publish one validated public case result to the job summary
 inputs:
   case_id:
     description: Fixed Stage-2 case ID
@@ -15,27 +15,24 @@ runs:
         STRESS_CASE_ID: ${{ inputs.case_id }}
         RUNNER_ENVIRONMENT: ${{ runner.environment }}
       run: python3 scripts/ci/stress_upload_boundary.py --case "${STRESS_CASE_ID}" --stage before
-    - name: Upload public case result
-      id: upload
+    - name: Publish public case result to job summary
+      id: publish
       if: ${{ always() && steps.preflight.outcome == 'success' }}
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-      with:
-        name: ${{ inputs.case_id }}-public
-        path: target/stress-publish/${{ inputs.case_id }}/${{ inputs.case_id }}.json
-        if-no-files-found: error
-        compression-level: 0
-        retention-days: 90
-    - name: Verify uploaded public bytes
-      if: ${{ always() && steps.upload.outcome == 'success' }}
       shell: bash
       env:
         STRESS_CASE_ID: ${{ inputs.case_id }}
-        RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        STRESS_ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
-        STRESS_ARTIFACT_DIGEST: sha256:${{ steps.upload.outputs.artifact-digest }}
-        GITHUB_TOKEN: ${{ github.token }}
-      run: python3 scripts/ci/stress_upload_boundary.py --case "${STRESS_CASE_ID}" --stage receipt
-    - name: Verify post-upload host allocation
+      run: |
+        set -euo pipefail
+        result="target/stress-publish/${STRESS_CASE_ID}/${STRESS_CASE_ID}.json"
+        test -f "$result"
+        {
+          echo "### Stress public evidence: ${STRESS_CASE_ID}"
+          sha256sum "$result"
+          echo '```json'
+          cat "$result"
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+    - name: Verify post-publication host allocation
       if: ${{ always() && steps.preflight.outcome == 'success' }}
       shell: bash
       env:

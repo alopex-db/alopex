@@ -24,7 +24,7 @@ on:
         default: ""
         type: string
       intel_artifact_run_id:
-        description: "For Intel publication retry: reuse a successful Intel qualification run without rebuilding"
+        description: "For Intel publication retry: reuse a successful Intel qualification run (git transfer branch intel-transfer/<run_id>-1) without rebuilding"
         required: false
         default: ""
         type: string
@@ -63,6 +63,8 @@ jobs:
         # while the ARM-native/shared-library build path is resolved.
         target: [x86_64]
         target_triple: [x86_64-unknown-linux-gnu]
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -189,11 +191,14 @@ jobs:
           python scripts/release/release_storage.py --docker --log artifacts/python-release/smoke.jsonl \
             --additional-bytes 2000000000 -- \
             python scripts/release/verify_python_rc.py --kind linux
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: wheels-linux-${{ matrix.target }}
-          path: dist/*
+      - name: Attach qualified Linux wheel to core release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          core_tag="${CORE_TAG:?core tag was not resolved}"
+          python scripts/release/release_asset_retry.py --repo "${GITHUB_REPOSITORY}" --tag "$core_tag" --directory dist
       - name: Reclaim owned manylinux container after interruption
         id: manylinux_cleanup
         if: always()
@@ -207,13 +212,17 @@ jobs:
         if: always()
         run: python scripts/release/release_storage.py --docker --log artifacts/python-release/after.jsonl
 
-      - name: Retain Python qualification storage evidence
+      - name: Publish Python qualification storage evidence to job summary
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: python-rc-storage-linux
-          path: artifacts/python-release/
-          if-no-files-found: error
+        shell: bash
+        run: |
+          {
+            echo '### Publish Python qualification storage evidence to job summary'
+            echo '#### artifacts/python-release/*.jsonl'
+            echo '```'
+            cat artifacts/python-release/*.jsonl 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
 
   macos:
@@ -228,6 +237,8 @@ jobs:
           - os: macos-latest
             target: aarch64
             target_triple: aarch64-apple-darwin
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -355,11 +366,14 @@ jobs:
           python scripts/release/release_storage.py --log artifacts/python-release/smoke.jsonl \
             --additional-bytes 2000000000 -- \
             python scripts/release/verify_python_rc.py --kind macos
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: wheels-macos-${{ matrix.target }}
-          path: dist/*
+      - name: Attach qualified macOS wheel to core release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          core_tag="${CORE_TAG:?core tag was not resolved}"
+          python scripts/release/release_asset_retry.py --repo "${GITHUB_REPOSITORY}" --tag "$core_tag" --directory dist
       - name: Clean regenerable Python qualification outputs
         if: always()
         run: python scripts/release/cleanup_rc_build.py --kind python
@@ -368,13 +382,17 @@ jobs:
         if: always()
         run: python scripts/release/release_storage.py --log artifacts/python-release/after.jsonl
 
-      - name: Retain Python qualification storage evidence
+      - name: Publish Python qualification storage evidence to job summary
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: python-rc-storage-macos
-          path: artifacts/python-release/
-          if-no-files-found: error
+        shell: bash
+        run: |
+          {
+            echo '### Publish Python qualification storage evidence to job summary'
+            echo '#### artifacts/python-release/*.jsonl'
+            echo '```'
+            cat artifacts/python-release/*.jsonl 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
 
   windows:
@@ -382,6 +400,8 @@ jobs:
     name: windows (x86_64)
     if: ${{ inputs.mode == 'qualification' }}
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -506,11 +526,14 @@ jobs:
           python scripts/release/release_storage.py --log artifacts/python-release/smoke.jsonl \
             --additional-bytes 2000000000 -- \
             python scripts/release/verify_python_rc.py --kind windows
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: wheels-windows-x86_64
-          path: dist/*
+      - name: Attach qualified Windows wheel to core release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          core_tag="${CORE_TAG:?core tag was not resolved}"
+          python scripts/release/release_asset_retry.py --repo "${GITHUB_REPOSITORY}" --tag "$core_tag" --directory dist
       - name: Clean regenerable Python qualification outputs
         if: always()
         run: python scripts/release/cleanup_rc_build.py --kind python
@@ -519,13 +542,17 @@ jobs:
         if: always()
         run: python scripts/release/release_storage.py --log artifacts/python-release/after.jsonl
 
-      - name: Retain Python qualification storage evidence
+      - name: Publish Python qualification storage evidence to job summary
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: python-rc-storage-windows
-          path: artifacts/python-release/
-          if-no-files-found: error
+        shell: bash
+        run: |
+          {
+            echo '### Publish Python qualification storage evidence to job summary'
+            echo '#### artifacts/python-release/*.jsonl'
+            echo '```'
+            cat artifacts/python-release/*.jsonl 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
 
   japanese-bundle:
@@ -546,6 +573,8 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             module: alopex_fts_japanese.dll
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -597,18 +626,24 @@ jobs:
           if missing or empty:
               raise SystemExit(f"offline Japanese bundle is incomplete: missing={missing}, empty={empty}")
           PY
-      - name: Retain official Japanese offline bundle
-        uses: actions/upload-artifact@v4
-        with:
-          name: japanese-bundle-${{ matrix.target }}
-          path: dist/alopex-fts-japanese-*.tar.gz
-          if-no-files-found: error
+      - name: Attach official Japanese offline bundle to core release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CORE_TAG_INPUT: ${{ inputs.core_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)"
+          core_tag="${CORE_TAG_INPUT:-v${version}}"
+          python scripts/release/release_asset_retry.py --repo "${GITHUB_REPOSITORY}" --tag "$core_tag" --directory dist
 
   sdist:
     timeout-minutes: 30
     name: sdist
     if: ${{ inputs.mode == 'qualification' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -646,11 +681,16 @@ jobs:
           for archive in dist/*.tar.gz; do
             python scripts/release/verify_wheel_contents.py "$archive"
           done
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: sdist
-          path: dist/*
+      - name: Attach qualified sdist to core release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CORE_TAG_INPUT: ${{ inputs.core_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([0-9][0-9.]*\)"/\1/p' Cargo.toml | head -1)"
+          core_tag="${CORE_TAG_INPUT:-v${version}}"
+          python scripts/release/release_asset_retry.py --repo "${GITHUB_REPOSITORY}" --tag "$core_tag" --directory dist
       - name: Clean regenerable Python qualification outputs
         if: always()
         run: python scripts/release/cleanup_rc_build.py --kind python
@@ -659,48 +699,49 @@ jobs:
         if: always()
         run: python scripts/release/release_storage.py --log artifacts/python-release/after.jsonl
 
-      - name: Retain Python qualification storage evidence
+      - name: Publish Python qualification storage evidence to job summary
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: python-rc-storage-sdist
-          path: artifacts/python-release/
-          if-no-files-found: error
+        shell: bash
+        run: |
+          {
+            echo '### Publish Python qualification storage evidence to job summary'
+            echo '#### artifacts/python-release/*.jsonl'
+            echo '```'
+            cat artifacts/python-release/*.jsonl 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
 
   candidate-release:
-    name: Attach qualified Python and Japanese artifacts
+    name: Verify qualified Python and Japanese assets on core release
     runs-on: ubuntu-latest
     needs: [linux, macos, windows, japanese-bundle, sdist]
     if: ${{ inputs.mode == 'qualification' }}
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_ref || github.ref }}
-      - name: Download artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-      - name: Flatten dist directory
+      - name: Verify complete qualified asset set on core release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CORE_TAG: ${{ inputs.core_tag }}
         run: |
           set -euo pipefail
-          mkdir -p python-wheels japanese-bundles release-assets
+          # Each build job attaches its qualified assets directly to the core
+          # release; this job verifies the complete set is present there.
+          mkdir -p python-wheels japanese-bundles
           test -n "${CORE_TAG}"
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-          find dist -name "*.whl" -exec cp {} python-wheels/ \;
-          find dist -name "alopex-${version}.tar.gz" -exec cp {} python-wheels/ \;
-          find dist -name "alopex-fts-japanese-${version}-*.tar.gz" -exec cp {} japanese-bundles/ \;
+          gh release download "${CORE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --pattern "alopex-${version}-*.whl" --pattern "alopex-${version}.tar.gz" \
+            --dir python-wheels --clobber
+          gh release download "${CORE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --pattern "alopex-fts-japanese-${version}-*.tar.gz" \
+            --dir japanese-bundles --clobber
           test "$(find japanese-bundles -maxdepth 1 -type f | wc -l | tr -d ' ')" -eq 3
           python3 scripts/release/primary_distributions.py --version "$version" --directory python-wheels
-          cp python-wheels/* release-assets/
-          cp japanese-bundles/* release-assets/
-          python3 scripts/release/release_asset_retry.py \
-            --repo "${GITHUB_REPOSITORY}" --tag "${CORE_TAG}" --directory release-assets
 
   publish-pypi:
     name: publish-pypi
@@ -933,20 +974,25 @@ jobs:
             --repository "${GITHUB_REPOSITORY}" --version "${VERSION}" \
             --output join-assets/latest-release.json
 
-      - name: Record final public release identities
+      - name: Publish final public release identities to job summary
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: python-release-identities-${{ github.run_id }}-${{ github.run_attempt }}
-          path: join-assets/*.json
-          if-no-files-found: error
+        shell: bash
+        run: |
+          {
+            echo '### Publish final public release identities to job summary'
+            echo '#### join-assets/*.json'
+            sha256sum join-assets/*.json 2>/dev/null || echo '(missing: join-assets/*.json)'
+            echo '```'
+            cat join-assets/*.json 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   intel-qualify:
     name: Qualify optional Intel artifacts
     if: ${{ inputs.mode == 'intel' && inputs.intel_artifact_run_id == '' }}
     runs-on: macos-15-intel
     permissions:
-      contents: read
+      contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       CORE_TAG: ${{ inputs.core_tag }}
@@ -1061,19 +1107,33 @@ jobs:
         run: |
           python scripts/release/intel_release.py seal --context intel-context \
             --bundle intel-dist --run-id "$GITHUB_RUN_ID"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: optional-intel-qualified
-          path: intel-dist/*
-          if-no-files-found: error
-          retention-days: 90
-      - name: Retain bounded storage evidence
+      - name: Transfer qualified Intel bundle via git branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="intel-transfer/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          transfer="$(mktemp -d)"
+          cp -a intel-dist/. "$transfer/"
+          git -C "$transfer" init -q -b "$branch"
+          git -C "$transfer" config user.name "github-actions[bot]"
+          git -C "$transfer" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$transfer" add -A
+          git -C "$transfer" commit -q -m "intel: qualified bundle for run ${GITHUB_RUN_ID} attempt ${GITHUB_RUN_ATTEMPT}"
+          git -C "$transfer" push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
+          echo "Transferred qualified Intel bundle to branch ${branch}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish bounded Intel storage evidence to job summary
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: optional-intel-storage
-          path: intel-storage.jsonl
-          retention-days: 90
+        shell: bash
+        run: |
+          {
+            echo '### Publish bounded Intel storage evidence to job summary'
+            echo '#### intel-storage.jsonl'
+            echo '```'
+            cat "intel-storage.jsonl" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Clean regenerable Intel outputs
         if: ${{ always() }}
         run: |
@@ -1104,12 +1164,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - uses: actions/download-artifact@v4
-        with:
-          name: optional-intel-qualified
-          path: intel-dist
-          run-id: ${{ inputs.intel_artifact_run_id || github.run_id }}
-          github-token: ${{ github.token }}
+      - name: Fetch qualified Intel bundle from git transfer branch
+        env:
+          QUALIFICATION_ATTEMPT: ${{ inputs.intel_artifact_run_id && '1' || github.run_attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch="intel-transfer/${QUALIFICATION_RUN_ID}-${QUALIFICATION_ATTEMPT}"
+          git fetch --depth=1 origin "refs/heads/${branch}:refs/remotes/origin/${branch}"
+          mkdir -p intel-dist
+          git archive "refs/remotes/origin/${branch}" | tar -x -C intel-dist
       - name: Reverify immutable Core bytes and qualification run
         env:
           CORE_TAG: ${{ inputs.core_tag }}

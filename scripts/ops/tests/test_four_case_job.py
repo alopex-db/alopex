@@ -148,7 +148,7 @@ class FourCaseJobTests(unittest.TestCase):
             job.install_inputs(self.env)
         self.assertFalse((self.root / "alopex-712-lock").exists())
 
-    def test_workflow_routes_only_four_case_lane_and_uploads_only_public_json(self):
+    def test_workflow_routes_only_four_case_lane_and_publishes_only_public_json(self):
         source = (REPO / ".github/workflows/alopex-performance.yml").read_text()
         qualification = source.split("  qualification:\n", 1)[1].split(
             "  wal_cost_682:\n", 1)[0]
@@ -159,8 +159,9 @@ class FourCaseJobTests(unittest.TestCase):
         self.assertIn("scripts/ops/four_case_job.py run", qualification)
         self.assertIn("scripts/ops/four_case_job.py export", qualification)
         self.assertIn("scripts/ops/four_case_job.py verify-public", qualification)
-        self.assertIn("Publish public four-case qualification", qualification)
-        self.assertIn("path: native-qualification-export/public.json", qualification)
+        self.assertIn("Publish public four-case qualification to job summary", qualification)
+        self.assertIn("native-qualification-export/public.json", qualification)
+        self.assertNotIn("upload-artifact", qualification)
         self.assertIn("if: always() && !inputs.sql_four_case_mode", qualification)
         self.assertIn("steps.four_case_qualification.outcome == 'success'", qualification)
         verify_step = qualification.split(
