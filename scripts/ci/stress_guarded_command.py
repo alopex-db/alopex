@@ -68,9 +68,9 @@ def write_public_execution(*, case_id: str, source: str, passed: bool,
     if (case_id not in CASES or not SOURCE.fullmatch(source)
             or not 0 <= duration_ms <= 172_800_000
             or (case_id in FUZZ_CASES and fuzz_executions is not None and
-                not 0 < fuzz_executions <= 2**64 - 1)
+                not 0 <= fuzz_executions <= 2**64 - 1)
             or (case_id not in FUZZ_CASES and fuzz_executions is not None)
-            or (case_id in FUZZ_CASES and passed and fuzz_executions is None)):
+            or (case_id in FUZZ_CASES and passed and not fuzz_executions)):
         raise ValueError("EVIDENCE")
     target = WORKSPACE / "target"
     public = target / "stress-public-artifacts"
@@ -95,13 +95,15 @@ def write_public_execution(*, case_id: str, source: str, passed: bool,
         stream.write("\n")
 
 
-def fuzz_execution_count(output_path: Path) -> int | None:
+def fuzz_execution_count(output_path: Path, *, failed: bool = False) -> int | None:
     with output_path.open("rb") as stream:
         stream.seek(0, os.SEEK_END)
         size = stream.tell()
         stream.seek(max(0, size - 1_000_000))
         tail = stream.read(1_000_000)
     matches = FUZZ_DONE.findall(tail)
+    if failed and b"STRESS_FUZZ_PREFLIGHT_FAILED" in tail.splitlines():
+        return 0
     if not matches:
         return None
     count = int(matches[-1])
@@ -161,7 +163,7 @@ def main() -> None:
     elif phase == "test":
         if os.environ.get("STRESS_EVIDENCE_MODE") != "public":
             raise ValueError("EVIDENCE")
-        executions = (fuzz_execution_count(output_path)
+        executions = (fuzz_execution_count(output_path, failed=result.returncode != 0)
                       if case_id in FUZZ_CASES else None)
         passed = result.returncode == 0 and (
             case_id not in FUZZ_CASES or executions is not None)

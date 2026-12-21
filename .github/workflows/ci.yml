@@ -476,6 +476,12 @@ jobs:
             --deny unmatched-skip
             --deny unnecessary-skip
       - uses: dtolnay/rust-toolchain@1.90.0
+      - name: Verify the standalone stress dependency locks
+        run: |
+          for crate in alopex-sql alopex-dataframe; do
+            cargo metadata --locked --filter-platform x86_64-unknown-linux-gnu \
+              --format-version 1 --manifest-path "crates/${crate}/fuzz/Cargo.toml" > /dev/null
+          done
       - name: Verify ignored rkyv advisory remains unreachable
         shell: bash
         run: |

@@ -86,6 +86,9 @@ class GuardedCommandTests(unittest.TestCase):
             output.write_bytes(b"private /local/path\n#1000 DONE cov: 10\n")
             self.assertEqual(guard.fuzz_execution_count(output), 1000)
             output.write_bytes(b"private /local/path\n")
+            self.assertIsNone(guard.fuzz_execution_count(output, failed=True))
+            output.write_bytes(b"STRESS_FUZZ_PREFLIGHT_FAILED\n")
+            self.assertEqual(guard.fuzz_execution_count(output, failed=True), 0)
             self.assertIsNone(guard.fuzz_execution_count(output))
 
 
