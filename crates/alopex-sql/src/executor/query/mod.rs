@@ -84,6 +84,7 @@ pub use project::{project_row_values, projected_columns};
 pub use scan::{
     create_fenced_range_scan_iterator, create_scan_iterator, execute_fenced_range_scan,
 };
+mod narrow_scan;
 
 #[derive(Debug)]
 enum IndexPredicate {
@@ -982,10 +983,23 @@ where
     let LogicalPlan::Sort { input, order_by } = input.as_ref() else {
         return Ok(None);
     };
-    let LogicalPlan::Filter { input, predicate } = input.as_ref() else {
+    // SELECT list planning wraps the filtered scan in Project and rewrites the
+    // sort key onto "__project__". One plain projection still leaves the
+    // primary-key order intact, so LIMIT can stop after limit+offset rows.
+    let (relation, output_projection) = match input.as_ref() {
+        LogicalPlan::Project { input, projection } if !projection_contains_subquery(projection) => {
+            (input.as_ref(), Some(projection))
+        }
+        other => (other, None),
+    };
+    let LogicalPlan::Filter { input, predicate } = relation else {
         return Ok(None);
     };
-    let LogicalPlan::Scan { table, projection } = input.as_ref() else {
+    let LogicalPlan::Scan {
+        table,
+        projection: scan_projection,
+    } = input.as_ref()
+    else {
         return Ok(None);
     };
     let Some(table_meta) = catalog.get_table(table) else {
@@ -1007,17 +1021,35 @@ where
     let [sort] = order_by.as_slice() else {
         return Ok(None);
     };
-    if !sort.asc
-        || sort.nulls_first
-        || !matches!(
-            &sort.expr.kind,
+    let sort_is_primary_key = match (&sort.expr.kind, output_projection) {
+        (
             TypedExprKind::ColumnRef {
                 table: sort_table,
                 column_index,
                 ..
-            } if sort_table == table && *column_index == primary_key_index
-        )
-    {
+            },
+            None,
+        ) => sort_table == table && *column_index == primary_key_index,
+        (
+            TypedExprKind::ColumnRef {
+                table: sort_table,
+                column_index,
+                ..
+            },
+            Some(projected),
+        ) => {
+            (*sort_table == "__project__" || sort_table == table)
+                && projected_sort_is_primary_key(
+                    projected,
+                    *column_index,
+                    table,
+                    primary_key_index,
+                    &primary_key[0],
+                )
+        }
+        _ => false,
+    };
+    if !sort.asc || sort.nulls_first || !sort_is_primary_key {
         return Ok(None);
     }
     let Some((lower_bound, inclusive)) =
@@ -1046,7 +1078,37 @@ where
     let scan = iterator::VecIterator::new(rows, schema.clone());
     let filter = FilterIterator::new(scan, predicate.clone());
     let iter = LimitIterator::new(filter, Some(*limit), *offset);
-    Ok(Some((Box::new(iter), projection.clone(), schema)))
+    let projection = output_projection
+        .cloned()
+        .unwrap_or_else(|| scan_projection.clone());
+    Ok(Some((Box::new(iter), projection, schema)))
+}
+
+fn projected_sort_is_primary_key(
+    projection: &Projection,
+    index: usize,
+    table: &str,
+    primary_key_index: usize,
+    primary_key_name: &str,
+) -> bool {
+    match projection {
+        Projection::Columns(columns) => columns.get(index).is_some_and(|column| {
+            matches!(
+                &column.expr.kind,
+                TypedExprKind::ColumnRef {
+                    table: column_table,
+                    column_index,
+                    ..
+                } if column_table == table && *column_index == primary_key_index
+            )
+        }),
+        Projection::All(names) => {
+            index == primary_key_index
+                && names
+                    .get(index)
+                    .is_some_and(|name| name == primary_key_name)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1935,6 +1997,27 @@ where
                 && let LogicalPlan::Scan {
                     table, projection, ..
                 } = input.as_ref()
+            {
+                let fast = {
+                    let mut txn_ref = txn.borrow_mut();
+                    narrow_scan::try_row_filter_projection(
+                        &mut **txn_ref,
+                        catalog,
+                        table,
+                        &predicate,
+                        projection,
+                    )?
+                };
+                if let Some((iter, proj, schema)) = fast {
+                    diagnostic_choice("project_boolean_column");
+                    return Ok((iter, proj, schema, PhysicalOrdering::None, None));
+                }
+            }
+            if outer.is_none()
+                && !subquery::contains_subquery(&predicate)
+                && let LogicalPlan::Scan {
+                    table, projection, ..
+                } = input.as_ref()
                 && let Some(table_meta) = catalog.get_table(table)
                 && table_meta.storage_options.storage_type == StorageType::Row
                 && let Some((column, index_predicate)) = index_predicate(&predicate, table_meta)
@@ -2100,6 +2183,21 @@ where
             ))
         }
         LogicalPlan::Project { input, projection } => {
+            if outer.is_none() && !projection_contains_subquery(&projection) {
+                let fast = {
+                    let mut txn_ref = txn.borrow_mut();
+                    narrow_scan::try_boolean_projection(
+                        &mut **txn_ref,
+                        catalog,
+                        input.as_ref(),
+                        &projection,
+                    )?
+                };
+                if let Some((iter, proj, schema)) = fast {
+                    diagnostic_choice("project_boolean_column");
+                    return Ok((iter, proj, schema, PhysicalOrdering::None, None));
+                }
+            }
             if outer.is_none() && !projection_contains_subquery(&projection) {
                 let child_prune = analyze_linear_prune(&input, Some(&projection), catalog);
                 let (mut input_iter, in_proj, in_schema, _in_ord, deferred_leaf) =
@@ -2498,6 +2596,25 @@ where
             projection,
             grouping_sets,
         } => {
+            if outer.is_none() {
+                let fast = {
+                    let mut txn_ref = txn.borrow_mut();
+                    narrow_scan::try_count_star(
+                        &mut **txn_ref,
+                        catalog,
+                        input.as_ref(),
+                        &group_keys,
+                        &aggregates,
+                        having.as_ref(),
+                        grouping_sets.is_some(),
+                    )?
+                };
+                if let Some(iter) = fast {
+                    diagnostic_choice("aggregate_count_scan");
+                    let schema = aggregate::build_aggregate_schema(&group_keys, &aggregates);
+                    return Ok((iter, projection, schema, PhysicalOrdering::None, None));
+                }
+            }
             let (input_iter, _projection, input_schema, _, _) =
                 build_pipeline_node(txn, catalog, *input, memory, outer, context, None)?;
             let input_iter: Box<dyn RowIterator + 'a> = match outer {
@@ -3870,5 +3987,107 @@ mod tests {
                 if message.contains("query memory limit exceeded")),
             "expected result/working-table overlap to honor the query memory limit, got: {error}"
         );
+    }
+
+    #[test]
+    fn boolean_row_scan_counts_and_projects_without_full_decode() {
+        use crate::executor::{ExecutionResult, Executor};
+        use crate::storage::{RowCodec, SqlValue};
+        use alopex_core::kv::memory::MemoryKV;
+        use std::sync::{Arc, RwLock};
+
+        let catalog = Arc::new(RwLock::new(MemoryCatalog::new()));
+        let mut exec = Executor::new(Arc::new(MemoryKV::new()), catalog.clone());
+        let run = |exec: &mut Executor<MemoryKV, MemoryCatalog>, sql: &str| {
+            let mut result = None;
+            for statement in Parser::parse_sql(&AlopexDialect, sql).expect("parse") {
+                let plan = Planner::new(&*catalog.read().expect("catalog"))
+                    .plan(&statement)
+                    .expect("plan");
+                result = Some(exec.execute(plan).expect("execute"));
+            }
+            result.expect("statement")
+        };
+        let rows_of = |result: ExecutionResult| match result {
+            ExecutionResult::Query(query) => query.rows,
+            other => panic!("expected rows, got {other:?}"),
+        };
+        let number = |value: &SqlValue| match value {
+            SqlValue::Integer(value) => i64::from(*value),
+            SqlValue::BigInt(value) => *value,
+            SqlValue::Float(value) => *value as i64,
+            SqlValue::Double(value) => *value as i64,
+            other => panic!("expected a number, got {other:?}"),
+        };
+
+        run(
+            &mut exec,
+            "CREATE TABLE bench (id INTEGER PRIMARY KEY, value DOUBLE, enabled BOOLEAN)",
+        );
+        for (id, value, enabled) in [
+            ("0", "0.0", "TRUE"),
+            ("1", "NULL", "FALSE"),
+            ("2", "2.0", "TRUE"),
+            ("3", "3.0", "NULL"),
+            ("4", "4.0", "TRUE"),
+        ] {
+            run(
+                &mut exec,
+                &format!("INSERT INTO bench VALUES ({id}, {value}, {enabled})"),
+            );
+        }
+
+        let before = RowCodec::materializations();
+        let counted = rows_of(run(
+            &mut exec,
+            "SELECT COUNT(*) AS count FROM bench WHERE enabled = TRUE",
+        ));
+        assert_eq!(number(&counted[0][0]), 3);
+        assert_eq!(RowCodec::materializations(), before);
+
+        let before = RowCodec::materializations();
+        let mut projected = rows_of(run(
+            &mut exec,
+            "SELECT id, value FROM bench WHERE enabled = TRUE",
+        ));
+        projected.sort_by_key(|row| number(&row[0]));
+        assert_eq!(
+            projected
+                .iter()
+                .map(|row| (number(&row[0]), number(&row[1])))
+                .collect::<Vec<_>>(),
+            vec![(0, 0), (2, 2), (4, 4)]
+        );
+        assert_eq!(RowCodec::materializations(), before);
+
+        let before = RowCodec::materializations();
+        let ordered = rows_of(run(
+            &mut exec,
+            "SELECT id, COALESCE(value, 0) AS value FROM bench WHERE id >= 0 ORDER BY id LIMIT 2",
+        ));
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|row| (number(&row[0]), number(&row[1])))
+                .collect::<Vec<_>>(),
+            vec![(0, 0), (1, 0)]
+        );
+        assert_eq!(RowCodec::materializations(), before + 2);
+
+        let before = RowCodec::materializations();
+        let added = rows_of(run(
+            &mut exec,
+            "SELECT id, value + 1 FROM bench WHERE enabled = TRUE",
+        ));
+        assert_eq!(added.len(), 3);
+        assert_eq!(RowCodec::materializations(), before + 5);
+
+        let before = RowCodec::materializations();
+        let compared = rows_of(run(
+            &mut exec,
+            "SELECT COUNT(*) AS count FROM bench WHERE value > 0",
+        ));
+        assert_eq!(number(&compared[0][0]), 3);
+        assert_eq!(RowCodec::materializations(), before + 5);
     }
 }

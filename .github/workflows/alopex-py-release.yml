@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       source_ref:
-        description: "Immutable tag to check out"
+        description: "Immutable tag to check out; full workflow SHA for intel-candidate"
         required: false
         default: ""
         type: string
@@ -29,7 +29,7 @@ on:
         default: ""
         type: string
       mode:
-        description: "qualification: primary RC; promotion: primary delivery; intel: independent stable Intel delivery"
+        description: "qualification: primary RC; promotion: primary delivery; intel: independent stable Intel delivery; intel-candidate: non-publishing native build"
         required: true
         default: "promotion"
         type: string
@@ -1228,3 +1228,117 @@ jobs:
         run: |
           python scripts/release/intel_release.py publish --context intel-context \
             --bundle intel-dist --run-id "$QUALIFICATION_RUN_ID"
+
+
+  intel-candidate:
+    name: Build and qualify unpublished Intel candidate
+    if: ${{ inputs.mode == 'intel-candidate' }}
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      EXPECTED_SOURCE: ${{ inputs.source_ref }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.issue686/target
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      DEBUG_DIR: ${{ github.workspace }}/.issue686/debug
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate candidate identity and native execution boundary
+        env:
+          CORE_RUN: ${{ inputs.core_run_id }}
+          CORE_TAG: ${{ inputs.core_tag }}
+          CANDIDATE_TAG: ${{ inputs.candidate_tag }}
+          ARTIFACT_RUN: ${{ inputs.intel_artifact_run_id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$EXPECTED_SOURCE" =~ ^[0-9a-f]{40}$ && "$EXPECTED_SOURCE" == "$GITHUB_SHA" ]]
+          [[ "$CORE_RUN" == 0 && -z "$CORE_TAG$CANDIDATE_TAG$ARTIFACT_RUN" ]]
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_SOURCE" && "$(uname -m)" == x86_64 ]]
+          python -c 'from scripts.release.qualify_intel_candidate import require_native_intel; require_native_intel()'
+          [[ -z "$(git status --porcelain --untracked-files=no)" ]]
+          [[ "${ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD:-0}" == 0 ]]
+          mkdir -p "$DEBUG_DIR"
+          python scripts/compatibility/storage.py --log "$DEBUG_DIR/storage.jsonl" --additional-bytes 10000000000
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: x86_64-apple-darwin
+      - uses: ./.github/actions/setup-nim-parser-toolchain
+      - name: Build source-bound Intel parser archive
+        run: |
+          set -euo pipefail
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage parser-build \
+            --debug "$DEBUG_DIR/parser.log" --public .issue686-status/status.jsonl -- \
+            bash scripts/build-nim-parser.sh --backend host --target x86_64-apple-darwin \
+            --archive-dir "$RUNNER_TEMP/issue686-parser"
+      - name: Stage verified Intel parser inputs
+        run: |
+          set -euo pipefail
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage parser-stage \
+            --debug "$DEBUG_DIR/stage.log" --public .issue686-status/status.jsonl -- \
+            python scripts/release/intel_candidate_build.py stage --source "$EXPECTED_SOURCE" \
+            --parser-directory "$RUNNER_TEMP/issue686-parser" \
+            --native "$RUNNER_TEMP/issue686-native" --bundle intel-candidate-assets
+      - name: Build CLI and wheel with the generated strict parser manifest
+        run: |
+          set -euo pipefail
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage cli-build \
+            --debug "$DEBUG_DIR/cli-build.log" --public .issue686-status/status.jsonl -- \
+            python scripts/compatibility/storage.py --log "$DEBUG_DIR/cli-storage.jsonl" --additional-bytes 2000000000 -- \
+            cargo build --locked --release --target x86_64-apple-darwin -p alopex-cli
+          cp "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/alopex" intel-candidate-assets/alopex
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage wheel-build \
+            --debug "$DEBUG_DIR/maturin.log" --public .issue686-status/status.jsonl -- \
+            python -m pip install --only-binary=:all: maturin==1.14.1
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage wheel-build \
+            --debug "$DEBUG_DIR/wheel-build.log" --public .issue686-status/status.jsonl -- \
+            python scripts/compatibility/storage.py --log "$DEBUG_DIR/wheel-storage.jsonl" --additional-bytes 2000000000 -- \
+            maturin build -m crates/alopex-py/Cargo.toml --release --locked --target x86_64-apple-darwin \
+            --out "$RUNNER_TEMP/issue686-wheels"
+          cp "$RUNNER_TEMP/issue686-wheels/"*.whl intel-candidate-assets/
+      - name: Qualify actual Intel artifacts and seal public-only receipt
+        run: |
+          set -euo pipefail
+          cli_sha="$(shasum -a 256 intel-candidate-assets/alopex | cut -d ' ' -f 1)"
+          parser_sha="$(shasum -a 256 intel-candidate-assets/libalopex_sql_parser.dylib | cut -d ' ' -f 1)"
+          wheels=(intel-candidate-assets/*.whl)
+          [[ "${#wheels[@]}" == 1 ]]
+          wheel_sha="$(shasum -a 256 "${wheels[0]}" | cut -d ' ' -f 1)"
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage qualification \
+            --debug "$DEBUG_DIR/qualifier.log" --public .issue686-status/status.jsonl -- \
+            python scripts/release/qualify_intel_candidate.py --source "$EXPECTED_SOURCE" --version "$CANDIDATE_VERSION" \
+            --cli intel-candidate-assets/alopex --cli-sha256 "$cli_sha" \
+            --parser intel-candidate-assets/libalopex_sql_parser.dylib --parser-sha256 "$parser_sha" \
+            --wheel "${wheels[0]}" --wheel-sha256 "$wheel_sha" \
+            --public-output intel-candidate-assets/qualification.json --debug-directory "$DEBUG_DIR/qualification"
+          python scripts/release/candidate_diagnostics.py --source "$EXPECTED_SOURCE" --stage seal \
+            --debug "$DEBUG_DIR/seal.log" --public .issue686-status/status.jsonl -- \
+            python scripts/release/intel_candidate_build.py seal --source "$EXPECTED_SOURCE" \
+            --bundle intel-candidate-assets
+      - name: Recover owned regenerable outputs
+        if: ${{ always() }}
+        run: |
+          set -euo pipefail
+          rm -rf "$CARGO_TARGET_DIR" "$RUNNER_TEMP/issue686-parser" \
+            "$RUNNER_TEMP/issue686-native" "$RUNNER_TEMP/issue686-wheels" "$DEBUG_DIR"
+          test ! -e "$CARGO_TARGET_DIR"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: intel-candidate-assets-${{ github.sha }}
+          path: intel-candidate-assets/*
+          if-no-files-found: error
+      - name: Preserve allowlisted stage status after cleanup
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: intel-candidate-status-${{ github.sha }}
+          path: .issue686-status/status.jsonl
+          if-no-files-found: ignore

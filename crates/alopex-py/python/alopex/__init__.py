@@ -51,9 +51,9 @@ for _name in ("Catalog", "CatalogInfo", "NamespaceInfo", "TableInfo", "ColumnInf
 # can rely on `alopex._alopex` already being loaded. Both modules use only the
 # standard library, so `import alopex` gains no third-party import cost.
 from .datatypes import (  # noqa: E402
-    Boolean as Boolean, DataType as DataType, Datetime as Datetime, Float64 as Float64,
+    Boolean as Boolean, DataType as DataType, Date as Date, Datetime as Datetime, Float64 as Float64,
     Int32 as Int32, Int64 as Int64, List as List, Null as Null, Schema as Schema,
-    String as String, UInt64 as UInt64,
+    String as String, UInt32 as UInt32, UInt64 as UInt64,
 )
 from .protocols import DatabaseLike as DatabaseLike  # noqa: E402
 from .protocols import TransactionLike as TransactionLike  # noqa: E402
@@ -94,8 +94,8 @@ def connect(target=":memory:", **options):
 
 
 for _name in (
-    "Boolean", "DataType", "Datetime", "Float64", "Int32", "Int64",
-    "List", "Null", "Schema", "String", "UInt64",
+    "Boolean", "DataType", "Date", "Datetime", "Float64", "Int32", "Int64",
+    "List", "Null", "Schema", "String", "UInt32", "UInt64",
     "connect",
     "RemoteDatabase",
     "RemoteTransaction",

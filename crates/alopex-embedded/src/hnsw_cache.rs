@@ -111,7 +111,6 @@ struct EntryMetadata {
 #[derive(Clone)]
 pub(crate) struct HnswCacheState {
     indices: HashMap<String, Arc<HnswIndex>>,
-    metadata: HashMap<String, EntryMetadata>,
     observation: Arc<Observation>,
     pub(crate) used_bytes: u64,
     pub(crate) max_entries: usize,
@@ -122,7 +121,6 @@ impl Default for HnswCacheState {
         let counters = Arc::new(Counters::default());
         Self {
             indices: HashMap::new(),
-            metadata: HashMap::new(),
             observation: Arc::new(Observation {
                 counters: counters.clone(),
                 entries: HashMap::new(),
@@ -150,13 +148,16 @@ impl HnswCacheState {
     pub(crate) fn get(&self, name: &str) -> Option<&Arc<HnswIndex>> {
         let index = self.indices.get(name)?;
         self.counters.hits.fetch_add(1, Ordering::Relaxed);
-        self.counters.touch(&self.metadata[name].metrics);
+        self.counters.touch(&self.observation.entries[name].metrics);
         Some(index)
     }
+    #[cfg(test)]
     pub(crate) fn insert(&mut self, name: String, index: Arc<HnswIndex>) {
-        self.counters.reset_warning(&name);
-        self.remove_untracked(&name);
         let bytes = index.stats().memory_bytes;
+        self.insert_sized(name, index, bytes);
+    }
+    pub(crate) fn insert_sized(&mut self, name: String, index: Arc<HnswIndex>, bytes: u64) {
+        self.counters.reset_warning(&name);
         let metrics = Arc::new(EntryMetrics::default());
         metrics.last_access.store(
             self.counters.sequence.fetch_add(1, Ordering::Relaxed) + 1,
@@ -170,19 +171,21 @@ impl HnswCacheState {
                 .min(u64::MAX as u128) as u64,
             Ordering::Relaxed,
         );
-        self.used_bytes = self.used_bytes.saturating_add(bytes);
-        self.indices.insert(name.clone(), index);
-        Arc::make_mut(&mut self.observation)
+        let previous = Arc::make_mut(&mut self.observation)
             .entries
-            .insert(name.clone(), metrics.clone());
-        self.metadata.insert(name, EntryMetadata { bytes, metrics });
+            .insert(name.clone(), EntryMetadata { bytes, metrics });
+        if let Some(previous) = previous {
+            self.used_bytes = self.used_bytes.saturating_sub(previous.bytes);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.indices.insert(name, index);
     }
     fn remove_untracked(&mut self, name: &str) -> Option<Arc<HnswIndex>> {
-        if let Some(meta) = self.metadata.remove(name) {
+        let removed = self.indices.remove(name)?;
+        if let Some(meta) = Arc::make_mut(&mut self.observation).entries.remove(name) {
             self.used_bytes = self.used_bytes.saturating_sub(meta.bytes);
-            Arc::make_mut(&mut self.observation).entries.remove(name);
         }
-        self.indices.remove(name)
+        Some(removed)
     }
     pub(crate) fn remove(&mut self, name: &str) -> Option<Arc<HnswIndex>> {
         self.counters.reset_warning(name);
@@ -198,7 +201,6 @@ impl HnswCacheState {
             .invalidations
             .fetch_add(self.indices.len() as u64, Ordering::Relaxed);
         self.indices.clear();
-        self.metadata.clear();
         if !self.observation.entries.is_empty() {
             // Clearing must not copy a retained observer's map just to discard it.
             self.observation = Arc::new(Observation {
@@ -222,7 +224,8 @@ impl HnswCacheState {
             || self.indices.len() > self.max_entries
         {
             let victim = self
-                .metadata
+                .observation
+                .entries
                 .iter()
                 .filter(|(name, _)| Some(name.as_str()) != preserve)
                 .min_by_key(|(name, meta)| {
@@ -243,11 +246,15 @@ impl HnswCacheState {
         // Beginning a transaction only retains the current observation view.
         // Copy-on-write on membership changes keeps old transactions attached
         // to their original metrics, including replacement under the same name.
+        if self.observation.entries.is_empty() {
+            return self.counters.clone();
+        }
         self.observation.clone()
     }
     pub(crate) fn stats(&self, limit_bytes: u64) -> HnswCacheStats {
         let mut indexes: Vec<_> = self
-            .metadata
+            .observation
+            .entries
             .iter()
             .map(|(name, meta)| HnswCacheIndexStats {
                 name: name.clone(),
@@ -276,14 +283,31 @@ impl HnswCacheState {
 #[derive(Clone)]
 struct Observation {
     counters: Arc<Counters>,
-    entries: HashMap<String, Arc<EntryMetrics>>,
+    entries: HashMap<String, EntryMetadata>,
 }
+// An empty snapshot can only update aggregate counters. Holding those directly
+// avoids copying the empty observation when the first graph is published.
+impl HnswCacheObserver for Counters {
+    fn hit(&self, _name: &str, _shared: bool) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+    fn miss(&self) {
+        Counters::miss(self);
+    }
+    fn loaded(&self, elapsed_ns: u64) {
+        Counters::loaded(self, elapsed_ns);
+    }
+    fn oversize(&self, name: &str, bytes: u64, limit: u64) {
+        Counters::oversize(self, name, bytes, limit);
+    }
+}
+
 impl HnswCacheObserver for Observation {
     fn hit(&self, name: &str, shared: bool) {
         self.counters.hits.fetch_add(1, Ordering::Relaxed);
         if shared {
             if let Some(entry) = self.entries.get(name) {
-                self.counters.touch(entry);
+                self.counters.touch(&entry.metrics);
             }
         }
     }
@@ -382,7 +406,11 @@ mod observation_tests {
         cache.clear();
         assert!(Arc::ptr_eq(&empty, &cache.observer()));
 
+        let original = Arc::as_ptr(&cache.observation);
         cache.insert("a".into(), graph("a"));
+        assert_eq!(original, Arc::as_ptr(&cache.observation));
+        empty.hit("a", true);
+        assert_eq!(cache.stats(u64::MAX).indexes[0].hits, 0);
         let current = cache.observer();
         assert!(!Arc::ptr_eq(&empty, &current));
         assert!(Arc::ptr_eq(&current, &cache.observer()));
@@ -390,9 +418,22 @@ mod observation_tests {
         current.miss();
         current.loaded(7);
         let stats = cache.stats(u64::MAX);
-        assert_eq!((stats.hits, stats.misses, stats.load_ns_total), (1, 1, 7));
+        assert_eq!((stats.hits, stats.misses, stats.load_ns_total), (2, 1, 7));
         assert_eq!(stats.indexes[0].hits, 1);
         assert!(Arc::ptr_eq(&current, &cache.observer()));
+    }
+
+    #[test]
+    fn replacing_an_entry_counts_only_the_new_graph_bytes() {
+        let mut cache = HnswCacheState::default();
+        cache.insert_sized("a".into(), graph("a"), 17);
+        let snapshot = cache.observer();
+        cache.insert_sized("a".into(), graph("a"), 31);
+        snapshot.hit("a", true);
+        assert_eq!(cache.used_bytes, 31);
+        assert_eq!(cache.stats(31).indexes[0].hits, 0);
+        cache.remove("a");
+        assert_eq!(cache.used_bytes, 0);
     }
 
     #[test]
@@ -430,7 +471,7 @@ mod observation_tests {
             let mut cache = HnswCacheState::default();
             cache.insert("a".into(), graph("a"));
             let old = cache.observer();
-            let retired_metrics = cache.metadata["a"].metrics.clone();
+            let retired_metrics = cache.observation.entries["a"].metrics.clone();
             match removal {
                 0 => {
                     cache.remove("a");

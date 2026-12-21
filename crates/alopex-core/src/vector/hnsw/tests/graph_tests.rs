@@ -1,5 +1,5 @@
-use crate::vector::hnsw::HnswGraph;
 use crate::vector::hnsw::MAX_HNSW_EF_SEARCH;
+use crate::vector::hnsw::{HnswGraph, HnswIndex};
 use crate::vector::Metric;
 
 fn base_config() -> crate::vector::hnsw::HnswConfig {
@@ -12,6 +12,33 @@ fn base_config() -> crate::vector::hnsw::HnswConfig {
 
 fn make_graph() -> HnswGraph {
     HnswGraph::new(base_config()).expect("設定が正しいので初期化に失敗しない")
+}
+
+#[test]
+fn clone_for_read_shares_graph_name_stats_and_wait_objects() {
+    let mut index = HnswIndex::create("items", base_config()).unwrap();
+    index.upsert(b"near", &[0.0, 0.0], b"").unwrap();
+    let cloned = index.clone_for_read();
+    let original = index.read_share_ptrs();
+    let cloned_ptrs = cloned.read_share_ptrs();
+    assert_eq!(original, cloned_ptrs);
+    let (from_index, _) = index.search(&[0.0, 0.0], 1, Some(8)).unwrap();
+    let (from_clone, _) = cloned.search(&[0.0, 0.0], 1, Some(8)).unwrap();
+    assert_eq!(from_index[0].key, b"near");
+    assert_eq!(from_clone[0].key, from_index[0].key);
+
+    let forked = index.fork_owned();
+    let forked_ptrs = forked.read_share_ptrs();
+    assert_ne!(original.1, forked_ptrs.1, "fork must own a distinct graph");
+    assert_ne!(
+        original.3, forked_ptrs.3,
+        "fork must own distinct statistics"
+    );
+    assert_ne!(
+        original.4, forked_ptrs.4,
+        "fork must own a distinct condvar"
+    );
+    assert_ne!(original.5, forked_ptrs.5, "fork must own a distinct mutex");
 }
 
 #[cfg_attr(not(feature = "lane_ci"), ignore)]

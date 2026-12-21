@@ -15,9 +15,11 @@ D2  ``?`` placeholder expansion is *not* reimplemented here.  It calls the
     comment handling, NUL rejection, and literal rendering cannot drift between
     the two surfaces (a drift here would be an injection-shaped defect).
 D5  The server returns ``SqlValue`` in serde's externally tagged form
-    (``"Null"``, ``{"BigInt": 6}``, ...).  Unwrapping lives in exactly one place
-    (:func:`_unwrap_sql_value`) and refuses unknown tags instead of passing them
-    through silently.
+    (``"Null"``, ``{"BigInt": 6}``, ...).  This client also sends
+    ``Alopex-Sql-Values: scalar`` and, when the body says ``"values": "scalar"``,
+    accepts bare JSON scalars for the declared column type.  Unwrapping lives in
+    exactly one place (:func:`_unwrap_sql_value`) and refuses unknown tags
+    instead of passing them through silently.
 D6  The three-way return shape is decided from the flattened response fields in
     the same order as ``alopex-cli``: non-empty ``columns`` wins, then
     ``affected_rows``, then ``None``.
@@ -211,8 +213,18 @@ def _narrow_to_f32(value: float) -> float:
         ) from exc
 
 
-def _unwrap_sql_value(value: Any) -> Any:
-    """Turn one externally tagged ``SqlValue`` into the embedded Python value."""
+def _unwrap_sql_value(value: Any, type_name: Optional[str] = None) -> Any:
+    """Turn one ``SqlValue`` into the embedded Python value.
+
+    ``type_name`` is set only for a ``values: scalar`` cell. Tagged objects and
+    the unit variant ``"Null"`` keep the previous meaning when it is omitted.
+    """
+    if isinstance(value, dict):
+        return _unwrap_tagged_sql_value(value)
+    if value is None:
+        return None
+    if type_name is not None:
+        return _unwrap_declared_scalar(value, type_name)
     if isinstance(value, str):
         if value == "Null":
             return None
@@ -220,10 +232,12 @@ def _unwrap_sql_value(value: Any) -> Any:
             f"unknown SqlValue unit variant: {value!r} "
             "(the wire form is 'Null' or a single-key object)"
         )
-    if not isinstance(value, dict):
-        raise _protocol_error(
-            f"invalid SqlValue wire form: {type(value).__name__} ({value!r})"
-        )
+    raise _protocol_error(
+        f"invalid SqlValue wire form: {type(value).__name__} ({value!r})"
+    )
+
+
+def _unwrap_tagged_sql_value(value: Mapping[str, Any]) -> Any:
     if len(value) != 1:
         raise _protocol_error(f"SqlValue is not a single-key object: {value!r}")
     ((tag, inner),) = value.items()
@@ -262,6 +276,58 @@ def _unwrap_sql_value(value: Any) -> Any:
     return [_narrow_to_f32(_require_finite_number("Vector", item)) for item in inner]
 
 
+def _scalar_kind(type_name: Optional[str]) -> Optional[str]:
+    """Column kind once per result, not once per cell."""
+    if not isinstance(type_name, str):
+        return None
+    kind = type_name.split("(", 1)[0].strip().upper()
+    if kind == "DOUBLE PRECISION":
+        return "DOUBLE"
+    return kind
+
+
+def _unwrap_declared_scalar(value: Any, type_name: str) -> Any:
+    """Accept one bare JSON scalar for a column type declared by the server."""
+    kind = _scalar_kind(type_name)
+    if kind is None:
+        raise _protocol_error(f"bare SQL value is not valid for {type_name}: {value!r}")
+    return _unwrap_scalar_kind(value, type_name, kind)
+
+
+def _unwrap_scalar_kind(value: Any, type_name: str, kind: str) -> Any:
+    """Accept one scalar-mode cell whose column kind was already parsed.
+
+    Null, boolean, integer, bigint, float, double, and text arrive as bare
+    JSON. Timestamp, blob, vector, and the other structured variants stay
+    tagged objects, and SQL NULL arrives as JSON null.
+    """
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return _unwrap_tagged_sql_value(value)
+    if kind in ("INTEGER", "BIGINT", "TIMESTAMP"):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise _protocol_error(
+                f"{type_name} scalar is not an integer: {value!r}"
+            )
+        return value
+    if kind == "BOOLEAN":
+        if not isinstance(value, bool):
+            raise _protocol_error(f"{type_name} scalar is not a bool: {value!r}")
+        return value
+    if kind in ("TEXT", "VARCHAR", "CHAR"):
+        if not isinstance(value, str):
+            raise _protocol_error(f"{type_name} scalar is not a string: {value!r}")
+        return value
+    if kind in ("FLOAT", "REAL"):
+        return _narrow_to_f32(_require_finite_number(kind, value))
+    if kind == "DOUBLE":
+        return _require_finite_number(kind, value)
+    raise _protocol_error(
+        f"bare SQL value is not valid for {type_name}: {value!r}"
+    )
+
+
 def _require_finite_number(tag: str, inner: Any) -> float:
     if inner is None:
         # serde_json encodes NaN / +-Inf as null, which erases which of the
@@ -290,12 +356,34 @@ def _column_names(body: Mapping[str, Any]) -> List[str]:
     return names
 
 
-def _rows_to_dicts(names: Sequence[str], rows: Any) -> List[Dict[str, Any]]:
+def _column_types(body: Mapping[str, Any]) -> List[Optional[str]]:
+    columns = body.get("columns")
+    if not isinstance(columns, list):
+        raise _protocol_error(f"'columns' is not a list: {columns!r}")
+    types: List[Optional[str]] = []
+    for column in columns:
+        if not isinstance(column, dict):
+            raise _protocol_error(f"invalid column descriptor: {column!r}")
+        data_type = column.get("data_type")
+        types.append(data_type if isinstance(data_type, str) else None)
+    return types
+
+
+def _rows_to_dicts(
+    names: Sequence[str],
+    rows: Any,
+    types: Optional[Sequence[Optional[str]]] = None,
+) -> List[Dict[str, Any]]:
     if rows is None:
         return []
     if not isinstance(rows, list):
         raise _protocol_error(f"'rows' is not a list: {rows!r}")
+    if not rows:
+        return []
     out: List[Dict[str, Any]] = []
+    kinds: Optional[List[Optional[str]]] = None
+    fast_pair = False
+    prepared = False
     for row in rows:
         if not isinstance(row, list):
             raise _protocol_error(f"row is not a list: {row!r}")
@@ -304,11 +392,49 @@ def _rows_to_dicts(names: Sequence[str], rows: Any) -> List[Dict[str, Any]]:
                 f"row has {len(row)} value(s) but the result declares "
                 f"{len(names)} column(s): {row!r}"
             )
+        if not prepared:
+            if types is not None and len(types) != len(names):
+                raise _protocol_error(
+                    f"column types ({len(types)}) do not match column names "
+                    f"({len(names)})"
+                )
+            if types is not None:
+                kinds = [_scalar_kind(type_name) for type_name in types]
+                fast_pair = (
+                    kinds == ["INTEGER", "DOUBLE"]
+                    and len(names) == 2
+                    and names[0] != names[1]
+                )
+            prepared = True
         # Column order and last-wins duplicate handling match the embedded
         # PyDict::set_item loop in embedded/sql.rs::execution_result_to_py.
-        record: Dict[str, Any] = {}
-        for name, value in zip(names, row):
-            record[name] = _unwrap_sql_value(value)
+        if fast_pair:
+            left = row[0]
+            right = row[1]
+            # Builtin int/float skip the per-cell kind walk. bool is its own
+            # type, so it still falls through and raises. Subclasses, None,
+            # and tagged objects keep the existing unwrapper. A JSON integer
+            # in a DOUBLE column becomes a float.
+            if type(left) is int and type(right) is float:
+                record = {names[0]: left, names[1]: right}
+            elif type(left) is int and type(right) is int:
+                record = {names[0]: left, names[1]: float(right)}
+            else:
+                record = {
+                    names[0]: _unwrap_scalar_kind(left, types[0] or "INTEGER", "INTEGER"),
+                    names[1]: _unwrap_scalar_kind(right, types[1] or "DOUBLE", "DOUBLE"),
+                }
+        elif kinds is None:
+            record = {}
+            for name, value in zip(names, row):
+                record[name] = _unwrap_sql_value(value)
+        else:
+            record = {}
+            for name, value, type_name, kind in zip(names, row, types, kinds):
+                if kind is None:
+                    record[name] = _unwrap_sql_value(value)
+                else:
+                    record[name] = _unwrap_scalar_kind(value, type_name or kind, kind)
         out.append(record)
     return out
 
@@ -316,7 +442,8 @@ def _rows_to_dicts(names: Sequence[str], rows: Any) -> List[Dict[str, Any]]:
 def _result_from_body(body: Mapping[str, Any]) -> SqlResult:
     names = _column_names(body)
     if names:
-        return _rows_to_dicts(names, body.get("rows"))
+        types = _column_types(body) if body.get("values") == "scalar" else None
+        return _rows_to_dicts(names, body.get("rows"), types)
     affected = body.get("affected_rows")
     if affected is None:
         return None
@@ -403,7 +530,7 @@ def resolve_connect_target(
     # A single-letter scheme is a Windows drive letter, not a URL scheme.
     scheme = parts.scheme.lower() if len(parts.scheme) > 1 else ""
 
-    if scheme in ("http", "https"):
+    if scheme in ("http", "https", "unix"):
         return (TARGET_REMOTE, target)
 
     for option in options:
@@ -427,7 +554,7 @@ def resolve_connect_target(
     if scheme:
         raise _invalid_target(
             f"unsupported connection scheme {scheme!r}: expected http, https, "
-            "file, a filesystem path, or ':memory:'"
+            "unix, file, a filesystem path, or ':memory:'"
         )
     if target == ":memory:":
         return (TARGET_MEMORY, target)
@@ -437,15 +564,35 @@ def resolve_connect_target(
 class _Target:
     """A validated http(s) endpoint plus the API prefix carried in its path."""
 
-    __slots__ = ("scheme", "host", "port", "prefix", "url")
+    __slots__ = ("scheme", "host", "port", "prefix", "url", "unix_path")
 
     def __init__(self, url: str, *, insecure: bool, api_prefix: Optional[str]) -> None:
         if not isinstance(url, str) or not url.strip():
             raise _invalid_target("server URL must be a non-empty string")
         parts = urlsplit(url.strip())
+        if parts.scheme == "unix":
+            # `unix:///absolute/path` keeps the socket path in `path` and has no
+            # host. The API prefix is not part of that path.
+            socket_path = url2pathname(parts.path)
+            if not socket_path.startswith("/"):
+                raise _invalid_target(
+                    f"unix URL needs an absolute socket path, got {url!r}"
+                )
+            self.scheme = "unix"
+            self.host = "localhost"
+            self.port = 80
+            self.unix_path = socket_path
+            prefix = "" if api_prefix is None else api_prefix
+            prefix = prefix.rstrip("/")
+            if prefix and not prefix.startswith("/"):
+                prefix = "/" + prefix
+            self.prefix = prefix
+            self.url = f"unix://{socket_path}{prefix}"
+            return
+        self.unix_path = None
         if parts.scheme not in ("http", "https"):
             raise _invalid_target(
-                f"server URL must use http:// or https://, got {url!r}"
+                f"server URL must use http://, https://, or unix://, got {url!r}"
             )
         if not parts.hostname:
             raise _invalid_target(f"server URL has no host: {url!r}")
@@ -523,6 +670,8 @@ class _HttpTransport:
         self._idle_reconnect_seconds = idle_reconnect_seconds
         self._lock = threading.RLock()
         self._conn: Optional[_http_client.HTTPConnection] = None
+        self._sock: Optional[socket.socket] = None
+        self._buf = bytearray()
         self._last_used = 0.0
         self._in_flight = False
 
@@ -557,6 +706,13 @@ class _HttpTransport:
             except Exception:
                 pass
             self._conn = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            self._sock = None
+        self._buf.clear()
 
     def _acquire(self, timeout: float) -> _http_client.HTTPConnection:
         if self._conn is not None:
@@ -588,10 +744,13 @@ class _HttpTransport:
         *,
         timeout: Optional[float] = None,
         _trace_id: Optional[str] = None,
+        _begin_session: bool = False,
     ) -> Tuple[int, str]:
         effective = self._timeout if timeout is None else float(timeout)
         body = None if payload is None else json.dumps(payload).encode("utf-8")
         headers = dict(self._headers)
+        if _begin_session:
+            headers["Alopex-Begin-Session"] = "1"
         if _trace_id is not None:
             # Override only this request, even if the configured key used other case.
             for key in list(headers):
@@ -601,6 +760,7 @@ class _HttpTransport:
         if body is not None:
             headers["Content-Type"] = "application/json"
         headers.setdefault("Accept", "application/json")
+        headers["Alopex-Sql-Values"] = "scalar"
         if not self._keep_alive:
             headers["Connection"] = "close"
         with self._lock:
@@ -615,6 +775,18 @@ class _HttpTransport:
                 self._in_flight = False
 
     def _send(
+        self,
+        method: str,
+        path: str,
+        body: Optional[bytes],
+        headers: Dict[str, str],
+        timeout: float,
+    ) -> Tuple[int, str]:
+        if self._target.scheme == "https":
+            return self._send_https(method, path, body, headers, timeout)
+        return self._send_plain(method, path, body, headers, timeout)
+
+    def _send_https(
         self,
         method: str,
         path: str,
@@ -672,6 +844,214 @@ class _HttpTransport:
             f"could not connect to {self._target.url}: {last}",
         )
 
+    def _acquire_plain(self, timeout: float) -> socket.socket:
+        if self._sock is not None:
+            idle = time.monotonic() - self._last_used
+            stale = self._idle_reconnect_seconds is not None and (
+                idle >= self._idle_reconnect_seconds
+            )
+            if stale:
+                self._drop()
+        if self._sock is None:
+            if self._target.scheme == "unix":
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(timeout)
+                try:
+                    sock.connect(self._target.unix_path)
+                except OSError:
+                    sock.close()
+                    raise
+                self._sock = sock
+            else:
+                self._sock = socket.create_connection(
+                    (self._target.host, self._target.port), timeout
+                )
+                self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._buf.clear()
+        if self._sock.gettimeout() != timeout:
+            self._sock.settimeout(timeout)
+        return self._sock
+
+    def _send_plain(
+        self,
+        method: str,
+        path: str,
+        body: Optional[bytes],
+        headers: Dict[str, str],
+        timeout: float,
+    ) -> Tuple[int, str]:
+        attempts = max(1, self._retries + 1)
+        last: Optional[BaseException] = None
+        for _ in range(attempts):
+            try:
+                sock = self._acquire_plain(timeout)
+            except (socket.timeout, TimeoutError) as exc:
+                self._drop()
+                raise _alopex_error(
+                    ERROR_TIMEOUT,
+                    f"connecting to {self._target.url} timed out after {timeout}s",
+                ) from exc
+            except OSError as exc:
+                self._drop()
+                last = exc
+                continue
+            wrote = False
+            try:
+                # Mark the exchange as sent before the first byte. A failure
+                # while writing must not retry, including a partial send (D13).
+                wrote = True
+                self._write_plain(sock, method, path, body, headers)
+                status, raw, should_close = self._read_plain(sock)
+            except (socket.timeout, TimeoutError) as exc:
+                self._drop()
+                raise _alopex_error(
+                    ERROR_TIMEOUT,
+                    f"{method} {path} timed out after {timeout}s "
+                    f"(server {self._target.url})",
+                ) from exc
+            except OSError as exc:
+                self._drop()
+                if not wrote:
+                    last = exc
+                    continue
+                raise _alopex_error(
+                    ERROR_CONNECT_FAILED,
+                    f"{method} {path} failed against {self._target.url} after the "
+                    f"request was sent; it was not retried because Alopex writes "
+                    f"are not idempotent: {exc}",
+                ) from exc
+            self._last_used = time.monotonic()
+            if should_close or not self._keep_alive:
+                self._drop()
+            return status, raw.decode("utf-8", errors="replace")
+        raise _alopex_error(
+            ERROR_CONNECT_FAILED,
+            f"could not connect to {self._target.url}: {last}",
+        )
+
+    def _write_plain(
+        self,
+        sock: socket.socket,
+        method: str,
+        path: str,
+        body: Optional[bytes],
+        headers: Dict[str, str],
+    ) -> None:
+        host = f"[{self._target.host}]" if ":" in self._target.host else self._target.host
+        if self._target.port != 80:
+            host = f"{host}:{self._target.port}"
+        lines = [f"{method} {path} HTTP/1.1", f"Host: {host}"]
+        for key, value in headers.items():
+            lines.append(f"{key}: {value}")
+        if body is not None:
+            lines.append(f"Content-Length: {len(body)}")
+        payload = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+        if body:
+            payload += body
+        sock.sendall(payload)
+
+    def _read_plain(self, sock: socket.socket) -> Tuple[int, bytes, bool]:
+        header = self._read_until(sock, b"\r\n\r\n")
+        lines = header.split(b"\r\n")
+        if not lines or not lines[0]:
+            raise OSError("empty HTTP status line")
+        parts = lines[0].decode("latin-1").split(" ", 2)
+        if len(parts) < 2:
+            raise OSError(f"invalid HTTP status line: {lines[0]!r}")
+        try:
+            status = int(parts[1])
+        except ValueError as exc:
+            raise OSError(f"invalid HTTP status: {lines[0]!r}") from exc
+        connection = b""
+        transfer_encoding = b""
+        content_length = None
+        for line in lines[1:]:
+            if not line:
+                continue
+            name, sep, value = line.partition(b":")
+            if not sep:
+                raise OSError(f"invalid HTTP header: {line!r}")
+            field = name.strip().lower()
+            if field == b"connection":
+                connection = value.lower()
+            elif field == b"transfer-encoding":
+                transfer_encoding = value.lower()
+            elif field == b"content-length":
+                content_length = value.decode("latin-1").strip()
+        should_close = b"close" in connection or parts[0] == "HTTP/1.0" and (
+            b"keep-alive" not in connection
+        )
+        if b"chunked" in transfer_encoding:
+            raw = self._read_chunked(sock)
+        elif content_length is not None:
+            try:
+                length = int(content_length)
+            except ValueError as exc:
+                raise OSError("invalid Content-Length") from exc
+            raw = self._read_exact(sock, length)
+        else:
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                self._buf.extend(chunk)
+            raw = bytes(self._buf)
+            self._buf.clear()
+            should_close = True
+        return status, raw, should_close
+
+    def _read_until(self, sock: socket.socket, marker: bytes) -> bytes:
+        while marker not in self._buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise OSError("connection closed before the HTTP headers")
+            self._buf.extend(chunk)
+            if len(self._buf) > 1024 * 1024:
+                raise OSError("HTTP headers exceed 1 MiB")
+        index = self._buf.find(marker)
+        header = bytes(self._buf[:index])
+        del self._buf[: index + len(marker)]
+        return header
+
+    def _read_exact(self, sock: socket.socket, length: int) -> bytes:
+        while len(self._buf) < length:
+            chunk = sock.recv(max(4096, length - len(self._buf)))
+            if not chunk:
+                raise OSError("connection closed before the HTTP body")
+            self._buf.extend(chunk)
+        body = bytes(self._buf[:length])
+        del self._buf[:length]
+        return body
+
+    def _read_line(self, sock: socket.socket) -> bytes:
+        while b"\n" not in self._buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise OSError("connection closed during a chunked body")
+            self._buf.extend(chunk)
+        index = self._buf.find(b"\n")
+        line = bytes(self._buf[:index])
+        del self._buf[: index + 1]
+        return line[:-1] if line.endswith(b"\r") else line
+
+    def _read_chunked(self, sock: socket.socket) -> bytes:
+        chunks: List[bytes] = []
+        while True:
+            line = self._read_line(sock)
+            size_text = line.split(b";", 1)[0].strip()
+            try:
+                size = int(size_text, 16)
+            except ValueError as exc:
+                raise OSError(f"invalid chunk size: {line!r}") from exc
+            if size == 0:
+                while self._read_line(sock):
+                    pass
+                break
+            chunks.append(self._read_exact(sock, size))
+            if self._read_exact(sock, 2) != b"\r\n":
+                raise OSError("chunk is missing its trailing CRLF")
+        return b"".join(chunks)
+
 
 # ---------------------------------------------------------------------------
 # Transaction
@@ -679,7 +1059,14 @@ class _HttpTransport:
 
 
 class RemoteTransaction:
-    """A server session transaction (``/session/begin`` … ``/commit``).
+    """A server session transaction.
+
+    ``begin()`` mints ``session_id`` locally and does not call the server.
+    The first statement sends ``Alopex-Begin-Session: 1`` with that id, and
+    the server opens the transaction in the same request. Later statements,
+    ``commit``, and ``rollback`` use ``/session/{id}/...`` only after that
+    open has happened. ``commit`` or ``rollback`` before any statement stays
+    local.
 
     The server always opens sessions read-write and has no read-only mode, so
     :meth:`RemoteDatabase.begin` refuses ``TxnMode.READ_ONLY`` rather than
@@ -695,6 +1082,10 @@ class RemoteTransaction:
         self._session_id = session_id
         self._expires_at = expires_at
         self._state = "active"
+        # True once a statement request has been sent for this id. Rollback
+        # before that would be a request for a session the server never opened.
+        self._opened = False
+        self._begin_sent = False
 
     @property
     def session_id(self) -> str:
@@ -702,7 +1093,7 @@ class RemoteTransaction:
 
     @property
     def expires_at(self) -> Optional[str]:
-        """RFC 3339 expiry reported by ``/session/begin`` (remote only)."""
+        """RFC 3339 expiry from the response that opened the session, if any."""
         return self._expires_at
 
     @property
@@ -723,18 +1114,45 @@ class RemoteTransaction:
         timeout: Optional[float] = None,
     ) -> SqlResult:
         self._ensure_active()
-        return self._database._execute_sql(
-            sql, params, session_id=self._session_id, timeout=timeout
-        )
+        opening = not self._opened
+
+        def mark_sent() -> None:
+            if opening:
+                self._begin_sent = True
+
+        try:
+            result = self._database._execute_sql(
+                sql,
+                params,
+                session_id=self._session_id,
+                timeout=timeout,
+                begin_session=opening,
+                on_send=mark_sent,
+            )
+        except Exception:
+            if opening and self._begin_sent:
+                # The server may have opened the session before the error
+                # reached us. Drop it so a retry can create the same id again.
+                self._begin_sent = False
+                self._database._end_session_quietly(self._session_id)
+            raise
+        if self._begin_sent:
+            self._opened = True
+            echoed = self._database._last_expires_at
+            if isinstance(echoed, str):
+                self._expires_at = echoed
+        return result
 
     def commit(self) -> None:
         self._ensure_active()
-        self._database._session_action(self._session_id, "commit")
+        if self._opened:
+            self._database._session_action(self._session_id, "commit")
         self._state = "committed"
 
     def rollback(self) -> None:
         self._ensure_active()
-        self._database._session_action(self._session_id, "rollback")
+        if self._opened:
+            self._database._session_action(self._session_id, "rollback")
         self._state = "rolled_back"
 
     def __enter__(self) -> "RemoteTransaction":
@@ -766,7 +1184,8 @@ class RemoteTransaction:
         if self._state != "active":
             return
         self._state = "rolled_back"
-        self._database._end_session_quietly(self._session_id)
+        if self._opened or self._begin_sent:
+            self._database._end_session_quietly(self._session_id)
 
     def _ensure_active(self) -> None:
         if self._state != "active":
@@ -933,6 +1352,7 @@ class RemoteDatabase:
         self._transactions: "weakref.WeakSet[RemoteTransaction]" = weakref.WeakSet()
         # Sessions whose rollback could not be sent yet (see _end_session_quietly).
         self._pending_rollbacks: List[str] = []
+        self._last_expires_at: Optional[str] = None
 
     # -- construction --------------------------------------------------------
 
@@ -976,11 +1396,12 @@ class RemoteDatabase:
         return self._execute_sql(sql, params, session_id=None, timeout=timeout)
 
     def begin(self, mode: Optional[Any] = None) -> RemoteTransaction:
-        """Open a server session transaction.
+        """Start a server session transaction without a network round trip.
 
-        ``TxnMode.READ_ONLY`` is refused: the server opens every session
-        read-write and quietly upgrading the mode would be a correctness
-        accident (D10).
+        The id is local until the first statement. That statement creates the
+        server session. ``TxnMode.READ_ONLY`` is refused: the server opens
+        every session read-write and quietly upgrading the mode would be a
+        correctness accident (D10).
         """
         self._ensure_open()
         if _is_read_only(mode):
@@ -989,18 +1410,7 @@ class RemoteDatabase:
                 "server sessions are always read-write and refusing is safer "
                 "than silently upgrading a read-only transaction",
             )
-        body = self._request_json(
-            "POST", self._target.path("/session/begin"), None, context="session begin"
-        )
-        session_id = body.get("session_id") if isinstance(body, dict) else None
-        if not isinstance(session_id, str) or not session_id:
-            raise _protocol_error(
-                f"/session/begin returned no session_id: {str(body)[:200]!r}"
-            )
-        expires_at = body.get("expires_at")
-        txn = RemoteTransaction(
-            self, session_id, expires_at if isinstance(expires_at, str) else None
-        )
+        txn = RemoteTransaction(self, str(uuid.uuid4()), None)
         self._transactions.add(txn)
         return txn
 
@@ -1064,6 +1474,8 @@ class RemoteDatabase:
         *,
         session_id: Optional[str],
         timeout: Optional[float],
+        begin_session: bool = False,
+        on_send: Optional[Any] = None,
     ) -> SqlResult:
         self._ensure_open()
         sink = self._sql_timing_sink
@@ -1078,19 +1490,30 @@ class RemoteDatabase:
             timing["bind_ns"] = time.perf_counter_ns() - started
             trace_id = str(uuid.uuid4())
             timing["trace_id"] = trace_id
-        request = {"sql": bound, "session_id": session_id, "streaming": False}
-        if timing is None:
-            body = self._request_json(
-                "POST", self._sql_path, request, context="sql", timeout=timeout
-            )
         else:
-            body = self._request_json(
-                "POST", self._sql_path, request, context="sql", timeout=timeout,
-                _timing=timing,
-                _trace_id=trace_id,
-            )
+            trace_id = None
+        request = {"sql": bound, "session_id": session_id, "streaming": False}
+        if on_send is not None:
+            on_send()
+        body = self._request_json(
+            "POST",
+            self._sql_path,
+            request,
+            context="sql",
+            timeout=timeout,
+            _timing=timing,
+            _trace_id=trace_id,
+            _begin_session=begin_session,
+        )
         if not isinstance(body, dict):
             raise _protocol_error(f"sql response is not an object: {str(body)[:200]!r}")
+        echoed = body.get("session_id")
+        if begin_session and echoed is not None and echoed != session_id:
+            raise _protocol_error(
+                f"sql response session_id {echoed!r} does not match {session_id!r}"
+            )
+        expires_at = body.get("expires_at")
+        self._last_expires_at = expires_at if isinstance(expires_at, str) else None
         diagnostics = body.get("routing_diagnostics")
         self._last_routing_diagnostics = (
             list(diagnostics) if isinstance(diagnostics, list) else []
@@ -1161,14 +1584,17 @@ class RemoteDatabase:
         timeout: Optional[float] = None,
         _timing: Optional[Dict[str, Any]] = None,
         _trace_id: Optional[str] = None,
+        _begin_session: bool = False,
     ) -> Any:
         transport_started = time.perf_counter_ns() if _timing is not None else 0
-        if _trace_id is None:
-            status, text = self._transport.request(method, path, payload, timeout=timeout)
-        else:
-            status, text = self._transport.request(
-                method, path, payload, timeout=timeout, _trace_id=_trace_id
-            )
+        status, text = self._transport.request(
+            method,
+            path,
+            payload,
+            timeout=timeout,
+            _trace_id=_trace_id,
+            _begin_session=_begin_session,
+        )
         if _timing is not None:
             _timing["transport_ns"] = time.perf_counter_ns() - transport_started
             _timing["response_chars"] = len(text)

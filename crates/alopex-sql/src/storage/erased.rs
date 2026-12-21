@@ -2,7 +2,7 @@ use alopex_core::async_runtime::{BoxFuture, BoxStream, MaybeSend};
 use uuid::Uuid;
 
 use crate::executor::{ExecutionResult, Result, Row};
-use crate::planner::PlannedStatement;
+use crate::planner::{LogicalPlan, PlannedStatement};
 use crate::storage::AsyncSqlTransaction;
 
 /// Object-safe async SQL transaction for type erasure.
@@ -17,6 +17,18 @@ pub trait ErasedAsyncSqlTransaction: MaybeSend + 'static {
         _trace_id: Option<Uuid>,
     ) -> BoxFuture<'a, Result<Vec<ExecutionResult>>> {
         self.execute_multi(sql)
+    }
+    /// Executes plans already produced for `sql`.
+    ///
+    /// The default parses `sql` again.
+    fn execute_plans_with_trace<'a>(
+        &'a mut self,
+        plans: Vec<LogicalPlan>,
+        sql: &'a str,
+        trace_id: Option<Uuid>,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionResult>>> {
+        let _ = plans;
+        self.execute_multi_with_trace(sql, trace_id)
     }
     fn query<'a>(&'a self, sql: &'a str) -> BoxStream<'a, Result<Row>>;
     fn plan_for_routing<'a>(&'a self, sql: &'a str)
@@ -47,6 +59,15 @@ where
         trace_id: Option<Uuid>,
     ) -> BoxFuture<'a, Result<Vec<ExecutionResult>>> {
         self.async_execute_multi_with_trace(sql, trace_id)
+    }
+
+    fn execute_plans_with_trace<'a>(
+        &'a mut self,
+        plans: Vec<LogicalPlan>,
+        sql: &'a str,
+        trace_id: Option<Uuid>,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionResult>>> {
+        self.async_execute_plans_with_trace(plans, sql, trace_id)
     }
 
     fn query<'a>(&'a self, sql: &'a str) -> BoxStream<'a, Result<Row>> {

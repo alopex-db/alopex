@@ -1,6 +1,7 @@
 //! HNSW インデックスの永続化レイヤー。
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use super::cow::{KeyMap, PagedVec};
 
@@ -38,7 +39,7 @@ const KEY_INDEX_PREFIX: &[u8] = b"hnsw:key:";
 #[allow(dead_code)]
 pub(crate) struct HnswStorage {
     /// インデックス名。
-    pub(crate) index_name: String,
+    pub(crate) index_name: Arc<str>,
 }
 
 #[allow(dead_code)]
@@ -46,7 +47,7 @@ impl HnswStorage {
     /// ストレージハンドラを生成する。
     pub(crate) fn new(name: &str) -> Self {
         Self {
-            index_name: name.to_string(),
+            index_name: Arc::<str>::from(name),
         }
     }
 
@@ -263,7 +264,7 @@ impl HnswStorage {
         txn: &mut T,
     ) -> Result<HnswMetadata> {
         let bytes = txn.get(&self.meta_key())?.ok_or(Error::IndexNotFound {
-            name: self.index_name.clone(),
+            name: self.index_name.to_string(),
         })?;
         let metadata: HnswMetadata =
             bincode::deserialize(&bytes).map_err(|e| Error::InvalidFormat(e.to_string()))?;
@@ -340,7 +341,7 @@ impl HnswStorage {
 
         if metadata.checksum != expected_checksum {
             return Err(Error::CorruptedIndex {
-                name: self.index_name.clone(),
+                name: self.index_name.to_string(),
                 reason: format!(
                     "checksum mismatch: expected {}, found {}",
                     expected_checksum, metadata.checksum

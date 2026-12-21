@@ -16,22 +16,22 @@ exclude = ["scripts/release/verify-candidate"]
 resolver = "2"
 
 [workspace.package]
-version = "0.8.17"
+version = "0.8.18"
 license = "Apache-2.0"
 repository = "https://github.com/alopex-db/alopex"
 edition = "2021"
 
 [workspace.dependencies]
 # Preserve the existing codecs and pure-Rust gzip backend during the Arrow 60 migration.
-parquet = { version = "60.1", default-features = false, features = ["arrow", "snap", "brotli", "flate2-rust_backend", "lz4", "zstd", "base64"] }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "snap", "brotli", "flate2-rust_backend", "lz4", "zstd", "base64"] }
 # Internal crates
-alopex-core = { version = "=0.8.17", path = "crates/alopex-core", features = ["compression-zstd"] }
-alopex-sql = { version = "=0.8.17", path = "crates/alopex-sql" }
-alopex-dataframe = { version = "=0.8.17", path = "crates/alopex-dataframe" }
-alopex-embedded = { version = "=0.8.17", path = "crates/alopex-embedded" }
-alopex-cluster = { version = "=0.8.17", path = "crates/alopex-cluster" }
+alopex-core = { version = "=0.8.18", path = "crates/alopex-core", features = ["compression-zstd"] }
+alopex-sql = { version = "=0.8.18", path = "crates/alopex-sql" }
+alopex-dataframe = { version = "=0.8.18", path = "crates/alopex-dataframe" }
+alopex-embedded = { version = "=0.8.18", path = "crates/alopex-embedded" }
+alopex-cluster = { version = "=0.8.18", path = "crates/alopex-cluster" }
 # Async runtime
-tokio = { version = "1.35", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

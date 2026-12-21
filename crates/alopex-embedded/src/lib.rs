@@ -573,7 +573,12 @@ impl Database {
             cache.reject_oversize(&name, bytes, limit_bytes);
             return;
         }
-        cache.insert(name.clone(), index);
+        if cache.used_bytes.saturating_add(bytes) <= limit_bytes && cache.len() < cache.max_entries
+        {
+            cache.insert_sized(name, index, bytes);
+            return;
+        }
+        cache.insert_sized(name.clone(), index, bytes);
         Self::trim_hnsw_cache(cache, limit_bytes, Some(&name));
     }
 
@@ -861,7 +866,7 @@ impl Database {
         entries: &HashMap<String, alopex_sql::storage::HnswTxnEntry>,
         visit: impl FnOnce(&mut dyn FnMut(&[u8])) -> bool,
     ) -> Vec<(String, HnswIndex)> {
-        if !entries.values().any(|entry| entry.is_unmodified_load()) {
+        if !entries.values().any(|entry| entry.is_publishable_load()) {
             return Vec::new();
         }
         let mut has_writes = false;
@@ -870,6 +875,7 @@ impl Database {
         }
         entries
             .iter()
+            .filter(|(_, entry)| entry.is_publishable_load())
             .filter_map(|(name, entry)| {
                 entry
                     .clone_unmodified_load()
@@ -2055,9 +2061,24 @@ impl<'a> Transaction<'a> {
         let overlay = std::mem::take(&mut self.overlay);
         let catalog_deleted = overlay.has_deletions();
         let catalog_modified = self.catalog_modified;
-        let reusable = Database::reusable_hnsw_loads(&self.sql_hnsw, |visitor| {
-            txn.visit_pending_write_keys(visitor)
-        });
+        let publishable = self
+            .sql_hnsw
+            .values()
+            .any(|entry| entry.is_publishable_load());
+        let mut saw_write = false;
+        let proved_empty = txn.visit_pending_write_keys(&mut |_| saw_write = true) && !saw_write;
+        if !catalog_deleted && hnsw_indices.is_empty() && !publishable && proved_empty {
+            txn.commit_self().map_err(Error::Core)?;
+            if overlay.has_changes() {
+                let mut catalog = self.db.sql_catalog.write().expect("catalog lock poisoned");
+                catalog.apply_overlay(overlay);
+            }
+            if catalog_modified {
+                self.db.invalidate_table_info_cache();
+            }
+            return Ok(());
+        }
+        let reusable = Database::reusable_hnsw_loads(&self.sql_hnsw, |_| proved_empty);
         let publication_epoch = self.db.commit_with_hnsw_cache_changes(
             || {
                 // ponytail: deletions clear all graphs; track affected names if DDL cost matters.
@@ -2099,14 +2120,23 @@ impl<'a> Transaction<'a> {
     /// トランザクションを消費せずにロールバックする（失敗時の再試行を可能にする）。
     pub fn rollback_in_place(&mut self) -> Result<()> {
         let txn = self.inner.as_mut().ok_or(Error::TxnCompleted)?;
-        let reusable = Database::reusable_hnsw_loads(&self.sql_hnsw, |visitor| {
-            txn.visit_pending_write_keys(visitor)
-        });
-        txn.rollback_in_place().map_err(Error::Core)?;
-        self.db
-            .hnsw_cache_insert_if_current(self.sql_hnsw_epoch, reusable);
-        for (index, state) in self.hnsw_indices.values_mut() {
-            let _ = index.rollback(state);
+        let idle = self.hnsw_indices.is_empty()
+            && !self
+                .sql_hnsw
+                .values()
+                .any(|entry| entry.is_publishable_load());
+        if idle {
+            txn.rollback_in_place().map_err(Error::Core)?;
+        } else {
+            let reusable = Database::reusable_hnsw_loads(&self.sql_hnsw, |visitor| {
+                txn.visit_pending_write_keys(visitor)
+            });
+            txn.rollback_in_place().map_err(Error::Core)?;
+            self.db
+                .hnsw_cache_insert_if_current(self.sql_hnsw_epoch, reusable);
+            for (index, state) in self.hnsw_indices.values_mut() {
+                let _ = index.rollback(state);
+            }
         }
         self.hnsw_indices.clear();
         self.sql_hnsw.clear();
@@ -2118,6 +2148,17 @@ impl<'a> Transaction<'a> {
     /// Rolls back the transaction, discarding all changes.
     pub fn rollback(mut self) -> Result<()> {
         if let Some(txn) = self.inner.take() {
+            let idle = self.hnsw_indices.is_empty()
+                && !self
+                    .sql_hnsw
+                    .values()
+                    .any(|entry| entry.is_publishable_load());
+            if idle {
+                self.hnsw_indices.clear();
+                self.sql_hnsw.clear();
+                txn.rollback_self().map_err(Error::Core)?;
+                return Ok(());
+            }
             let reusable = Database::reusable_hnsw_loads(&self.sql_hnsw, |visitor| {
                 txn.visit_pending_write_keys(visitor)
             });
@@ -2768,6 +2809,7 @@ fn decode_index(bytes: &[u8]) -> result::Result<Vec<Key>, alopex_core::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::thread;
     use tempfile::tempdir;
@@ -2881,6 +2923,58 @@ mod tests {
         assert_eq!(db.hnsw_cache_stats().entries, 0);
         tx.rollback().unwrap();
         assert_eq!(db.hnsw_cache_stats().entries, 1);
+    }
+
+    #[test]
+    fn read_only_commit_skips_the_hnsw_write_gate() {
+        let db = Arc::new(Database::new());
+        db.execute_sql("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        let epoch = db.hnsw_cache_epoch.load(Ordering::Acquire);
+        let (sender, receiver) = mpsc::channel();
+        *db.hnsw_cache_write_gate_acquired.lock().unwrap() = Some(sender);
+        let mut tx = db
+            .clone()
+            .begin_owned_embedded_transaction(TxnMode::ReadOnly)
+            .unwrap();
+        tx.execute_sql("SELECT id FROM t").unwrap();
+        tx.commit().unwrap();
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(db.hnsw_cache_epoch.load(Ordering::Acquire), epoch);
+
+        let mut tx = db
+            .clone()
+            .begin_owned_embedded_transaction(TxnMode::ReadWrite)
+            .unwrap();
+        tx.put(b"k", b"v").unwrap();
+        tx.commit().unwrap();
+        assert!(receiver.try_recv().is_ok());
+        assert_eq!(db.hnsw_cache_epoch.load(Ordering::Acquire), epoch + 1);
+    }
+
+    #[test]
+    fn empty_hnsw_search_does_not_load_the_graph() {
+        let db = Arc::new(Database::new());
+        db.execute_sql(
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, e VECTOR(2, L2));
+             CREATE INDEX ih ON items (e) USING HNSW;",
+        )
+        .unwrap();
+        let mut tx = db
+            .clone()
+            .begin_owned_embedded_transaction(TxnMode::ReadOnly)
+            .unwrap();
+        tx.execute_sql(
+            "SELECT id FROM items ORDER BY vector_distance(e,[0,0],'l2') LIMIT 1 \
+             WITH (enable_hnsw=true)",
+        )
+        .unwrap();
+        assert!(
+            !tx.sql_hnsw.contains_key("ih"),
+            "an empty graph must not be loaded"
+        );
+        tx.rollback().unwrap();
+        assert_eq!(db.hnsw_cache_stats().entries, 0);
     }
 
     #[test]
