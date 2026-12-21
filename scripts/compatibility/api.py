@@ -226,7 +226,8 @@ OPTIONS_NODE = (
     "crates/alopex-py/tests/test_polars_1432_reference.py::"
     "test_polars_1432_unsupported_options_are_explicitly_rejected"
 )
-OPTIONS_SOURCE_SHA256 = "de301cb2b9a7a4968c8a5e5857be43c2acb0d93cfc87eafb69af6948c7376683"
+# pytest collects the baseline after the candidate expectation patches are applied.
+OPTIONS_SOURCE_SHA256 = "4f10321d92f6ffaca1c4c4f93fbab3243c2cfcfb15786fa0f3d8e13c831d86b1"
 
 
 def verify_candidate_options():
