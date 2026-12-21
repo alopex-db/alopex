@@ -46,9 +46,13 @@ PERF_METRICS = {
     "perf_sequential_throughput_and_amplification.json": frozenset({
         "throughput_ops_sec", "write_amplification", "space_amplification"}),
 }
-BASELINE = {"run_id": 44059890460, "artifact_id": 14317682831,
-            "source_commit": "a5fb412bb826689bb685c98d73213b5153bf1e22",
-            "zip_sha256": "af73bac907d8bcdeb3f2acd1722e4baf0c19c946bcfe370599cc2770f943aadf"}
+BASELINE = {
+    "run_id": 50751811639,
+    "artifact_id": 17417700467,
+    "source_commit": "a4c331e22dd4de49081c7ad26942cda18beb8fff",
+    "reference_sha256": "50d562251a67cd425f3711ac6db984a3e31e9f97982a3d447abbeb2ceaaeb95f",
+    "expires_on": "2027-03-21"
+}
 FAILURE_CODES = {"stress": "TEST", "asan": "SANITIZER",
                  "tsan": "SANITIZER", "lsan": "SANITIZER",
                  "msan": "SANITIZER", "sql_parser": "FUZZ",

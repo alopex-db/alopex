@@ -309,9 +309,8 @@ jobs:
       - name: Install stable Rust under storage guard
         run: python3 scripts/ci/stress_guarded_command.py --case perf --phase toolchain -- rustup toolchain install stable --profile minimal
 
-      - name: Load pinned historical perf baselines under storage guard
+      - name: Verify and load the tracked perf reference under storage guard
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 scripts/ci/stress_guarded_command.py --case perf --phase baseline_fetch -- python3 scripts/ci/stress_legacy_baseline.py
 
