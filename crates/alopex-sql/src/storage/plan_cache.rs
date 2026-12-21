@@ -94,13 +94,7 @@ pub(crate) fn plan_with_cache<C: Catalog + ?Sized>(
     memory: Option<&MemoryPolicy>,
     catalog: &C,
 ) -> Result<Vec<PlannedStatement>, ExecutorError> {
-    let key = CacheKey {
-        catalog: catalog_id,
-        sql: sql.to_string(),
-        memory: memory.map(memory_key),
-        copy_security: copy_security.cloned(),
-    };
-    if let Some(plans) = lookup(&key, catalog) {
+    if let Some(plans) = lookup(catalog_id, sql, memory, copy_security, catalog) {
         #[cfg(test)]
         {
             lock_cache()
@@ -116,6 +110,12 @@ pub(crate) fn plan_with_cache<C: Catalog + ?Sized>(
     let table_names = invalidation_tables(&plans, &view_names);
     let fingerprint = schema_fingerprint(catalog, &table_names);
     let shared = Arc::new(plans);
+    let key = CacheKey {
+        catalog: catalog_id,
+        sql: sql.to_string(),
+        memory: memory.map(memory_key),
+        copy_security: copy_security.cloned(),
+    };
     remember(key, fingerprint, table_names, Arc::clone(&shared));
     #[cfg(test)]
     {
@@ -135,18 +135,40 @@ fn memory_key(policy: &MemoryPolicy) -> MemoryKey {
     }
 }
 
-fn lookup<C: Catalog + ?Sized>(key: &CacheKey, catalog: &C) -> Option<Vec<PlannedStatement>> {
+fn lookup<C: Catalog + ?Sized>(
+    catalog_id: usize,
+    sql: &str,
+    memory: Option<&MemoryPolicy>,
+    copy_security: Option<&CopySecurityConfig>,
+    catalog: &C,
+) -> Option<Vec<PlannedStatement>> {
     let mut cache = lock_cache();
-    let index = cache.entries.iter().position(|entry| &entry.key == key)?;
+    let index = cache.entries.iter().rposition(|entry| {
+        let key = &entry.key;
+        key.catalog == catalog_id
+            && key.sql == sql
+            && key.copy_security.as_ref() == copy_security
+            && match (&key.memory, memory) {
+                (None, None) => true,
+                (Some(saved), Some(current)) => {
+                    saved.limit == current.limit_bytes()
+                        && saved.spill_dir.as_deref() == current.spill_directory()
+                }
+                _ => false,
+            }
+    })?;
     let fingerprint = schema_fingerprint(catalog, &cache.entries[index].table_names);
     if fingerprint != cache.entries[index].fingerprint {
         cache.entries.remove(index);
         return None;
     }
-    let plans = (*cache.entries[index].plans).clone();
-    let entry = cache.entries.remove(index).expect("index was present");
-    cache.entries.push_back(entry);
-    Some(plans)
+    let plans = Arc::clone(&cache.entries[index].plans);
+    if index + 1 < cache.entries.len() {
+        let entry = cache.entries.remove(index).expect("index was present");
+        cache.entries.push_back(entry);
+    }
+    drop(cache);
+    Some((*plans).clone())
 }
 
 fn remember(
