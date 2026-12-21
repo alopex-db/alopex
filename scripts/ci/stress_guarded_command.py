@@ -153,7 +153,8 @@ def main() -> None:
                          os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "wb") as output:
         started = time.monotonic_ns()
-        result = subprocess.run(args, stdout=output, stderr=subprocess.STDOUT,
+        env = {**os.environ, "STRESS_PRIVATE_WATCHDOG_REASON": "1"} if diagnose else None
+        result = subprocess.run(args, env=env, stdout=output, stderr=subprocess.STDOUT,
                                 check=False)
         duration_ms = (time.monotonic_ns() - started) // 1_000_000
     if diagnose:

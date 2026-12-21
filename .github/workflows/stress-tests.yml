@@ -65,7 +65,7 @@ jobs:
               assert resolved.scheme == "https" and resolved.hostname == "raw.githubusercontent.com"
               body = response.read(100_001)
           assert 0 < len(body) <= 100_000
-          assert hashlib.sha256(body).hexdigest() == "dd5136609d21e737db3040a02d2436b759391d27b21a9aea531bbb7312fa8310"
+          assert hashlib.sha256(body).hexdigest() == "da905408d5e93132252264d7de4816e985843bae6288433e39a9551f673fc697"
           destination = Path(os.environ["TMPDIR"]) / "stress-monitored-checkout.py"
           with destination.open("xb") as stream:
               stream.write(body)
