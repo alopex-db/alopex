@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Alopex PR contract preflight hook
+set -euo pipefail
+
+# Older worktrees do not contain the gate yet. Leave their existing workflow
+# alone; new branches from main carry this file after integration.
+if [[ ! -f scripts/ci/pr-preflight.py ]]; then
+  exit 0
+fi
+
+head_sha="$(git rev-parse HEAD)"
+tested=false
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [[ "$remote_ref" == refs/heads/* ]] || continue
+  [[ "$local_sha" != 0000000000000000000000000000000000000000 ]] || continue
+  if [[ "$local_sha" != "$head_sha" ]]; then
+    echo "PR preflight requires pushing the checked-out HEAD ($head_sha)" >&2
+    exit 1
+  fi
+  if [[ "$tested" == false ]]; then
+    python3 scripts/ci/pr-preflight.py --sha "$local_sha" \
+      --before "$remote_sha" --target-ref "$remote_ref"
+    tested=true
+  fi
+done

@@ -20,17 +20,6 @@ on:
     - cron: '17 2 * * 1'
   push:
     branches: [main, 'integration/**', 'release/**']
-    paths-ignore:
-      - '.github/workflows/**'
-      - 'scripts/release/**'
-      - 'scripts/parity/**'
-      - 'formal/release-report/**'
-  pull_request:
-    paths-ignore:
-      - '.github/workflows/**'
-      - 'scripts/release/**'
-      - 'scripts/parity/**'
-      - 'formal/release-report/**'
 
 # Supersede PRs and unprotected development branch pushes. Preserve other
 # push runs (protected/integration/release branches and tags), scheduled
@@ -52,6 +41,49 @@ env:
   NIM_SQL_PARSER_DIR: crates/alopex-sql/nim-sql-parser
 
 jobs:
+  release-reuse:
+    uses: ./.github/workflows/published-main-reuse.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      enabled: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      before: ${{ github.event.before }}
+      after: ${{ github.sha }}
+
+  domain-scope:
+    name: Compatibility domain scope
+    needs: [release-reuse]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    outputs:
+      product: ${{ steps.route.outputs.product }}
+      source_sha: ${{ steps.route.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select product domain for main push
+        id: route
+        env:
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          RELEASE_REUSE: ${{ needs.release-reuse.outputs.reuse }}
+          RELEASE_SOURCE_SHA: ${{ needs.release-reuse.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "source_sha=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            if [[ "$RELEASE_REUSE" == true && "$RELEASE_SOURCE_SHA" == "$GITHUB_SHA" ]]; then
+              echo 'product=false' >> "$GITHUB_OUTPUT"
+            else
+              selection="$(python3 scripts/ci/select_verification_domains.py "$PUSH_BEFORE_SHA" "$GITHUB_SHA")"
+              SELECTION="$selection" python3 -c 'import json,os; print("product=" + str(json.loads(os.environ["SELECTION"])["product"]).lower())' >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo 'product=true' >> "$GITHUB_OUTPUT"
+          fi
+
   windows-overflow-pilot:
     name: Bounded Windows overflow source pilot
     if: github.event_name == 'workflow_dispatch' && inputs.acceptance_suite == 'windows-overflow-pilot'
@@ -400,7 +432,8 @@ jobs:
 
   native:
     name: Native Compatibility (${{ matrix.target }} | ${{ matrix.compression }})
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    needs: [release-reuse, domain-scope]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.domain-scope.outputs.product == 'true' && needs.release-reuse.outputs.reuse != 'true' }}
     runs-on: ${{ matrix.runner }}
     env:
       ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
@@ -476,7 +509,8 @@ jobs:
     # A failure here reports what does not build for wasm32 today; it does not
     # hold a release, because nothing is promised on that target yet.
     name: WASM Compatibility (advisory, ${{ matrix.compression }})
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    needs: [release-reuse, domain-scope]
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.domain-scope.outputs.product == 'true' && needs.release-reuse.outputs.reuse != 'true' }}
     runs-on: ubuntu-latest
     continue-on-error: true
     strategy:
@@ -517,3 +551,19 @@ jobs:
           WASM_BINDGEN_TEST_NO_CAPTURE: "1"
         run: |
           wasm-pack test --node crates/alopex-core
+
+  compatibility-success:
+    name: Compatibility Success
+    needs: [release-reuse, domain-scope, native, wasm]
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify native and advisory job set
+        env:
+          CI_NEEDS: ${{ toJSON(needs) }}
+          CI_OWNER: compatibility
+          CI_SOURCE_SHA: ${{ github.sha }}
+          CI_EVENT: ${{ github.event_name }}
+          CI_REF: ${{ github.ref }}
+        run: python3 scripts/ci/check_reused_job_set.py

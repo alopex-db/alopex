@@ -218,6 +218,7 @@ Rust, storage engines, distributed systems, and vector search.
 
 - Good first stops: the [issues](https://github.com/alopex-db/alopex/issues) and
   the [contributing guide](https://alopex-db.github.io/contributing/).
+- Run verification during development using the [local verification profiles and stage contracts](docs/development-process.md).
 - Compatibility-sensitive work must follow the
   [reference compatibility development policy](docs/reference-compatibility-development-policy.md).
 - Questions and bug reports belong in Issues; see

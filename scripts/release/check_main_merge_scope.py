@@ -21,26 +21,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+from check_published_main_reuse import build_input
+
 STABLE_TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
-CRATE_NON_PRODUCT_DIRS = {"tests", "benches", "examples", "fuzz"}
-CRATE_MANIFESTS = {"Cargo.toml", "Cargo.lock", "pyproject.toml", ".gitignore"}
 
 
 def is_product(path: str) -> bool:
-    """Unknown files under crates/ and vendor/ count as product code."""
-    parts = path.split("/")
-    if parts[0] not in {"crates", "vendor"} or path.endswith(".md"):
-        return False
-    if parts[:2] == ["crates", "alopex-tools"]:  # publish = false
-        return False
-    if parts[-1] in CRATE_MANIFESTS:
-        return False
-    if parts[0] == "vendor":
-        return True
-    inside = parts[2:]
-    if inside[:2] == ["nim-sql-parser", "tests"]:
-        return False
-    return not (len(inside) > 1 and inside[0] in CRATE_NON_PRODUCT_DIRS)
+    """Use the same released input boundary as published-main reuse proof."""
+    return build_input(path)
 
 
 def git(repo: Path, *args: str, ok: tuple[int, ...] = (0,)) -> tuple[int, str]:
