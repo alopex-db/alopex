@@ -1,4 +1,4 @@
-"""Retain only the TSan watchdog category and stage in a sealed diagnostic record."""
+"""Retain only the parser watchdog category and stage in a sealed diagnostic record."""
 import base64
 import os
 from pathlib import Path
@@ -28,12 +28,15 @@ def verdict(lines):
 
 def main():
     directory = Path(os.environ["RUNNER_TEMP"]) / "stress-private"
-    marker = directory / "tsan-parser-guard.private"
+    case = os.environ.get("STRESS_CASE_ID", "tsan")
+    if case not in {"tsan", "msan"}:
+        raise ValueError
+    marker = directory / f"{case}-parser-guard.private"
     if marker.read_bytes() == b"guard_passed\n":
         return
     if marker.read_bytes() != b"guard_failed\n":
         raise ValueError
-    with (directory / "tsan-parser.output.private.log").open("rb") as stream:
+    with (directory / f"{case}-parser.output.private.log").open("rb") as stream:
         reason, stage = verdict(stream)
     public_key = Path(__file__).with_name("stress_verdict_public.pem")
     sealed = subprocess.check_output(

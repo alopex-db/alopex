@@ -55,6 +55,9 @@ jobs:
           printf 'guard_failed\n' > "$probe/stress-private/tsan-parser-guard.private"
           printf 'watchdog_reason=child stage=exit status=13\n' > "$probe/stress-private/tsan-parser.output.private.log"
           RUNNER_TEMP="$probe" python3 scripts/ci/stress_private_verdict.py
+          printf 'guard_failed\n' > "$probe/stress-private/msan-parser-guard.private"
+          printf 'watchdog_reason=storage_check stage=running\n' > "$probe/stress-private/msan-parser.output.private.log"
+          STRESS_CASE_ID=msan RUNNER_TEMP="$probe" python3 scripts/ci/stress_private_verdict.py
       - name: Verify change scope classifier
         run: |
           bash scripts/ci/test_classify_change_scope.sh

@@ -169,7 +169,9 @@ jobs:
           STRESS_CASE_ID: ${{ matrix.sanitizer }}
         run: python3 scripts/ci/stress_guarded_command.py --case "${STRESS_CASE_ID}" --phase parser -- bash scripts/build-nim-parser.sh --backend docker
       - name: Seal parser failure classification
-        if: ${{ failure() && matrix.sanitizer == 'tsan' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/integration/v0.8.18-candidate' && steps.parser.outcome == 'failure' }}
+        if: ${{ failure() && (matrix.sanitizer == 'tsan' || matrix.sanitizer == 'msan') && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/integration/v0.8.18-candidate' && steps.parser.outcome == 'failure' }}
+        env:
+          STRESS_CASE_ID: ${{ matrix.sanitizer }}
         run: python3 scripts/ci/stress_private_verdict.py
       # macOS/Windows ランナーは docker で Linux コンテナを動かせないため、
       # ネイティブ Nim ツールチェーン (2.2 固定) をセットアップして共有ライブラリを生成する。
