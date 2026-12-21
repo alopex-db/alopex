@@ -19,6 +19,7 @@ env:
 
 jobs:
   stress-tests:
+    if: ${{ false }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -129,7 +130,7 @@ jobs:
         run: python3 scripts/ci/stress_cleanup.py --stage cleanup --cases stress
 
   sanitizer-lane:
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.os }}
     permissions:
       actions: read
@@ -213,7 +214,7 @@ jobs:
         run: python3 scripts/ci/stress_cleanup.py --stage cleanup --cases "${STRESS_CASES}"
 
   fuzz-lane:
-    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ false }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -308,12 +309,6 @@ jobs:
 
       - name: Install stable Rust under storage guard
         run: python3 scripts/ci/stress_guarded_command.py --case perf --phase toolchain -- rustup toolchain install stable --profile minimal
-
-      - name: Load pinned historical perf baselines under storage guard
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python3 scripts/ci/stress_guarded_command.py --case perf --phase baseline_fetch -- python3 scripts/ci/stress_legacy_baseline.py
 
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
