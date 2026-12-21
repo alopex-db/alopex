@@ -79,9 +79,8 @@ impl Database {
         self: Arc<Self>,
         mode: TxnMode,
     ) -> Result<OwnedEmbeddedTransaction> {
-        let (session, (epoch, cached)) =
+        let (session, (epoch, cached), observer) =
             self.begin_with_hnsw_cache(|| self.begin_owned_transaction(mode))?;
-        let observer = self.hnsw_cache_observer();
         let journal = if mode == TxnMode::ReadWrite
             && self.store.range_change_journal_capability()
                 == alopex_core::kv::RangeChangeJournalCapability::Supported

@@ -118,7 +118,7 @@ fn contended_begin_captures_epoch_before_backend_snapshot() {
     let db = Database::new();
     let _gate = db.hnsw_cache_gate.write().unwrap();
     let before = db.hnsw_cache_epoch.load(Ordering::Acquire);
-    let (_, (epoch, cached)) = db
+    let (_, (epoch, cached), _) = db
         .begin_with_hnsw_cache(|| {
             // Model a writer committing between epoch sampling and backend begin.
             db.hnsw_cache_epoch.fetch_add(1, Ordering::AcqRel);
