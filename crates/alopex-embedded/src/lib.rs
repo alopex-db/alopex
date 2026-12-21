@@ -83,6 +83,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 // Internal cache snapshot paired with a backend transaction's read point.
+type HnswCacheObserverHandle = Arc<dyn alopex_sql::storage::HnswCacheObserver>;
 type HnswCacheSnapshot = (u64, Vec<(String, HnswIndex)>);
 
 const DEFAULT_HNSW_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
@@ -697,15 +698,21 @@ impl Database {
     fn begin_with_hnsw_cache<T>(
         &self,
         begin: impl FnOnce() -> Result<T>,
-    ) -> Result<(T, HnswCacheSnapshot)> {
+    ) -> Result<(T, HnswCacheSnapshot, HnswCacheObserverHandle)> {
         match self.hnsw_cache_gate.try_read() {
             Ok(_gate) => {
                 let transaction = begin()?;
-                Ok((transaction, self.hnsw_cache_snapshot()))
+                let epoch = self.hnsw_cache_epoch.load(Ordering::Acquire);
+                let cache = self.hnsw_cache.read().expect("hnsw cache lock poisoned");
+                Ok((
+                    transaction,
+                    Self::snapshot_cached_graphs(epoch, &cache),
+                    cache.observer(),
+                ))
             }
             Err(std::sync::TryLockError::WouldBlock) => {
                 let epoch = self.hnsw_cache_epoch.load(Ordering::Acquire);
-                Ok((begin()?, (epoch, Vec::new())))
+                Ok((begin()?, (epoch, Vec::new()), self.hnsw_cache_observer()))
             }
             Err(std::sync::TryLockError::Poisoned(_)) => panic!("hnsw cache gate lock poisoned"),
         }
@@ -714,6 +721,10 @@ impl Database {
     pub(crate) fn hnsw_cache_snapshot(&self) -> HnswCacheSnapshot {
         let epoch = self.hnsw_cache_epoch.load(Ordering::Acquire);
         let cache = self.hnsw_cache.read().expect("hnsw cache lock poisoned");
+        Self::snapshot_cached_graphs(epoch, &cache)
+    }
+
+    fn snapshot_cached_graphs(epoch: u64, cache: &hnsw_cache::HnswCacheState) -> HnswCacheSnapshot {
         let entries = cache
             .iter()
             .map(|(name, index)| (name.clone(), index.clone_for_read()))
@@ -1426,9 +1437,8 @@ impl Database {
 
     /// Begins a new transaction.
     pub fn begin(&self, mode: TxnMode) -> Result<Transaction<'_>> {
-        let (mut txn, (epoch, cached)) =
+        let (mut txn, (epoch, cached), observer) =
             self.begin_with_hnsw_cache(|| self.store.begin(mode).map_err(Error::Core))?;
-        let observer = self.hnsw_cache_observer();
         let journal = if mode == TxnMode::ReadWrite
             && self.store.range_change_journal_capability()
                 == RangeChangeJournalCapability::Supported
@@ -3029,7 +3039,9 @@ mod tests {
     fn hnsw_cache_old_observer_never_touches_replacement_entry() {
         let db = Database::new();
         db.hnsw_cache_insert("a", cached_test_index("a", 2));
-        let old = db.hnsw_cache_observer();
+        let (_, (_, graphs), old) = db.begin_with_hnsw_cache(|| Ok(())).unwrap();
+        assert_eq!(graphs.len(), 1);
+        assert_eq!(graphs[0].0, "a");
         db.hnsw_cache_insert("a", cached_test_index("a", 2));
         old.hit("a", true);
         let stats = db.hnsw_cache_stats();
