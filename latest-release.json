@@ -1,0 +1,688 @@
+{
+  "repository": "alopex-db/alopex",
+  "version": "0.8.17",
+  "observed_at": "2026-12-21T11:07:07.968754+00:00",
+  "status": "success",
+  "responsibility": "release identity and asset availability",
+  "required_cli_assets": [
+    "alopex-linux-x86_64",
+    "alopex-macos-aarch64",
+    "alopex-windows-x86_64.exe"
+  ],
+  "core": {
+    "id": 479249584,
+    "tag_name": "v0.8.17",
+    "html_url": "https://github.com/alopex-db/alopex/releases/tag/v0.8.17",
+    "published_at": "2026-12-12T07:18:21Z",
+    "assets": [
+      {
+        "id": 869060198,
+        "name": "after.jsonl",
+        "size": 478,
+        "state": "uploaded",
+        "digest": "sha256:5179366adceb27c78e95152ae4f81d18a5691a1ee3f7697454df2fa10fba4335",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/after.jsonl"
+      },
+      {
+        "id": 869060298,
+        "name": "alopex-0.8.17-cp38-abi3-macosx_11_0_arm64.whl",
+        "size": 11492151,
+        "state": "uploaded",
+        "digest": "sha256:b9aa794dfce364204f9507745ac6ce14623b054d5626118adc62b1d3250a8471",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-0.8.17-cp38-abi3-macosx_11_0_arm64.whl"
+      },
+      {
+        "id": 869060396,
+        "name": "alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "size": 13453717,
+        "state": "uploaded",
+        "digest": "sha256:eab45809637ec95a066b5b81886463689a195e9cbbbcf549fe46ac1a30c4aa35",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+      },
+      {
+        "id": 869060498,
+        "name": "alopex-0.8.17-cp38-abi3-win_amd64.whl",
+        "size": 12904254,
+        "state": "uploaded",
+        "digest": "sha256:3d05186ecfe2e5562a45b1603f47872aba51841e82faf518652287655501f7a4",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-0.8.17-cp38-abi3-win_amd64.whl"
+      },
+      {
+        "id": 869060584,
+        "name": "alopex-0.8.17.tar.gz",
+        "size": 2164908,
+        "state": "uploaded",
+        "digest": "sha256:caa28564a8ae85e6e9482d26ce861e10eadf341c77d610739171920ed2cdcb08",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-0.8.17.tar.gz"
+      },
+      {
+        "id": 869060690,
+        "name": "alopex-cli-0.8.17.crate",
+        "size": 212917,
+        "state": "uploaded",
+        "digest": "sha256:c45f98573b2810dd5c3de0173318effa316d94d75e5e91911fd8e87160d86164",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-cli-0.8.17.crate"
+      },
+      {
+        "id": 869060788,
+        "name": "alopex-cli-publish-metadata.json",
+        "size": 14363,
+        "state": "uploaded",
+        "digest": "sha256:9a897f6867e951a0bff6db46df79b682566f351848dde8c590f7470f0c0b59fa",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-cli-publish-metadata.json"
+      },
+      {
+        "id": 869060853,
+        "name": "alopex-cluster-0.8.17.crate",
+        "size": 91165,
+        "state": "uploaded",
+        "digest": "sha256:02c043c246996ecf4b2d9d122e9d53d7ae1a480554a551f76292bac5ccc2d330",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-cluster-0.8.17.crate"
+      },
+      {
+        "id": 869060928,
+        "name": "alopex-cluster-publish-metadata.json",
+        "size": 2648,
+        "state": "uploaded",
+        "digest": "sha256:9e7a9daa575818d35b186f7acfd77197d2f4919c8cc167dcdc6f7a3a108bce0e",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-cluster-publish-metadata.json"
+      },
+      {
+        "id": 869060970,
+        "name": "alopex-core-0.8.17.crate",
+        "size": 568967,
+        "state": "uploaded",
+        "digest": "sha256:fd8f143d8fa39bb01e32899f3a52ef04d06cec4323ddee0e8c7f08027bb3bd37",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-core-0.8.17.crate"
+      },
+      {
+        "id": 869061046,
+        "name": "alopex-core-publish-metadata.json",
+        "size": 12736,
+        "state": "uploaded",
+        "digest": "sha256:deb7eb28beb94e781b79a5dd4b2c5b1b641e6abbc4282b8aec00c2c97b99d7ce",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-core-publish-metadata.json"
+      },
+      {
+        "id": 869061101,
+        "name": "alopex-dataframe-0.8.17.crate",
+        "size": 98118,
+        "state": "uploaded",
+        "digest": "sha256:9df402118257aa0d23c591e0924e965b58c3fa77556fd244a3f903c28a55e7bc",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-dataframe-0.8.17.crate"
+      },
+      {
+        "id": 869061160,
+        "name": "alopex-dataframe-publish-metadata.json",
+        "size": 2658,
+        "state": "uploaded",
+        "digest": "sha256:6f3b4277aecbcc680e72eb7f23b39e2fb6c1c20af491b144a79aaaeb3ffa21fa",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-dataframe-publish-metadata.json"
+      },
+      {
+        "id": 869061241,
+        "name": "alopex-embedded-0.8.17.crate",
+        "size": 231129,
+        "state": "uploaded",
+        "digest": "sha256:607e40360492902b18ecf69c277209b058f4f3b413fe47a499ee0e7f6fa42b8e",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-embedded-0.8.17.crate"
+      },
+      {
+        "id": 869061317,
+        "name": "alopex-embedded-publish-metadata.json",
+        "size": 4967,
+        "state": "uploaded",
+        "digest": "sha256:58a5039e9eb33f47179c3dd22f92a7538f0b9f45c08619acdf0f8e339f559627",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-embedded-publish-metadata.json"
+      },
+      {
+        "id": 869061364,
+        "name": "alopex-fts-japanese-0.8.17-aarch64-apple-darwin.tar.gz",
+        "size": 11580131,
+        "state": "uploaded",
+        "digest": "sha256:f4331bf8ba7ed5cb423e417df43d289de404b085d453bb402d4dbe95a31bbcef",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-fts-japanese-0.8.17-aarch64-apple-darwin.tar.gz"
+      },
+      {
+        "id": 869061443,
+        "name": "alopex-fts-japanese-0.8.17-x86_64-pc-windows-msvc.tar.gz",
+        "size": 11495038,
+        "state": "uploaded",
+        "digest": "sha256:cc0f89e33d1a47da50dd6210730efae25cf63936a76f3b4c4892e1d78801b393",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-fts-japanese-0.8.17-x86_64-pc-windows-msvc.tar.gz"
+      },
+      {
+        "id": 869061523,
+        "name": "alopex-fts-japanese-0.8.17-x86_64-unknown-linux-gnu.tar.gz",
+        "size": 11979690,
+        "state": "uploaded",
+        "digest": "sha256:4e436b1966e43d09e0d1471fa4f7c6f5baf8c9e009a700c9284e7aa380ba8084",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-fts-japanese-0.8.17-x86_64-unknown-linux-gnu.tar.gz"
+      },
+      {
+        "id": 869061623,
+        "name": "alopex-linux-x86_64",
+        "size": 38246904,
+        "state": "uploaded",
+        "digest": "sha256:981d9b82fd29c3e782a3111a46fcb5eab6984b9c8da2f0e6e23b1fcfc2e3a12b",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-linux-x86_64"
+      },
+      {
+        "id": 869061772,
+        "name": "alopex-macos-aarch64",
+        "size": 30169192,
+        "state": "uploaded",
+        "digest": "sha256:6bbe3927bcebc852668de819632f2063018c9dcf31c235db92cc79d5207194cf",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-macos-aarch64"
+      },
+      {
+        "id": 869061944,
+        "name": "alopex-parser-v0.8.17-contract-0.28.0-aarch64-apple-darwin.json",
+        "size": 3155,
+        "state": "uploaded",
+        "digest": "sha256:63b067b6e9b4bc72c326a0f0ea6ad543824c40d7adb700cd324cefcb0186440c",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-parser-v0.8.17-contract-0.28.0-aarch64-apple-darwin.json"
+      },
+      {
+        "id": 869061983,
+        "name": "alopex-parser-v0.8.17-contract-0.28.0-aarch64-apple-darwin.tar.gz",
+        "size": 452773,
+        "state": "uploaded",
+        "digest": "sha256:f035e3f126c01b578980fa9ba5b84d102553c5d115712ea1e1bddec724d0e422",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-parser-v0.8.17-contract-0.28.0-aarch64-apple-darwin.tar.gz"
+      },
+      {
+        "id": 869062076,
+        "name": "alopex-parser-v0.8.17-contract-0.28.0-x86_64-pc-windows-msvc.json",
+        "size": 3205,
+        "state": "uploaded",
+        "digest": "sha256:cba518a8e79cf2b2159cc7aa77e8bfb92e2ba40bca02dcd721072fd56c63df06",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-parser-v0.8.17-contract-0.28.0-x86_64-pc-windows-msvc.json"
+      },
+      {
+        "id": 869062129,
+        "name": "alopex-parser-v0.8.17-contract-0.28.0-x86_64-pc-windows-msvc.tar.gz",
+        "size": 771991,
+        "state": "uploaded",
+        "digest": "sha256:93e68dc0a94cce45b555e8074e49217cef0e57dc5b5b27cb208f72f125c353ed",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-parser-v0.8.17-contract-0.28.0-x86_64-pc-windows-msvc.tar.gz"
+      },
+      {
+        "id": 869062190,
+        "name": "alopex-parser-v0.8.17-contract-0.28.0-x86_64-unknown-linux-gnu.json",
+        "size": 3167,
+        "state": "uploaded",
+        "digest": "sha256:936aca4993ecf4a2d87dc8e45499071f2489b63700cd03001cc5490b4e30d350",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-parser-v0.8.17-contract-0.28.0-x86_64-unknown-linux-gnu.json"
+      },
+      {
+        "id": 869062242,
+        "name": "alopex-parser-v0.8.17-contract-0.28.0-x86_64-unknown-linux-gnu.tar.gz",
+        "size": 619958,
+        "state": "uploaded",
+        "digest": "sha256:d652ff8d1d6f77780138447ccca5928cdb5ba4fa063e5df47c22489280f4eff7",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-parser-v0.8.17-contract-0.28.0-x86_64-unknown-linux-gnu.tar.gz"
+      },
+      {
+        "id": 869062288,
+        "name": "alopex-server-0.8.17.crate",
+        "size": 194619,
+        "state": "uploaded",
+        "digest": "sha256:8251ccbd9b1d0d49cf22154dd08c627fb651e3585a619496db4cd64ddaef486b",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-server-0.8.17.crate"
+      },
+      {
+        "id": 869062338,
+        "name": "alopex-server-publish-metadata.json",
+        "size": 12815,
+        "state": "uploaded",
+        "digest": "sha256:96ecb5d2773ec011b2f72ad30257b5f6941153002b3240b96f8db334bb8a859a",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-server-publish-metadata.json"
+      },
+      {
+        "id": 869062408,
+        "name": "alopex-sql-0.8.17.crate",
+        "size": 2936208,
+        "state": "uploaded",
+        "digest": "sha256:c62f54ac690813167c93f3437973951cd43c851969cabe558fb417d8bb3f3c79",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-sql-0.8.17.crate"
+      },
+      {
+        "id": 869062478,
+        "name": "alopex-sql-publish-metadata.json",
+        "size": 19476,
+        "state": "uploaded",
+        "digest": "sha256:45aba3f10d1cebbd3b1d024dc034af1e6153d5e68531e20c9aa2bc7c3b3c37f4",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-sql-publish-metadata.json"
+      },
+      {
+        "id": 869062509,
+        "name": "alopex-windows-x86_64.exe",
+        "size": 43292160,
+        "state": "uploaded",
+        "digest": "sha256:822d7997ff275f3045e70a6d91115fea82105a1b91d5eaa4799abe6310e03654",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-windows-x86_64.exe"
+      },
+      {
+        "id": 869062635,
+        "name": "before.jsonl",
+        "size": 331,
+        "state": "uploaded",
+        "digest": "sha256:9ee1caa6476d7aad9270cdddfa03c52adacd3d8906bdd8a57951f1011ba5ba85",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/before.jsonl"
+      },
+      {
+        "id": 869062675,
+        "name": "candidate-manifest-v0.8.17.json",
+        "size": 6518,
+        "state": "uploaded",
+        "digest": "sha256:8f85aff515e22807b3fafb0ab32ebb23876bc294816ffa6eb4f7a5ae5b5a2314",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/candidate-manifest-v0.8.17.json"
+      },
+      {
+        "id": 869062723,
+        "name": "cli.jsonl",
+        "size": 25441,
+        "state": "uploaded",
+        "digest": "sha256:03a939d634161b92169e5f7d4d9b98a0e8c4be58a65c7e17b0d91059e8031f78",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/cli.jsonl"
+      },
+      {
+        "id": 869062792,
+        "name": "parser-assets-v0.8.17.json",
+        "size": 968,
+        "state": "uploaded",
+        "digest": "sha256:b9750781989f379593ce7bb80dad7d29ed5930749aaec72799b8b9d5d56c4f7c",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/parser-assets-v0.8.17.json"
+      },
+      {
+        "id": 869062850,
+        "name": "parser-vendor-manifest-v0.8.17.json",
+        "size": 7218,
+        "state": "uploaded",
+        "digest": "sha256:3d7159a2849a888a1d6a51ed935f6e2bfb6cbe5d4e64ebd417c903085d06a9bc",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/parser-vendor-manifest-v0.8.17.json"
+      },
+      {
+        "id": 869062909,
+        "name": "parser.jsonl",
+        "size": 1492,
+        "state": "uploaded",
+        "digest": "sha256:e053121da09296c1992d44a3236587a19d692a11eca849ef1fffe346fe34911a",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/parser.jsonl"
+      }
+    ]
+  },
+  "python": {
+    "id": 479250491,
+    "tag_name": "alopex-py-v0.8.17",
+    "html_url": "https://github.com/alopex-db/alopex/releases/tag/alopex-py-v0.8.17",
+    "published_at": "2026-12-12T07:20:04Z",
+    "assets": [
+      {
+        "id": 869064858,
+        "name": "alopex-0.8.17-cp38-abi3-macosx_11_0_arm64.whl",
+        "size": 11492151,
+        "state": "uploaded",
+        "digest": "sha256:b9aa794dfce364204f9507745ac6ce14623b054d5626118adc62b1d3250a8471",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/alopex-py-v0.8.17/alopex-0.8.17-cp38-abi3-macosx_11_0_arm64.whl"
+      },
+      {
+        "id": 869064969,
+        "name": "alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "size": 13453717,
+        "state": "uploaded",
+        "digest": "sha256:eab45809637ec95a066b5b81886463689a195e9cbbbcf549fe46ac1a30c4aa35",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/alopex-py-v0.8.17/alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+      },
+      {
+        "id": 869065063,
+        "name": "alopex-0.8.17-cp38-abi3-win_amd64.whl",
+        "size": 12904254,
+        "state": "uploaded",
+        "digest": "sha256:3d05186ecfe2e5562a45b1603f47872aba51841e82faf518652287655501f7a4",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/alopex-py-v0.8.17/alopex-0.8.17-cp38-abi3-win_amd64.whl"
+      },
+      {
+        "id": 869065196,
+        "name": "alopex-0.8.17.tar.gz",
+        "size": 2164908,
+        "state": "uploaded",
+        "digest": "sha256:caa28564a8ae85e6e9482d26ce861e10eadf341c77d610739171920ed2cdcb08",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/alopex-py-v0.8.17/alopex-0.8.17.tar.gz"
+      },
+      {
+        "id": 869065258,
+        "name": "alopex-fts-japanese-0.8.17-aarch64-apple-darwin.tar.gz",
+        "size": 11580131,
+        "state": "uploaded",
+        "digest": "sha256:f4331bf8ba7ed5cb423e417df43d289de404b085d453bb402d4dbe95a31bbcef",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/alopex-py-v0.8.17/alopex-fts-japanese-0.8.17-aarch64-apple-darwin.tar.gz"
+      },
+      {
+        "id": 869065350,
+        "name": "alopex-fts-japanese-0.8.17-x86_64-pc-windows-msvc.tar.gz",
+        "size": 11495038,
+        "state": "uploaded",
+        "digest": "sha256:cc0f89e33d1a47da50dd6210730efae25cf63936a76f3b4c4892e1d78801b393",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/alopex-py-v0.8.17/alopex-fts-japanese-0.8.17-x86_64-pc-windows-msvc.tar.gz"
+      },
+      {
+        "id": 869065442,
+        "name": "alopex-fts-japanese-0.8.17-x86_64-unknown-linux-gnu.tar.gz",
+        "size": 11979690,
+        "state": "uploaded",
+        "digest": "sha256:4e436b1966e43d09e0d1471fa4f7c6f5baf8c9e009a700c9284e7aa380ba8084",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/alopex-py-v0.8.17/alopex-fts-japanese-0.8.17-x86_64-unknown-linux-gnu.tar.gz"
+      }
+    ]
+  },
+  "latest": {
+    "id": 479249584,
+    "tag_name": "v0.8.17",
+    "html_url": "https://github.com/alopex-db/alopex/releases/tag/v0.8.17",
+    "published_at": "2026-12-12T07:18:21Z",
+    "assets": [
+      {
+        "id": 869060198,
+        "name": "after.jsonl",
+        "size": 478,
+        "state": "uploaded",
+        "digest": "sha256:5179366adceb27c78e95152ae4f81d18a5691a1ee3f7697454df2fa10fba4335",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/after.jsonl"
+      },
+      {
+        "id": 869060298,
+        "name": "alopex-0.8.17-cp38-abi3-macosx_11_0_arm64.whl",
+        "size": 11492151,
+        "state": "uploaded",
+        "digest": "sha256:b9aa794dfce364204f9507745ac6ce14623b054d5626118adc62b1d3250a8471",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-0.8.17-cp38-abi3-macosx_11_0_arm64.whl"
+      },
+      {
+        "id": 869060396,
+        "name": "alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+        "size": 13453717,
+        "state": "uploaded",
+        "digest": "sha256:eab45809637ec95a066b5b81886463689a195e9cbbbcf549fe46ac1a30c4aa35",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+      },
+      {
+        "id": 869060498,
+        "name": "alopex-0.8.17-cp38-abi3-win_amd64.whl",
+        "size": 12904254,
+        "state": "uploaded",
+        "digest": "sha256:3d05186ecfe2e5562a45b1603f47872aba51841e82faf518652287655501f7a4",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-0.8.17-cp38-abi3-win_amd64.whl"
+      },
+      {
+        "id": 869060584,
+        "name": "alopex-0.8.17.tar.gz",
+        "size": 2164908,
+        "state": "uploaded",
+        "digest": "sha256:caa28564a8ae85e6e9482d26ce861e10eadf341c77d610739171920ed2cdcb08",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-0.8.17.tar.gz"
+      },
+      {
+        "id": 869060690,
+        "name": "alopex-cli-0.8.17.crate",
+        "size": 212917,
+        "state": "uploaded",
+        "digest": "sha256:c45f98573b2810dd5c3de0173318effa316d94d75e5e91911fd8e87160d86164",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-cli-0.8.17.crate"
+      },
+      {
+        "id": 869060788,
+        "name": "alopex-cli-publish-metadata.json",
+        "size": 14363,
+        "state": "uploaded",
+        "digest": "sha256:9a897f6867e951a0bff6db46df79b682566f351848dde8c590f7470f0c0b59fa",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-cli-publish-metadata.json"
+      },
+      {
+        "id": 869060853,
+        "name": "alopex-cluster-0.8.17.crate",
+        "size": 91165,
+        "state": "uploaded",
+        "digest": "sha256:02c043c246996ecf4b2d9d122e9d53d7ae1a480554a551f76292bac5ccc2d330",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-cluster-0.8.17.crate"
+      },
+      {
+        "id": 869060928,
+        "name": "alopex-cluster-publish-metadata.json",
+        "size": 2648,
+        "state": "uploaded",
+        "digest": "sha256:9e7a9daa575818d35b186f7acfd77197d2f4919c8cc167dcdc6f7a3a108bce0e",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-cluster-publish-metadata.json"
+      },
+      {
+        "id": 869060970,
+        "name": "alopex-core-0.8.17.crate",
+        "size": 568967,
+        "state": "uploaded",
+        "digest": "sha256:fd8f143d8fa39bb01e32899f3a52ef04d06cec4323ddee0e8c7f08027bb3bd37",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-core-0.8.17.crate"
+      },
+      {
+        "id": 869061046,
+        "name": "alopex-core-publish-metadata.json",
+        "size": 12736,
+        "state": "uploaded",
+        "digest": "sha256:deb7eb28beb94e781b79a5dd4b2c5b1b641e6abbc4282b8aec00c2c97b99d7ce",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-core-publish-metadata.json"
+      },
+      {
+        "id": 869061101,
+        "name": "alopex-dataframe-0.8.17.crate",
+        "size": 98118,
+        "state": "uploaded",
+        "digest": "sha256:9df402118257aa0d23c591e0924e965b58c3fa77556fd244a3f903c28a55e7bc",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-dataframe-0.8.17.crate"
+      },
+      {
+        "id": 869061160,
+        "name": "alopex-dataframe-publish-metadata.json",
+        "size": 2658,
+        "state": "uploaded",
+        "digest": "sha256:6f3b4277aecbcc680e72eb7f23b39e2fb6c1c20af491b144a79aaaeb3ffa21fa",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-dataframe-publish-metadata.json"
+      },
+      {
+        "id": 869061241,
+        "name": "alopex-embedded-0.8.17.crate",
+        "size": 231129,
+        "state": "uploaded",
+        "digest": "sha256:607e40360492902b18ecf69c277209b058f4f3b413fe47a499ee0e7f6fa42b8e",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-embedded-0.8.17.crate"
+      },
+      {
+        "id": 869061317,
+        "name": "alopex-embedded-publish-metadata.json",
+        "size": 4967,
+        "state": "uploaded",
+        "digest": "sha256:58a5039e9eb33f47179c3dd22f92a7538f0b9f45c08619acdf0f8e339f559627",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-embedded-publish-metadata.json"
+      },
+      {
+        "id": 869061364,
+        "name": "alopex-fts-japanese-0.8.17-aarch64-apple-darwin.tar.gz",
+        "size": 11580131,
+        "state": "uploaded",
+        "digest": "sha256:f4331bf8ba7ed5cb423e417df43d289de404b085d453bb402d4dbe95a31bbcef",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-fts-japanese-0.8.17-aarch64-apple-darwin.tar.gz"
+      },
+      {
+        "id": 869061443,
+        "name": "alopex-fts-japanese-0.8.17-x86_64-pc-windows-msvc.tar.gz",
+        "size": 11495038,
+        "state": "uploaded",
+        "digest": "sha256:cc0f89e33d1a47da50dd6210730efae25cf63936a76f3b4c4892e1d78801b393",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-fts-japanese-0.8.17-x86_64-pc-windows-msvc.tar.gz"
+      },
+      {
+        "id": 869061523,
+        "name": "alopex-fts-japanese-0.8.17-x86_64-unknown-linux-gnu.tar.gz",
+        "size": 11979690,
+        "state": "uploaded",
+        "digest": "sha256:4e436b1966e43d09e0d1471fa4f7c6f5baf8c9e009a700c9284e7aa380ba8084",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-fts-japanese-0.8.17-x86_64-unknown-linux-gnu.tar.gz"
+      },
+      {
+        "id": 869061623,
+        "name": "alopex-linux-x86_64",
+        "size": 38246904,
+        "state": "uploaded",
+        "digest": "sha256:981d9b82fd29c3e782a3111a46fcb5eab6984b9c8da2f0e6e23b1fcfc2e3a12b",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-linux-x86_64"
+      },
+      {
+        "id": 869061772,
+        "name": "alopex-macos-aarch64",
+        "size": 30169192,
+        "state": "uploaded",
+        "digest": "sha256:6bbe3927bcebc852668de819632f2063018c9dcf31c235db92cc79d5207194cf",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-macos-aarch64"
+      },
+      {
+        "id": 869061944,
+        "name": "alopex-parser-v0.8.17-contract-0.28.0-aarch64-apple-darwin.json",
+        "size": 3155,
+        "state": "uploaded",
+        "digest": "sha256:63b067b6e9b4bc72c326a0f0ea6ad543824c40d7adb700cd324cefcb0186440c",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-parser-v0.8.17-contract-0.28.0-aarch64-apple-darwin.json"
+      },
+      {
+        "id": 869061983,
+        "name": "alopex-parser-v0.8.17-contract-0.28.0-aarch64-apple-darwin.tar.gz",
+        "size": 452773,
+        "state": "uploaded",
+        "digest": "sha256:f035e3f126c01b578980fa9ba5b84d102553c5d115712ea1e1bddec724d0e422",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-parser-v0.8.17-contract-0.28.0-aarch64-apple-darwin.tar.gz"
+      },
+      {
+        "id": 869062076,
+        "name": "alopex-parser-v0.8.17-contract-0.28.0-x86_64-pc-windows-msvc.json",
+        "size": 3205,
+        "state": "uploaded",
+        "digest": "sha256:cba518a8e79cf2b2159cc7aa77e8bfb92e2ba40bca02dcd721072fd56c63df06",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-parser-v0.8.17-contract-0.28.0-x86_64-pc-windows-msvc.json"
+      },
+      {
+        "id": 869062129,
+        "name": "alopex-parser-v0.8.17-contract-0.28.0-x86_64-pc-windows-msvc.tar.gz",
+        "size": 771991,
+        "state": "uploaded",
+        "digest": "sha256:93e68dc0a94cce45b555e8074e49217cef0e57dc5b5b27cb208f72f125c353ed",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-parser-v0.8.17-contract-0.28.0-x86_64-pc-windows-msvc.tar.gz"
+      },
+      {
+        "id": 869062190,
+        "name": "alopex-parser-v0.8.17-contract-0.28.0-x86_64-unknown-linux-gnu.json",
+        "size": 3167,
+        "state": "uploaded",
+        "digest": "sha256:936aca4993ecf4a2d87dc8e45499071f2489b63700cd03001cc5490b4e30d350",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-parser-v0.8.17-contract-0.28.0-x86_64-unknown-linux-gnu.json"
+      },
+      {
+        "id": 869062242,
+        "name": "alopex-parser-v0.8.17-contract-0.28.0-x86_64-unknown-linux-gnu.tar.gz",
+        "size": 619958,
+        "state": "uploaded",
+        "digest": "sha256:d652ff8d1d6f77780138447ccca5928cdb5ba4fa063e5df47c22489280f4eff7",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-parser-v0.8.17-contract-0.28.0-x86_64-unknown-linux-gnu.tar.gz"
+      },
+      {
+        "id": 869062288,
+        "name": "alopex-server-0.8.17.crate",
+        "size": 194619,
+        "state": "uploaded",
+        "digest": "sha256:8251ccbd9b1d0d49cf22154dd08c627fb651e3585a619496db4cd64ddaef486b",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-server-0.8.17.crate"
+      },
+      {
+        "id": 869062338,
+        "name": "alopex-server-publish-metadata.json",
+        "size": 12815,
+        "state": "uploaded",
+        "digest": "sha256:96ecb5d2773ec011b2f72ad30257b5f6941153002b3240b96f8db334bb8a859a",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-server-publish-metadata.json"
+      },
+      {
+        "id": 869062408,
+        "name": "alopex-sql-0.8.17.crate",
+        "size": 2936208,
+        "state": "uploaded",
+        "digest": "sha256:c62f54ac690813167c93f3437973951cd43c851969cabe558fb417d8bb3f3c79",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-sql-0.8.17.crate"
+      },
+      {
+        "id": 869062478,
+        "name": "alopex-sql-publish-metadata.json",
+        "size": 19476,
+        "state": "uploaded",
+        "digest": "sha256:45aba3f10d1cebbd3b1d024dc034af1e6153d5e68531e20c9aa2bc7c3b3c37f4",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-sql-publish-metadata.json"
+      },
+      {
+        "id": 869062509,
+        "name": "alopex-windows-x86_64.exe",
+        "size": 43292160,
+        "state": "uploaded",
+        "digest": "sha256:822d7997ff275f3045e70a6d91115fea82105a1b91d5eaa4799abe6310e03654",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/alopex-windows-x86_64.exe"
+      },
+      {
+        "id": 869062635,
+        "name": "before.jsonl",
+        "size": 331,
+        "state": "uploaded",
+        "digest": "sha256:9ee1caa6476d7aad9270cdddfa03c52adacd3d8906bdd8a57951f1011ba5ba85",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/before.jsonl"
+      },
+      {
+        "id": 869062675,
+        "name": "candidate-manifest-v0.8.17.json",
+        "size": 6518,
+        "state": "uploaded",
+        "digest": "sha256:8f85aff515e22807b3fafb0ab32ebb23876bc294816ffa6eb4f7a5ae5b5a2314",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/candidate-manifest-v0.8.17.json"
+      },
+      {
+        "id": 869062723,
+        "name": "cli.jsonl",
+        "size": 25441,
+        "state": "uploaded",
+        "digest": "sha256:03a939d634161b92169e5f7d4d9b98a0e8c4be58a65c7e17b0d91059e8031f78",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/cli.jsonl"
+      },
+      {
+        "id": 869062792,
+        "name": "parser-assets-v0.8.17.json",
+        "size": 968,
+        "state": "uploaded",
+        "digest": "sha256:b9750781989f379593ce7bb80dad7d29ed5930749aaec72799b8b9d5d56c4f7c",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/parser-assets-v0.8.17.json"
+      },
+      {
+        "id": 869062850,
+        "name": "parser-vendor-manifest-v0.8.17.json",
+        "size": 7218,
+        "state": "uploaded",
+        "digest": "sha256:3d7159a2849a888a1d6a51ed935f6e2bfb6cbe5d4e64ebd417c903085d06a9bc",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/parser-vendor-manifest-v0.8.17.json"
+      },
+      {
+        "id": 869062909,
+        "name": "parser.jsonl",
+        "size": 1492,
+        "state": "uploaded",
+        "digest": "sha256:e053121da09296c1992d44a3236587a19d692a11eca849ef1fffe346fe34911a",
+        "browser_download_url": "https://github.com/alopex-db/alopex/releases/download/v0.8.17/parser.jsonl"
+      }
+    ]
+  },
+  "intel_cli": {
+    "required": false,
+    "status": "unavailable"
+  }
+}

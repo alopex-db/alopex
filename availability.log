@@ -1,0 +1,11 @@
+Collecting alopex==0.8.17
+  Downloading alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (18 kB)
+Downloading alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (13.5 MB)
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 13.5/13.5 MB 14.4 MB/s eta 0:00:00
+Saved /home/runner/work/_temp/pypi-readiness-v0.8.17/alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+Successfully downloaded alopex
+Looking in links: /home/runner/work/_temp/pypi-readiness-v0.8.17
+Processing /home/runner/work/_temp/pypi-readiness-v0.8.17/alopex-0.8.17-cp38-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+Installing collected packages: alopex
+Successfully installed alopex-0.8.17
+0.8.17
