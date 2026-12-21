@@ -37,7 +37,8 @@ jobs:
           [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]
           [[ "${PR_BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]
           [[ "${PR_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$(git rev-parse HEAD)" == "${PR_BASE_SHA}" ]]
+          [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
+          git cat-file -e "${PR_BASE_SHA}^{commit}"
           git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
           [[ "$(git rev-parse FETCH_HEAD)" == "${PR_HEAD_SHA}" ]]
           security="$(python3 - <<'PY'
