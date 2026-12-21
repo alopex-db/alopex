@@ -9,8 +9,8 @@ use alopex_cli::tui::{is_tty, TuiApp};
 use alopex_cli::ui::mode::UiMode;
 use alopex_embedded::Database;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::backend::TestBackend;
-use ratatui::Terminal;
+use ratatui_core::backend::TestBackend;
+use ratatui_core::terminal::Terminal;
 
 fn sample_columns() -> Vec<Column> {
     vec![
@@ -36,16 +36,45 @@ fn batch_mode() -> BatchMode {
 
 #[cfg_attr(not(feature = "lane_ci"), ignore)]
 #[test]
-fn tui_renders_without_panic() {
+fn tui_renders_results_status_and_selected_row_detail() {
     let columns = sample_columns();
     let rows = sample_rows();
     let mut app = TuiApp::new(columns, rows, "local", false);
-    let backend = TestBackend::new(80, 24);
+    let backend = TestBackend::new(100, 30);
     let mut terminal = Terminal::new(backend).expect("terminal");
 
     terminal.draw(|frame| app.draw(frame)).expect("draw");
-    let buffer = terminal.backend().buffer();
-    assert!(buffer.area.width > 0);
+    let screen = |terminal: &Terminal<TestBackend>| {
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content()
+            .chunks(buffer.area.width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let first = screen(&terminal);
+    for text in [
+        "Results",
+        "alpha",
+        "beta",
+        "Connection: local",
+        "Focus: Table",
+    ] {
+        assert!(first.contains(text), "missing {text:?} on initial screen");
+    }
+    for key in [KeyCode::Char('j'), KeyCode::Enter] {
+        app.handle_key(KeyEvent::new(key, KeyModifiers::NONE))
+            .unwrap();
+    }
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let detail = screen(&terminal);
+    assert!(detail.contains("Detail"));
+    assert!(detail.contains("\"name\": \"beta\""));
+    app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE))
+        .unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert!(screen(&terminal).contains("Help"));
 }
 
 #[cfg_attr(not(feature = "lane_ci"), ignore)]

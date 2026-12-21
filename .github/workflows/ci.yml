@@ -482,7 +482,7 @@ jobs:
             cargo metadata --locked --filter-platform x86_64-unknown-linux-gnu \
               --format-version 1 --manifest-path "crates/${crate}/fuzz/Cargo.toml" > /dev/null
           done
-      - name: Verify ignored rkyv advisory remains unreachable
+      - name: Verify rkyv remains unreachable
         shell: bash
         run: |
           set -euo pipefail
@@ -490,16 +490,13 @@ jobs:
           # Remove tree drawing prefixes so an indented reachable crate cannot evade the check.
           cargo tree --locked --workspace --all-features --target all --prefix none --format '{p}' > "${tree_file}"
           if grep -Eq '^rkyv v[0-9]' "${tree_file}"; then
-            echo "::error::rkyv is reachable; remove the RUSTSEC-2026-0235 exception and run the unignored audit"
+            echo "::error::rkyv is reachable; review the added serialization dependency"
             exit 1
           fi
       - name: Install pinned cargo-audit
         run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Run RustSec audit
-        # rust_decimal's `std` feature weakly forwards `rkyv?/std`, so Cargo.lock
-        # contains rkyv 0.7.46 even though no resolved target/feature path uses it.
-        # The exception applies only while every rkyv version is unreachable (#820).
-        run: cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0235
+        run: cargo audit --file Cargo.lock
 
   build:
     name: Build (${{ matrix.os }})

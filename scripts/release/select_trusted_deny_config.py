@@ -16,6 +16,7 @@ import argparse
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
@@ -82,6 +83,18 @@ def select_trusted_deny_bytes(
     return f"base:{base[:12]}", base_deny.read_bytes()
 
 
+def retire_resolved_width_skip(policy: bytes, lock: Path) -> bytes:
+    """Remove only the reviewed width exception after its package leaves the lock."""
+    with lock.open("rb") as source:
+        packages = tomllib.load(source)["package"]
+    if any(p["name"] == "unicode-width" and p["version"] == "0.1.14" for p in packages):
+        return policy
+
+    entry = (b'{ crate = "unicode-width@0.1.14", reason = "TUI test-stack convergence '
+             b'is tracked by #196; remove this exact exception after migration." },')
+    return b"".join(line for line in policy.splitlines(keepends=True) if line.strip() != entry)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path("."))
@@ -89,6 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head", required=True)
     parser.add_argument("--stable-releases", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--staged-lock", type=Path)
     args = parser.parse_args(argv)
 
     tags = [
@@ -102,6 +116,8 @@ def main(argv: list[str] | None = None) -> int:
         head=args.head,
         stable_tags=tags,
     )
+    if args.staged_lock is not None:
+        content = retire_resolved_width_skip(content, args.staged_lock)
     args.output.write_bytes(content)
     print(f"selected_trusted_deny_source={source}")
     return 0

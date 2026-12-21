@@ -132,6 +132,22 @@ pub(super) fn reduce(func: AggFunc, chunks: &[ArrayRef]) -> Result<ArrayRef> {
         .first()
         .ok_or_else(|| DataFrameError::invalid_operation("reduction requires input schema"))?
         .data_type();
+    if func == AggFunc::Implode {
+        let refs: Vec<_> = chunks.iter().map(|chunk| chunk.as_ref()).collect();
+        let values =
+            arrow::compute::concat(&refs).map_err(|source| DataFrameError::Arrow { source })?;
+        let length = i64::try_from(values.len())
+            .map_err(|_| DataFrameError::invalid_operation("list length exceeds i64"))?;
+        let offsets = arrow::buffer::OffsetBuffer::new(vec![0_i64, length].into());
+        let list = arrow::array::LargeListArray::try_new(
+            Arc::new(Field::new("item", dtype.clone(), true)),
+            offsets,
+            values,
+            None,
+        )
+        .map_err(|source| DataFrameError::Arrow { source })?;
+        return Ok(Arc::new(list));
+    }
     if matches!(func, AggFunc::Min | AggFunc::Max) {
         return extreme(dtype, chunks, func);
     }
@@ -230,9 +246,15 @@ mod tests {
             col("x").count().alias("n"),
             col("x").min().alias("lo"),
             col("x").max().alias("hi"),
+            col("x").implode().alias("items"),
         ];
         let output = reduce_projection(&input, &expressions).unwrap();
         assert_eq!(output.num_rows(), 1);
+        let values = output.column(5).as_list::<i64>().value(0);
+        assert_eq!(
+            values.as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![Some(2), None, Some(6)])
+        );
         assert_eq!(output.column(3).as_primitive::<Int64Type>().value(0), 2);
         assert_eq!(output.column(4).as_primitive::<Int64Type>().value(0), 6);
         assert_eq!(output.column(0).as_primitive::<Int64Type>().value(0), 8);

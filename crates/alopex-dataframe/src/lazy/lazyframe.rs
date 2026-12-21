@@ -215,8 +215,18 @@ impl LazyFrame {
 
     /// Explode one `List<Utf8>` column into multiple rows.
     pub fn explode(self, column: impl Into<String>) -> Self {
+        self.explode_with_options(column, crate::ExplodeOptions::default())
+    }
+
+    /// Explode a list column using the specified empty and null row policies.
+    pub fn explode_with_options(
+        self,
+        column: impl Into<String>,
+        options: crate::ExplodeOptions,
+    ) -> Self {
         Self {
             plan: LogicalPlan::Explode {
+                options,
                 input: Box::new(self.plan),
                 column: column.into(),
             },

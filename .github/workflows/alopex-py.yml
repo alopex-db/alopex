@@ -502,7 +502,16 @@ jobs:
         run: |
           python scripts/reference_tests/polars_public_inventory.py \
             docs/parity/polars-v1.43.2.json
-          pytest crates/alopex-py/tests/test_polars_1432_reference.py
+          python -c "import polars; assert polars.__version__ == '1.43.2'"
+          pytest crates/alopex-py/tests/test_polars_1432_reference.py crates/alopex-py/tests/test_dataframe_eager_join.py
+      - name: Compare all 149 common Polars operations
+        if: matrix.polars == '1.43.2'
+        run: |
+          python scripts/reference_tests/polars_common_v0816.py \
+            --subject-version "$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')" \
+            --subject-commit "$(git rev-parse HEAD)" \
+            --output "$RUNNER_TEMP/polars-common" --data "$RUNNER_TEMP/polars-fixtures" \
+            --qualification-report "$RUNNER_TEMP/polars-verdict.json"
       - name: Run exact Polars reference differential
         if: matrix.polars == '1.43.2'
         env:

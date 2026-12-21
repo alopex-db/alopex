@@ -88,34 +88,7 @@ pub fn read_csv_with_schema_overrides(
     let file = File::open(path).map_err(|source| DataFrameError::io_with_path(source, path))?;
     let mut reader = BufReader::new(file);
 
-    let mut format = Format::default()
-        .with_header(options.has_header)
-        .with_delimiter(options.delimiter);
-
-    if let Some(quote_char) = options.quote_char {
-        format = format.with_quote(quote_char);
-    }
-
-    if !options.null_values.is_empty() {
-        let pattern = options
-            .null_values
-            .iter()
-            .map(|s| {
-                if s.is_empty() {
-                    regex::escape("\0")
-                } else if s.starts_with('\0') {
-                    regex::escape(&format!("\0{s}"))
-                } else {
-                    regex::escape(s)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("|");
-        let regex = Regex::new(&format!("^(?:|{pattern})$")).map_err(|e| {
-            DataFrameError::configuration("null_values", format!("invalid regex: {e}"))
-        })?;
-        format = format.with_null_regex(regex);
-    }
+    let format = csv_format(options, options.has_header)?;
 
     let encoded = |r| {
         TextFields::new(
@@ -190,6 +163,38 @@ pub fn read_csv_with_schema_overrides(
     }
 
     Ok(df)
+}
+
+pub(super) fn csv_format(options: &CsvReadOptions, has_header: bool) -> Result<Format> {
+    let mut format = Format::default()
+        .with_header(has_header)
+        .with_delimiter(options.delimiter);
+
+    if let Some(quote_char) = options.quote_char {
+        format = format.with_quote(quote_char);
+    }
+
+    if !options.null_values.is_empty() {
+        let pattern = options
+            .null_values
+            .iter()
+            .map(|s| {
+                if s.is_empty() {
+                    regex::escape("\0")
+                } else if s.starts_with('\0') {
+                    regex::escape(&format!("\0{s}"))
+                } else {
+                    regex::escape(s)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        let regex = Regex::new(&format!("^(?:|{pattern})$")).map_err(|e| {
+            DataFrameError::configuration("null_values", format!("invalid regex: {e}"))
+        })?;
+        format = format.with_null_regex(regex);
+    }
+    Ok(format)
 }
 
 fn validate_csv_read_options(options: &CsvReadOptions) -> Result<()> {

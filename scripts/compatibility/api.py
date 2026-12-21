@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import argparse
+from functools import wraps
 import hashlib
 import os
 import importlib
@@ -221,12 +222,81 @@ def compare_surfaces(old, new):
     return errors
 
 
+OPTIONS_NODE = (
+    "crates/alopex-py/tests/test_polars_1432_reference.py::"
+    "test_polars_1432_unsupported_options_are_explicitly_rejected"
+)
+# pytest collects the baseline after the candidate expectation patches are applied.
+OPTIONS_SOURCE_SHA256 = "4f10321d92f6ffaca1c4c4f93fbab3243c2cfcfb15786fa0f3d8e13c831d86b1"
+
+
+def verify_candidate_options():
+    """Replay each original input after the bundled historical test stops early."""
+    import alopex as ap
+    import polars as pl
+    import pytest
+
+    supported = []
+    frame = ap.DataFrame({"a": [1, 2]})
+
+    def horizontal(api):
+        return api.concat([api.DataFrame({"a": [1, 2]})], how="horizontal")
+
+    for name, operation in [
+        ("nonstrict_mapping", lambda api: api.DataFrame({"a": [1]}, strict=False)),
+        ("horizontal_concat", horizontal),
+    ]:
+        try:
+            actual = operation(ap)
+        except NotImplementedError:
+            continue
+        expected = operation(pl)
+        assert actual.to_dict(as_series=False) == expected.to_dict(as_series=False)
+        assert [(key, str(t)) for key, t in actual.schema.items()] == [
+            (key, str(t)) for key, t in expected.schema.items()
+        ]
+        supported.append(name)
+    with pytest.raises(NotImplementedError):
+        frame.explode("a", keep_nulls=False)
+    with pytest.raises(NotImplementedError):
+        ap.lit(1, dtype="int64")
+    with pytest.raises(NotImplementedError):
+        frame.lazy().collect(background=True)
+    with pytest.raises(NotImplementedError):
+        frame.lazy().collect_batches(lazy=True)
+    assert supported
+    return supported
+
+
 class ReplayPlugin:
-    def __init__(self):
+    def __init__(self, candidate=False):
+        self.candidate = candidate
+        self.capability_transitions = {}
         self.items = {}
         self.collected = []
         self.collection_errors = []
         self.deselected = []
+
+    def pytest_collection_modifyitems(self, items):
+        import pytest
+
+        for item in items:
+            if not self.candidate or item.nodeid != OPTIONS_NODE:
+                continue
+            historical = item.obj
+            source = inspect.getsource(historical).strip()
+            assert hashlib.sha256(source.encode()).hexdigest() == OPTIONS_SOURCE_SHA256
+
+            @wraps(historical)
+            def replay_options():
+                try:
+                    historical()
+                except pytest.fail.Exception as error:
+                    if str(error) != "DID NOT RAISE NotImplementedError":
+                        raise
+                    self.capability_transitions[OPTIONS_NODE] = verify_candidate_options()
+
+            item.obj = replay_options
 
     def pytest_collection_finish(self, session):
         self.collected = [item.nodeid for item in session.items]
@@ -304,7 +374,7 @@ def replay(source, report, *, candidate=False):
         raise RuntimeError(
             "local HTTP test stubs require loopback bind permission"
         ) from error
-    plugin = ReplayPlugin()
+    plugin = ReplayPlugin(candidate)
     arguments = [
         "-q",
         "--tb=short",
@@ -332,6 +402,7 @@ def replay(source, report, *, candidate=False):
         "version": version("alopex"),
         "exit_code": code,
         "candidate_expectations_sha256": expectations_sha,
+        "capability_transitions": plugin.capability_transitions,
         "collected": plugin.collected,
         "deselected": list(CONFIG["test_replacements"]),
         "excluded_cases": CONFIG["excluded_cases"],
@@ -409,6 +480,7 @@ def compare_reports(old, new):
         "baseline_passed": sum(
             outcome(old["tests"][n]) == "passed" for n in old["collected"]
         ),
+        "capability_transitions": new.get("capability_transitions", {}),
         "candidate_passed": sum(
             outcome(new["tests"][n]) == "passed" for n in new["collected"]
         ),

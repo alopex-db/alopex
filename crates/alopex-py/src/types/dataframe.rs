@@ -3,10 +3,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-use alopex_dataframe::expr::Scalar;
+use alopex_dataframe::expr::{ExprFunction, Operator, Scalar};
 use alopex_dataframe::{
-    col, concat as dataframe_concat, concat_str as dataframe_concat_str, lit,
-    ConcatStrNullBehavior, DataFrame, DataFrameStream, Expr, LazyFrame, Series, StreamOptions,
+    col, concat_str as dataframe_concat_str, lit, ConcatStrNullBehavior, DataFrame,
+    DataFrameStream, Expr, LazyFrame, Series, StreamOptions,
 };
 use arrow::array::{
     Array, ArrayRef, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array,
@@ -53,6 +53,15 @@ impl PyDataFrame {
 
     pub(crate) fn with_control(inner: DataFrame, control: Arc<DatabaseControl>) -> Self {
         Self { inner, control }
+    }
+
+    fn project_columns(&self, expressions: Vec<Expr>) -> PyResult<Self> {
+        let frame = if expressions.is_empty() {
+            DataFrame::empty()
+        } else {
+            self.inner.select(expressions).map_err(dataframe_err)?
+        };
+        Ok(Self::with_control(frame, self.control.clone()))
     }
 
     fn ensure_access(&self) -> PyResult<()> {
@@ -576,6 +585,72 @@ impl PyDataFrame {
             .map_err(dataframe_err)
     }
 
+    #[pyo3(signature = (*columns, strict=true))]
+    fn drop(&self, columns: &Bound<'_, PyTuple>, strict: bool) -> PyResult<Self> {
+        self.ensure_access()?;
+        let schema = self.inner.schema();
+        let mut omitted = std::collections::HashSet::new();
+        for column in columns.iter() {
+            if let Ok(name) = column.extract::<String>() {
+                omitted.insert(name);
+            } else {
+                for value in column.try_iter()? {
+                    omitted.insert(value?.extract::<String>()?);
+                }
+            }
+        }
+        if strict {
+            for name in &omitted {
+                schema
+                    .field_with_name(name)
+                    .map_err(|_| PyValueError::new_err(format!("column not found: {name}")))?;
+            }
+        }
+        let expressions = schema
+            .fields()
+            .iter()
+            .filter(|f| !omitted.contains(f.name()))
+            .map(|f| col(f.name()))
+            .collect();
+        self.project_columns(expressions)
+    }
+
+    #[pyo3(signature = (mapping, *, strict=true))]
+    fn rename(&self, mapping: &Bound<'_, PyAny>, strict: bool) -> PyResult<Self> {
+        self.ensure_access()?;
+        let schema = self.inner.schema();
+        let mut expressions = Vec::with_capacity(schema.fields().len());
+        let mut names = std::collections::HashSet::new();
+        let replacements = if mapping.is_callable() {
+            None
+        } else {
+            Some(mapping.extract::<std::collections::BTreeMap<String, String>>()?)
+        };
+        if strict {
+            if let Some(map) = &replacements {
+                for source in map.keys() {
+                    schema.field_with_name(source).map_err(|_| {
+                        PyValueError::new_err(format!("column not found: {source}"))
+                    })?;
+                }
+            }
+        }
+        for field in schema.fields() {
+            let source = field.name();
+            let target = match &replacements {
+                Some(map) => map.get(source).unwrap_or(source).clone(),
+                None => mapping.call1((source,))?.extract::<String>()?,
+            };
+            if !names.insert(target.clone()) {
+                return Err(PyValueError::new_err(format!(
+                    "duplicate column name: {target}"
+                )));
+            }
+            expressions.push(col(source).alias(target));
+        }
+        self.project_columns(expressions)
+    }
+
     /// Return the row and column counts in Polars order.
     #[getter]
     fn shape(&self) -> PyResult<(usize, usize)> {
@@ -715,13 +790,32 @@ impl PyDataFrame {
     ) -> PyResult<Self> {
         self.ensure_access()?;
         reject_non_default(!more_columns.is_empty(), "multiple explode columns")?;
-        reject_non_default(empty_as_null.is_some(), "empty_as_null")?;
-        reject_non_default(!keep_nulls, "keep_nulls=False")?;
         let column = columns.extract::<String>().map_err(|_| {
             PyNotImplementedError::new_err("explode currently supports one column name")
         })?;
+        if empty_as_null.is_some() || !keep_nulls {
+            // These options extend List<Utf8> only. Preserve the published
+            // unsupported-option exception for calls outside that input domain.
+            let schema = self.inner.schema();
+            let supports_options = schema.field_with_name(&column).is_ok_and(|field| {
+                matches!(field.data_type(), DataType::List(item) if item.data_type() == &DataType::Utf8)
+            });
+            if !supports_options {
+                reject_non_default(empty_as_null.is_some(), "empty_as_null")?;
+                reject_non_default(!keep_nulls, "keep_nulls=False")?;
+            }
+        }
         self.inner
-            .explode(&column)
+            .clone()
+            .lazy()
+            .explode_with_options(
+                column,
+                alopex_dataframe::ExplodeOptions {
+                    empty_as_null: empty_as_null.unwrap_or(true),
+                    keep_nulls,
+                },
+            )
+            .collect()
             .map(|frame| Self::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
     }
@@ -784,7 +878,7 @@ impl PyDataFrame {
         named_exprs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         self.ensure_access()?;
-        let expressions = expressions_from_args(exprs, named_exprs)?;
+        let expressions = projection_expressions_from_args(exprs, named_exprs)?;
         if expressions.is_empty() {
             return Ok(Self::with_control(DataFrame::empty(), self.control.clone()));
         }
@@ -802,7 +896,7 @@ impl PyDataFrame {
     ) -> PyResult<Self> {
         self.ensure_access()?;
         self.inner
-            .with_columns(expressions_from_args(exprs, named_exprs)?)
+            .with_columns(projection_expressions_from_args(exprs, named_exprs)?)
             .map(|frame| Self::with_control(frame, self.control.clone()))
             .map_err(dataframe_err)
     }
@@ -1191,6 +1285,13 @@ impl PyExpr {
         self.variadic_binary(others, Expr::or_)
     }
 
+    fn implode(&self) -> PyResult<Self> {
+        Ok(Self {
+            inner: self.clone_inner()?.implode(),
+            control: self.control.clone(),
+        })
+    }
+
     fn min(&self) -> PyResult<Self> {
         Ok(Self {
             inner: self.clone_inner()?.min(),
@@ -1520,7 +1621,7 @@ impl PyLazyFrame {
         named_exprs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         self.control.ensure_open()?;
-        let exprs = expressions_from_args(exprs, named_exprs)?;
+        let exprs = projection_expressions_from_args(exprs, named_exprs)?;
         Ok(Self::with_control(
             self.inner.clone().select(exprs),
             self.control.clone(),
@@ -1561,7 +1662,7 @@ impl PyLazyFrame {
         named_exprs: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         self.control.ensure_open()?;
-        let exprs = expressions_from_args(exprs, named_exprs)?;
+        let exprs = projection_expressions_from_args(exprs, named_exprs)?;
         Ok(Self::with_control(
             self.inner.clone().with_columns(exprs),
             self.control.clone(),
@@ -1786,7 +1887,7 @@ pub(crate) fn py_select(
             return Ok(PyDataFrame::with_control(frame, series.control.clone()));
         }
     }
-    let expressions = expressions_from_args(exprs, named_exprs)?;
+    let expressions = projection_expressions_from_args(exprs, named_exprs)?;
     if expressions.is_empty() {
         return Ok(PyDataFrame::new(DataFrame::empty()));
     }
@@ -1809,7 +1910,10 @@ pub(crate) fn py_concat(
     parallel: bool,
     strict: Option<bool>,
 ) -> PyResult<PyDataFrame> {
-    reject_non_default(how != "vertical", "non-vertical concat")?;
+    reject_non_default(
+        !matches!(how, "vertical" | "horizontal" | "diagonal"),
+        "concat strategy",
+    )?;
     reject_non_default(rechunk, "rechunk=True")?;
     reject_non_default(!parallel, "parallel=False")?;
     reject_non_default(strict.is_some(), "strict")?;
@@ -1833,9 +1937,13 @@ pub(crate) fn py_concat(
             Ok(input.inner.clone())
         })
         .collect::<PyResult<Vec<_>>>()?;
-    dataframe_concat(frames)
-        .map(|inner| PyDataFrame::with_control(inner, control))
-        .map_err(dataframe_err)
+    match how {
+        "horizontal" => DataFrame::concat_horizontal(frames),
+        "diagonal" => DataFrame::concat_diagonal(frames),
+        _ => DataFrame::concat_with_null_columns(frames),
+    }
+    .map(|inner| PyDataFrame::with_control(inner, control))
+    .map_err(dataframe_err)
 }
 
 /// Construct a Phase 3 row-wise string concatenation expression.
@@ -1861,7 +1969,7 @@ pub(crate) fn py_concat_str(
     }
     let control = Arc::new(DatabaseControl::new(ThreadMode::Multi));
     let null_behavior = if ignore_nulls {
-        ConcatStrNullBehavior::Ignore
+        ConcatStrNullBehavior::IgnoreWithEmpty
     } else {
         ConcatStrNullBehavior::Propagate
     };
@@ -2002,6 +2110,58 @@ fn expressions_from_args(
         }
     }
     Ok(expressions)
+}
+
+/// Projection outputs with Polars' materialized type for untyped Python integer literals.
+fn projection_expressions_from_args(
+    args: &Bound<'_, PyTuple>,
+    named: Option<&Bound<'_, PyDict>>,
+) -> PyResult<Vec<Expr>> {
+    Ok(expressions_from_args(args, named)?
+        .into_iter()
+        .map(materialize_dynamic_integer)
+        .collect())
+}
+
+/// Polars keeps an untyped integer literal, and +, - and * over only such literals, dynamic
+/// until projection. The exact value then materializes as Int32 when it fits and as Int64
+/// otherwise. Python `lit(value)` without a dtype is the only binding that produces a bare
+/// Int64 literal; `lit(value, dtype=...)` wraps it in a cast, which keeps its explicit type.
+/// Expressions that reference columns keep the column-driven result type.
+fn materialize_dynamic_integer(expression: Expr) -> Expr {
+    fn fold(expression: &Expr) -> Option<i64> {
+        match expression {
+            Expr::Literal(Scalar::Int64(value)) => Some(*value),
+            Expr::Alias { expr, .. } => fold(expr),
+            Expr::BinaryOp { left, op, right } => {
+                let (left, right) = (fold(left)?, fold(right)?);
+                match op {
+                    Operator::Add => left.checked_add(right),
+                    Operator::Sub => left.checked_sub(right),
+                    Operator::Mul => left.checked_mul(right),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    if fold(&expression).is_none_or(|value| i32::try_from(value).is_err()) {
+        return expression;
+    }
+    let int32 = |expr: Expr| Expr::Function {
+        input: Box::new(expr),
+        function: ExprFunction::Cast {
+            dtype: DataType::Int32,
+            strict: true,
+        },
+    };
+    match expression {
+        Expr::Alias { expr, name } => Expr::Alias {
+            expr: Box::new(int32(*expr)),
+            name,
+        },
+        expression => int32(expression),
+    }
 }
 
 fn py_scalar(value: &Bound<'_, PyAny>) -> PyResult<Scalar> {
@@ -2805,7 +2965,6 @@ fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
         "bool" | "boolean" => Ok(ColumnKind::Boolean),
         "utf8" | "str" | "string" => Ok(ColumnKind::Utf8),
         "int64" | "int" => Ok(ColumnKind::Int64),
-        "date" => Ok(ColumnKind::Date),
         "timestamp_micros" | "datetime" => Ok(ColumnKind::Timestamp(TimeUnit::Microsecond, None)),
         "list_utf8" | "list[str]" | "list" => Ok(ColumnKind::ListUtf8),
         "null" => Ok(ColumnKind::Null),
@@ -2813,6 +2972,7 @@ fn column_kind(value: &Bound<'_, PyAny>, name: &str) -> PyResult<ColumnKind> {
         "int32" => Ok(ColumnKind::Int32),
         "uint32" => Ok(ColumnKind::UInt32),
         "uint64" => Ok(ColumnKind::UInt64),
+        "date" => Ok(ColumnKind::Date),
         other => Err(PyValueError::new_err(format!(
             "unsupported DataFrame schema for column '{name}': {other}"
         ))),
@@ -3066,6 +3226,17 @@ fn array_to_py_list(py: Python<'_>, array: &ArrayRef) -> PyResult<Py<PyList>> {
                 .unbind())
         }
         DataType::Timestamp(unit, zone) => timestamp_array_to_py(py, array, unit, zone.as_deref()),
+        DataType::LargeList(_) => {
+            let array = downcast_array::<arrow::array::LargeListArray>(array, "LargeListArray")?;
+            let values = PyList::empty(py);
+            for item in array.iter() {
+                match item {
+                    Some(child) => values.append(array_to_py_list(py, &child)?)?,
+                    None => values.append(py.None())?,
+                }
+            }
+            Ok(values.unbind())
+        }
         DataType::List(field) if field.data_type() == &DataType::Utf8 => {
             list_utf8_array_to_py(py, array)
         }
@@ -3211,7 +3382,9 @@ pub(super) fn dataframe_err(err: alopex_dataframe::DataFrameError) -> PyErr {
         alopex_dataframe::DataFrameError::InvalidOperation { .. } => {
             error::invalid_operation_err(err)
         }
-        _ => error::to_py_err(err),
+        alopex_dataframe::DataFrameError::SchemaMismatch { .. }
+        | alopex_dataframe::DataFrameError::TypeMismatch { .. } => error::schema_error(err),
+        other => error::to_py_err(other),
     }
 }
 

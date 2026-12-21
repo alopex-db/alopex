@@ -48,7 +48,9 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 tokio = { workspace = true }
 futures-util = "0.3"
-ratatui = "0.29"
+ratatui-core = { package = "ruxex-ratatui-core", version = "=0.1.2", features = ["std", "layout-cache", "underline-color"] }
+ratatui-widgets = { package = "ruxex-ratatui-widgets", version = "=0.3.2", default-features = false, features = ["std"] }
+ratatui-crossterm = { package = "ruxex-ratatui-crossterm", version = "=0.1.2", default-features = false, features = ["crossterm_0_28", "underline-color"] }
 crossterm = "0.28"
 regex = "1.11"
 serde_yaml = "0.9"
