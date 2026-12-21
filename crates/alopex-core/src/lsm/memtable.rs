@@ -134,6 +134,11 @@ impl MemTable {
         ) -> Result<crate::kv::VisitFlow, crate::kv::VisitError>,
     ) -> Result<crate::kv::VisitFlow, crate::kv::VisitError> {
         use crate::kv::{VisitFlow, VisitSelection};
+        if imm.is_empty() {
+            if let VisitSelection::Range(start, end) = selection {
+                return self.visit_active_range(start, end, ts, visit);
+            }
+        }
         let active = self.data.read().expect("memtable lock poisoned");
         let start = match selection {
             VisitSelection::Point(k) | VisitSelection::Range(k, _) => k,
@@ -182,6 +187,49 @@ impl MemTable {
                 break;
             }
             after = Some(key);
+        }
+        Ok(VisitFlow::Continue(()))
+    }
+
+    /// One forward walk of the active memtable.
+    ///
+    /// Versions are newest-first. A timestamp above the snapshot is skipped
+    /// without consuming the user key, and the first visible version, including
+    /// a tombstone, hides every older version of that key.
+    fn visit_active_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        ts: u64,
+        mut visit: impl FnMut(
+            &[u8],
+            &MemTableEntry,
+        ) -> Result<crate::kv::VisitFlow, crate::kv::VisitError>,
+    ) -> Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        use crate::kv::VisitFlow;
+        if start >= end {
+            return Ok(VisitFlow::Continue(()));
+        }
+        let data = self.data.read().expect("memtable lock poisoned");
+        let mut previous = Vec::new();
+        let mut have_previous = false;
+        for (key, entry) in data.range((
+            Included(internal_key_prefix(start)),
+            Excluded(internal_key_prefix(end)),
+        )) {
+            let user_key = decode_user_key(key);
+            if have_previous && previous.as_slice() == user_key {
+                continue;
+            }
+            if entry.timestamp > ts {
+                continue;
+            }
+            previous.clear();
+            previous.extend_from_slice(user_key);
+            have_previous = true;
+            if visit(user_key, entry)?.is_break() {
+                return Ok(VisitFlow::Break(()));
+            }
         }
         Ok(VisitFlow::Continue(()))
     }
@@ -449,6 +497,51 @@ impl MemTable {
             }
         }
         None
+    }
+
+    /// Collect up to `limit` visible live entries strictly after `after` in one ordered walk.
+    ///
+    /// This is the batched form of [`Self::next_visible_after`]: one lock acquisition and one
+    /// seek serve many rows, so long read-only cursors do not re-seek the ordered map per key.
+    /// Tombstoned keys are consumed without being returned.  The returned key is the last user
+    /// key examined (live or deleted); callers resume strictly after it.  `None` means the
+    /// range is exhausted.
+    pub fn visible_batch_after(
+        &self,
+        after: Option<&[u8]>,
+        start: &[u8],
+        end: Option<&[u8]>,
+        read_timestamp: u64,
+        limit: usize,
+        out: &mut Vec<(Key, Value)>,
+    ) -> Option<Key> {
+        let anchor = internal_key_prefix(after.unwrap_or(start));
+        let data = self.data.read().expect("memtable lock poisoned");
+        let mut resume: Option<Key> = None;
+        let mut examined: Option<&[u8]> = after;
+        for (internal_key, entry) in data.range((Included(anchor), Unbounded)) {
+            let user_key = decode_user_key(internal_key);
+            if examined.is_some_and(|last| user_key <= last) || user_key < start {
+                continue;
+            }
+            if end.is_some_and(|range_end| user_key >= range_end) {
+                break;
+            }
+            if entry.timestamp > read_timestamp {
+                continue;
+            }
+            // First version visible at `read_timestamp` is the newest one for this key; older
+            // versions of the same key are skipped by the `examined` comparison above.
+            examined = Some(user_key);
+            if let Some(value) = &entry.value {
+                if out.len() >= limit {
+                    break;
+                }
+                out.push((user_key.to_vec(), value.clone()));
+            }
+            resume = Some(user_key.to_vec());
+        }
+        resume
     }
 
     /// Convert this MemTable into an immutable snapshot.
@@ -890,6 +983,96 @@ mod tests {
 
         let e = mem.get(b"k", 20).unwrap();
         assert_eq!(e.value, None);
+    }
+
+    #[test]
+    fn empty_immutable_range_visit_matches_prefix_scan() {
+        let mem = MemTable::new();
+        mem.put(b"p:a".to_vec(), b"old".to_vec(), 10, 1);
+        mem.put(b"p:a".to_vec(), b"new".to_vec(), 30, 1);
+        mem.put(b"p:b".to_vec(), b"b".to_vec(), 15, 1);
+        mem.put(b"p:c".to_vec(), b"hidden".to_vec(), 5, 1);
+        mem.delete(b"p:c".to_vec(), 12, 1);
+        mem.put(b"p:d".to_vec(), b"future".to_vec(), 40, 1);
+        mem.put(b"q:z".to_vec(), b"no".to_vec(), 10, 1);
+
+        let imm = std::collections::VecDeque::new();
+        let end = next_prefix(b"p:").expect("prefix successor");
+        for read_ts in [11_u64, 20, 30, 40] {
+            let scanned: Vec<_> = mem
+                .scan_prefix(b"p:", read_ts)
+                .into_iter()
+                .filter_map(|(key, entry)| entry.value.map(|value| (key, value)))
+                .collect();
+            let mut visited = Vec::new();
+            let flow = mem
+                .visit_visible(
+                    &imm,
+                    crate::kv::VisitSelection::Range(b"p:", &end),
+                    read_ts,
+                    true,
+                    &mut |key, value| {
+                        visited.push((
+                            key.to_vec(),
+                            value.expect("tombstones stay hidden").to_vec(),
+                        ));
+                        Ok(crate::kv::VisitFlow::Continue(()))
+                    },
+                )
+                .expect("range visit");
+            assert!(flow.is_continue());
+            assert_eq!(visited, scanned, "read_ts {read_ts}");
+        }
+    }
+
+    #[test]
+    fn range_visit_with_immutable_keeps_the_newer_visible_version() {
+        let older = MemTable::new();
+        older.put(b"p:a".to_vec(), b"old".to_vec(), 10, 1);
+        let mut imm = std::collections::VecDeque::new();
+        imm.push_back(std::sync::Arc::new(older.freeze()));
+        let active = MemTable::new();
+        active.put(b"p:a".to_vec(), b"new".to_vec(), 20, 1);
+        active.put(b"p:b".to_vec(), b"b".to_vec(), 15, 1);
+        let end = next_prefix(b"p:").expect("prefix successor");
+
+        let mut at_12 = Vec::new();
+        let older_flow = active
+            .visit_visible(
+                &imm,
+                crate::kv::VisitSelection::Range(b"p:", &end),
+                12,
+                true,
+                &mut |key, value| {
+                    at_12.push((key.to_vec(), value.expect("value").to_vec()));
+                    Ok(crate::kv::VisitFlow::Continue(()))
+                },
+            )
+            .expect("older snapshot");
+        assert!(older_flow.is_continue());
+        assert_eq!(at_12, vec![(b"p:a".to_vec(), b"old".to_vec())]);
+
+        let mut at_20 = Vec::new();
+        let newer_flow = active
+            .visit_visible(
+                &imm,
+                crate::kv::VisitSelection::Range(b"p:", &end),
+                20,
+                true,
+                &mut |key, value| {
+                    at_20.push((key.to_vec(), value.expect("value").to_vec()));
+                    Ok(crate::kv::VisitFlow::Continue(()))
+                },
+            )
+            .expect("newer snapshot");
+        assert!(newer_flow.is_continue());
+        assert_eq!(
+            at_20,
+            vec![
+                (b"p:a".to_vec(), b"new".to_vec()),
+                (b"p:b".to_vec(), b"b".to_vec())
+            ]
+        );
     }
 
     #[test]

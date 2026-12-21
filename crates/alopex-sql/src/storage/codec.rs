@@ -318,6 +318,103 @@ impl RowCodec {
         Ok(values)
     }
 
+    /// True when column `index` is a non-null boolean equal to `expected`.
+    ///
+    /// Null and a different boolean are false. A non-boolean tag is corrupt.
+    /// Other columns are skipped without allocating their values.
+    pub(crate) fn boolean_column_equals(
+        bytes: &[u8],
+        index: usize,
+        expected: bool,
+    ) -> Result<bool> {
+        let (count, bitmap, mut payload) = split_row(bytes)?;
+        if index >= count {
+            return Err(StorageError::CorruptedData {
+                reason: "boolean column index past the row".into(),
+            });
+        }
+        for column in 0..count {
+            if null_at(bitmap, column) {
+                if column == index {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if column == index {
+                let tag = take_storage(&mut payload, 1)?[0];
+                if tag != 0x07 {
+                    return Err(StorageError::CorruptedData {
+                        reason: "boolean filter column is not a boolean".into(),
+                    });
+                }
+                return match take_storage(&mut payload, 1)?[0] {
+                    0 => Ok(!expected),
+                    1 => Ok(expected),
+                    _ => Err(StorageError::CorruptedData {
+                        reason: "invalid boolean value".into(),
+                    }),
+                };
+            }
+            Capacity(0)
+                .value(&mut payload, 0)
+                .map_err(storage_from_admit)?;
+        }
+        Err(StorageError::CorruptedData {
+            reason: "boolean column was not in the row".into(),
+        })
+    }
+
+    /// Decode only `ordinals`, in that order. Unselected fields are skipped.
+    pub(crate) fn decode_ordinals(bytes: &[u8], ordinals: &[usize]) -> Result<Vec<SqlValue>> {
+        let (count, bitmap, mut payload) = split_row(bytes)?;
+        if ordinals.iter().any(|index| *index >= count) {
+            return Err(StorageError::CorruptedData {
+                reason: "projected column index past the row".into(),
+            });
+        }
+        let mut values = vec![SqlValue::Null; ordinals.len()];
+        for column in 0..count {
+            if null_at(bitmap, column) {
+                continue;
+            }
+            let matches = ordinals.iter().filter(|index| **index == column).count();
+            if matches == 0 {
+                Capacity(0)
+                    .value(&mut payload, 0)
+                    .map_err(storage_from_admit)?;
+                continue;
+            }
+            let tag = take_storage(&mut payload, 1)?[0];
+            let mut cursor = 0;
+            let value = decode_value(tag, payload, &mut cursor)?;
+            payload = payload
+                .get(cursor..)
+                .ok_or_else(|| StorageError::CorruptedData {
+                    reason: "truncated projected value".into(),
+                })?;
+            if matches == 1 {
+                for (slot, index) in ordinals.iter().enumerate() {
+                    if *index == column {
+                        values[slot] = value;
+                        break;
+                    }
+                }
+            } else {
+                for (slot, index) in ordinals.iter().enumerate() {
+                    if *index == column {
+                        values[slot] = value.clone();
+                    }
+                }
+            }
+        }
+        if !payload.is_empty() {
+            return Err(StorageError::CorruptedData {
+                reason: "trailing bytes after decoding row".into(),
+            });
+        }
+        Ok(values)
+    }
+
     /// Decode with schema validation.
     pub fn decode_with_schema(bytes: &[u8], schema: &[ResolvedType]) -> Result<Vec<SqlValue>> {
         let values = Self::decode(bytes)?;
@@ -337,6 +434,52 @@ impl RowCodec {
             .zip(schema.iter())
             .map(|(value, ty)| ensure_type(value, ty))
             .collect()
+    }
+}
+
+fn split_row(bytes: &[u8]) -> Result<(usize, &[u8], &[u8])> {
+    if bytes.len() < 2 {
+        return Err(StorageError::CorruptedData {
+            reason: "missing column count".into(),
+        });
+    }
+    let count = u16::from_le_bytes(bytes[0..2].try_into().unwrap()) as usize;
+    let null_bytes = count.div_ceil(8);
+    let header = 2 + null_bytes;
+    if bytes.len() < header {
+        return Err(StorageError::CorruptedData {
+            reason: "missing null bitmap".into(),
+        });
+    }
+    Ok((count, &bytes[2..header], &bytes[header..]))
+}
+
+fn null_at(bitmap: &[u8], column: usize) -> bool {
+    bitmap[column / 8] & (1 << (column % 8)) != 0
+}
+
+fn take_storage<'a>(input: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+    let (head, tail) = input
+        .split_at_checked(len)
+        .ok_or_else(|| StorageError::CorruptedData {
+            reason: "truncated row".into(),
+        })?;
+    *input = tail;
+    Ok(head)
+}
+
+fn storage_from_admit(err: AdmittedDecodeError) -> StorageError {
+    match err {
+        AdmittedDecodeError::Storage(err) => err,
+        AdmittedDecodeError::Corrupt(reason) => StorageError::CorruptedData {
+            reason: reason.to_string(),
+        },
+        AdmittedDecodeError::UnsupportedJson => StorageError::CorruptedData {
+            reason: "JSON values are not skipped on the boolean scan".into(),
+        },
+        AdmittedDecodeError::Admission(err) => StorageError::CorruptedData {
+            reason: err.to_string(),
+        },
     }
 }
 
@@ -767,6 +910,29 @@ fn ensure_type(value: SqlValue, expected: &ResolvedType) -> Result<SqlValue> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn boolean_column_and_ordinal_decode_do_not_materialize_the_row() {
+        let row = vec![
+            SqlValue::Integer(4),
+            SqlValue::Double(1.5),
+            SqlValue::Null,
+            SqlValue::Boolean(true),
+        ];
+        let bytes = RowCodec::encode(&row);
+        let before = RowCodec::materializations();
+        assert!(RowCodec::boolean_column_equals(&bytes, 3, true).unwrap());
+        assert!(!RowCodec::boolean_column_equals(&bytes, 3, false).unwrap());
+        assert!(!RowCodec::boolean_column_equals(&bytes, 2, true).unwrap());
+        assert!(RowCodec::boolean_column_equals(&bytes, 0, true).is_err());
+        assert_eq!(
+            RowCodec::decode_ordinals(&bytes, &[0, 1]).unwrap(),
+            vec![SqlValue::Integer(4), SqlValue::Double(1.5)]
+        );
+        assert_eq!(RowCodec::materializations(), before);
+        assert_eq!(RowCodec::decode(&bytes).unwrap(), row);
+        assert_eq!(RowCodec::materializations(), before + 1);
+    }
 
     #[test]
     fn joined_winner_copies_only_selected_snapshot_payload() {

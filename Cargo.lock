@@ -158,9 +158,9 @@ dependencies = [
 
 [[package]]
 name = "alopex-cli"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-embedded",
  "alopex-server",
  "alopex-sql",
@@ -210,13 +210,13 @@ dependencies = [
 
 [[package]]
 name = "alopex-cluster"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "alopex-chirps-core",
  "alopex-chirps-gossip-swim",
  "alopex-chirps-raft-storage",
  "alopex-chirps-transport-quic",
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-sql",
  "serde",
  "serde_json",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "alopex-core"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "alopex-dataframe",
  "alopex-sql",
@@ -286,11 +286,12 @@ dependencies = [
 
 [[package]]
 name = "alopex-dataframe"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "arrow",
  "arrow-csv",
+ "chrono",
  "memchr",
  "parquet",
  "proptest",
@@ -303,10 +304,10 @@ dependencies = [
 
 [[package]]
 name = "alopex-embedded"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "alopex-cluster",
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-dataframe",
  "alopex-sql",
  "arrow",
@@ -331,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "alopex-fts-japanese"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "lindera",
  "sha2",
@@ -342,17 +343,17 @@ dependencies = [
 name = "alopex-functional"
 version = "0.0.0"
 dependencies = [
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-sql",
  "tempfile",
 ]
 
 [[package]]
 name = "alopex-py"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "alopex-cluster",
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-dataframe",
  "alopex-embedded",
  "alopex-sql",
@@ -369,11 +370,11 @@ dependencies = [
 
 [[package]]
 name = "alopex-server"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
  "alopex-cli",
  "alopex-cluster",
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "alopex-embedded",
  "alopex-sql",
  "anyhow",
@@ -418,9 +419,9 @@ dependencies = [
 
 [[package]]
 name = "alopex-sql"
-version = "0.8.17"
+version = "0.8.18"
 dependencies = [
- "alopex-core 0.8.17",
+ "alopex-core 0.8.18",
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
@@ -612,6 +613,7 @@ dependencies = [
  "arrow-data",
  "arrow-schema",
  "chrono",
+ "chrono-tz",
  "half",
  "hashbrown 0.17.1",
  "num-complex",
@@ -1298,6 +1300,27 @@ dependencies = [
  "serde",
  "wasm-bindgen",
  "windows-link",
+]
+
+[[package]]
+name = "chrono-tz"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efdce149c370f133a071ca8ef6ea340b7b88748ab0810097a9e2976eaa34b4f3"
+dependencies = [
+ "chrono",
+ "chrono-tz-build",
+ "phf",
+]
+
+[[package]]
+name = "chrono-tz-build"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f10f8c9340e31fc120ff885fcdb54a0b48e474bbd77cab557f0c30a3e569402"
+dependencies = [
+ "parse-zoneinfo",
+ "phf_codegen",
 ]
 
 [[package]]
@@ -4054,6 +4077,15 @@ dependencies = [
  "ryu",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "parse-zoneinfo"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f2a05b18d44e2957b88f96ba460715e295bc1d7510468a2f3d3b44535d26c24"
+dependencies = [
+ "regex",
 ]
 
 [[package]]

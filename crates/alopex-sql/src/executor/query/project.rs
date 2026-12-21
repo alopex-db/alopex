@@ -74,36 +74,10 @@ pub fn execute_project(
     projection: &Projection,
     schema: &[crate::catalog::ColumnMetadata],
 ) -> Result<crate::executor::QueryResult> {
-    match projection {
-        Projection::All(names) => project_all(rows, schema, names),
-        Projection::Columns(cols) => project_columns(rows, cols),
-    }
-}
-
-fn project_all(
-    rows: Vec<Row>,
-    schema: &[crate::catalog::ColumnMetadata],
-    names: &[String],
-) -> Result<crate::executor::QueryResult> {
-    let projection = Projection::All(names.to_vec());
-    let columns = projected_columns(&projection, schema)?;
+    let columns = projected_columns(projection, schema)?;
     let projected_rows = rows
         .into_iter()
-        .map(|row| project_owned_row_values(row, &projection, schema))
+        .map(|row| project_owned_row_values(row, projection, schema))
         .collect::<Result<Vec<_>>>()?;
-    Ok(crate::executor::QueryResult::new(columns, projected_rows))
-}
-
-fn project_columns(
-    rows: Vec<Row>,
-    cols: &[crate::planner::typed_expr::ProjectedColumn],
-) -> Result<crate::executor::QueryResult> {
-    let projection = Projection::Columns(cols.to_vec());
-    let columns = projected_columns(&projection, &[])?;
-    let projected_rows = rows
-        .into_iter()
-        .map(|row| project_owned_row_values(row, &projection, &[]))
-        .collect::<Result<Vec<_>>>()?;
-
     Ok(crate::executor::QueryResult::new(columns, projected_rows))
 }

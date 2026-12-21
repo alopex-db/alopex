@@ -85,13 +85,22 @@ async fn send_empty(app: &axum::Router, method: Method, uri: &str) -> (StatusCod
     (status, body)
 }
 
+// Dropping each runtime drains its workers before the next server opens the data directory.
+fn run_server_phase(phase: impl std::future::Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("server runtime")
+        .block_on(phase);
+}
+
 #[cfg_attr(not(feature = "lane_ci"), ignore)]
-#[tokio::test]
-async fn default_server_reopens_existing_v06_data_dir_with_idempotent_metadata() {
+#[test]
+fn default_server_reopens_existing_v06_data_dir_with_idempotent_metadata() {
     let temp = tempdir().expect("tempdir");
     let data_dir = temp.path().join("data");
 
-    {
+    run_server_phase(async {
         let server = open_default_server(&data_dir);
         assert_single_node_compatibility(&server.state);
         let app = http::router(server.state.clone());
@@ -117,9 +126,9 @@ async fn default_server_reopens_existing_v06_data_dir_with_idempotent_metadata()
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-    }
+    });
 
-    {
+    run_server_phase(async {
         let server = open_default_server(&data_dir);
         assert_single_node_compatibility(&server.state);
         let app = http::router(server.state.clone());
@@ -153,7 +162,7 @@ async fn default_server_reopens_existing_v06_data_dir_with_idempotent_metadata()
         assert_eq!(body["rows"].as_array().expect("rows").len(), 1);
         assert_eq!(body["routing_diagnostics"][0]["decision"], "local_only");
         assert_eq!(body["routing_diagnostics"][0]["reason"], "placement_absent");
-    }
+    });
 }
 
 #[cfg_attr(not(feature = "lane_ci"), ignore)]

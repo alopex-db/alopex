@@ -563,6 +563,13 @@ impl HnswTxnEntry {
             .then(|| self.index.clone_for_read())
     }
 
+    /// Whether this entry is an unmodified cold load worth publishing to the cache.
+    /// An empty graph costs nothing to reload, so retaining it only adds publication work
+    /// to the end of a read-only transaction.
+    pub fn is_publishable_load(&self) -> bool {
+        self.is_unmodified_load() && !self.index.is_empty()
+    }
+
     /// Whether this entry holds a graph newly loaded without mutation.
     /// Cached reads already have a shared owner and need no publication.
     pub fn is_unmodified_load(&self) -> bool {
@@ -1102,6 +1109,21 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    fn empty_unmodified_loads_are_not_published() {
+        let empty = HnswIndex::create("empty", HnswConfig::default().with_dimension(2)).unwrap();
+        let entry = HnswTxnEntry::loaded(empty);
+        assert!(entry.is_unmodified_load());
+        assert!(!entry.is_publishable_load());
+
+        let mut populated =
+            HnswIndex::create("populated", HnswConfig::default().with_dimension(2)).unwrap();
+        populated.upsert(b"row", &[1.0, 0.0], b"").unwrap();
+        let entry = HnswTxnEntry::loaded(populated);
+        assert!(entry.is_publishable_load());
+        assert!(entry.clone_unmodified_load().is_some());
     }
 
     #[test]

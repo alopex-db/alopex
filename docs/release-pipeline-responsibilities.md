@@ -2,6 +2,13 @@
 
 ## Target invariant and source of truth
 
+The first commit on a new `integration/vX.Y.Z-candidate` branch sets the root
+Cargo workspace version to `X.Y.Z` and updates the workspace dependencies and
+lockfiles. Development CI checks the destination branch version on pushes and
+pull requests. After integrating the intended changes, freeze the product SHA.
+Build, measure and qualify distributions from that versioned source and record
+their digests. A subsequent version change requires a new SHA and qualification.
+
 The release identity is an exact commit SHA, never branch membership. Development
 CI and Extended Verification produce machine-readable evidence for that SHA. An
 immutable `vX.Y.Z-rc.N` tag binds the SHA to qualified bytes listed in
@@ -194,3 +201,5 @@ For review of WAL measurements and historical encrypted artifacts, see the [publ
 | `alopex-py-advisory.yml:measure` | Run the pinned Python measurement with read-only permissions and validate public records | Audited current record, comparison, rendered report and pipeline status |
 | `alopex-py-advisory.yml:persist` | Update canonical history and release reports for trusted refs and notify advisory regressions | Idempotent history commits, release measurement or missing-measurement reports |
 | `alopex-py-advisory.yml:persist-public-record` | Persist only the minimal public measurement record for the intended source commit, then verify the committed bytes | Public record in `advisory-public-records`, source identity check and Git readback equality; independent of optional runtime debug output |
+
+| `alopex-py-release.yml:intel-candidate` | Candidate-only native Intel CLI/parser/wheel build and functional qualification; read-only repository permissions, allowlisted artifact, no publication or stable-tag prerequisite. Packaged crate consumers and final-candidate release gates remain separate. |

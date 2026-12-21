@@ -6,7 +6,10 @@ counted as passes, and no baseline failure hidden behind an overall green label.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import argparse
+import hashlib
+import os
 import importlib
 import inspect
 import json
@@ -255,7 +258,40 @@ def probe_loopback():
         probe.bind(("127.0.0.1", 0))
 
 
-def replay(source, report):
+CANDIDATE_EXPECTATION_PATCHES = (
+    HERE / "1012-candidate-expectations.patch",
+    HERE / "712-candidate-expectations.patch",
+)
+
+
+@contextmanager
+def candidate_expectations(source, enabled):
+    """Apply candidate-only expectation patches while probing the candidate wheel.
+
+    The #1012 patch adjusts two DataFrame results. The #712 patch adjusts the
+    remote session tests to a client-minted id and a begin that waits for the
+    first statement. The archived 0.8.15 tests stay unchanged for the old wheel.
+    """
+    if not enabled:
+        yield None
+        return
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(source.resolve().parent))
+    command = ["git", "apply", "--no-index"]
+    for patch in CANDIDATE_EXPECTATION_PATCHES:
+        subprocess.run([*command, str(patch)], cwd=source, env=env, check=True)
+    digest = hashlib.sha256()
+    for patch in CANDIDATE_EXPECTATION_PATCHES:
+        digest.update(patch.read_bytes())
+    try:
+        yield digest.hexdigest()
+    finally:
+        for patch in reversed(CANDIDATE_EXPECTATION_PATCHES):
+            subprocess.run(
+                [*command, "--reverse", str(patch)], cwd=source, env=env, check=True
+            )
+
+
+def replay(source, report, *, candidate=False):
     import pytest
     from importlib.metadata import version
 
@@ -290,10 +326,12 @@ def replay(source, report):
         str(source / node.split("::", 1)[0]) + "::" + node.split("::", 1)[1]
         for node in selected
     ]
-    code = int(pytest.main(arguments, plugins=[plugin]))
+    with candidate_expectations(source, candidate) as expectations_sha:
+        code = int(pytest.main(arguments, plugins=[plugin]))
     result = {
         "version": version("alopex"),
         "exit_code": code,
+        "candidate_expectations_sha256": expectations_sha,
         "collected": plugin.collected,
         "deselected": list(CONFIG["test_replacements"]),
         "excluded_cases": CONFIG["excluded_cases"],
@@ -383,12 +421,13 @@ def main():
     parser.add_argument("mode", choices=["surface", "replay"])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--source", type=Path)
+    parser.add_argument("--candidate", action="store_true")
     args = parser.parse_args()
     if args.mode == "surface":
         surface(args.output)
     else:
         assert args.source is not None
-        replay(args.source, args.output)
+        replay(args.source, args.output, candidate=args.candidate)
 
 
 if __name__ == "__main__":

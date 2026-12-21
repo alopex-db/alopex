@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use uuid::Uuid;
 
 use alopex_core::async_runtime::{BoxFuture, BoxStream, MaybeSend};
-use alopex_core::kv::async_kv::AsyncKVTransaction;
+use alopex_core::kv::async_adapter::AsyncKVStoreAdapter;
+use alopex_core::kv::async_kv::{AsyncKVTransaction, WorkerFinish};
 use alopex_core::kv::{
     KVStore, KVTransaction, KeySearchCancellation, KeySearchPage, KeySearchRequest,
 };
@@ -22,9 +24,7 @@ use crate::executor::{
     ExecutionResult, ExecutorError, Result as ExecResult, Row, bulk, copy_format, ddl, dml, query,
 };
 use crate::parser::Parser;
-use crate::planner::{
-    LogicalPlan, PlannedStatement, Planner, plan_sql_for_routing_with_read_options,
-};
+use crate::planner::{LogicalPlan, PlannedStatement, Planner};
 use crate::storage::bridge::HnswTxnEntry;
 use crate::storage::error::{Result as StorageResult, StorageError};
 use crate::storage::{KeyEncoder, RowCodec};
@@ -165,6 +165,11 @@ where
         self.copy_security = Some(config);
     }
 
+    /// Replace index state produced while this transaction was opened on a worker.
+    pub async fn replace_hnsw_indices(&self, indices: HashMap<String, HnswTxnEntry>) {
+        self.state.lock().await.hnsw_indices = indices;
+    }
+
     /// Attach a memory policy and return the updated bridge.
     pub fn with_memory_policy(mut self, policy: MemoryPolicy) -> Self {
         self.memory_policy = Some(policy);
@@ -198,13 +203,16 @@ where
         let sql = sql.to_string();
         let copy_security = self.copy_security.clone();
         let memory_policy = self.memory_policy.clone();
+        // The catalog arc is a trait object. Keep the data address and drop the vtable.
+        let catalog_id = Arc::as_ptr(&catalog) as *const () as usize;
         Box::pin(async move {
             let guard = catalog.read().expect("catalog lock poisoned");
-            plan_sql_for_routing_with_read_options(
-                &*guard,
+            super::plan_cache::plan_with_cache(
+                catalog_id,
                 &sql,
                 copy_security.as_ref(),
                 memory_policy.as_ref(),
+                &*guard,
             )
         })
     }
@@ -352,7 +360,7 @@ where
         let mode = self.mode;
         Box::pin(async move {
             let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
+            let task = async move {
                 let permit = match operation_gate.acquire_owned().await {
                     Ok(permit) => permit,
                     Err(_) => {
@@ -387,8 +395,8 @@ where
                 .and_then(|result| result);
                 drop(permit);
                 let _ = result_tx.send(result);
-            });
-            result_rx
+            };
+            alopex_core::async_runtime::await_or_detach(task, result_rx)
                 .await
                 .unwrap_or(Err(StorageError::TransactionClosed))
         })
@@ -403,32 +411,22 @@ where
         let operation_gate = self.operation_gate;
         let mode = self.mode;
         Box::pin(async move {
-            let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                let permit = match operation_gate.acquire_owned().await {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        let _ = result_tx.send(Err(StorageError::TransactionClosed));
-                        return;
-                    }
-                };
+            alopex_core::async_runtime::resume_on_cancel(async move {
+                let _permit = operation_gate
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| StorageError::TransactionClosed)?;
                 let (txn, hnsw_indices) = {
                     let mut guard = state.lock().await;
-                    let Some(txn) = guard.txn.take() else {
-                        let _ = result_tx.send(Err(StorageError::TransactionClosed));
-                        return;
-                    };
+                    let txn = guard.txn.take().ok_or(StorageError::TransactionClosed)?;
                     let hnsw = std::mem::take(&mut guard.hnsw_indices);
                     (txn, hnsw)
                 };
                 if hnsw_indices.is_empty() {
-                    let result = txn.async_rollback().await.map_err(StorageError::from);
-                    drop(permit);
-                    let _ = result_tx.send(result);
-                    return;
+                    return txn.async_rollback().await.map_err(StorageError::from);
                 }
                 let handle = tokio::runtime::Handle::current();
-                let result = tokio::task::spawn_blocking(move || {
+                tokio::task::spawn_blocking(move || {
                     let mut blocking_txn =
                         BlockingSqlTransaction::new(txn, mode, handle, hnsw_indices, None);
                     blocking_txn.rollback_hnsw()?;
@@ -438,14 +436,9 @@ where
                         .map_err(StorageError::from)
                 })
                 .await
-                .map_err(|_| StorageError::TransactionClosed)
-                .and_then(|result| result);
-                drop(permit);
-                let _ = result_tx.send(result);
-            });
-            result_rx
-                .await
-                .unwrap_or(Err(StorageError::TransactionClosed))
+                .map_err(|_| StorageError::TransactionClosed)?
+            })
+            .await
         })
     }
 }
@@ -464,6 +457,19 @@ pub trait AsyncSqlTransaction<'txn>: MaybeSend {
         _trace_id: Option<Uuid>,
     ) -> BoxFuture<'a, ExecResult<Vec<ExecutionResult>>> {
         self.async_execute_multi(sql)
+    }
+    /// Executes plans already produced for this statement.
+    ///
+    /// The default parses `sql` again. Storage bridges that already planned the
+    /// statement override this and execute `plans`.
+    fn async_execute_plans_with_trace<'a>(
+        &'a mut self,
+        plans: Vec<LogicalPlan>,
+        sql: &'a str,
+        trace_id: Option<Uuid>,
+    ) -> BoxFuture<'a, ExecResult<Vec<ExecutionResult>>> {
+        let _ = plans;
+        self.async_execute_multi_with_trace(sql, trace_id)
     }
     fn async_query<'a>(&'a self, sql: &'a str) -> BoxStream<'a, ExecResult<Row>>;
     fn async_plan_for_routing<'a>(
@@ -504,155 +510,18 @@ where
         sql: &'a str,
         trace_id: Option<Uuid>,
     ) -> BoxFuture<'a, ExecResult<Vec<ExecutionResult>>> {
-        let catalog = match self.catalog.clone() {
-            Some(catalog) => catalog,
-            None => {
-                return Box::pin(async move {
-                    Err(ExecutorError::InvalidOperation {
-                        operation: "async_execute_multi".into(),
-                        reason: "catalog not configured".into(),
-                    })
-                });
-            }
-        };
-        let sql = sql.to_string();
-        let state = Arc::clone(&self.state);
-        let operation_gate = Arc::clone(&self.operation_gate);
-        let mode = self.mode;
-        let memory_policy = self.memory_policy.clone();
-        let read_security = self.copy_security.clone();
-        let copy_security = read_security.clone().unwrap_or_default();
-        Box::pin(async move {
-            let operation_started = trace_id.map(|_| Instant::now());
-            let permit = operation_gate
-                .acquire_owned()
-                .await
-                .map_err(|_| ExecutorError::Storage(StorageError::TransactionClosed))?;
-            if operation_started.is_some() {
-                log_diagnostic_stage_for(trace_id, "bridge_operation_wait", operation_started);
-            }
-            let state_started = trace_id.map(|_| Instant::now());
-            let (txn, hnsw_indices) = {
-                let mut guard = state.lock().await;
-                let txn = guard
-                    .txn
-                    .take()
-                    .ok_or(ExecutorError::Storage(StorageError::TransactionClosed))?;
-                let hnsw = std::mem::take(&mut guard.hnsw_indices);
-                (txn, hnsw)
-            };
-            if state_started.is_some() {
-                log_diagnostic_stage_for(trace_id, "bridge_state_wait", state_started);
-            }
-
-            let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                let result = if txn.supports_worker_tasks() {
-                    let dispatch_started = trace_id.map(|_| Instant::now());
-                    let mut txn = txn;
-                    let response = txn
-                        .async_worker_task(Box::new(move |raw| {
-                            let _diagnostic_guard =
-                                trace_id.map(|id| DiagnosticTraceGuard::enter(Some(id)));
-                            if trace_id.is_some() {
-                                log_diagnostic_stage("worker_dispatch", dispatch_started);
-                            }
-                            let mut worker = WorkerSqlTransaction::<WorkerStore<'_>>::from_inner(
-                                WorkerTransaction { raw },
-                                mode,
-                                hnsw_indices,
-                                memory_policy,
-                            );
-                            let result = execute_sql_blocking_multi(
-                                &mut worker,
-                                &catalog,
-                                &sql,
-                                mode,
-                                &copy_security,
-                                read_security.as_ref(),
-                            );
-                            Box::new((result, worker.hnsw_indices))
-                        }))
-                        .await;
-                    match response {
-                        Ok(response) => match response.downcast::<(
-                            ExecResult<Vec<ExecutionResult>>,
-                            HashMap<String, HnswTxnEntry>,
-                        )>() {
-                            Ok(response) => {
-                                let (result, hnsw_indices) = *response;
-                                let mut guard = state.lock().await;
-                                guard.txn = Some(txn);
-                                guard.hnsw_indices = hnsw_indices;
-                                result
-                            }
-                            Err(_) => Err(ExecutorError::InvalidOperation {
-                                operation: "async_execute_multi".into(),
-                                reason: "invalid transaction worker response".into(),
-                            }),
-                        },
-                        Err(error) => Err(ExecutorError::Storage(StorageError::from(error))),
-                    }
-                } else {
-                    let dispatch_started = trace_id.map(|_| Instant::now());
-                    let handle = tokio::runtime::Handle::current();
-                    let join = tokio::task::spawn_blocking(move || {
-                        let _diagnostic_guard =
-                            trace_id.map(|id| DiagnosticTraceGuard::enter(Some(id)));
-                        if trace_id.is_some() {
-                            log_diagnostic_stage("blocking_dispatch", dispatch_started);
-                        }
-                        let mut blocking_txn = BlockingSqlTransaction::new(
-                            txn,
-                            mode,
-                            handle,
-                            hnsw_indices,
-                            memory_policy,
-                        );
-                        let result = catch_unwind(AssertUnwindSafe(|| {
-                            execute_sql_blocking_multi(
-                                &mut blocking_txn,
-                                &catalog,
-                                &sql,
-                                mode,
-                                &copy_security,
-                                read_security.as_ref(),
-                            )
-                        }));
-                        let (txn, hnsw) = blocking_txn.into_parts();
-                        (result, txn, hnsw)
-                    });
-                    match join.await {
-                        Ok((result, txn, hnsw_indices)) => {
-                            let mut guard = state.lock().await;
-                            guard.txn = Some(txn);
-                            guard.hnsw_indices = hnsw_indices;
-                            result.unwrap_or_else(|_| {
-                                Err(ExecutorError::InvalidOperation {
-                                    operation: "async_execute_multi".into(),
-                                    reason: "blocking task panicked".into(),
-                                })
-                            })
-                        }
-                        Err(_) => Err(ExecutorError::InvalidOperation {
-                            operation: "async_execute_multi".into(),
-                            reason: "blocking task cancelled".into(),
-                        }),
-                    }
-                };
-                drop(permit);
-                let _ = result_tx.send(result);
-            });
-
-            result_rx.await.unwrap_or_else(|_| {
-                Err(ExecutorError::InvalidOperation {
-                    operation: "async_execute_multi".into(),
-                    reason: "blocking task cancelled".into(),
-                })
-            })
-        })
+        self.begin_execute(WorkerQuery::Sql(sql.to_string()), trace_id)
     }
 
+    fn async_execute_plans_with_trace<'a>(
+        &'a mut self,
+        plans: Vec<LogicalPlan>,
+        sql: &'a str,
+        trace_id: Option<Uuid>,
+    ) -> BoxFuture<'a, ExecResult<Vec<ExecutionResult>>> {
+        let _ = sql;
+        self.begin_execute(WorkerQuery::Plans(plans), trace_id)
+    }
     fn async_query<'a>(&'a self, sql: &'a str) -> BoxStream<'a, ExecResult<Row>> {
         let (sender, receiver) = tokio::sync::mpsc::channel(32);
         let catalog = match self.catalog.clone() {
@@ -840,6 +709,416 @@ where
                 .map_err(ExecutorError::from)
         })
     }
+}
+
+enum WorkerQuery {
+    Sql(String),
+    Plans(Vec<LogicalPlan>),
+}
+
+impl<'txn, T> AsyncTxnBridge<'txn, T>
+where
+    T: for<'a> AsyncKVTransaction<'a> + Send + 'static,
+{
+    fn begin_execute<'a>(
+        &'a mut self,
+        query: WorkerQuery,
+        trace_id: Option<Uuid>,
+    ) -> BoxFuture<'a, ExecResult<Vec<ExecutionResult>>> {
+        let catalog = match self.catalog.clone() {
+            Some(catalog) => catalog,
+            None => {
+                return Box::pin(async move {
+                    Err(ExecutorError::InvalidOperation {
+                        operation: "async_execute_multi".into(),
+                        reason: "catalog not configured".into(),
+                    })
+                });
+            }
+        };
+        let state = Arc::clone(&self.state);
+        let operation_gate = Arc::clone(&self.operation_gate);
+        let mode = self.mode;
+        let memory_policy = self.memory_policy.clone();
+        let read_security = self.copy_security.clone();
+        let copy_security = read_security.clone().unwrap_or_default();
+        Box::pin(async move {
+            let operation_started = trace_id.map(|_| Instant::now());
+            let permit = operation_gate
+                .acquire_owned()
+                .await
+                .map_err(|_| ExecutorError::Storage(StorageError::TransactionClosed))?;
+            if operation_started.is_some() {
+                log_diagnostic_stage_for(trace_id, "bridge_operation_wait", operation_started);
+            }
+            let state_started = trace_id.map(|_| Instant::now());
+            let (txn, hnsw_indices) = {
+                let mut guard = state.lock().await;
+                let txn = guard
+                    .txn
+                    .take()
+                    .ok_or(ExecutorError::Storage(StorageError::TransactionClosed))?;
+                let hnsw = std::mem::take(&mut guard.hnsw_indices);
+                (txn, hnsw)
+            };
+            if state_started.is_some() {
+                log_diagnostic_stage_for(trace_id, "bridge_state_wait", state_started);
+            }
+
+            let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+            let task = async move {
+                let result = if txn.supports_worker_tasks() {
+                    let dispatch_started = trace_id.map(|_| Instant::now());
+                    let mut txn = txn;
+                    let response = txn
+                        .async_worker_task(Box::new(move |raw| {
+                            let _diagnostic_guard =
+                                trace_id.map(|id| DiagnosticTraceGuard::enter(Some(id)));
+                            if trace_id.is_some() {
+                                log_diagnostic_stage("worker_dispatch", dispatch_started);
+                            }
+                            let mut worker = WorkerSqlTransaction::<WorkerStore<'_>>::from_inner(
+                                WorkerTransaction { raw },
+                                mode,
+                                hnsw_indices,
+                                memory_policy,
+                            );
+                            let result = run_worker_query(
+                                &mut worker,
+                                &catalog,
+                                query,
+                                mode,
+                                &copy_security,
+                                read_security.as_ref(),
+                            );
+                            Box::new((result, worker.hnsw_indices))
+                        }))
+                        .await;
+                    match response {
+                        Ok(response) => match response.downcast::<(
+                            ExecResult<Vec<ExecutionResult>>,
+                            HashMap<String, HnswTxnEntry>,
+                        )>() {
+                            Ok(response) => {
+                                let (result, hnsw_indices) = *response;
+                                let mut guard = state.lock().await;
+                                guard.txn = Some(txn);
+                                guard.hnsw_indices = hnsw_indices;
+                                result
+                            }
+                            Err(_) => Err(ExecutorError::InvalidOperation {
+                                operation: "async_execute_multi".into(),
+                                reason: "invalid transaction worker response".into(),
+                            }),
+                        },
+                        Err(error) => Err(ExecutorError::Storage(StorageError::from(error))),
+                    }
+                } else {
+                    let dispatch_started = trace_id.map(|_| Instant::now());
+                    let handle = tokio::runtime::Handle::current();
+                    let join = tokio::task::spawn_blocking(move || {
+                        let _diagnostic_guard =
+                            trace_id.map(|id| DiagnosticTraceGuard::enter(Some(id)));
+                        if trace_id.is_some() {
+                            log_diagnostic_stage("blocking_dispatch", dispatch_started);
+                        }
+                        let mut blocking_txn = BlockingSqlTransaction::new(
+                            txn,
+                            mode,
+                            handle,
+                            hnsw_indices,
+                            memory_policy,
+                        );
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            run_worker_query(
+                                &mut blocking_txn,
+                                &catalog,
+                                query,
+                                mode,
+                                &copy_security,
+                                read_security.as_ref(),
+                            )
+                        }));
+                        let (txn, hnsw) = blocking_txn.into_parts();
+                        (result, txn, hnsw)
+                    });
+                    match join.await {
+                        Ok((result, txn, hnsw_indices)) => {
+                            let mut guard = state.lock().await;
+                            guard.txn = Some(txn);
+                            guard.hnsw_indices = hnsw_indices;
+                            result.unwrap_or_else(|_| {
+                                Err(ExecutorError::InvalidOperation {
+                                    operation: "async_execute_multi".into(),
+                                    reason: "blocking task panicked".into(),
+                                })
+                            })
+                        }
+                        Err(_) => Err(ExecutorError::InvalidOperation {
+                            operation: "async_execute_multi".into(),
+                            reason: "blocking task cancelled".into(),
+                        }),
+                    }
+                };
+                drop(permit);
+                let _ = result_tx.send(result);
+            };
+
+            alopex_core::async_runtime::await_or_detach(task, result_rx)
+                .await
+                .unwrap_or_else(|| {
+                    Err(ExecutorError::InvalidOperation {
+                        operation: "async_execute_multi".into(),
+                        reason: "blocking task cancelled".into(),
+                    })
+                })
+        })
+    }
+}
+
+/// Outcome of one begin/execute/finish worker command.
+pub enum OneRoundAutocommit {
+    /// The worker committed or rolled back before the caller cancelled it.
+    Finished(ExecResult<Vec<ExecutionResult>>),
+    /// The cancel flag was set before commit, and the worker rolled back.
+    Cancelled,
+}
+
+/// Plan SQL for routing without opening a KV transaction.
+pub fn plan_statements_for_routing(
+    catalog: &Arc<RwLock<dyn Catalog + Send + Sync>>,
+    sql: &str,
+    memory: Option<&MemoryPolicy>,
+    copy_security: Option<&bulk::CopySecurityConfig>,
+) -> ExecResult<Vec<PlannedStatement>> {
+    let catalog_id = Arc::as_ptr(catalog) as *const () as usize;
+    let guard = catalog.read().expect("catalog lock poisoned");
+    super::plan_cache::plan_with_cache(catalog_id, sql, copy_security, memory, &*guard)
+}
+
+/// Cancel flag and optional diagnostic id for one autocommit worker command.
+pub struct OneRoundControl {
+    /// Diagnostic correlation, when stage timing is enabled.
+    pub trace_id: Option<Uuid>,
+    /// Set when the deadline expires after the worker command has started.
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Execute already planned statements and finish them on one worker command.
+pub async fn autocommit_planned_statements<S>(
+    store: &AsyncKVStoreAdapter<S>,
+    catalog: Arc<RwLock<dyn Catalog + Send + Sync>>,
+    plans: Vec<LogicalPlan>,
+    mode: TxnMode,
+    memory_policy: Option<MemoryPolicy>,
+    copy_security: Option<bulk::CopySecurityConfig>,
+    control: OneRoundControl,
+) -> ExecResult<OneRoundAutocommit>
+where
+    S: KVStore + Send + Sync + 'static,
+{
+    let OneRoundControl { trace_id, cancel } = control;
+    let read_security = copy_security.clone();
+    let copy_for_worker = read_security.clone().unwrap_or_default();
+    let dispatch_started = trace_id.map(|_| Instant::now());
+    let response = store
+        .autocommit_worker_task(
+            mode,
+            Box::new(move |raw| {
+                let _diagnostic_guard = trace_id.map(|id| DiagnosticTraceGuard::enter(Some(id)));
+                if trace_id.is_some() {
+                    log_diagnostic_stage("worker_dispatch", dispatch_started);
+                }
+                let mut worker = WorkerSqlTransaction::<WorkerStore<'_>>::from_inner(
+                    WorkerTransaction { raw },
+                    mode,
+                    HashMap::new(),
+                    memory_policy,
+                );
+                let result = run_worker_query(
+                    &mut worker,
+                    &catalog,
+                    WorkerQuery::Plans(plans),
+                    mode,
+                    &copy_for_worker,
+                    read_security.as_ref(),
+                );
+                let (finish, outcome) = if cancel.load(Ordering::Acquire) {
+                    let _ = worker.rollback_hnsw();
+                    (WorkerFinish::Rollback, OneRoundAutocommit::Cancelled)
+                } else {
+                    match result {
+                        Ok(rows) => match worker.commit_hnsw() {
+                            Ok(()) => {
+                                (WorkerFinish::Commit, OneRoundAutocommit::Finished(Ok(rows)))
+                            }
+                            Err(error) => {
+                                let _ = worker.rollback_hnsw();
+                                (
+                                    WorkerFinish::Rollback,
+                                    OneRoundAutocommit::Finished(Err(ExecutorError::Storage(
+                                        error,
+                                    ))),
+                                )
+                            }
+                        },
+                        Err(error) => {
+                            let _ = worker.rollback_hnsw();
+                            (
+                                WorkerFinish::Rollback,
+                                OneRoundAutocommit::Finished(Err(error)),
+                            )
+                        }
+                    }
+                };
+                (finish, Box::new(outcome))
+            }),
+        )
+        .await
+        .map_err(|error| ExecutorError::Storage(StorageError::from(error)))?;
+    match response.downcast::<OneRoundAutocommit>() {
+        Ok(outcome) => Ok(*outcome),
+        Err(_) => Err(ExecutorError::InvalidOperation {
+            operation: "autocommit".into(),
+            reason: "invalid transaction worker response".into(),
+        }),
+    }
+}
+
+/// An open transaction whose first statement already ran.
+pub struct OpenAndRunStatement {
+    /// The transaction, still open.
+    pub bridge: AsyncTxnBridge<'static, alopex_core::kv::async_adapter::AsyncKVTransactionAdapter>,
+    /// Rows from the statement that opened it.
+    pub rows: Vec<ExecutionResult>,
+}
+
+/// Begin a KV transaction, run one planned batch, and leave that transaction open.
+///
+/// An execution error rolls the new transaction back. A worker panic has already
+/// rolled it back and returns an error without a bridge.
+pub async fn open_and_run_planned_statements<S>(
+    store: &AsyncKVStoreAdapter<S>,
+    catalog: Arc<RwLock<dyn Catalog + Send + Sync>>,
+    plans: Vec<LogicalPlan>,
+    mode: TxnMode,
+    memory_policy: Option<MemoryPolicy>,
+    copy_security: Option<bulk::CopySecurityConfig>,
+    trace_id: Option<Uuid>,
+) -> ExecResult<OpenAndRunStatement>
+where
+    S: KVStore + Send + Sync + 'static,
+{
+    let worker_catalog = Arc::clone(&catalog);
+    let worker_memory = memory_policy.clone();
+    let worker_security = copy_security.clone();
+    let copy_for_worker = worker_security.clone().unwrap_or_default();
+    let dispatch_started = trace_id.map(|_| Instant::now());
+    let (adapter, response) = store
+        .open_and_run_worker_task(
+            mode,
+            Box::new(move |raw| {
+                let _diagnostic_guard = trace_id.map(|id| DiagnosticTraceGuard::enter(Some(id)));
+                if trace_id.is_some() {
+                    log_diagnostic_stage("worker_dispatch", dispatch_started);
+                }
+                let mut worker = WorkerSqlTransaction::<WorkerStore<'_>>::from_inner(
+                    WorkerTransaction { raw },
+                    mode,
+                    HashMap::new(),
+                    worker_memory,
+                );
+                let result = run_worker_query(
+                    &mut worker,
+                    &worker_catalog,
+                    WorkerQuery::Plans(plans),
+                    mode,
+                    &copy_for_worker,
+                    worker_security.as_ref(),
+                );
+                Box::new((result, worker.hnsw_indices))
+            }),
+        )
+        .await
+        .map_err(|error| ExecutorError::Storage(StorageError::from(error)))?;
+    let (result, indices) = *response
+        .downcast::<(
+            ExecResult<Vec<ExecutionResult>>,
+            HashMap<String, HnswTxnEntry>,
+        )>()
+        .map_err(|_| ExecutorError::InvalidOperation {
+            operation: "open_and_run".into(),
+            reason: "invalid transaction worker response".into(),
+        })?;
+    let mut bridge = AsyncTxnBridge::with_catalog(adapter, mode, catalog);
+    if let Some(policy) = memory_policy {
+        bridge.set_memory_policy(Some(policy));
+    }
+    if let Some(security) = copy_security {
+        bridge.set_copy_security(security);
+    }
+    if !indices.is_empty() {
+        bridge.replace_hnsw_indices(indices).await;
+    }
+    match result {
+        Ok(rows) => Ok(OpenAndRunStatement { bridge, rows }),
+        Err(error) => {
+            let _ = bridge.async_rollback().await;
+            Err(error)
+        }
+    }
+}
+
+fn run_worker_query<'ctx, S: KVStore + 'ctx>(
+    txn: &mut WorkerSqlTransaction<'ctx, S>,
+    catalog: &Arc<RwLock<dyn Catalog + Send + Sync>>,
+    query: WorkerQuery,
+    mode: TxnMode,
+    copy_security: &bulk::CopySecurityConfig,
+    read_security: Option<&bulk::CopySecurityConfig>,
+) -> ExecResult<Vec<ExecutionResult>> {
+    match query {
+        WorkerQuery::Sql(sql) => {
+            execute_sql_blocking_multi(txn, catalog, &sql, mode, copy_security, read_security)
+        }
+        WorkerQuery::Plans(plans) => {
+            execute_plans_blocking(txn, catalog, plans, mode, copy_security, read_security)
+        }
+    }
+}
+
+fn execute_plans_blocking<'ctx, S: KVStore + 'ctx>(
+    txn: &mut WorkerSqlTransaction<'ctx, S>,
+    catalog: &Arc<RwLock<dyn Catalog + Send + Sync>>,
+    plans: Vec<LogicalPlan>,
+    mode: TxnMode,
+    copy_security: &bulk::CopySecurityConfig,
+    read_security: Option<&bulk::CopySecurityConfig>,
+) -> ExecResult<Vec<ExecutionResult>> {
+    txn.read_security = read_security.cloned();
+    if plans.is_empty() {
+        return Err(ExecutorError::InvalidOperation {
+            operation: "execute_sql".into(),
+            reason: "empty SQL".into(),
+        });
+    }
+    let mut results = Vec::with_capacity(plans.len());
+    for plan in plans {
+        log_diagnostic_plan(&plan);
+        let execute_started = diagnostic_start();
+        results.push(execute_plan_blocking(
+            txn,
+            catalog,
+            plan,
+            mode,
+            copy_security,
+            read_security,
+        )?);
+        if execute_started.is_some() {
+            log_diagnostic_stage("worker_execute_plan", execute_started);
+        }
+    }
+    Ok(results)
 }
 
 fn execute_sql_blocking_multi<'ctx, S: KVStore + 'ctx>(

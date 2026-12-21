@@ -280,11 +280,14 @@ def test_request_payload_and_api_key_header(stub):
 
 
 def test_opt_in_sql_timing_preserves_rows_and_correlates_each_request(stub):
-    stub.body = _query_body(["n"], [[{"BigInt": 17125}]])
+    # A small integer result can collide with a stage duration when the privacy
+    # check scans the encoded timing record. The sentinel is not a duration.
+    sentinel = "row-sentinel-9f3c"
+    stub.body = _query_body(["n"], [[{"Text": sentinel}]])
     timings = []
     with RemoteDatabase(stub.url, sql_timing_sink=timings.append) as db:
-        assert db.execute_sql("SELECT COUNT(*) FROM private_table") == [{"n": 17125}]
-        assert db.execute_sql("SELECT COUNT(*) FROM private_table") == [{"n": 17125}]
+        assert db.execute_sql("SELECT COUNT(*) FROM private_table") == [{"n": sentinel}]
+        assert db.execute_sql("SELECT COUNT(*) FROM private_table") == [{"n": sentinel}]
     assert len(timings) == 2
     trace_ids = [row["trace_id"] for row in timings]
     assert len(set(trace_ids)) == 2
@@ -307,7 +310,7 @@ def test_opt_in_sql_timing_preserves_rows_and_correlates_each_request(stub):
         assert timing["schema"] == "alopex.sql-client-timing/v1"
         encoded = json.dumps(timing)
         assert "private_table" not in encoded
-        assert "17125" not in encoded
+        assert sentinel not in encoded
         assert stub.url not in encoded
 
 
@@ -344,26 +347,76 @@ def test_default_sql_calls_do_not_add_diagnostic_correlation(stub):
     assert all(key.lower() != "x-correlation-id" for key in stub.requests[0]["headers"])
 
 
+def test_client_requests_scalar_sql_values(stub):
+    with RemoteDatabase(stub.url) as db:
+        db.execute_sql("SELECT 1")
+    headers = {key.lower(): value for key, value in stub.requests[0]["headers"].items()}
+    assert headers["alopex-sql-values"] == "scalar"
+
+
+def test_scalar_column_values_follow_the_declared_type(stub):
+    stub.body = {
+        "values": "scalar",
+        "columns": [
+            {"name": "id", "data_type": "INTEGER"},
+            {"name": "value", "data_type": "DOUBLE"},
+            {"name": "label", "data_type": "TEXT"},
+            {"name": "enabled", "data_type": "BOOLEAN"},
+            {"name": "score", "data_type": "FLOAT"},
+        ],
+        "rows": [[3, 0.5, "Null", True, 0.1]],
+        "affected_rows": None,
+    }
+    with RemoteDatabase(stub.url) as db:
+        rows = db.execute_sql("SELECT id, value, label, enabled, score FROM bench")
+    assert rows == [{
+        "id": 3,
+        "value": 0.5,
+        "label": "Null",
+        "enabled": True,
+        "score": 0.10000000149011612,
+    }]
+    assert type(rows[0]["id"]) is int
+    assert type(rows[0]["value"]) is float
+    assert type(rows[0]["enabled"]) is bool
+
+
 def test_api_prefix_from_url_path_applies_to_every_endpoint(stub):
-    stub.body = {"session_id": "sess-1", "expires_at": "2026-01-01T00:00:00Z"}
     with RemoteDatabase(stub.url + "/api/v1") as db:
         assert db.sql_path == "/api/v1/sql"
         txn = db.begin()
-        assert stub.requests[-1]["path"] == "/api/v1/session/begin"
-        stub.body = {"columns": [], "rows": [], "affected_rows": None}
+        assert stub.requests == []
+        session_id = txn.session_id
+        stub.body = {
+            "columns": [],
+            "rows": [],
+            "affected_rows": 1,
+            "session_id": session_id,
+        }
+        txn.execute_sql("INSERT INTO t VALUES (1)")
+        opening = stub.requests[-1]
+        assert opening["path"] == "/api/v1/sql"
+        assert opening["body"]["session_id"] == session_id
+        headers = {key.lower(): value for key, value in opening["headers"].items()}
+        assert headers["alopex-begin-session"] == "1"
+        stub.body = {"success": True}
         txn.commit()
-        assert stub.requests[-1]["path"] == "/api/v1/session/sess-1/commit"
+        assert stub.requests[-1]["path"] == f"/api/v1/session/{session_id}/commit"
 
 
 def test_session_id_is_attached_inside_a_transaction(stub):
-    stub.body = {"session_id": "sess-9", "expires_at": None}
     with RemoteDatabase(stub.url) as db:
         txn = db.begin()
-        stub.body = {"columns": [], "rows": [], "affected_rows": 1}
+        session_id = txn.session_id
+        stub.body = {"columns": [], "rows": [], "affected_rows": 1, "session_id": session_id}
         assert txn.execute_sql("INSERT INTO t VALUES (1)") == 1
-        assert stub.requests[-1]["body"]["session_id"] == "sess-9"
+        assert stub.requests[-1]["body"]["session_id"] == session_id
+        assert stub.requests[-1]["headers"].get("Alopex-Begin-Session") == "1" or any(
+            key.lower() == "alopex-begin-session" and value == "1"
+            for key, value in stub.requests[-1]["headers"].items()
+        )
     # 未完了のまま close すると D21 のロールバックが最後のリクエストになる。
-    assert stub.requests[-1]["path"] == "/session/sess-9/rollback"
+    assert stub.requests[-1]["path"] == f"/session/{session_id}/rollback"
 
 
 def test_placeholder_expansion_reuses_the_embedded_binder(stub):
@@ -648,16 +701,16 @@ def test_close_rolls_back_every_still_active_session(stub):
     修正前は close() が接続を落とすだけで、放置された書き込みトランザクション
     がサーバー側に残り、session id を知っていれば後から commit できた。
     """
-    stub.body = {"session_id": "sess-leak", "expires_at": None}
     db = RemoteDatabase(stub.url)
     txn = db.begin()
-    stub.body = {"columns": [], "rows": [], "affected_rows": 1}
+    session_id = txn.session_id
+    stub.body = {"columns": [], "rows": [], "affected_rows": 1, "session_id": session_id}
     txn.execute_sql("INSERT INTO t VALUES (1)")
 
     db.close()
 
     rollbacks = [r for r in stub.requests if r["path"].endswith("/rollback")]
-    assert [r["path"] for r in rollbacks] == ["/session/sess-leak/rollback"]
+    assert [r["path"] for r in rollbacks] == [f"/session/{session_id}/rollback"]
     assert txn.status["state"] == "rolled_back"
     with pytest.raises(AlopexError) as raised:
         txn.commit()
@@ -670,16 +723,16 @@ def test_close_rolls_back_every_still_active_session(stub):
 
 def test_dropping_a_transaction_rolls_it_back(stub):
     """D21: ファイナライザが PyTransaction::drop と同じ後始末をする（回帰）。"""
-    stub.body = {"session_id": "sess-gc", "expires_at": None}
     db = RemoteDatabase(stub.url)
     txn = db.begin()
-    stub.body = {"columns": [], "rows": [], "affected_rows": 1}
+    session_id = txn.session_id
+    stub.body = {"columns": [], "rows": [], "affected_rows": 1, "session_id": session_id}
     txn.execute_sql("INSERT INTO t VALUES (1)")
 
     del txn
     gc.collect()
 
-    assert stub.requests[-1]["path"] == "/session/sess-gc/rollback"
+    assert stub.requests[-1]["path"] == f"/session/{session_id}/rollback"
     # 回収済みなので close() が二重にロールバックすることはない。
     db.close()
     assert len([r for r in stub.requests if r["path"].endswith("/rollback")]) == 1
@@ -703,21 +756,22 @@ def test_cleanup_never_re_enters_an_exchange_in_flight(stub):
     `__del__` が走ると同一コネクション上で 2 つのやり取りが混ざる。混ざる
     代わりに保留し、close() で流し切る。
     """
-    stub.body = {"session_id": "sess-busy", "expires_at": None}
     db = RemoteDatabase(stub.url)
     txn = db.begin()
-    stub.body = {"columns": [], "rows": [], "affected_rows": None}
+    session_id = txn.session_id
+    stub.body = {"columns": [], "rows": [], "affected_rows": 1, "session_id": session_id}
+    txn.execute_sql("INSERT INTO t VALUES (1)")
 
     db._transport._in_flight = True
     try:
         txn._rollback_quietly()
-        assert db._pending_rollbacks == ["sess-busy"]
+        assert db._pending_rollbacks == [session_id]
         assert not [r for r in stub.requests if r["path"].endswith("/rollback")]
     finally:
         db._transport._in_flight = False
 
     db.close()
-    assert stub.requests[-1]["path"] == "/session/sess-busy/rollback"
+    assert stub.requests[-1]["path"] == f"/session/{session_id}/rollback"
     assert db._pending_rollbacks == []
 
 
@@ -780,10 +834,18 @@ def test_blank_sql_still_reports_binder_errors(stub):
         db.execute_sql("   ", [1])
 
 
-def test_session_begin_without_session_id_is_a_protocol_error(stub):
-    stub.body = {"expires_at": None}
-    with RemoteDatabase(stub.url) as db, pytest.raises(AlopexError) as raised:
-        db.begin()
+def test_echoed_session_id_must_match_the_client_id(stub):
+    with RemoteDatabase(stub.url) as db:
+        txn = db.begin()
+        assert stub.requests == []
+        stub.body = {
+            "columns": [],
+            "rows": [],
+            "affected_rows": 1,
+            "session_id": "not-the-client-id",
+        }
+        with pytest.raises(AlopexError) as raised:
+            txn.execute_sql("INSERT INTO t VALUES (1)")
     assert raised.value.code == "ALOPEX-PY203"
 
 
@@ -931,6 +993,77 @@ def test_client_error_codes_are_registered_in_the_public_registry():
 
 def test_private_binder_is_not_re_exported_as_public_api():
     assert "_bind_sql_params" not in alopex.__all__
+
+
+def test_unix_socket_keeps_one_http_connection():
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("Unix domain sockets are not available")
+    import os
+    import tempfile
+
+    directory = tempfile.mkdtemp()
+    path = os.path.join(directory, "alopex.sock")
+    body = json.dumps(
+        {"columns": [], "rows": [], "affected_rows": 1, "values": "scalar"}
+    ).encode()
+    seen = []
+
+    def serve():
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(path)
+        listener.listen(1)
+        conn, _ = listener.accept()
+        pending = b""
+        try:
+            for _ in range(2):
+                while b"\r\n\r\n" not in pending:
+                    chunk = conn.recv(4096)
+                    assert chunk
+                    pending += chunk
+                head, pending = pending.split(b"\r\n\r\n", 1)
+                length = 0
+                for line in head.split(b"\r\n")[1:]:
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":", 1)[1].strip())
+                while len(pending) < length:
+                    chunk = conn.recv(4096)
+                    assert chunk
+                    pending += chunk
+                pending = pending[length:]
+                seen.append(head.split(b"\r\n", 1)[0])
+                response = (
+                    b"HTTP/1.1 200 OK\r\nContent-Length: "
+                    + str(len(body)).encode()
+                    + b"\r\nConnection: keep-alive\r\n\r\n"
+                    + body
+                )
+                conn.sendall(response)
+        finally:
+            conn.close()
+            listener.close()
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    deadline = time.monotonic() + 2
+    while not os.path.exists(path):
+        if time.monotonic() > deadline:
+            raise AssertionError("unix socket was not created")
+        time.sleep(0.01)
+    client = RemoteDatabase("unix://" + path, keep_alive=True)
+    try:
+        assert client.execute_sql("INSERT INTO t VALUES (1)") == 1
+        assert client.execute_sql("INSERT INTO t VALUES (1)") == 1
+    finally:
+        client.close()
+    thread.join(timeout=2)
+    assert [line.split()[1] for line in seen] == [b"/sql", b"/sql"]
+    os.remove(path)
+    os.rmdir(directory)
+
+
+def test_unix_url_rejects_a_relative_socket_path():
+    with pytest.raises(ValueError):
+        RemoteDatabase("unix://relative.sock")
 
 
 def test_url_does_not_echo_userinfo_back():

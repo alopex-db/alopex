@@ -92,7 +92,7 @@ for db in (embedded, remote):
     db.execute_sql("INSERT INTO items (id, name) VALUES (?, ?)", [1, "alpha"])
     assert db.execute_sql("SELECT id, name FROM items") == [{"id": 1, "name": "alpha"}]
 
-with remote.begin() as txn:          # サーバーセッション（/session/begin）
+with remote.begin() as txn:          # 最初の文でサーバーセッションを開く
     txn.execute_sql("INSERT INTO items (id, name) VALUES (2, 'beta')")
     txn.commit()
 
@@ -225,6 +225,8 @@ early close、cancel、failure は `transaction.status["stream_effect"]` と str
 `transaction_effect` で確認した後に rollback してください。active stream 中の commit は拒否されます。
 
 ### Python DataFrame streaming / expressions
+
+`LazyFrame.collect(engine="streaming")` はストリーミング対応の計画をバッチで実行し、結果を1つの DataFrame にまとめます。空の結果も出力スキーマを保持します。実行中のバッチと保持中の結果は64 MiBの共通予算を使用し、予算を超えるとエラーを返します。
 
 `LazyFrame.collect_batches()` は Phase 3 と同じ source、row order、schema、NULL、resource
 contract で有限 `DataFrame` batch を返します。`concat`、`concat_str`、`select`、`filter`、
@@ -398,3 +400,22 @@ print(lazy_frame.collect())
 plan for a single local file using the default reader options. Pass a string
 or a path-like object and call `collect()` or `collect_batches()` to read the
 data. Both functions use the same readers as the static methods on `LazyFrame`.
+
+String expressions support Unicode case conversion with
+`col("text").str.to_lowercase()` and `to_uppercase()`, and regular-expression
+matching with `col("text").str.contains(pattern)` for a string pattern.
+These operations preserve nulls and the input column name in lazy projections.
+
+For scalar string patterns, `Expr.str.replace(pattern, value)` replaces the
+first regex match per value. `Expr.str.split(by)` splits on literal text; an
+empty delimiter splits into Unicode scalar values. `Expr.str.len_chars()`
+counts these scalars and returns a nullable UInt32 column.
+
+For lazy projections of string lists, `Expr.list` supports `contains(item)`,
+`join(separator)`, and signed `get(index)`. Use `null_on_oob=True` to return a
+null for an out-of-range index. Joining skips null elements by default.
+`list.len()` counts null elements and returns nullable UInt32 lengths.
+
+Lazy expressions accept Python arithmetic and comparison operators for matching
+numeric inputs, reflected scalar arithmetic, and `&`, `|`, and `~` on Boolean
+predicates. True division produces floating-point values from integer inputs.

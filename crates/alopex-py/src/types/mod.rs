@@ -6,6 +6,9 @@ mod catalog;
 pub(crate) mod cluster;
 mod config;
 mod dataframe;
+mod dataframe_fill;
+mod dataframe_pivot;
+mod dataframe_unpivot;
 mod results;
 
 pub use catalog::{PyCatalogInfo, PyColumnInfo, PyNamespaceInfo, PyTableInfo};
@@ -34,7 +37,12 @@ pub fn register(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDataFrame>()?;
     m.add_class::<PySeries>()?;
     m.add_class::<PyExpr>()?;
+    m.add_class::<dataframe::PyExprStringNamespace>()?;
+    m.add_class::<dataframe::PyExprDatetimeNamespace>()?;
+    m.add_class::<dataframe::PyExprListNamespace>()?;
     m.add_class::<PyLazyFrame>()?;
+    m.add_class::<dataframe::PyGroupBy>()?;
+    m.add_class::<dataframe::PyLazyGroupBy>()?;
     m.add_class::<PyDataFrameStream>()?;
     m.add_class::<PyStringNamespace>()?;
     m.add_class::<PyDatetimeNamespace>()?;
@@ -52,10 +60,14 @@ pub fn register(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNamespaceInfo>()?;
     m.add_class::<PyTableInfo>()?;
     m.add_class::<PyColumnInfo>()?;
+    m.add_function(wrap_pyfunction!(dataframe::py_read_csv, m)?)?;
+    m.add_function(wrap_pyfunction!(dataframe::py_read_parquet, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_scan_csv, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_scan_parquet, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_col, m)?)?;
+    m.add_function(wrap_pyfunction!(dataframe::py_all, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_lit, m)?)?;
+    m.add_function(wrap_pyfunction!(dataframe::py_select, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_concat, m)?)?;
     m.add_function(wrap_pyfunction!(dataframe::py_concat_str, m)?)?;
     Ok(())

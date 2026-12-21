@@ -6,7 +6,7 @@ use alopex_cluster::{AuthenticatedSubject, TableLifecycleEffect};
 use alopex_core::async_runtime::{BoxFuture, BoxStream};
 use alopex_sql::catalog::{IndexMetadata, TableMetadata};
 use alopex_sql::executor::{ExecutionResult, ExecutorError, Row};
-use alopex_sql::planner::PlannedStatement;
+use alopex_sql::planner::{LogicalPlan, PlannedStatement};
 use alopex_sql::storage::erased::ErasedAsyncSqlTransaction;
 use dashmap::DashMap;
 use futures::StreamExt;
@@ -260,6 +260,16 @@ impl TxnHandle {
     pub(crate) fn execute_multi_with_operation_and_trace<'a>(
         &'a self,
         sql: &'a str,
+        operation: &'a tokio::sync::OwnedMutexGuard<()>,
+        trace_id: Option<Uuid>,
+    ) -> BoxFuture<'a, alopex_sql::executor::Result<Vec<ExecutionResult>>> {
+        self.execute_plans_with_operation_and_trace(None, sql, operation, trace_id)
+    }
+
+    pub(crate) fn execute_plans_with_operation_and_trace<'a>(
+        &'a self,
+        plans: Option<Vec<LogicalPlan>>,
+        sql: &'a str,
         _operation: &'a tokio::sync::OwnedMutexGuard<()>,
         trace_id: Option<Uuid>,
     ) -> BoxFuture<'a, alopex_sql::executor::Result<Vec<ExecutionResult>>> {
@@ -279,7 +289,10 @@ impl TxnHandle {
                     operation: "execute_multi".into(),
                     reason: "transaction is closed".into(),
                 })?;
-            txn.execute_multi_with_trace(sql, trace_id).await
+            match plans {
+                Some(plans) => txn.execute_plans_with_trace(plans, sql, trace_id).await,
+                None => txn.execute_multi_with_trace(sql, trace_id).await,
+            }
         })
     }
 
@@ -554,6 +567,59 @@ impl SessionManager {
         self.create_session_with_subject(None).await
     }
 
+    /// Open a session that is already in a transaction.
+    ///
+    /// The transaction is created before the session is inserted. A factory
+    /// failure therefore leaves no session behind, and `/session/begin` does
+    /// not look the session up again after starting it.
+    pub async fn create_and_begin(&self) -> Result<(SessionId, SystemTime)> {
+        self.create_and_begin_with_id(SessionId::new()).await
+    }
+
+    /// Open a transaction session under a caller-chosen id.
+    ///
+    /// The id is the one the Python client minted in `begin()` so the first
+    /// statement can create the session without a separate round trip. An id
+    /// that is already present is rejected and the unused transaction is
+    /// rolled back; the existing session stays as it was.
+    pub async fn create_and_begin_with_id(&self, id: SessionId) -> Result<(SessionId, SystemTime)> {
+        let txn = (self.txn_factory)().await?;
+        self.insert_open_transaction(id, TxnHandle::new(txn)).await
+    }
+
+    /// Insert a session that already holds an open transaction.
+    ///
+    /// An id that is already present rolls the new transaction back and leaves
+    /// the existing session unchanged.
+    pub async fn insert_open_transaction(
+        &self,
+        id: SessionId,
+        handle: TxnHandle,
+    ) -> Result<(SessionId, SystemTime)> {
+        let now = SystemTime::now();
+        let expires_at = now + self.config.ttl;
+        let mut displaced = None;
+        match self.sessions.entry(id.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(_) => displaced = Some(handle),
+            dashmap::mapref::entry::Entry::Vacant(slot) => {
+                slot.insert(Session {
+                    id: id.clone(),
+                    authenticated_subject: None,
+                    txn_handle: Some(handle),
+                    created_at: now,
+                    last_active: now,
+                    expires_at,
+                    state: SessionState::InTransaction,
+                });
+            }
+        }
+        if let Some(handle) = displaced {
+            let _ = handle.rollback().await;
+            return Err(ServerError::Conflict("session id already exists".into()));
+        }
+        Ok((id, expires_at))
+    }
+
     /// Create a session whose authority is permanently bound to a validated
     /// remote-read delegation subject.
     pub async fn create_authenticated_session(
@@ -759,6 +825,7 @@ mod tests {
         fail_finalization: bool,
         idle_gate: Option<Arc<tokio::sync::Semaphore>>,
         query_started: Option<Arc<std::sync::atomic::AtomicBool>>,
+        rollback_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
     }
 
     impl ErasedAsyncSqlTransaction for TestTransaction {
@@ -813,6 +880,9 @@ mod tests {
         }
 
         fn rollback_boxed(self: Box<Self>) -> BoxFuture<'static, alopex_sql::executor::Result<()>> {
+            if let Some(count) = &self.rollback_count {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             Box::pin(async move {
                 if self.fail_finalization {
                     Err(ExecutorError::InvalidOperation {
@@ -842,6 +912,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_and_begin_publishes_a_transaction_only_after_the_factory_succeeds() {
+        let failing = manager();
+        assert!(failing.create_and_begin().await.is_err());
+
+        let manager = SessionManager::new(
+            SessionConfig {
+                ttl: Duration::from_secs(60),
+            },
+            Arc::new(|| {
+                Box::pin(async {
+                    Ok(Box::new(TestTransaction {
+                        fail_finalization: false,
+                        idle_gate: None,
+                        query_started: None,
+                        rollback_count: None,
+                    }) as Box<dyn ErasedAsyncSqlTransaction>)
+                })
+            }),
+        );
+        let (id, expires_at) = manager.create_and_begin().await.unwrap();
+        let snapshot = manager.get_session(&id).await.unwrap();
+        assert!(snapshot.has_transaction);
+        assert_eq!(snapshot.state, SessionState::InTransaction);
+        assert!(expires_at > SystemTime::now());
+
+        let chosen = SessionId::new();
+        let (adopted, _) = manager
+            .create_and_begin_with_id(chosen.clone())
+            .await
+            .unwrap();
+        assert_eq!(adopted, chosen);
+        assert!(manager.get_session(&chosen).await.unwrap().has_transaction);
+
+        let conflict = manager.create_and_begin_with_id(chosen).await.unwrap_err();
+        assert!(matches!(conflict, ServerError::Conflict(_)));
+        assert!(manager.get_session(&adopted).await.unwrap().has_transaction);
+    }
+
+    #[tokio::test]
+    async fn insert_open_transaction_rolls_back_a_taken_id_once() {
+        let manager = manager();
+        let rolls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first = TxnHandle::new(Box::new(TestTransaction {
+            fail_finalization: false,
+            idle_gate: None,
+            query_started: None,
+            rollback_count: None,
+        }));
+        let id = SessionId::new();
+        manager
+            .insert_open_transaction(id.clone(), first)
+            .await
+            .unwrap();
+        let displaced = TxnHandle::new(Box::new(TestTransaction {
+            fail_finalization: false,
+            idle_gate: None,
+            query_started: None,
+            rollback_count: Some(Arc::clone(&rolls)),
+        }));
+        let conflict = manager
+            .insert_open_transaction(id.clone(), displaced)
+            .await
+            .unwrap_err();
+        assert!(matches!(conflict, ServerError::Conflict(_)));
+        assert_eq!(rolls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(manager.get_session(&id).await.unwrap().has_transaction);
+    }
+
+    #[tokio::test]
     async fn only_authenticated_sessions_expose_a_remote_read_subject() {
         let manager = manager();
         let anonymous = manager.create_session().await.unwrap();
@@ -867,6 +1006,7 @@ mod tests {
             fail_finalization: false,
             idle_gate: None,
             query_started: None,
+            rollback_count: None,
         }));
         let allow_effect_buffering = Arc::new(tokio::sync::Notify::new());
         let allow_effect_buffering_for_coordinator = Arc::clone(&allow_effect_buffering);
@@ -923,6 +1063,7 @@ mod tests {
             fail_finalization: false,
             idle_gate: Some(Arc::clone(&idle_gate)),
             query_started: None,
+            rollback_count: None,
         }));
         let operation = handle.lock_operation().await;
         let mut idle = Box::pin(handle.wait_for_idle_with_operation(&operation));
@@ -943,6 +1084,7 @@ mod tests {
             fail_finalization: false,
             idle_gate: None,
             query_started: Some(Arc::clone(&query_started)),
+            rollback_count: None,
         }));
         let operation = handle.lock_operation().await;
         let txn_guard = handle.inner.txn.lock().await;
@@ -960,6 +1102,7 @@ mod tests {
             fail_finalization: true,
             idle_gate: None,
             query_started: None,
+            rollback_count: None,
         }));
         commit_handle
             .buffer_catalog_rollback_effects(vec![CatalogRollbackEffect::DropTable {
@@ -975,6 +1118,7 @@ mod tests {
             fail_finalization: true,
             idle_gate: None,
             query_started: None,
+            rollback_count: None,
         }));
         rollback_handle
             .buffer_catalog_rollback_effects(vec![CatalogRollbackEffect::DropTable {

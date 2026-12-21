@@ -1,7 +1,7 @@
 use std::convert::TryInto;
 use std::marker::PhantomData;
 
-use alopex_core::kv::KVTransaction;
+use alopex_core::kv::{KVTransaction, VisitError, VisitFlow, VisitSelection};
 use alopex_core::types::{Key, Value};
 
 use super::error::{Result, StorageError};
@@ -126,6 +126,55 @@ impl<'a, 'txn, T: KVTransaction<'txn>> IndexStorage<'a, 'txn, T> {
         let index_id = self.index_id;
         let inner = self.txn.scan_range(&start_key, &end_key)?;
         Ok(IndexScanIterator::new(inner, index_id))
+    }
+
+    /// Fetch the first visible index keys using a bounded visit or snapshot cursor.
+    pub(crate) fn first_row_ids_from(
+        &mut self,
+        start: &SqlValue,
+        inclusive: bool,
+        limit: usize,
+    ) -> Result<Vec<u64>> {
+        let (lo, hi) = self.range_bounds(Some(start), None, inclusive, true)?;
+        // Keep write-transaction range conflict tracking on the cursor path.
+        if self.txn.mode() == alopex_core::types::TxnMode::ReadOnly && limit != 0 {
+            let mut ids = Vec::new();
+            let index_id = self.index_id;
+            let visit =
+                self.txn
+                    .visit_entries(VisitSelection::Range(&lo, &hi), false, &mut |key, _| {
+                        ids.push(extract_row_id(key, index_id).map_err(|_| VisitError::Visitor)?);
+                        Ok(if ids.len() == limit {
+                            VisitFlow::Break(())
+                        } else {
+                            VisitFlow::Continue(())
+                        })
+                    });
+            match visit {
+                Ok(_) => return Ok(ids),
+                Err(VisitError::Visitor) => return Err(StorageError::InvalidKeyFormat),
+                Err(VisitError::Storage(error)) => return Err(error.into()),
+                Err(
+                    VisitError::Unsupported
+                    | VisitError::MemoryDenied
+                    | VisitError::AdmissionDenied { .. },
+                ) => {}
+            }
+        }
+        if let Some(mut cursor) = self.txn.scan_range_cursor(&lo, &hi)? {
+            let mut ids = Vec::new();
+            while ids.len() < limit {
+                let Some((key, _)) = cursor.next_entry()? else {
+                    break;
+                };
+                ids.push(extract_row_id(&key, self.index_id)?);
+            }
+            cursor.close()?;
+            return Ok(ids);
+        }
+        self.range_scan(Some(start), None, inclusive, true)?
+            .take(limit)
+            .collect()
     }
 
     fn lookup_internal(&mut self, values: &[SqlValue]) -> Result<Vec<u64>> {
@@ -319,6 +368,38 @@ mod tests {
                 .unwrap();
             assert_eq!(ids, vec![20]);
         });
+    }
+
+    #[test]
+    fn limited_index_scan_observes_snapshot_and_pending_writes() {
+        let store = MemoryKV::new();
+        let mut seed = store.begin(TxnMode::ReadWrite).unwrap();
+        let mut index = IndexStorage::new(&mut seed, 10, true, vec![0]);
+        for (key, id) in [(1, 40), (2, 20), (3, 10), (4, 30)] {
+            index.insert(&[SqlValue::Integer(key)], id).unwrap();
+        }
+        seed.commit_self().unwrap();
+        let mut snapshot = store.begin(TxnMode::ReadOnly).unwrap();
+        let mut writer = store.begin(TxnMode::ReadWrite).unwrap();
+        let mut pending = IndexStorage::new(&mut writer, 10, true, vec![0]);
+        pending.delete(&[SqlValue::Integer(2)], 20).unwrap();
+        let start = SqlValue::Integer(1);
+        assert_eq!(
+            pending.first_row_ids_from(&start, false, 2).unwrap(),
+            [10, 30]
+        );
+        writer.commit_self().unwrap();
+        let mut visible = IndexStorage::new(&mut snapshot, 10, true, vec![0]);
+        assert_eq!(
+            visible.first_row_ids_from(&start, true, 2).unwrap(),
+            [40, 20]
+        );
+        assert!(
+            visible
+                .first_row_ids_from(&start, true, 0)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

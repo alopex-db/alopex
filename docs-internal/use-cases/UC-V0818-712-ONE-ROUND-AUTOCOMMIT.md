@@ -1,0 +1,11 @@
+# UC-V0818-712-ONE-ROUND-AUTOCOMMIT: One worker command for non-session autocommit
+
+- **Actor:** HTTP client sending one non-session SQL statement. The #712 ordered, aggregate, and select-all cases are this actor. Session INSERT is not this actor.
+- **Purpose:** Run parse/plan, execution, and commit or rollback as one KV worker command so a single-node autocommit does not pay separate begin and finish round trips.
+- **Trigger:** `execute_non_session_statements_with_routing_inner` acquires the catalog gate for a statement that is not a schema mutation.
+- **Inputs:** One SQL string, correlation id, deadline, and the cancel flag. The catalog snapshot is read only to plan. No KV transaction exists before the worker command.
+- **Expected output:** The same execution rows and routing diagnostics as the begin-then-execute-then-commit path. On an empty placement view, a statement with table references is `local_only` / `placement_absent`, and a statement with none is `local_only` / `planning_input_unavailable`.
+- **Exposure boundary:** Non-session HTTP SQL on a single statement whose table-lifecycle set is empty. DDL, multi-statement batches, and non-empty lifecycle stay on the existing path. The HTTP response is still the coordinator oneshot. No public API or version change.
+- **Failure behavior:** Plan, routing, and execution errors use the existing server error mapping and do not leave a KV transaction open. If the deadline passes before the command is sent, the command is not sent and the caller receives timeout. If the deadline passes after the command starts, the worker sees the cancel flag before commit. A commit that already won is success. A rollback or execution error after the deadline is timeout. A timeout must not follow a successful commit.
+- **Acceptance checks:** Adapter test: one autocommit put is visible to a later read, a rollback autocommit is not, and two autocommits share a worker thread. Existing worker tests still hold: panic rolls back once, recycle during an open transaction is fatal, and a non-recycle command after commit exits the worker. Local keep-alive probe uses 3 warmups and 21 samples before any CI pilot. No wall-clock assertion in PR CI.
+- **Contract fixed:** 2026-12-20, before the implementation commit.
