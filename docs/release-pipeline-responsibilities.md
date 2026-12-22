@@ -216,3 +216,13 @@ For review of WAL measurements and historical encrypted artifacts, see the [publ
 | Job | Responsibility | Evidence |
 |---|---|---|
 | `work-evidence.yml:validate` | Validate explicitly supplied PR work evidence | Schema validation result |
+
+## Release completion after Stable Delivery
+
+The release owner verifies publication, the release commit's integration into main,
+and required main checks. Reconcile the original milestone inventory against
+issue acceptance records. Resolve every outstanding item within that version.
+Close the release tracker after all other milestone issues, then close the
+milestone. Record the successful read-only milestone check from
+[RELEASING.md](../RELEASING.md#リリース完了の判定). An open milestone or issue
+keeps the release incomplete.

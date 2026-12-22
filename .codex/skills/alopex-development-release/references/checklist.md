@@ -18,7 +18,7 @@ performance result is a required CI, pre-tag, tag, publication, or release-track
 
 - [ ] Create the release tracker in the target milestone before release work.
 - [ ] Record target version, milestone, worktree, branch, base SHA, and head SHA.
-- [ ] Record every open target issue and every explicitly deferred post-release issue.
+- [ ] Record the complete target milestone issue inventory.
 
 ## Checkpoint 1 — implementation and review
 
@@ -50,8 +50,9 @@ performance result is a required CI, pre-tag, tag, publication, or release-track
 - [ ] Record tag SHAs, workflow conclusions, registry evidence, and public verifier evidence.
 - [ ] Merge the approved PR only after Stable Delivery and public verification; do not retarget a release tag during that integration.
 - [ ] Verify worktree/branch state, generated-artifact cleanup, and the 50 GiB limit.
-- [ ] Record remaining post-release work in separate issues.
+- [ ] Verify release ancestry and required main checks. Reconcile the kickoff inventory and close each other milestone issue after acceptance in this version.
 - [ ] Close the release tracker only after every preceding item has evidence.
+- [ ] Close the target milestone and run the read-only check in RELEASING.md. Any open item or milestone keeps the release incomplete.
 
 ## State and hygiene
 
