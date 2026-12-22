@@ -359,7 +359,7 @@ impl NativeStreamError {
 /// keeps producer backpressure independent of the GIL and bounds only Rust-owned row values.
 #[derive(Debug)]
 pub(crate) struct NativeSqlRow {
-    pub(crate) columns: Vec<String>,
+    pub(crate) columns: Arc<[String]>,
     pub(crate) values: Vec<SqlValue>,
 }
 
@@ -413,6 +413,7 @@ struct PySqlStreamState {
 /// its plan has been preflight-validated before the owned cursor was opened.
 #[pyclass(name = "SqlResultStream")]
 pub struct PySqlResultStream {
+    columns: Arc<[String]>,
     lease: StreamLease,
     state: Mutex<PySqlStreamState>,
     deadline: Option<Instant>,
@@ -440,6 +441,11 @@ impl PySqlResultStream {
             cursor_plan.open_cursor(transaction)
         })?;
         Ok(Self {
+            columns: plan
+                .columns()
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
             lease,
             state: Mutex::new(PySqlStreamState {
                 plan,
@@ -475,6 +481,11 @@ impl PySqlResultStream {
             move |transaction| cursor_plan.open_cursor(transaction),
         )?;
         Ok(Self {
+            columns: plan
+                .columns()
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
             lease,
             state: Mutex::new(PySqlStreamState {
                 plan,
@@ -759,12 +770,7 @@ impl PySqlResultStream {
                             )
                         })?;
                         state.rows_delivered += 1;
-                        state
-                            .plan
-                            .columns()
-                            .iter()
-                            .map(|column| column.name.clone())
-                            .collect()
+                        Arc::clone(&self.columns)
                     };
                     return Ok(Some(NativeSqlRow { columns, values }));
                 }
