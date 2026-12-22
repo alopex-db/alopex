@@ -1,0 +1,40 @@
+{
+  "advisory_only": true,
+  "current_commit": "d823d95894b643bccb309922d22b525024deb5d4",
+  "environment_fingerprint": "b6dfdb044d0ab3cb",
+  "has_regressions": false,
+  "metrics": {
+    "read_overhead_pct": {
+      "current": 0.6424111301109676,
+      "direction": "lower_is_better",
+      "minimum_samples": 5,
+      "robust_z_threshold": 3.5,
+      "sample_count": 3,
+      "status": "insufficient_history",
+      "unit": "%"
+    },
+    "scan_overhead_ms": {
+      "current": 0.003101599975252612,
+      "direction": "lower_is_better",
+      "minimum_samples": 5,
+      "robust_z_threshold": 3.5,
+      "sample_count": 3,
+      "status": "insufficient_history",
+      "unit": "ms"
+    },
+    "write_overhead_pct": {
+      "current": 0.23069214934529184,
+      "direction": "lower_is_better",
+      "minimum_samples": 5,
+      "robust_z_threshold": 3.5,
+      "sample_count": 3,
+      "status": "insufficient_history",
+      "unit": "%"
+    }
+  },
+  "notification_metrics": [],
+  "notification_ready": false,
+  "schema_version": 1,
+  "status": "insufficient_history",
+  "workload_signature": "a0c790ece6926d684dfd5a6936440dd32cf4cf84a845187655305fd5d277c26b"
+}
