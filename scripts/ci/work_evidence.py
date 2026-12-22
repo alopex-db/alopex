@@ -32,4 +32,6 @@ if __name__ == "__main__":
     pr = event["pull_request"]
     row = extract(pr.get("body"), pr["number"], pr["head"]["sha"])
     if row is None:
-        print("::warning::Work evidence missing. Add a flow-work-evidence JSON block to the PR body; leave unknown fields absent.")
+        print("::warning::Work evidence missing. Add a flow-work-evidence JSON block to the PR body; "
+              "include work_id, attempt_id, agent_id, kind, difficulty, risk, started_at, "
+              "ended_at, acceptance_conditions and acceptance_result. Omit unknown measurements.")
