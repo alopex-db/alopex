@@ -6,7 +6,7 @@ import sys
 BLOCK = re.compile(r"```flow-work-evidence\s*\n(.*?)\n```", re.S)
 FIELDS = ("work_id", "attempt_id", "agent_id", "kind", "difficulty", "risk", "started_at",
           "ended_at", "acceptance_conditions", "acceptance_result", "review_rounds",
-          "interventions", "tokens", "cost", "elapsed_seconds", "followup")
+          "interventions", "tokens", "cost", "currency", "elapsed_seconds", "followup", "attempt_index")
 
 
 def extract(body, number, sha):
@@ -19,6 +19,10 @@ def extract(body, number, sha):
         raise ValueError("Incomplete explicit work evidence")
     if row["acceptance_result"] not in ("accepted", "rejected", "pending"):
         raise ValueError("Invalid acceptance result")
+    if row.get("cost") is not None and not row.get("currency"):
+        raise ValueError("Cost requires currency")
+    if row.get("attempt_index") is not None and (type(row["attempt_index"]) is not int or row["attempt_index"] < 1):
+        raise ValueError("Invalid attempt index")
     return {**{k: row[k] for k in FIELDS if k in row}, "pr": number, "sha": sha}
 
 
