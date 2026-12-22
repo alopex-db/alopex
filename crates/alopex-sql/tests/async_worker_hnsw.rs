@@ -109,13 +109,18 @@ async fn cancelled_worker_sql_future_restores_transaction_ownership() {
         Arc::new(RwLock::new(MemoryCatalog::new()));
     let txn = adapter.begin_async().await.unwrap();
     assert!(txn.supports_worker_tasks());
+    let catalog_gate = Arc::clone(&catalog);
     let mut bridge = AsyncTxnBridge::with_catalog(txn, TxnMode::ReadWrite, catalog);
 
     let mut create = Box::pin(
         bridge.async_execute_multi("CREATE TABLE worker_cancellation (id INT PRIMARY KEY)"),
     );
-    assert!(futures::poll!(create.as_mut()).is_pending());
-    drop(create);
+    {
+        // Keep CREATE TABLE in flight until the caller drops its future.
+        let _guard = catalog_gate.write().unwrap();
+        assert!(futures::FutureExt::now_or_never(create.as_mut()).is_none());
+        drop(create);
+    }
 
     timeout(Duration::from_secs(2), bridge.async_wait_for_idle())
         .await

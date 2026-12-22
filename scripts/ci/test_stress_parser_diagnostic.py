@@ -24,19 +24,19 @@ class ParserDiagnosticTest(unittest.TestCase):
             watchdog.parent.mkdir(parents=True)
             shutil.copyfile(root / "scripts/compatibility/storage.py", watchdog)
             subprocess.run(["git", "init", "-q", repo], check=True)
-            for case_id, budget in (("lsan", 100000000), ("lsan", 0),
-                                    ("stress", 100000000), ("stress", 0)):
+            for case_id, budget in ((case, budget) for case in sorted(guard.CASES)
+                                    for budget in (100000000, 0)):
                 with self.subTest(case_id=case_id, budget=budget):
                     runner = temp / f"{case_id}-{budget}"
                     runner.mkdir()
                     private = runner / "stress-private"
                     env = {"RUNNER_TEMP": str(runner), "GITHUB_WORKSPACE": str(root),
                            "RUNNER_ENVIRONMENT": "github-hosted", "GITHUB_SHA": sha,
-                           "RUSTUP_TOOLCHAIN": "stable" if case_id == "stress" else "nightly", "CARGO_TARGET_DIR": str(root / "target")}
+                           "RUSTUP_TOOLCHAIN": "stable" if case_id in {"stress", "perf"} else "nightly", "CARGO_TARGET_DIR": str(root / "target")}
 
                     def local_command(*, command, **kwargs):
                         return ([sys.executable, str(watchdog), "--log", str(private / "inventory"),
-                                 "--additional-bytes", str(budget), "--", *command], private / "log")
+                                 "--additional-bytes", str(budget), "--", *command], private / f"{case_id}-parser.output.private.log")
 
                     argv = ["guard", "--case", case_id, "--phase", "parser", "--", "bash",
                             str(root / "scripts/build-nim-parser.sh"), "--backend", "docker",

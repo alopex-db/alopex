@@ -1,4 +1,4 @@
-"""Retain only the TSan watchdog category and stage in a sealed diagnostic record."""
+"""Retain only the parser watchdog category and stage in a sealed diagnostic record."""
 import base64
 import os
 from pathlib import Path
@@ -26,15 +26,23 @@ def verdict(lines):
     return found[0]
 
 
-def main():
-    directory = Path(os.environ["RUNNER_TEMP"]) / "stress-private"
-    marker = directory / "tsan-parser-guard.private"
-    if marker.read_bytes() == b"guard_passed\n":
-        return
-    if marker.read_bytes() != b"guard_failed\n":
+def seal_failure(directory, case):
+    guard = (directory / f"{case}-parser-guard.private").read_bytes()
+    if guard == b"guard_failed\n":
+        with (directory / f"{case}-parser.output.private.log").open("rb") as stream:
+            reason, stage = verdict(stream)
+    elif guard == b"guard_passed\n" and (
+        directory / f"{case}-parser-result.private"
+    ).read_bytes() == b"build_failed\n":
+        reason = "build"
+        stages = (directory / f"{case}-parser-build.private").read_text().splitlines()
+        stage = stages[-1] if stages else "start"
+        if stage not in {"start", "setup", "docker_launch", "dependencies", "shared_library",
+                         "static_library", "validate_output", "validate_target",
+                         "prepare_outputs", "verify_outputs", "identity"}:
+            raise ValueError
+    else:
         raise ValueError
-    with (directory / "tsan-parser.output.private.log").open("rb") as stream:
-        reason, stage = verdict(stream)
     public_key = Path(__file__).with_name("stress_verdict_public.pem")
     sealed = subprocess.check_output(
         ["openssl", "pkeyutl", "-encrypt", "-pubin", "-inkey", str(public_key),
@@ -49,6 +57,10 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        from stress_guarded_command import CASES
+        case = os.environ["STRESS_CASE_ID"]
+        if case not in CASES:
+            raise ValueError
+        seal_failure(Path(os.environ["RUNNER_TEMP"]) / "stress-private", case)
     except Exception:
         raise SystemExit("STRESS_PRIVATE_RECEIPT_FAILED") from None

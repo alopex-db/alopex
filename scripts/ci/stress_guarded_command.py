@@ -162,11 +162,18 @@ def main() -> None:
         with (private / f"{case_id}-parser-guard.private").open("x") as stream:
             stream.write(verdict + "\n")
         if result.returncode:
-            print(f"{case_id.upper()}_PARSER_GUARD_FAILED", file=sys.stderr)
-            raise ValueError("COMMAND")
-        if (private / f"{case_id}-parser-result.private").read_text() != "build_passed\n":
-            print(f"{case_id.upper()}_PARSER_BUILD_FAILED", file=sys.stderr)
-            raise ValueError("COMMAND")
+            failure = "GUARD"
+        elif (private / f"{case_id}-parser-result.private").read_text() != "build_passed\n":
+            failure = "BUILD"
+        else:
+            return
+        from stress_private_verdict import seal_failure
+        try:
+            seal_failure(private, case_id)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print("STRESS_PRIVATE_RECEIPT_FAILED", file=sys.stderr)
+        print(f"{case_id.upper()}_PARSER_{failure}_FAILED", file=sys.stderr)
+        raise ValueError("COMMAND")
     elif phase == "test":
         if os.environ.get("STRESS_EVIDENCE_MODE") != "public":
             raise ValueError("EVIDENCE")
