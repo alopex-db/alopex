@@ -223,7 +223,7 @@ Before v0.8.18 tagging and publication, require milestone 34 and its tracker #91
 
 The release owner verifies publication, the release commit's integration into main,
 and required main checks. Reconcile the original milestone inventory against
-issue acceptance records. Resolve every outstanding item within that version.
+issue acceptance records. Close every individual issue on the fixed release candidate. The tracker alone owns main integration and all subsequent obligations.
 Close the release tracker after all other milestone issues, then close the
 milestone. Record the successful read-only milestone check from
 [RELEASING.md](../RELEASING.md#リリース完了の判定). An open milestone or issue

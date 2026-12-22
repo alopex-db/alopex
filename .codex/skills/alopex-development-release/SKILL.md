@@ -75,7 +75,7 @@ Call `mcp__spec_workflow__spec_workflow_guide` first whenever a user requests a 
 9. Verify publication independently: GitHub Release and asset names, exact tag-to-commit SHA, every crates.io package in dependency order, and PyPI wheels/sdist plus Python GitHub Release. Use public registry/index evidence when API polling is rate-limited.
 For v0.8.18 tagging and publication, keep milestone 34 and its tracker #915 open. Require closure of the other mandatory issues and every other issue in that milestone.
 
-10. Close the release tracker only after public verification, worktree/branch/remote checks, generated-artifact cleanup, and the cache-budget check. Verify main integration and close each other milestone issue after acceptance before closing the tracker. Close the milestone, run the completion check in RELEASING.md, and record the result with workflow URLs, SHAs and registry evidence.
+10. Close the release tracker only after public verification, worktree/branch/remote checks, generated-artifact cleanup, and the cache-budget check. Verify main integration on the tracker. Each individual issue must already have closed on the release candidate. Close the milestone, run the completion check in RELEASING.md, and record the result with workflow URLs, SHAs and registry evidence.
 
 ## Failure and recovery
 
