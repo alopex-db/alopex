@@ -77,7 +77,7 @@ fn query_result_to_dataframe(query: QueryResult) -> DfResult<DataFrame> {
         DataFrameError::schema_mismatch(format!("failed to build RecordBatch: {e}"))
     })?;
 
-    DataFrame::from_batches(vec![batch])
+    Ok(DataFrame::from(batch))
 }
 
 fn arrow_type_for(ty: &ResolvedType) -> DfResult<DataType> {

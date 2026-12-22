@@ -1306,7 +1306,7 @@ async fn execute_non_session_statements_with_routing_inner(
             }
         };
         log_sql_timing(trace_id, "transaction_setup", setup_started.elapsed());
-        let plan_started = Instant::now();
+        let plan_started = trace_id.map(|_| Instant::now());
         let routing_plan = match wait_until_deadline(
             deadline,
             route_non_session_sql(&state, &txn, &sql, &correlation_id),
@@ -1328,7 +1328,9 @@ async fn execute_non_session_statements_with_routing_inner(
                 return;
             }
         };
-        log_sql_timing(trace_id, "route_plan", plan_started.elapsed());
+        if let Some(started) = plan_started {
+            log_sql_timing(trace_id, "route_plan", started.elapsed());
+        }
         if let Some(diagnostic) = future_distributed_diagnostic(&routing_plan.diagnostics) {
             let err = future_distributed_error(diagnostic);
             let _ = txn.async_rollback().await;
@@ -1353,7 +1355,7 @@ async fn execute_non_session_statements_with_routing_inner(
             drop(catalog_txn_operation);
             return;
         }
-        let execution_started = Instant::now();
+        let execution_started = trace_id.map(|_| Instant::now());
         // A later statement can observe the catalog after earlier ones run.
         // Reuse the routed plan only when this request has one statement.
         let execution = if routing_plan.planned.len() == 1 {
@@ -1384,7 +1386,9 @@ async fn execute_non_session_statements_with_routing_inner(
                 SqlDeadline::Completed(result) => Some((result, false)),
             }
         };
-        log_sql_timing(trace_id, "execute_multi", execution_started.elapsed());
+        if let Some(started) = execution_started {
+            log_sql_timing(trace_id, "execute_multi", started.elapsed());
+        }
         let Some((execution_result, timed_out)) = execution_outcome else {
             let _ = txn.async_rollback().await;
             drop(catalog_txn_operation);
@@ -2028,7 +2032,7 @@ async fn one_round_autocommit(
     if planned.len() != 1 {
         return None;
     }
-    let plan_started = Instant::now();
+    let plan_started = trace_id.map(|_| Instant::now());
     let routing = match route_planned_sql(state, planned, correlation_id) {
         Ok(plan) => plan,
         Err(error) => return Some(Err(error)),
@@ -2041,7 +2045,9 @@ async fn one_round_autocommit(
         Ok(_) => return None,
         Err(error) => return Some(Err(error)),
     }
-    log_sql_timing(trace_id, "route_plan", plan_started.elapsed());
+    if let Some(started) = plan_started {
+        log_sql_timing(trace_id, "route_plan", started.elapsed());
+    }
     if cancel.load(Ordering::Acquire) || deadline <= tokio::time::Instant::now() {
         return Some(Err(ServerError::Timeout("query timeout".into())));
     }
@@ -2051,7 +2057,7 @@ async fn one_round_autocommit(
         .into_iter()
         .map(|statement| statement.plan)
         .collect();
-    let execution_started = Instant::now();
+    let execution_started = trace_id.map(|_| Instant::now());
     let execution = alopex_sql::storage::async_storage::autocommit_planned_statements(
         state.async_store.as_ref(),
         Arc::clone(&state.catalog),
@@ -2075,7 +2081,9 @@ async fn one_round_autocommit(
         }
         SqlDeadline::Completed(result) => result,
     };
-    log_sql_timing(trace_id, "execute_multi", execution_started.elapsed());
+    if let Some(started) = execution_started {
+        log_sql_timing(trace_id, "execute_multi", started.elapsed());
+    }
     let after_deadline = tokio::time::Instant::now() > deadline;
     Some(match result {
         Ok(OneRoundAutocommit::Cancelled) => Err(ServerError::Timeout("query timeout".into())),
@@ -3388,7 +3396,7 @@ async fn open_and_run_fresh_session(
         return OpenAndRunAttempt::Fallback;
     }
     let trace_id = sql_timing_id(&ctx.correlation_id);
-    let plan_started = Instant::now();
+    let plan_started = trace_id.map(|_| Instant::now());
     let routing = match route_planned_sql(state, planned, &ctx.correlation_id) {
         Ok(plan) => plan,
         Err(error) => {
@@ -3408,7 +3416,9 @@ async fn open_and_run_fresh_session(
             return OpenAndRunAttempt::Completed(Err(error));
         }
     }
-    log_sql_timing(trace_id, "route_plan", plan_started.elapsed());
+    if let Some(started) = plan_started {
+        log_sql_timing(trace_id, "route_plan", started.elapsed());
+    }
     let catalog_read =
         match wait_until_deadline(deadline, Arc::clone(&state.catalog_txn_gate).read_owned()).await
         {
@@ -3482,11 +3492,13 @@ async fn open_and_run_fresh_session(
         }
     };
     state.metrics.record_query(start.elapsed(), true);
-    let map_started = Instant::now();
+    let map_started = trace_id.map(|_| Instant::now());
     let mut response = map_execution_results(opened.rows, diagnostics);
     response.session_id = Some(session_id.to_string());
     response.expires_at = Some(chrono::DateTime::<chrono::Utc>::from(expires_at).to_rfc3339());
-    log_sql_timing(trace_id, "result_map", map_started.elapsed());
+    if let Some(started) = map_started {
+        log_sql_timing(trace_id, "result_map", started.elapsed());
+    }
     OpenAndRunAttempt::Completed(Ok(response))
 }
 
