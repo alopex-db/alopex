@@ -73,6 +73,8 @@ Call `mcp__spec_workflow__spec_workflow_guide` first whenever a user requests a 
 7. With explicit authorization, create the annotated Rust `v<version>` tag and let `prepare-python-release.sh` create the independent `alopex-py-v<version>` tag at the same candidate SHA. Do not casually move a tag after a registry or GitHub Release exists. If a tag-triggered workflow fails or is cancelled before publication, cancel every active workflow for that release, independently verify that no GitHub Release or registry artifact exists, delete every unpublished release tag immediately, and record the rollback in the tracker before fixing and retagging.
 8. Monitor both release workflows to completion. Inspect failed logs, not just the overall status. Do not report success while a publish job is queued, skipped, or failed.
 9. Verify publication independently: GitHub Release and asset names, exact tag-to-commit SHA, every crates.io package in dependency order, and PyPI wheels/sdist plus Python GitHub Release. Use public registry/index evidence when API polling is rate-limited.
+For v0.8.18 tagging and publication, keep milestone 34 and its tracker #915 open. Require closure of the other mandatory issues and every other issue in that milestone.
+
 10. Close the release tracker only after public verification, worktree/branch/remote checks, generated-artifact cleanup, and the cache-budget check. Verify main integration and close each other milestone issue after acceptance before closing the tracker. Close the milestone, run the completion check in RELEASING.md, and record the result with workflow URLs, SHAs and registry evidence.
 
 ## Failure and recovery

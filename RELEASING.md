@@ -16,7 +16,7 @@
 bash scripts/release/check-milestone-completion.sh vX.Y.Z MILESTONE_NUMBER TRACKER_ISSUE_NUMBER
 ```
 
-この検査は公開後に使う。タグ・公開の前提検査はそれぞれの公開入口で実行する。
+v0.8.18 のタグ作成・公開前は対象マイルストーンと管理 issue #915 を OPEN に保ち、他の必須 issue とマイルストーン内の作業 issue 全件の CLOSED を確認する。この検査は公開後に使う。タグ・公開の前提検査はそれぞれの公開入口で実行する。
 
 ## バージョン管理
 

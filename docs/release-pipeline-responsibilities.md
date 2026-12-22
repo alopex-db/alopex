@@ -219,6 +219,8 @@ For review of WAL measurements and historical encrypted artifacts, see the [publ
 
 ## Release completion after Stable Delivery
 
+Before v0.8.18 tagging and publication, require milestone 34 and its tracker #915 open, every other required issue closed, and no other open issue in that milestone.
+
 The release owner verifies publication, the release commit's integration into main,
 and required main checks. Reconcile the original milestone inventory against
 issue acceptance records. Resolve every outstanding item within that version.

@@ -34,6 +34,7 @@ performance result is a required CI, pre-tag, tag, publication, or release-track
 - [ ] Require all required CI checks on that exact candidate SHA.
 - [ ] Run candidate verification, formatting, clippy, release checks, and `safe-tag.sh`.
 - [ ] Create `v<version>-rc.N` at that SHA and record its artifact-qualification evidence.
+- [ ] For v0.8.18, verify that #915 is open in open milestone 34, all other required issues are closed, and no other milestone issue is open.
 - [ ] Verify that the future stable tag will target the same peeled SHA as the approved RC tag.
 - [ ] Confirm that the target tags and registry versions do not already exist.
 - [ ] Confirm explicit user authorization before creating or publishing a tag.
