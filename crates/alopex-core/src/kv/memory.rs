@@ -1825,22 +1825,20 @@ impl OwnedMemoryCursor {
         }))
     }
 
-    fn write_candidate(&self) -> Option<(Key, Option<Value>)> {
-        let transaction = self
-            .transaction
-            .lock()
-            .expect("owned memory transaction mutex poisoned");
+    fn write_candidate(
+        &self,
+        writes: &BTreeMap<Key, Option<Value>>,
+    ) -> Option<(Key, Option<Value>)> {
+        if writes.is_empty() {
+            return None;
+        }
         let entry = match &self.last_key {
-            Some(last_key) => transaction
-                .writes
+            Some(last_key) => writes
                 .range::<Key, _>((Excluded(last_key), Unbounded))
                 .next(),
             None => match &self.start {
-                Some(start) => transaction
-                    .writes
-                    .range::<Key, _>((Included(start), Unbounded))
-                    .next(),
-                None => transaction.writes.iter().next(),
+                Some(start) => writes.range::<Key, _>((Included(start), Unbounded)).next(),
+                None => writes.iter().next(),
             },
         }?;
         self.key_is_in_scope(entry.0)
@@ -1892,7 +1890,7 @@ impl OwnedKVScan for OwnedMemoryCursor {
         if self.snapshot.is_none() {
             return Ok(None);
         }
-        let (start_version, generation) = {
+        let (start_version, generation, write) = {
             let transaction = self
                 .transaction
                 .lock()
@@ -1901,10 +1899,10 @@ impl OwnedKVScan for OwnedMemoryCursor {
             (
                 transaction.start_version,
                 transaction.snapshot.as_ref().unwrap().generation,
+                self.write_candidate(&transaction.writes),
             )
         };
         let data = self.data_candidate(start_version, generation)?;
-        let write = self.write_candidate();
         let next = match (data, write) {
             (Some((data_key, data_value, data_version)), Some((write_key, write_value))) => {
                 if data_key == write_key {
