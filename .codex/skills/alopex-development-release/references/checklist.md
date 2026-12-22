@@ -18,7 +18,7 @@ performance result is a required CI, pre-tag, tag, publication, or release-track
 
 - [ ] Create the release tracker in the target milestone before release work.
 - [ ] Record target version, milestone, worktree, branch, base SHA, and head SHA.
-- [ ] Record the complete target milestone issue inventory.
+- [ ] Record the complete target milestone issue inventory. Give each issue an independently verifiable deliverable. Close it when its own evidence is complete. Assign final-composition and distribution checks to the tracker.
 
 ## Checkpoint 1 — implementation and review
 
