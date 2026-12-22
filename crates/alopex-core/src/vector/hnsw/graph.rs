@@ -427,29 +427,18 @@ impl HnswGraph {
             }
         }
 
-        let mut scored_results: Vec<(f64, HnswSearchResult)> = candidates
+        // Both the layer search and the optional merged search order candidates
+        // by descending score and then ascending key.
+        let results = candidates
             .into_iter()
             .filter_map(|c| self.node(c.node_id).map(|n| (c, n)))
             .filter(|(_, n)| !n.deleted)
             .take(k)
-            .map(|(c, n)| {
-                (
-                    c.score,
-                    HnswSearchResult {
-                        key: n.key.to_vec(),
-                        distance: self.public_distance(c.score),
-                        metadata: n.metadata.to_vec(),
-                    },
-                )
+            .map(|(c, n)| HnswSearchResult {
+                key: n.key.to_vec(),
+                distance: self.public_distance(c.score),
+                metadata: n.metadata.to_vec(),
             })
-            .collect();
-
-        scored_results.sort_by(|(a_score, a), (b_score, b)| {
-            b_score.total_cmp(a_score).then_with(|| a.key.cmp(&b.key))
-        });
-        let results = scored_results
-            .into_iter()
-            .map(|(_, result)| result)
             .collect();
 
         Ok((results, stats, ef))
