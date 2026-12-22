@@ -820,7 +820,7 @@ impl PyDatabase {
             .lock()
             .map_err(|_| error::to_py_err("transaction tracking lock poisoned"))?;
         let py_txn = PyTransaction::begin_with_control(
-            Arc::clone(&db),
+            db,
             txn_mode,
             self.control.clone(),
             self.streams.clone(),

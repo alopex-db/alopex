@@ -342,31 +342,22 @@ def _require_finite_number(tag: str, inner: Any) -> float:
     return float(inner)
 
 
-def _column_names(body: Mapping[str, Any]) -> List[str]:
+def _result_columns(body: Mapping[str, Any]) -> Tuple[List[str], Optional[List[Optional[str]]]]:
     columns = body.get("columns")
     if columns is None:
-        return []
+        return [], None
     if not isinstance(columns, list):
         raise _protocol_error(f"'columns' is not a list: {columns!r}")
     names: List[str] = []
+    types: Optional[List[Optional[str]]] = [] if body.get("values") == "scalar" else None
     for column in columns:
         if not isinstance(column, dict) or not isinstance(column.get("name"), str):
             raise _protocol_error(f"invalid column descriptor: {column!r}")
         names.append(column["name"])
-    return names
-
-
-def _column_types(body: Mapping[str, Any]) -> List[Optional[str]]:
-    columns = body.get("columns")
-    if not isinstance(columns, list):
-        raise _protocol_error(f"'columns' is not a list: {columns!r}")
-    types: List[Optional[str]] = []
-    for column in columns:
-        if not isinstance(column, dict):
-            raise _protocol_error(f"invalid column descriptor: {column!r}")
-        data_type = column.get("data_type")
-        types.append(data_type if isinstance(data_type, str) else None)
-    return types
+        if types is not None:
+            data_type = column.get("data_type")
+            types.append(data_type if isinstance(data_type, str) else None)
+    return names, types
 
 
 def _rows_to_dicts(
@@ -440,9 +431,8 @@ def _rows_to_dicts(
 
 
 def _result_from_body(body: Mapping[str, Any]) -> SqlResult:
-    names = _column_names(body)
+    names, types = _result_columns(body)
     if names:
-        types = _column_types(body) if body.get("values") == "scalar" else None
         return _rows_to_dicts(names, body.get("rows"), types)
     affected = body.get("affected_rows")
     if affected is None:

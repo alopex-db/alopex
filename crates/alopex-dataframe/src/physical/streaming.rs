@@ -985,10 +985,7 @@ impl DataFrameStream {
             .next_batch();
 
         match next {
-            Ok(Some(batch)) => match self.transfer_to_consumer(batch) {
-                Ok(batch) => Ok(Some(batch)),
-                Err(error) => Err(self.fail(error)),
-            },
+            Ok(Some(batch)) => Ok(Some(self.transfer_to_consumer(batch))),
             Ok(None) => {
                 if let Err(error) = self.close_source() {
                     return Err(self.fail(error));
@@ -1031,10 +1028,9 @@ impl DataFrameStream {
         }
     }
 
-    fn transfer_to_consumer(&self, batch: StreamBatch) -> Result<DataFrame> {
+    fn transfer_to_consumer(&self, batch: StreamBatch) -> DataFrame {
         let (batch, reservation) = batch.into_parts();
-        // This one-batch Vec is the public DataFrame wrapper, never a preloaded source/result.
-        let dataframe = DataFrame::from_batches(vec![batch]);
+        let dataframe = DataFrame::from(batch);
         drop(reservation);
         dataframe
     }

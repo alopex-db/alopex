@@ -107,17 +107,17 @@ fn group_by_having_filters_groups() {
 
     let result = harness
         .query_sql("SELECT category, COUNT(*) FROM products GROUP BY category HAVING COUNT(*) > 1");
-    let categories: Vec<String> = result
+    let categories: Vec<&str> = result
         .rows
-        .into_iter()
+        .iter()
         .map(|row| match &row[0] {
-            SqlValue::Text(value) => value.clone(),
+            SqlValue::Text(value) => value.as_str(),
             other => panic!("unexpected category {other:?}"),
         })
         .collect();
     assert_eq!(categories.len(), 2);
-    assert!(categories.contains(&"book".to_string()));
-    assert!(categories.contains(&"game".to_string()));
+    assert!(categories.contains(&"book"));
+    assert!(categories.contains(&"game"));
 }
 
 #[cfg_attr(not(feature = "lane_ci"), ignore)]

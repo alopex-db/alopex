@@ -420,11 +420,11 @@ impl MemTable {
     ) -> Vec<(Key, MemTableEntry)> {
         let data = self.data.read().expect("memtable lock poisoned");
         let mut out = Vec::new();
-        let mut last_user_key: Option<Vec<u8>> = None;
+        let mut last_user_key: Option<&[u8]> = None;
 
         for (k, entry) in data.range((start, end)) {
             let user_key = decode_user_key(k);
-            if last_user_key.as_deref() == Some(user_key) {
+            if last_user_key == Some(user_key) {
                 continue;
             }
             if entry.timestamp > read_timestamp {
@@ -432,7 +432,7 @@ impl MemTable {
                 // Because versions are sorted newest-first, we can't set last_user_key yet.
                 continue;
             }
-            last_user_key = Some(user_key.to_vec());
+            last_user_key = Some(user_key);
             out.push((user_key.to_vec(), entry.clone()));
         }
         out
@@ -517,7 +517,7 @@ impl MemTable {
     ) -> Option<Key> {
         let anchor = internal_key_prefix(after.unwrap_or(start));
         let data = self.data.read().expect("memtable lock poisoned");
-        let mut resume: Option<Key> = None;
+        let mut resume: Option<&[u8]> = None;
         let mut examined: Option<&[u8]> = after;
         for (internal_key, entry) in data.range((Included(anchor), Unbounded)) {
             let user_key = decode_user_key(internal_key);
@@ -539,9 +539,9 @@ impl MemTable {
                 }
                 out.push((user_key.to_vec(), value.clone()));
             }
-            resume = Some(user_key.to_vec());
+            resume = Some(user_key);
         }
-        resume
+        resume.map(<[u8]>::to_vec)
     }
 
     /// Convert this MemTable into an immutable snapshot.
@@ -778,16 +778,16 @@ impl ImmutableMemTable {
         read_timestamp: u64,
     ) -> Vec<(Key, MemTableEntry)> {
         let mut out = Vec::new();
-        let mut last_user_key: Option<Vec<u8>> = None;
+        let mut last_user_key: Option<&[u8]> = None;
         for (k, entry) in self.data.range((start, end)) {
             let user_key = decode_user_key(k);
-            if last_user_key.as_deref() == Some(user_key) {
+            if last_user_key == Some(user_key) {
                 continue;
             }
             if entry.timestamp > read_timestamp {
                 continue;
             }
-            last_user_key = Some(user_key.to_vec());
+            last_user_key = Some(user_key);
             out.push((user_key.to_vec(), entry.clone()));
         }
         out

@@ -14,6 +14,15 @@ pub struct DataFrame {
     batches: Arc<[RecordBatch]>,
 }
 
+impl From<RecordBatch> for DataFrame {
+    fn from(batch: RecordBatch) -> Self {
+        Self {
+            schema: batch.schema(),
+            batches: Arc::from([batch]),
+        }
+    }
+}
+
 impl DataFrame {
     /// Construct a `DataFrame` from a list of `Series`.
     ///

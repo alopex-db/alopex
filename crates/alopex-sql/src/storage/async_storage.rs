@@ -189,31 +189,15 @@ where
         &'a self,
         sql: &'a str,
     ) -> BoxFuture<'a, ExecResult<Vec<PlannedStatement>>> {
-        let catalog = match self.catalog.clone() {
-            Some(catalog) => catalog,
-            None => {
-                return Box::pin(async move {
-                    Err(ExecutorError::InvalidOperation {
-                        operation: "async_plan_for_routing".into(),
-                        reason: "catalog not configured".into(),
-                    })
-                });
-            }
-        };
-        let sql = sql.to_string();
-        let copy_security = self.copy_security.clone();
-        let memory_policy = self.memory_policy.clone();
-        // The catalog arc is a trait object. Keep the data address and drop the vtable.
-        let catalog_id = Arc::as_ptr(&catalog) as *const () as usize;
+        let catalog = self.catalog.as_ref();
+        let memory = self.memory_policy.as_ref();
+        let copy_security = self.copy_security.as_ref();
         Box::pin(async move {
-            let guard = catalog.read().expect("catalog lock poisoned");
-            super::plan_cache::plan_with_cache(
-                catalog_id,
-                &sql,
-                copy_security.as_ref(),
-                memory_policy.as_ref(),
-                &*guard,
-            )
+            let catalog = catalog.ok_or_else(|| ExecutorError::InvalidOperation {
+                operation: "async_plan_for_routing".into(),
+                reason: "catalog not configured".into(),
+            })?;
+            plan_statements_for_routing(catalog, sql, memory, copy_security)
         })
     }
 

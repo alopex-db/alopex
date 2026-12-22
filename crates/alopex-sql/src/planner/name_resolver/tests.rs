@@ -287,8 +287,8 @@ fn test_resolve_column_with_scope_ambiguous() {
             col,
         } => {
             assert_eq!(column, "id");
-            assert!(tables.contains(&"users".to_string()));
-            assert!(tables.contains(&"orders".to_string()));
+            assert!(tables.iter().any(|table| table == "users"));
+            assert!(tables.iter().any(|table| table == "orders"));
             assert_eq!(line, 1);
             assert_eq!(col, 20);
         }
