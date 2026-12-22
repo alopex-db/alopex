@@ -39,6 +39,11 @@ class DomainSelectionTests(unittest.TestCase):
                  "commit", "-qm", body)
         return self.git("rev-parse", "HEAD")
 
+    def test_pr_template_is_owned_by_ci(self):
+        self.put(".github/pull_request_template.md", "Work evidence\n")
+        head = self.commit("PR template", "ci")
+        self.assertEqual(select(self.repo, self.base, head)["domains"], ["ci"])
+
     def test_published_package_selects_owner_without_full_build(self):
         self.put("crates/example/src/lib.rs", "pub fn value() {}\n")
         head = self.commit("change package", "crate:example,product:example")

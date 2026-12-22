@@ -199,7 +199,8 @@ def owners(repo: Path, base: str, head: str, path: str) -> set[str]:
         return {"release"} if name in RELEASE_WORKFLOWS or name.startswith("release-") else {"ci"}
     if path.startswith(("scripts/ci/", ".githooks/", ".github/actions/cargo-deny/",
                         ".github/actions/stress-upload/",
-                        ".github/ops/", ".codex/", ".act/")) or path in {".actrc", ".tool-versions"}:
+                        ".github/ops/", ".codex/", ".act/")) or path in {".actrc", ".tool-versions",
+                                                                        ".github/pull_request_template.md"}:
         result = {"ci", "security"} if path.startswith(".github/actions/cargo-deny/") else {"ci"}
         if path.startswith("scripts/ci/test_"):
             result.add("test:ci")
