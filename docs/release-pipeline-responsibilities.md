@@ -210,3 +210,9 @@ For review of WAL measurements and historical encrypted artifacts, see the [publ
 | `alopex-py-advisory.yml:persist` | Update canonical history and release reports for trusted refs and notify advisory regressions | Idempotent history commits, release measurement or missing-measurement reports |
 | `alopex-py-advisory.yml:persist-public-record` | Persist only the minimal public measurement record for the intended source commit, then verify the committed bytes | Public record in `advisory-public-records`, source identity check and Git readback equality; independent of optional runtime debug output |
 | `alopex-py-advisory.yml:cleanup-transfer` | Delete the per-run advisory transfer branch after both persistence jobs succeed | Transfer branch removed; retained on failure for recovery |
+
+## Work evidence
+
+| Job | Responsibility | Evidence |
+|---|---|---|
+| `work-evidence.yml:validate` | Validate explicitly supplied PR work evidence | Schema validation result |

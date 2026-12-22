@@ -1,0 +1,29 @@
+"""Extract explicitly supplied work evidence from a PR body. Never infer an agent."""
+import json
+import re
+import sys
+
+BLOCK = re.compile(r"```flow-work-evidence\s*\n(.*?)\n```", re.S)
+FIELDS = ("work_id", "attempt_id", "agent_id", "kind", "difficulty", "risk", "started_at",
+          "ended_at", "acceptance_conditions", "acceptance_result", "review_rounds",
+          "interventions", "tokens", "cost", "elapsed_seconds", "followup")
+
+
+def extract(body, number, sha):
+    match = BLOCK.search(body or "")
+    if not match:
+        return None
+    row = json.loads(match.group(1))
+    required = FIELDS[:10]
+    if not isinstance(row, dict) or any(not row.get(k) for k in required):
+        raise ValueError("Incomplete explicit work evidence")
+    if row["acceptance_result"] not in ("accepted", "rejected", "pending"):
+        raise ValueError("Invalid acceptance result")
+    return {**{k: row[k] for k in FIELDS if k in row}, "pr": number, "sha": sha}
+
+
+if __name__ == "__main__":
+    import os
+    event = json.loads(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8").read())
+    pr = event["pull_request"]
+    extract(pr.get("body"), pr["number"], pr["head"]["sha"])
