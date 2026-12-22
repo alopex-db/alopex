@@ -304,12 +304,7 @@ impl PyTransaction {
         op(txn).map_err(error::embedded_err)
     }
 
-    fn finalize_with<F>(&self, op: F, success_state: TxnState) -> PyResult<()>
-    where
-        F: FnOnce(
-            &mut alopex_embedded::OwnedEmbeddedTransaction,
-        ) -> Result<(), alopex_embedded::Error>,
-    {
+    fn rollback_inner(&self, reject_active_stream: bool) -> PyResult<()> {
         let mut state = self
             .inner
             .state
@@ -326,10 +321,19 @@ impl PyTransaction {
         let txn = guard
             .as_mut()
             .ok_or_else(|| error::to_py_err("transaction is closed"))?;
-        match op(txn) {
+        if reject_active_stream
+            && txn.session().status()
+                == alopex_core::txn::OwnedTransactionSessionStatus::LeaseActive
+        {
+            return Err(error::stream_error(
+                "stream_active",
+                "rollback is not allowed while a transaction stream is active",
+            ));
+        }
+        match txn.rollback() {
             Ok(()) => {
                 *guard = None;
-                *state = success_state;
+                *state = TxnState::RolledBack;
                 Ok(())
             }
             Err(err) => {
@@ -1184,23 +1188,7 @@ impl PyTransaction {
     }
 
     fn rollback(&self) -> PyResult<()> {
-        if let Some(txn) = self
-            .inner
-            .txn
-            .lock()
-            .map_err(|_| error::to_py_err("transaction lock poisoned"))?
-            .as_ref()
-        {
-            if txn.session().status()
-                == alopex_core::txn::OwnedTransactionSessionStatus::LeaseActive
-            {
-                return Err(error::stream_error(
-                    "stream_active",
-                    "rollback is not allowed while a transaction stream is active",
-                ));
-            }
-        }
-        self.finalize_with(|txn| txn.rollback(), TxnState::RolledBack)
+        self.rollback_inner(true)
     }
 
     fn __enter__(slf: PyRefMut<'_, Self>) -> PyResult<PyRefMut<'_, Self>> {
@@ -1216,7 +1204,7 @@ impl PyTransaction {
         _traceback: Option<Py<PyAny>>,
     ) -> PyResult<bool> {
         if self.is_active()? {
-            self.finalize_with(|txn| txn.rollback(), TxnState::RolledBack)?;
+            self.rollback_inner(false)?;
         }
         Ok(false)
     }

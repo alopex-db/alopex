@@ -565,11 +565,10 @@ impl HnswGraph {
         }
         let mut entries = vec![entry];
         for level in (1..=max_level).rev() {
-            entries = self
-                .search_layer(query, entries[0], level, width, &entries[1..], Some(stats))
-                .into_iter()
-                .map(|candidate| candidate.node_id)
-                .collect();
+            let candidates =
+                self.search_layer(query, entries[0], level, width, &entries[1..], Some(stats));
+            entries.clear();
+            entries.extend(candidates.into_iter().map(|candidate| candidate.node_id));
         }
         entries
     }
