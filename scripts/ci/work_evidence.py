@@ -30,4 +30,6 @@ if __name__ == "__main__":
     import os
     event = json.loads(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8").read())
     pr = event["pull_request"]
-    extract(pr.get("body"), pr["number"], pr["head"]["sha"])
+    row = extract(pr.get("body"), pr["number"], pr["head"]["sha"])
+    if row is None:
+        print("::warning::Work evidence missing. Add a flow-work-evidence JSON block to the PR body; leave unknown fields absent.")
