@@ -12,7 +12,7 @@ use alopex_sql::catalog::{
 };
 use alopex_sql::executor::evaluator::{evaluate, EvalContext};
 use alopex_sql::executor::ColumnInfo;
-use alopex_sql::planner::typed_expr::{Projection, TypedExpr};
+use alopex_sql::planner::typed_expr::{Projection, TypedExpr, TypedExprKind};
 use alopex_sql::{AlopexDialect, LogicalPlan, Parser, Planner, RowCodec, SqlError, SqlValue};
 
 use crate::{Database, Error, Result};
@@ -29,6 +29,7 @@ pub struct OwnedSqlStreamPlan {
     source: OwnedSqlSource,
     filter: Option<TypedExpr>,
     projection: Projection,
+    prefix_width: Option<usize>,
     columns: Vec<ColumnInfo>,
     offset_remaining: u64,
     limit_remaining: Option<u64>,
@@ -162,7 +163,14 @@ impl OwnedSqlStreamPlan {
             return Ok(OwnedSqlRowOutcome::Skip);
         }
 
-        let projected = project_row(&self.projection, &row)?;
+        let projected = match self.prefix_width {
+            Some(width) if width <= row.len() => {
+                let mut row = row;
+                row.truncate(width);
+                row
+            }
+            _ => project_row(&self.projection, row)?,
+        };
         if let Some(remaining) = &mut self.limit_remaining {
             *remaining = remaining.saturating_sub(1);
         }
@@ -200,7 +208,14 @@ impl OwnedSqlStreamPlan {
         };
         let columns = columns_for(&projection, &schema)?;
 
+        let prefix_width = match &projection {
+            Projection::Columns(columns) if columns.iter().enumerate().all(|(i, column)| {
+                matches!(column.expr.kind, TypedExprKind::ColumnRef { column_index, .. } if column_index == i)
+            }) => Some(columns.len()),
+            _ => None,
+        };
         Ok(Self {
+            prefix_width,
             source,
             filter,
             projection,
@@ -301,7 +316,7 @@ fn columns_for(projection: &Projection, schema: &[ColumnMetadata]) -> Result<Vec
     }
 }
 
-fn project_row(projection: &Projection, row: &[SqlValue]) -> Result<Vec<SqlValue>> {
+fn project_row(projection: &Projection, row: Vec<SqlValue>) -> Result<Vec<SqlValue>> {
     match projection {
         Projection::All(names) => {
             if names.len() != row.len() {
@@ -311,10 +326,10 @@ fn project_row(projection: &Projection, row: &[SqlValue]) -> Result<Vec<SqlValue
                     code: "ALOPEX-E020",
                 }));
             }
-            Ok(row.to_vec())
+            Ok(row)
         }
         Projection::Columns(columns) => {
-            let context = EvalContext::new(row);
+            let context = EvalContext::new(&row);
             columns
                 .iter()
                 .map(|column| evaluate(&column.expr, &context).map_err(sql_execution_error))
@@ -387,6 +402,26 @@ mod tests {
                 alopex_sql::SqlValue::Integer(13),
             ]]
         );
+    }
+
+    #[test]
+    fn projection_reuses_only_leading_columns_in_order() {
+        let database = Database::new();
+        database
+            .execute_sql("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, enabled BOOLEAN)")
+            .unwrap();
+        for (query, width) in [
+            (
+                "SELECT id, label AS name FROM items WHERE enabled = true",
+                Some(2),
+            ),
+            ("SELECT label, id FROM items", None),
+            ("SELECT id, id FROM items", None),
+            ("SELECT id + 1 FROM items", None),
+        ] {
+            let plan = OwnedSqlStreamPlan::preflight(&database, query).unwrap();
+            assert_eq!(plan.prefix_width, width, "{query}");
+        }
     }
 
     #[test]
