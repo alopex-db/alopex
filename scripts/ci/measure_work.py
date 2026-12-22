@@ -1,4 +1,7 @@
-"""Run a work command and write a local measurement for explicit PR publication."""
+"""Run a work command and write a local measurement for explicit PR publication.
+Optional usage and intervention JSON must identify the same work, attempt and agent.
+Only whitelisted measurements are copied; invalid telemetry leaves the timing record intact.
+"""
 import argparse
 import json
 import os
