@@ -18,7 +18,7 @@ performance result is a required CI, pre-tag, tag, publication, or release-track
 
 - [ ] Create the release tracker in the target milestone before release work.
 - [ ] Record target version, milestone, worktree, branch, base SHA, and head SHA.
-- [ ] Record every open target issue and every explicitly deferred post-release issue.
+- [ ] Record the complete target milestone issue inventory. Give each issue an independently verifiable deliverable. Close it when its own evidence is complete. Assign final-composition and distribution checks to the tracker.
 
 ## Checkpoint 1 — implementation and review
 
@@ -34,6 +34,7 @@ performance result is a required CI, pre-tag, tag, publication, or release-track
 - [ ] Require all required CI checks on that exact candidate SHA.
 - [ ] Run candidate verification, formatting, clippy, release checks, and `safe-tag.sh`.
 - [ ] Create `v<version>-rc.N` at that SHA and record its artifact-qualification evidence.
+- [ ] For v0.8.18, verify that #915 is open in open milestone 34, all other required issues are closed, and no other milestone issue is open.
 - [ ] Verify that the future stable tag will target the same peeled SHA as the approved RC tag.
 - [ ] Confirm that the target tags and registry versions do not already exist.
 - [ ] Confirm explicit user authorization before creating or publishing a tag.
@@ -50,8 +51,9 @@ performance result is a required CI, pre-tag, tag, publication, or release-track
 - [ ] Record tag SHAs, workflow conclusions, registry evidence, and public verifier evidence.
 - [ ] Merge the approved PR only after Stable Delivery and public verification; do not retarget a release tag during that integration.
 - [ ] Verify worktree/branch state, generated-artifact cleanup, and the 50 GiB limit.
-- [ ] Record remaining post-release work in separate issues.
+- [ ] Verify release ancestry and required main checks. Reconcile the kickoff inventory with the issues already accepted and closed on the release candidate.
 - [ ] Close the release tracker only after every preceding item has evidence.
+- [ ] Close the target milestone and run the read-only check in RELEASING.md. Any open item or milestone keeps the release incomplete.
 
 ## State and hygiene
 

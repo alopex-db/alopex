@@ -216,3 +216,15 @@ For review of WAL measurements and historical encrypted artifacts, see the [publ
 | Job | Responsibility | Evidence |
 |---|---|---|
 | `work-evidence.yml:validate` | Validate explicitly supplied PR work evidence | Schema validation result |
+
+## Release completion after Stable Delivery
+
+Before v0.8.18 tagging and publication, require milestone 34 and its tracker #915 open, every other required issue closed, and no other open issue in that milestone.
+
+The release owner verifies publication, the release commit's integration into main,
+and required main checks. Reconcile the original milestone inventory against
+issue acceptance records. Close each individual issue on its own deliverable evidence. The tracker aggregates closed issues’ evidence and verifies the final composition. The tracker alone owns main integration and all subsequent obligations.
+Close the release tracker after all other milestone issues, then close the
+milestone. Record the successful read-only milestone check from
+[RELEASING.md](../RELEASING.md#リリース完了の判定). An open milestone or issue
+keeps the release incomplete.

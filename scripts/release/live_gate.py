@@ -1,6 +1,6 @@
 """Read-only GitHub adapter. Run from a reviewed controller, never candidate code."""
 import argparse,json,os,urllib.request,base64,tomllib
-from gate import check,REQUIRED
+from gate import check,REQUIRED,MILESTONE
 p=argparse.ArgumentParser();p.add_argument('--sha',required=True);p.add_argument('--version',required=True);a=p.parse_args()
 def get(path):
  req=urllib.request.Request('https://api.github.com/repos/alopex-db/alopex/'+path,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN']})
@@ -16,6 +16,6 @@ for page in range(1,100):
 else:raise RuntimeError('pagination incomplete')
 for n in REQUIRED:
  if n not in issues:issues[n]=get('issues/'+str(n))
-snapshot={'source_sha':a.sha,'complete':True,'issues':[{'number':x['number'],'state':x['state'],'milestone':(x.get('milestone')or{}).get('number'),'pull_request':bool(x.get('pull_request'))} for x in issues.values()]}
+snapshot={'milestone':get(f'milestones/{MILESTONE}'),'source_sha':a.sha,'complete':True,'issues':[{'number':x['number'],'state':x['state'],'milestone':(x.get('milestone')or{}).get('number'),'pull_request':bool(x.get('pull_request'))} for x in issues.values()]}
 # stdout is only the public result; HTTP/validation failures exit nonzero.
 print(json.dumps(check(a.version,a.sha,{'version':'0.8.18','required_issues':sorted(REQUIRED)},snapshot)))
