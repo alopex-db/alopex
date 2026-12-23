@@ -84,9 +84,11 @@ def main():
             continue
         try:
             attach(record, read_scoped_telemetry(path, identity))
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError) as error:
             # Preserve timing and exit status even when optional telemetry is invalid.
-            print(f"{label} telemetry unavailable or invalid", file=sys.stderr)
+            reason = ("file_unavailable" if isinstance(error, OSError) else
+                      "invalid_or_mismatched_record")
+            print(f"{label} telemetry: {reason}", file=sys.stderr)
     Path(args.output).write_text(json.dumps(record, indent=2), encoding="utf-8")
     return exit_code
 
