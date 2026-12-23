@@ -13,11 +13,28 @@ def prepare(body, record):
     return result
 
 
+def merge_measurement(record, measurement):
+    """Attach only measurements from the exact same work attempt and agent."""
+    identity = ("work_id", "attempt_id", "agent_id")
+    if not isinstance(measurement, dict) or any(
+            not record.get(key) or record[key] != measurement.get(key) for key in identity):
+        raise ValueError("Measurement identity does not match work attempt")
+    result = dict(record)
+    for key in ("started_at", "ended_at", "elapsed_seconds", "tokens", "cost",
+                "currency", "interventions"):
+        if key in measurement:
+            result[key] = measurement[key]
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--body", type=Path, required=True)
     parser.add_argument("--record", type=Path, required=True)
+    parser.add_argument("--measurement", type=Path, help="Output of measure_work.py for this attempt")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    args.output.write_text(prepare(args.body.read_text(encoding="utf-8"),
-                                   json.loads(args.record.read_text(encoding="utf-8"))), encoding="utf-8")
+    record = json.loads(args.record.read_text(encoding="utf-8"))
+    if args.measurement:
+        record = merge_measurement(record, json.loads(args.measurement.read_text(encoding="utf-8")))
+    args.output.write_text(prepare(args.body.read_text(encoding="utf-8"), record), encoding="utf-8")

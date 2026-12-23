@@ -67,10 +67,15 @@ def main():
         parser.error("command required")
     start = datetime.now(timezone.utc).isoformat()
     clock = time.monotonic()
-    result = subprocess.run(command, check=False)
+    try:
+        exit_code = subprocess.run(command, check=False).returncode
+    except OSError as error:
+        # Keep the failed attempt without publishing command arguments.
+        print(f"Work command could not start: {type(error).__name__}", file=sys.stderr)
+        exit_code = 127
     record = {"started_at": start, "ended_at": datetime.now(timezone.utc).isoformat(),
               "elapsed_seconds": round(time.monotonic() - clock, 3),
-              "exit_code": result.returncode, "work_id": args.work_id,
+              "exit_code": exit_code, "work_id": args.work_id,
               "attempt_id": args.attempt_id, "agent_id": args.agent_id}
     identity = {key: record[key] for key in ("work_id", "attempt_id", "agent_id")}
     for label, path, attach in (("usage", args.usage_json, attach_usage),
@@ -83,7 +88,7 @@ def main():
             # Preserve timing and exit status even when optional telemetry is invalid.
             print(f"{label} telemetry unavailable or invalid", file=sys.stderr)
     Path(args.output).write_text(json.dumps(record, indent=2), encoding="utf-8")
-    return result.returncode
+    return exit_code
 
 
 if __name__ == "__main__":
