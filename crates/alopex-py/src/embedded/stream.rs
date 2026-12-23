@@ -413,6 +413,7 @@ struct PySqlStreamState {
 /// its plan has been preflight-validated before the owned cursor was opened.
 #[pyclass(name = "SqlResultStream")]
 pub struct PySqlResultStream {
+    has_limit: bool,
     columns: Arc<[String]>,
     lease: StreamLease,
     state: Mutex<PySqlStreamState>,
@@ -433,12 +434,11 @@ impl PySqlResultStream {
         let (resource_limit_bytes, deadline) =
             Self::stream_options(resource_limit_bytes, timeout_seconds)?;
 
-        let cursor_plan = plan.clone();
         let session = database
             .begin_owned_read(Default::default())
             .map_err(error::embedded_err)?;
-        let lease = StreamLease::open_read(control, registry, session, move |transaction| {
-            cursor_plan.open_cursor(transaction)
+        let lease = StreamLease::open_read(control, registry, session, |transaction| {
+            plan.open_cursor(transaction)
         })?;
         Ok(Self {
             columns: plan
@@ -447,6 +447,7 @@ impl PySqlResultStream {
                 .map(|column| column.name.clone())
                 .collect(),
             lease,
+            has_limit: plan.has_limit(),
             state: Mutex::new(PySqlStreamState {
                 plan,
                 terminal: PublicTerminal::Open,
@@ -473,13 +474,10 @@ impl PySqlResultStream {
     ) -> PyResult<Self> {
         let (resource_limit_bytes, deadline) =
             Self::stream_options(resource_limit_bytes, timeout_seconds)?;
-        let cursor_plan = plan.clone();
-        let lease = StreamLease::open_transaction(
-            control,
-            registry,
-            session.clone(),
-            move |transaction| cursor_plan.open_cursor(transaction),
-        )?;
+        let lease =
+            StreamLease::open_transaction(control, registry, session.clone(), |transaction| {
+                plan.open_cursor(transaction)
+            })?;
         Ok(Self {
             columns: plan
                 .columns()
@@ -487,6 +485,7 @@ impl PySqlResultStream {
                 .map(|column| column.name.clone())
                 .collect(),
             lease,
+            has_limit: plan.has_limit(),
             state: Mutex::new(PySqlStreamState {
                 plan,
                 terminal: PublicTerminal::Open,
@@ -674,7 +673,7 @@ impl PySqlResultStream {
         }
 
         loop {
-            {
+            if self.has_limit {
                 let state = self.state.lock().map_err(|_| {
                     NativeStreamError::new("stream_failure", "SQL stream state lock poisoned")
                 })?;
