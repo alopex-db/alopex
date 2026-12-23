@@ -905,7 +905,6 @@ impl PySqlResultStream {
         let batch = self
             .lease
             .visit_batch_native(CHUNK_MAX_ENTRIES, &mut visitor);
-        drop(visitor);
         match batch {
             Ok(ScanBatchEnd::Exhausted) if end.is_none() => {
                 end = Some(PendingEnd::Exhausted);
