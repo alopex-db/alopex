@@ -23,3 +23,17 @@ class OptionalMeasurementsTest(unittest.TestCase):
         result = extract(body, 1, "sha")
         self.assertNotIn("tokens", result)
         self.assertEqual(result["acceptance_result"], "pending")
+
+    def test_interventions_require_known_kind_and_weight(self):
+        import json
+        row = dict(work_id="w", attempt_id="a", agent_id="agent", kind="fix",
+                   difficulty="medium", risk="low", started_at="2026-12-23T00:00:00Z",
+                   acceptance_conditions=["tests"], acceptance_result="pending")
+        def body():
+            fence = chr(96) * 3
+            return fence + "flow-work-evidence\n" + json.dumps(row) + "\n" + fence
+        row["interventions"] = [{"kind": "correction", "weight": "major"}]
+        self.assertEqual(extract(body(), 1, "sha")["interventions"][0]["weight"], "major")
+        row["interventions"][0]["weight"] = "invented"
+        with self.assertRaises(ValueError):
+            extract(body(), 1, "sha")

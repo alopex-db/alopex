@@ -35,6 +35,15 @@ def extract(body, number, sha):
             raise ValueError("Invalid " + field)
     if row.get("ended_at") and datetime.fromisoformat(row["ended_at"].replace("Z", "+00:00")) < datetime.fromisoformat(row["started_at"].replace("Z", "+00:00")):
         raise ValueError("ended_at precedes started_at")
+    for field in ("interventions", "followup"):
+        if row.get(field) is not None and not isinstance(row[field], list):
+            raise ValueError("Invalid " + field)
+    if row.get("interventions") is not None:
+        for event in row["interventions"]:
+            if not isinstance(event, dict) or event.get("kind") not in ("review", "correction", "return", "other"):
+                raise ValueError("Invalid intervention kind")
+            if event.get("weight") not in ("minor", "major", "unknown"):
+                raise ValueError("Invalid intervention weight")
     if row.get("cost") is not None and not row.get("currency"):
         raise ValueError("Cost requires currency")
     if row.get("attempt_index") is not None and (type(row["attempt_index"]) is not int or row["attempt_index"] < 1):
