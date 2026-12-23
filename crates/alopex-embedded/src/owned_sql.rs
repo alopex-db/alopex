@@ -122,6 +122,11 @@ impl OwnedSqlStreamPlan {
         }
     }
 
+    /// Whether this plan can exhaust a SQL LIMIT before its cursor ends.
+    pub fn has_limit(&self) -> bool {
+        self.limit_remaining.is_some()
+    }
+
     /// Whether the logical slice is already exhausted without another storage read.
     pub fn is_exhausted(&self) -> bool {
         self.limit_remaining == Some(0)
