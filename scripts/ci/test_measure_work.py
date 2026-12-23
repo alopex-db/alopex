@@ -6,6 +6,16 @@ from measure_work import attach_events, attach_usage, read_scoped_telemetry
 
 
 class TelemetryTests(unittest.TestCase):
+    def test_measured_interventions_survive_publication(self):
+        from prepare_work_body import prepare
+        from work_evidence import extract
+        record = dict(work_id="w", attempt_id="a", agent_id="explicit", kind="fix",
+                      difficulty="medium", risk="low", started_at="2026-12-23T00:00:00Z",
+                      acceptance_conditions=["tests"], acceptance_result="pending")
+        attach_events(record, {"interventions": [{"kind": "review", "weight": "major"}]})
+        published = extract(prepare("PR", record), 1, "sha")
+        self.assertEqual(published["interventions"], [{"kind": "review", "weight": "major"}])
+
     def test_only_valid_scoped_measurements_are_published(self):
         record = {}
         attach_usage(record, {"tokens": 0, "cost": 2, "currency": "USD", "secret": "omitted"})
