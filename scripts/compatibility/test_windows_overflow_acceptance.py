@@ -47,7 +47,7 @@ class AcceptanceGuardTests(unittest.TestCase):
         pilot = workflow.split("  windows-overflow-pilot:\n", 1)[1].split(
             "  windows-overflow-public:\n", 1)[0]
         full = workflow.split("  windows-overflow-public:\n", 1)[1].split(
-            "  historical-parser:\n", 1)[0]
+            "  historical-contract:\n", 1)[0]
         for job in (pilot, full):
             gate = job.index("- name: Admit physical volumes before checkout and tool setup")
             checkout = job.index("- uses: actions/checkout@v4")
@@ -218,7 +218,7 @@ class AcceptanceGuardTests(unittest.TestCase):
         timings["rust-case"] = 90.0
         self.assertGreater(pilot_projected_seconds(timings) + 600, 6_600)
 
-    def test_manual_workflow_uploads_only_audited_plaintext(self):
+    def test_manual_workflow_logs_only_audited_plaintext(self):
         workflow = (acceptance.REPO / ".github/workflows/compatibility.yml").read_text()
         pilot_job = workflow.split("  windows-overflow-pilot:", 1)[1].split(
             "  windows-overflow-public:", 1)[0]
@@ -233,9 +233,9 @@ class AcceptanceGuardTests(unittest.TestCase):
         self.assertNotIn("CARGO_TARGET_DIR:", pilot_job)
         self.assertLess(pilot_job.index("windows_overflow_public.py pilot"),
                         pilot_job.index("windows_overflow_public.py cleanup"))
-        self.assertEqual(workflow.count("inputs.acceptance_suite == 'full'"), 3)
+        self.assertEqual(workflow.count("inputs.acceptance_suite == 'full'"), 2)
         job = workflow.split("  windows-overflow-public:", 1)[1].split(
-            "  historical-parser:", 1)[0]
+            "  historical-contract:", 1)[0]
         self.assertLess(job.index("Start full-job clock before checkout"),
                         job.index("actions/checkout@v4"))
         self.assertLess(job.index("windows_public_evidence.py admit"),
@@ -250,10 +250,10 @@ class AcceptanceGuardTests(unittest.TestCase):
         for entry in (pilot_job, job):
             self.assertNotIn("windows_overflow_debug", entry)
             self.assertNotIn(".cms", entry)
-            self.assertIn("path: artifacts/windows-overflow-public/public.json", entry)
+            self.assertIn("Get-Content artifacts/windows-overflow-public/public.json", entry)
             self.assertIn("if: always() && steps.public_audit.outcome == 'success'", entry)
             self.assertLess(entry.index("windows_public_evidence.py audit"),
-                            entry.index("uses: actions/upload-artifact"))
+                            entry.index("Get-Content artifacts/windows-overflow-public/public.json"))
         self.assertEqual(job.count("ALOPEX_PILOT_ADMISSION_PATH:"), 4)
 
     def test_debug_failure_retains_local_cause(self):
@@ -375,7 +375,7 @@ class AcceptanceGuardTests(unittest.TestCase):
         pilot = workflow.split("  windows-overflow-pilot:\n", 1)[1].split(
             "  windows-overflow-public:\n", 1)[0]
         full = workflow.split("  windows-overflow-public:\n", 1)[1].split(
-            "  historical-parser:\n", 1)[0]
+            "  historical-contract:\n", 1)[0]
         self.assertIn("CARGO_PROFILE_TEST_OPT_LEVEL: 0", pilot)
         self.assertIn("CARGO_PROFILE_TEST_OPT_LEVEL: 0", full)
         with tempfile.TemporaryDirectory() as directory:

@@ -17,7 +17,7 @@ import zipfile
 from windows_overflow_common import OLD_WHEEL_SHA256
 from windows_pilot_attestation import (
     AdmissionError, MAX_ARCHIVE, REPO_ROOT, WORKFLOW, _NoRedirect, _signed_artifact_url,
-    canonical_source_sha256, github_json, require, sha256_file, validate_metadata,
+    canonical_source_sha256, github_json, require, sha256_file, validate_run,
 )
 
 PILOT = "windows-overflow-pilot"
@@ -265,13 +265,16 @@ def admit(output):
     workflow_id = run.get("workflow_id")
     require(type(workflow_id) is int and workflow_id > 0, "RUN")
     workflow = github_json(f"{base}/workflows/{workflow_id}", token)
-    artifacts = github_json(f"{base}/runs/{run_id}/artifacts?per_page=100", token)
-    artifact = validate_metadata(run, workflow, artifacts, repository=repo, **identity,
-                                 run_id=int(run_id), run_attempt=int(attempt))
-    require(artifacts["total_count"] == 1 and artifact["size_in_bytes"] <= MAX_ARCHIVE, "ARTIFACT")
-    verify_zip(download_public_zip(artifact, token), artifact, identity, run_id, attempt)
+    validate_run(run, workflow, repository=repo, **identity, run_id=int(run_id), run_attempt=int(attempt))
+    jobs = github_json(f"{base}/runs/{run_id}/attempts/{attempt}/jobs?per_page=100", token)
+    require(len(jobs["jobs"]) == jobs["total_count"], "PILOT")
+    receipts = [job["name"] for job in jobs["jobs"] if job["conclusion"] == "success"
+                and job["name"].startswith("Windows pilot SHA256 ")]
+    require(len(receipts) == 1, "PILOT")
+    digest = receipts[0].removeprefix("Windows pilot SHA256 ")
+    require(re.fullmatch(r"[0-9a-f]{64}", digest) is not None, "PILOT")
     receipt = {"schema": ADMISSION, **identity, "pilot_run_id": run_id, "pilot_run_attempt": attempt,
-               "artifact_sha256": artifact["digest"][7:], "admitted": True}
+               "artifact_sha256": digest, "admitted": True}
     with output.open("x", encoding="utf-8") as stream:
         json.dump(receipt, stream, sort_keys=True)
 
