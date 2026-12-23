@@ -7,6 +7,7 @@
 
 use alopex_core::kv::{OwnedKVScan, OwnedKVTransaction};
 use alopex_core::{Key, Result as CoreResult, Value};
+use alopex_sql::ast::expr::BinaryOp;
 use alopex_sql::catalog::{
     Catalog, CatalogOverlay, ColumnMetadata, StorageType, TableMetadata, TxnCatalogView,
 };
@@ -28,6 +29,8 @@ const UNSUPPORTED_STREAMING_SQL: &str = "unsupported_streaming_sql";
 pub struct OwnedSqlStreamPlan {
     source: OwnedSqlSource,
     filter: Option<TypedExpr>,
+    /// Direct form of `filter` for one `column <op> constant` comparison, when it has one.
+    fast_filter: Option<ColumnCompare>,
     projection: Projection,
     prefix_width: Option<usize>,
     columns: Vec<ColumnInfo>,
@@ -39,6 +42,70 @@ pub struct OwnedSqlStreamPlan {
 enum OwnedSqlSource {
     Table(Box<TableMetadata>),
     Literal,
+}
+
+/// A `WHERE column <op> constant` comparison that can be decided without the expression
+/// evaluator whenever the row value has the same scalar type as the constant.
+///
+/// It answers only the cases where the evaluator's result is the plain ordering of two values of
+/// one variant. A NULL, a mixed-type pair, or any other operand yields `None` and the caller
+/// evaluates the full predicate, so this never changes which rows pass.
+#[derive(Clone, Debug)]
+struct ColumnCompare {
+    column_index: usize,
+    op: BinaryOp,
+    literal: SqlValue,
+}
+
+impl ColumnCompare {
+    fn from_predicate(predicate: &TypedExpr) -> Option<Self> {
+        let TypedExprKind::BinaryOp { left, op, right } = &predicate.kind else {
+            return None;
+        };
+        let TypedExprKind::ColumnRef { column_index, .. } = &left.kind else {
+            return None;
+        };
+        if !matches!(right.kind, TypedExprKind::Literal(_)) {
+            return None;
+        }
+        let literal = evaluate(right, &EvalContext::new(&[])).ok()?;
+        let supported = matches!(
+            (&literal, op),
+            (
+                SqlValue::Integer(_) | SqlValue::BigInt(_),
+                BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::Lt
+                    | BinaryOp::Gt
+                    | BinaryOp::LtEq
+                    | BinaryOp::GtEq,
+            ) | (SqlValue::Boolean(_), BinaryOp::Eq | BinaryOp::Neq)
+        );
+        supported.then_some(Self {
+            column_index: *column_index,
+            op: *op,
+            literal,
+        })
+    }
+
+    /// `Some(passes)` when the value has the literal's variant; `None` to use the evaluator.
+    fn test(&self, row: &[SqlValue]) -> Option<bool> {
+        let ordering = match (row.get(self.column_index)?, &self.literal) {
+            (SqlValue::Integer(value), SqlValue::Integer(literal)) => value.cmp(literal),
+            (SqlValue::BigInt(value), SqlValue::BigInt(literal)) => value.cmp(literal),
+            (SqlValue::Boolean(value), SqlValue::Boolean(literal)) => value.cmp(literal),
+            _ => return None,
+        };
+        Some(match self.op {
+            BinaryOp::Eq => ordering.is_eq(),
+            BinaryOp::Neq => ordering.is_ne(),
+            BinaryOp::Lt => ordering.is_lt(),
+            BinaryOp::Gt => ordering.is_gt(),
+            BinaryOp::LtEq => ordering.is_le(),
+            BinaryOp::GtEq => ordering.is_ge(),
+            _ => return None,
+        })
+    }
 }
 
 /// One row-processing outcome after consuming a physical cursor entry.
@@ -134,13 +201,18 @@ impl OwnedSqlStreamPlan {
 
     /// Decode, filter, slice, and project a single owned cursor entry.
     pub fn process_entry(&mut self, key: Key, value: Value) -> Result<OwnedSqlRowOutcome> {
+        self.process_borrowed(&key, &value)
+    }
+
+    /// Process one physical entry lent by a cursor batch, without taking ownership of it.
+    pub fn process_borrowed(&mut self, key: &[u8], value: &[u8]) -> Result<OwnedSqlRowOutcome> {
         if self.is_exhausted() {
             return Ok(OwnedSqlRowOutcome::Exhausted);
         }
 
         let row = match &self.source {
             OwnedSqlSource::Table(table) => {
-                let (table_id, _) = alopex_sql::KeyEncoder::decode_row_key(&key)
+                let (table_id, _) = alopex_sql::KeyEncoder::decode_row_key(key)
                     .map_err(|error| Error::Sql(SqlError::from(error)))?;
                 if table_id != table.table_id {
                     return Err(Error::Sql(SqlError::Execution {
@@ -148,17 +220,23 @@ impl OwnedSqlStreamPlan {
                         code: "ALOPEX-E020",
                     }));
                 }
-                RowCodec::decode(&value).map_err(|error| Error::Sql(SqlError::from(error)))?
+                RowCodec::decode(value).map_err(|error| Error::Sql(SqlError::from(error)))?
             }
             OwnedSqlSource::Literal => Vec::new(),
         };
 
         if let Some(predicate) = &self.filter {
-            let context = EvalContext::new(&row);
-            if !matches!(
-                evaluate(predicate, &context).map_err(sql_execution_error)?,
-                SqlValue::Boolean(true)
-            ) {
+            let passes = match self.fast_filter.as_ref().and_then(|f| f.test(&row)) {
+                Some(passes) => passes,
+                None => {
+                    let context = EvalContext::new(&row);
+                    matches!(
+                        evaluate(predicate, &context).map_err(sql_execution_error)?,
+                        SqlValue::Boolean(true)
+                    )
+                }
+            };
+            if !passes {
                 return Ok(OwnedSqlRowOutcome::Skip);
             }
         }
@@ -222,6 +300,7 @@ impl OwnedSqlStreamPlan {
         Ok(Self {
             prefix_width,
             source,
+            fast_filter: filter.as_ref().and_then(ColumnCompare::from_predicate),
             filter,
             projection,
             columns,
@@ -359,7 +438,7 @@ mod tests {
     use alopex_core::txn::OwnedLeaseOutcome;
     use alopex_core::TxnMode;
 
-    use super::{OwnedSqlRowOutcome, OwnedSqlStreamPlan};
+    use super::{OwnedSqlRowOutcome, OwnedSqlStreamPlan, SqlValue};
     use crate::Database;
 
     #[test]
@@ -406,6 +485,98 @@ mod tests {
                 alopex_sql::SqlValue::Text("three".to_string()),
                 alopex_sql::SqlValue::Integer(13),
             ]]
+        );
+    }
+
+    /// Stream every row of `query` through the owned plan.
+    fn stream_rows(database: &Database, query: &str) -> (Vec<Vec<SqlValue>>, bool) {
+        let mut plan = OwnedSqlStreamPlan::preflight(database, query).unwrap();
+        let fast = plan.fast_filter.is_some();
+        let session = database.begin_owned_read(Default::default()).unwrap();
+        let lease = session.acquire_lease().unwrap();
+        let mut cursor = lease
+            .with_transaction(|transaction| plan.open_cursor(transaction))
+            .unwrap();
+        let mut rows = Vec::new();
+        while let Some((key, value)) = cursor.next_entry().unwrap() {
+            if let OwnedSqlRowOutcome::Row(row) = plan.process_borrowed(&key, &value).unwrap() {
+                rows.push(row);
+            }
+        }
+        lease.finish(OwnedLeaseOutcome::Exhausted).unwrap();
+        (rows, fast)
+    }
+
+    #[test]
+    fn column_compare_filter_selects_exactly_the_rows_the_evaluator_selects() {
+        let database = Database::new();
+        database
+            .execute_sql(
+                "CREATE TABLE cmp (id INTEGER PRIMARY KEY, big BIGINT, flag BOOLEAN, label TEXT, ratio DOUBLE)",
+            )
+            .unwrap();
+        let mut rows = Vec::new();
+        for i in 0..40i64 {
+            let big = if i % 7 == 0 {
+                "NULL".to_string()
+            } else {
+                ((i - 20) * 5).to_string()
+            };
+            let flag = match i % 5 {
+                0 => "NULL",
+                1 | 2 => "true",
+                _ => "false",
+            };
+            let label = if i % 6 == 0 {
+                "NULL".to_string()
+            } else {
+                format!("'l{}'", i % 4)
+            };
+            rows.push(format!("({i}, {big}, {flag}, {label}, {}.5)", i));
+        }
+        database
+            .execute_sql(&format!("INSERT INTO cmp VALUES {}", rows.join(",")))
+            .unwrap();
+
+        let mut fast_queries = 0;
+        for where_clause in [
+            "flag = true",
+            "flag = false",
+            "flag <> true",
+            "flag != false",
+            "id = 7",
+            "id <> 7",
+            "id < 5",
+            "id > 33",
+            "id <= 0",
+            "id >= 39",
+            "big = 0",
+            "big < -10",
+            "big > 50",
+            "big <= -100",
+            "big >= 95",
+            "big <> 5",
+            "id < big",
+            "id = 2.5",
+            "ratio > 3.5",
+            "label = 'l1'",
+            "flag IS NULL",
+            "NOT flag",
+            "id > 3 AND flag = true",
+        ] {
+            let query = format!("SELECT id, big, flag FROM cmp WHERE {where_clause}");
+            let expected = match database.execute_sql(&query).unwrap() {
+                alopex_sql::ExecutionResult::Query(result) => result.rows,
+                other => panic!("unexpected result {other:?}"),
+            };
+            let (streamed, fast) = stream_rows(&database, &query);
+            assert_eq!(streamed, expected, "{where_clause}");
+            fast_queries += usize::from(fast);
+        }
+        // Eleven of the comparisons above are single `column <op> integer/boolean constant`.
+        assert!(
+            fast_queries >= 11,
+            "fast filter coverage dropped: {fast_queries}"
         );
     }
 

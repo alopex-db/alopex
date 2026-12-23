@@ -4,20 +4,24 @@
 //! ownership boundary they may use: an `OwnedKVScan` plus the core lease that opened it, kept in
 //! one drop-safe state machine and registered with its database for close-time cleanup.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use alopex_core::kv::{
     OwnedKVScan, OwnedKVTransaction, OwnedReadLease, OwnedReadSession, OwnedTransactionLease,
-    OwnedTransactionSession,
+    OwnedTransactionSession, ScanBatchEnd,
 };
 use alopex_core::txn::{OwnedLeaseOutcome, OwnedTransactionSessionStatus};
-use alopex_core::{Key, Result as CoreResult, Value};
+use alopex_core::Result as CoreResult;
+#[cfg(test)]
+use alopex_core::{Key, Value};
 use alopex_embedded::{OwnedSqlRowOutcome, OwnedSqlStreamPlan};
 use alopex_sql::storage::SqlValue;
 use pyo3::exceptions::PyStopIteration;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyString};
 use pyo3::IntoPyObjectExt;
 
 use crate::embedded::thread_mode::DatabaseControl;
@@ -39,6 +43,16 @@ pub(crate) enum StreamTerminal {
 }
 
 impl StreamTerminal {
+    const fn code(self) -> u8 {
+        match self {
+            Self::Open => 0,
+            Self::Exhausted => 1,
+            Self::Closed => 2,
+            Self::Cancelled => 3,
+            Self::Failed => 4,
+        }
+    }
+
     fn from_outcome(outcome: OwnedLeaseOutcome) -> Self {
         match outcome {
             OwnedLeaseOutcome::Exhausted => Self::Exhausted,
@@ -87,6 +101,9 @@ struct StreamLeaseState {
 struct StreamLeaseInner {
     control: Arc<DatabaseControl>,
     state: Mutex<StreamLeaseState>,
+    /// Mirror of `state.terminal`, written under the state lock, so a buffered-row delivery can
+    /// confirm the lease is still open without taking that lock.
+    terminal_flag: AtomicU8,
 }
 
 /// Database-owned registry for native stream cleanup.
@@ -192,6 +209,7 @@ impl StreamLease {
                 lease: Some(lease),
                 terminal: StreamTerminal::Open,
             }),
+            terminal_flag: AtomicU8::new(StreamTerminal::Open.code()),
         });
         registry.register(&inner);
         Self { inner }
@@ -211,6 +229,7 @@ impl StreamLease {
     }
 
     /// Advance one core key/value entry without constructing or retaining a Python exception.
+    #[cfg(test)]
     ///
     /// This is the only cursor advance path used by the native async worker.  It has exactly the
     /// same one-way lease transitions as [`Self::next_entry`].
@@ -234,6 +253,43 @@ impl StreamLease {
                 self.finish_native(OwnedLeaseOutcome::Exhausted)?;
                 Ok(None)
             }
+            Err(source) => {
+                let _ = self.finish_native(OwnedLeaseOutcome::Failed);
+                Err(NativeStreamError::new("stream_failure", source.to_string()))
+            }
+        }
+    }
+
+    /// Whether the lease has not reached any terminal state.
+    fn is_open_fast(&self) -> bool {
+        self.inner.terminal_flag.load(Ordering::Acquire) == StreamTerminal::Open.code()
+    }
+
+    /// Lend one bounded batch of live entries to `visitor` under the lease lock.
+    ///
+    /// Unlike [`Self::next_entry_native`], reaching the end of the cursor does not finish the
+    /// lease: rows already lent may still be waiting for delivery, so the caller finishes the
+    /// lease when it has delivered them.
+    fn visit_batch_native(
+        &self,
+        max_entries: usize,
+        visitor: &mut alopex_core::kv::ScanBatchVisitor<'_>,
+    ) -> Result<ScanBatchEnd, NativeStreamError> {
+        self.ensure_native_open()?;
+        let batch = {
+            let mut state = self.inner.state.lock().map_err(|_| {
+                NativeStreamError::new("stream_failure", "stream state lock poisoned")
+            })?;
+            if state.terminal != StreamTerminal::Open {
+                return Ok(ScanBatchEnd::Exhausted);
+            }
+            let cursor = state.cursor.as_mut().ok_or_else(|| {
+                NativeStreamError::new("stream_closed", "stream cursor is closed")
+            })?;
+            cursor.visit_batch(max_entries, visitor)
+        };
+        match batch {
+            Ok(end) => Ok(end),
             Err(source) => {
                 let _ = self.finish_native(OwnedLeaseOutcome::Failed);
                 Err(NativeStreamError::new("stream_failure", source.to_string()))
@@ -300,6 +356,9 @@ impl StreamLease {
                 return Ok(());
             }
             state.terminal = StreamTerminal::from_outcome(outcome);
+            self.inner
+                .terminal_flag
+                .store(state.terminal.code(), Ordering::Release);
             (state.cursor.take(), state.lease.take())
         };
         if let Some(cursor) = cursor.as_mut() {
@@ -404,7 +463,26 @@ struct PySqlStreamState {
     rows_delivered: usize,
     failure_message: Option<String>,
     failure_code: Option<&'static str>,
+    /// Rows already read from the cursor but not yet handed to the caller, oldest first.
+    buffered: VecDeque<Vec<SqlValue>>,
+    /// How the stream ends once `buffered` is empty. Terminal effects are applied only then, so
+    /// the caller observes rows and the terminal in the same order as a row-at-a-time cursor.
+    pending_end: Option<PendingEnd>,
 }
+
+/// The reason the cursor stopped producing rows while earlier rows may still be buffered.
+enum PendingEnd {
+    Exhausted,
+    ResourceLimit,
+    Failure(NativeStreamError),
+}
+
+/// Upper bounds on one read-ahead chunk. The byte bound keeps buffering independent of the
+/// per-row `resource_limit_bytes`; a chunk always holds at least one row.
+const CHUNK_MAX_ROWS: usize = 512;
+const CHUNK_MAX_BYTES: usize = 256 * 1024;
+/// Upper bound on cursor entries lent per batch, so a mostly filtered scan still yields.
+const CHUNK_MAX_ENTRIES: usize = 2048;
 
 /// A synchronous local SQL stream backed only by an owned core read session.
 ///
@@ -420,6 +498,8 @@ pub struct PySqlResultStream {
     deadline: Option<Instant>,
     resource_limit_bytes: usize,
     transaction_session: Option<OwnedTransactionSession>,
+    /// Interned column-name keys, built once so each row reuses the same hashed string objects.
+    py_keys: OnceLock<Vec<Py<PyString>>>,
 }
 
 impl PySqlResultStream {
@@ -454,10 +534,13 @@ impl PySqlResultStream {
                 rows_delivered: 0,
                 failure_message: None,
                 failure_code: None,
+                buffered: VecDeque::new(),
+                pending_end: None,
             }),
             deadline,
             resource_limit_bytes,
             transaction_session: None,
+            py_keys: OnceLock::new(),
         })
     }
 
@@ -492,10 +575,13 @@ impl PySqlResultStream {
                 rows_delivered: 0,
                 failure_message: None,
                 failure_code: None,
+                buffered: VecDeque::new(),
+                pending_end: None,
             }),
             deadline,
             resource_limit_bytes,
             transaction_session: Some(session),
+            py_keys: OnceLock::new(),
         })
     }
 
@@ -648,69 +734,94 @@ impl PySqlResultStream {
         self.set_terminal_native(PublicTerminal::TimedOut, None, None)
     }
 
-    fn fail_embedded_native(
-        &self,
-        source: alopex_embedded::Error,
-    ) -> Result<(), NativeStreamError> {
-        let code = source.sql_error_code().unwrap_or("stream_failure");
-        let message = source.to_string();
-        let _ = self.lease.finish_native(OwnedLeaseOutcome::Failed);
-        self.set_terminal_native(PublicTerminal::Failed, Some(message), Some(code))
-    }
-
     /// Advance and decode exactly one SQL row without touching Python state.
     ///
     /// The native async bridge invokes this method from its producer thread.  It keeps only a
     /// Rust row in its bounded channel and leaves Python dictionary construction to the receiving
     /// event-loop side after all stream locks have been released.
     pub(crate) fn next_native_row(&self) -> Result<Option<NativeSqlRow>, NativeStreamError> {
+        Ok(self.next_native_values()?.map(|values| NativeSqlRow {
+            columns: Arc::clone(&self.columns),
+            values,
+        }))
+    }
+
+    /// Deliver the next row's values, reading ahead one bounded chunk when none is buffered.
+    ///
+    /// A chunk is read under one cursor lock and one stream-state lock, then handed out row by
+    /// row. Any terminal effect that follows the chunk (end of data, a row over the resource
+    /// limit, a decode failure) is applied only after the chunk's rows were delivered.
+    fn next_native_values(&self) -> Result<Option<Vec<SqlValue>>, NativeStreamError> {
+        if let Some(values) = self.pop_buffered_row()? {
+            return Ok(Some(values));
+        }
         if self.native_terminal_result()? {
             return Ok(None);
         }
-        if self.timed_out() {
-            self.timeout_native()?;
-            return Err(NativeStreamError::new("stream_timeout", "stream timed out"));
-        }
-
         loop {
-            if self.has_limit {
-                let state = self.state.lock().map_err(|_| {
-                    NativeStreamError::new("stream_failure", "SQL stream state lock poisoned")
-                })?;
-                if state.plan.is_exhausted() {
-                    drop(state);
-                    self.lease.finish_native(OwnedLeaseOutcome::Exhausted)?;
-                    self.set_terminal_native(PublicTerminal::Exhausted, None, None)?;
-                    return Ok(None);
-                }
-            }
-
-            let entry = match self.lease.next_entry_native() {
-                Ok(entry) => entry,
-                Err(source) => {
-                    let _ = self.lease.finish_native(OwnedLeaseOutcome::Failed);
-                    self.set_terminal_native(
-                        PublicTerminal::Failed,
-                        Some(source.message.clone()),
-                        Some(source.code),
-                    )?;
-                    return Err(source);
-                }
-            };
             if self.timed_out() {
                 self.timeout_native()?;
                 return Err(NativeStreamError::new("stream_timeout", "stream timed out"));
             }
-            let Some((key, value)) = entry else {
-                let terminal = self.lease.terminal_without_access_check_native()?;
-                let public_terminal = match terminal {
+            let end = {
+                let mut state = self.state.lock().map_err(|_| {
+                    NativeStreamError::new("stream_failure", "SQL stream state lock poisoned")
+                })?;
+                if let Some(values) = state.buffered.pop_front() {
+                    state.rows_delivered += 1;
+                    return Ok(Some(values));
+                }
+                match state.pending_end.take() {
+                    Some(end) => Some(end),
+                    None => {
+                        if self.has_limit && state.plan.is_exhausted() {
+                            Some(PendingEnd::Exhausted)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(end) = end {
+                return self.apply_end(end);
+            }
+            self.read_chunk()?;
+        }
+    }
+
+    /// Hand out one already-buffered row when the stream is still open.
+    fn pop_buffered_row(&self) -> Result<Option<Vec<SqlValue>>, NativeStreamError> {
+        if !self.lease.is_open_fast() || self.timed_out() {
+            return Ok(None);
+        }
+        let mut state = self.state.lock().map_err(|_| {
+            NativeStreamError::new("stream_failure", "SQL stream state lock poisoned")
+        })?;
+        if state.terminal != PublicTerminal::Open {
+            return Ok(None);
+        }
+        let values = state.buffered.pop_front();
+        if values.is_some() {
+            state.rows_delivered += 1;
+        }
+        Ok(values)
+    }
+
+    /// Apply the end of a stream whose buffered rows have all been delivered.
+    fn apply_end(&self, end: PendingEnd) -> Result<Option<Vec<SqlValue>>, NativeStreamError> {
+        match end {
+            PendingEnd::Exhausted => {
+                self.lease.finish_native(OwnedLeaseOutcome::Exhausted)?;
+                // The lease is already terminal when a close or cancel won the race with the
+                // end of the cursor; report that terminal instead of a normal end.
+                let public_terminal = match self.lease.terminal_without_access_check_native()? {
                     StreamTerminal::Exhausted => PublicTerminal::Exhausted,
                     StreamTerminal::Closed => PublicTerminal::Closed,
                     StreamTerminal::Cancelled => PublicTerminal::Cancelled,
                     StreamTerminal::Failed | StreamTerminal::Open => PublicTerminal::Failed,
                 };
                 self.set_terminal_native(public_terminal, None, None)?;
-                return match public_terminal {
+                match public_terminal {
                     PublicTerminal::Exhausted => Ok(None),
                     PublicTerminal::Closed => {
                         Err(NativeStreamError::new("stream_closed", "stream is closed"))
@@ -723,58 +834,87 @@ impl PySqlResultStream {
                         "stream_failure",
                         "stream ended unexpectedly",
                     )),
-                };
-            };
+                }
+            }
+            PendingEnd::ResourceLimit => {
+                self.lease.finish_native(OwnedLeaseOutcome::Failed)?;
+                self.set_terminal_native(PublicTerminal::ResourceLimit, None, None)?;
+                Err(NativeStreamError::new(
+                    "stream_resource_limit",
+                    "stream row exceeds resource_limit_bytes",
+                ))
+            }
+            PendingEnd::Failure(source) => {
+                let _ = self.lease.finish_native(OwnedLeaseOutcome::Failed);
+                self.set_terminal_native(
+                    PublicTerminal::Failed,
+                    Some(source.message.clone()),
+                    Some(source.code),
+                )?;
+                Err(source)
+            }
+        }
+    }
 
-            let outcome = {
-                let mut state = self.state.lock().map_err(|_| {
-                    NativeStreamError::new("stream_failure", "SQL stream state lock poisoned")
-                })?;
-                state.plan.process_entry(key, value)
-            };
-            let outcome = match outcome {
+    /// Read ahead up to one chunk of rows from the cursor into `buffered`.
+    fn read_chunk(&self) -> Result<(), NativeStreamError> {
+        let mut state = self.state.lock().map_err(|_| {
+            NativeStreamError::new("stream_failure", "SQL stream state lock poisoned")
+        })?;
+        let state = &mut *state;
+        let resource_limit_bytes = self.resource_limit_bytes;
+        let mut buffered_bytes = 0usize;
+        let mut end = None;
+        let mut visitor = |key: &[u8], value: &[u8]| {
+            let outcome = match state.plan.process_borrowed(key, value) {
                 Ok(outcome) => outcome,
                 Err(source) => {
                     let code = source.sql_error_code().unwrap_or("stream_failure");
-                    let message = source.to_string();
-                    self.fail_embedded_native(source)?;
-                    return Err(NativeStreamError::new(code, message));
+                    end = Some(PendingEnd::Failure(NativeStreamError::new(
+                        code,
+                        source.to_string(),
+                    )));
+                    return std::ops::ControlFlow::Break(());
                 }
             };
             match outcome {
-                OwnedSqlRowOutcome::Skip => continue,
+                OwnedSqlRowOutcome::Skip => std::ops::ControlFlow::Continue(()),
                 OwnedSqlRowOutcome::Exhausted => {
-                    self.lease.finish_native(OwnedLeaseOutcome::Exhausted)?;
-                    self.set_terminal_native(PublicTerminal::Exhausted, None, None)?;
-                    return Ok(None);
+                    end = Some(PendingEnd::Exhausted);
+                    std::ops::ControlFlow::Break(())
                 }
                 OwnedSqlRowOutcome::Row(values) => {
-                    if estimated_row_bytes(&values) > self.resource_limit_bytes {
-                        self.lease.finish_native(OwnedLeaseOutcome::Failed)?;
-                        self.set_terminal_native(PublicTerminal::ResourceLimit, None, None)?;
-                        return Err(NativeStreamError::new(
-                            "stream_resource_limit",
-                            "stream row exceeds resource_limit_bytes",
-                        ));
+                    let bytes = estimated_row_bytes(&values);
+                    if bytes > resource_limit_bytes {
+                        end = Some(PendingEnd::ResourceLimit);
+                        return std::ops::ControlFlow::Break(());
                     }
-                    if self.timed_out() {
-                        self.timeout_native()?;
-                        return Err(NativeStreamError::new("stream_timeout", "stream timed out"));
+                    buffered_bytes += bytes;
+                    state.buffered.push_back(values);
+                    if state.plan.is_exhausted() {
+                        end = Some(PendingEnd::Exhausted);
+                        return std::ops::ControlFlow::Break(());
                     }
-                    let columns = {
-                        let mut state = self.state.lock().map_err(|_| {
-                            NativeStreamError::new(
-                                "stream_failure",
-                                "SQL stream state lock poisoned",
-                            )
-                        })?;
-                        state.rows_delivered += 1;
-                        Arc::clone(&self.columns)
-                    };
-                    return Ok(Some(NativeSqlRow { columns, values }));
+                    if state.buffered.len() >= CHUNK_MAX_ROWS || buffered_bytes >= CHUNK_MAX_BYTES {
+                        return std::ops::ControlFlow::Break(());
+                    }
+                    std::ops::ControlFlow::Continue(())
                 }
             }
+        };
+        let batch = self
+            .lease
+            .visit_batch_native(CHUNK_MAX_ENTRIES, &mut visitor);
+        drop(visitor);
+        match batch {
+            Ok(ScanBatchEnd::Exhausted) if end.is_none() => {
+                end = Some(PendingEnd::Exhausted);
+            }
+            Ok(_) => {}
+            Err(source) => end = Some(PendingEnd::Failure(source)),
         }
+        state.pending_end = end;
+        Ok(())
     }
 
     /// Close from a native bridge without relying on a Python exception or a GIL-bound method.
@@ -819,12 +959,30 @@ impl PySqlResultStream {
 
     pub(crate) fn next_row(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         match self
-            .next_native_row()
+            .next_native_values()
             .map_err(NativeStreamError::into_py_err)?
         {
-            Some(row) => row.into_py(py),
+            Some(values) => self.row_to_py(py, values),
             None => Err(PyStopIteration::new_err(())),
         }
+    }
+
+    /// Build one row dictionary from the stream's interned column keys.
+    fn row_to_py(&self, py: Python<'_>, values: Vec<SqlValue>) -> PyResult<Py<PyAny>> {
+        let keys = self.py_keys.get_or_init(|| {
+            self.columns
+                .iter()
+                .map(|name| PyString::intern(py, name).unbind())
+                .collect()
+        });
+        let output = PyDict::new(py);
+        for (key, value) in keys.iter().zip(values) {
+            output.set_item(
+                key.bind(py),
+                crate::embedded::sql::sql_value_to_py(py, value)?,
+            )?;
+        }
+        output.into_py_any(py)
     }
 }
 
