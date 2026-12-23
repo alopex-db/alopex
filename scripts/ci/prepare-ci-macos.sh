@@ -8,6 +8,7 @@ ln -s "$root/target" "$GITHUB_WORKSPACE/target"
 python="$(command -v python3.11)"
 "$python" -c 'import sys; assert sys.version_info[:2] == (3, 11)'
 ln -sf "$python" "$root/bin/python"
+ln -sf "$python" "$root/bin/python3"
 echo "$root/bin" >> "$GITHUB_PATH"
 {
   echo "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"
