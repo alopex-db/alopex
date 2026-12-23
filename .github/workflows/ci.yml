@@ -484,8 +484,8 @@ jobs:
     name: Security Audit
     needs: [scope]
     if: needs.scope.outputs.security == 'true'
-    runs-on: >-
-      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
+    # The pinned cargo-deny action requires the hosted Docker engine.
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
