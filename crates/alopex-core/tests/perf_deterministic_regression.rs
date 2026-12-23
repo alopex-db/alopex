@@ -117,6 +117,61 @@ fn memory_kv_scan_prefix_bounded_allocations() {
 }
 
 #[test]
+fn owned_memory_cursor_batch_visit_allocates_per_batch_not_per_entry() {
+    use alopex_core::kv::{OwnedKVScan, OwnedSessionFactory, ScanBatchEnd};
+    use std::sync::Arc;
+
+    let store = Arc::new(MemoryKV::new());
+    {
+        let mut txn = store.begin(TxnMode::ReadWrite).unwrap();
+        for i in 0..1_000u32 {
+            txn.put(format!("row:{i:04}").into_bytes(), vec![0xABu8; 32])
+                .unwrap();
+        }
+        txn.commit_self().unwrap();
+    }
+    let session = store.clone().begin_owned_read(Default::default()).unwrap();
+    let lease = session.acquire_lease().unwrap();
+    let mut cursor = lease
+        .with_transaction(|transaction| transaction.scan_prefix(b"row:"))
+        .unwrap();
+
+    let (visited, stats) = measure_allocs(|| {
+        let mut visited = 0usize;
+        let mut bytes = 0usize;
+        loop {
+            let end = cursor
+                .visit_batch(256, &mut |key, value| {
+                    visited += 1;
+                    bytes += key.len() + value.len();
+                    std::ops::ControlFlow::Continue(())
+                })
+                .unwrap();
+            if end == ScanBatchEnd::Exhausted {
+                break;
+            }
+        }
+        assert_eq!(bytes, 1_000 * (8 + 32));
+        visited
+    });
+    assert_eq!(visited, 1_000);
+    // Read-only batches lend borrowed pairs and copy only the batch's resume key. The per-entry
+    // `next_entry` route allocates at least a key and a value for each of the 1,000 entries.
+    assert!(
+        stats.calls <= 16,
+        "alloc calls grew with entry count: {stats:?}"
+    );
+    assert!(
+        stats.bytes <= 1024,
+        "alloc bytes grew with entry count: {stats:?}"
+    );
+    drop(cursor);
+    lease
+        .finish(alopex_core::txn::OwnedLeaseOutcome::Exhausted)
+        .unwrap();
+}
+
+#[test]
 fn memory_kv_empty_scan_prefix_minimal_allocations() {
     let store = MemoryKV::new();
     {
