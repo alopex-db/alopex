@@ -10,7 +10,7 @@ use crate::storage::flush::write_empty_vector_segment;
 use crate::storage::sstable::{SstableReader, SstableWriter};
 use crate::txn::TxnManager;
 use crate::types::{Key, TxnId, TxnMode, TxnState, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1464,6 +1464,8 @@ impl OwnedMemoryTransaction {
             start,
             prefix,
             end,
+            ahead: VecDeque::new(),
+            ahead_limit: 1,
         }))
     }
 
@@ -1800,9 +1802,49 @@ struct OwnedMemoryCursor {
     start: Option<Key>,
     prefix: Option<Vec<u8>>,
     end: Option<Key>,
+    /// Entries read ahead for read-only transactions, which cannot gain writes.
+    ahead: VecDeque<(Key, Option<Value>)>,
+    ahead_limit: usize,
 }
 
+/// Upper bounds for one read-ahead refill while the data lock is held.
+const CURSOR_AHEAD_ENTRIES: usize = 256;
+const CURSOR_AHEAD_BYTES: usize = 64 * 1024;
+
 impl OwnedMemoryCursor {
+    /// Copy the next snapshot-visible entries with one map seek.
+    ///
+    /// The batch starts at one entry and doubles, so short scans do not pay for
+    /// entries they never consume.
+    fn refill(&mut self, start_version: u64, generation: u64) -> Result<()> {
+        let data = self.manager.state.data.read().unwrap();
+        if generation != self.manager.state.generation.load(Ordering::Acquire) {
+            return Err(Error::TxnClosed);
+        }
+        let lower = match (&self.last_key, &self.start) {
+            (Some(last_key), _) => Excluded(last_key),
+            (None, Some(start)) => Included(start),
+            (None, None) => Unbounded,
+        };
+        let mut bytes = 0;
+        for (key, entry) in data.range::<Key, _>((lower, Unbounded)) {
+            if !self.key_is_in_scope(key) {
+                break;
+            }
+            let value = entry.at(start_version).and_then(|v| v.value.clone());
+            bytes += key.len() + value.as_ref().map_or(0, |value| value.len());
+            self.ahead.push_back((key.clone(), value));
+            if self.ahead.len() >= self.ahead_limit || bytes >= CURSOR_AHEAD_BYTES {
+                break;
+            }
+        }
+        if let Some((key, _)) = self.ahead.back() {
+            self.last_key = Some(key.clone());
+        }
+        self.ahead_limit = (self.ahead_limit * 2).min(CURSOR_AHEAD_ENTRIES);
+        Ok(())
+    }
+
     fn key_is_in_scope(&self, key: &Key) -> bool {
         self.prefix
             .as_ref()
@@ -1880,6 +1922,7 @@ impl OwnedMemoryCursor {
 
     fn finish(&mut self) {
         self.snapshot.take();
+        self.ahead = VecDeque::new();
         let mut transaction = self
             .transaction
             .lock()
@@ -1904,18 +1947,36 @@ impl OwnedKVScan for OwnedMemoryCursor {
         if self.snapshot.is_none() {
             return Ok(None);
         }
-        let (start_version, generation, write) = {
+        let (read_only, start_version, generation, write) = {
             let transaction = self
                 .transaction
                 .lock()
                 .expect("owned memory transaction mutex poisoned");
             OwnedMemoryTransaction::ensure_active(&transaction)?;
+            let read_only = transaction.mode == TxnMode::ReadOnly;
+            if read_only && !transaction.cursor_open {
+                return Err(Error::TxnClosed);
+            }
             (
+                read_only,
                 transaction.start_version,
                 transaction.snapshot.as_ref().unwrap().generation,
                 self.write_candidate(&transaction.writes),
             )
         };
+        if read_only {
+            if generation != self.manager.state.generation.load(Ordering::Acquire) {
+                return Err(Error::TxnClosed);
+            }
+            if self.ahead.is_empty() {
+                self.refill(start_version, generation)?;
+            }
+            let next = self.ahead.pop_front();
+            if next.is_none() {
+                self.finish();
+            }
+            return Ok(next);
+        }
         let data = self.data_candidate(start_version, generation)?;
         let next = match (data, write) {
             (Some((data_key, data_value, data_version)), Some((write_key, write_value))) => {
@@ -2112,6 +2173,52 @@ mod tests {
 
     fn value(s: &str) -> Value {
         s.as_bytes().to_vec()
+    }
+
+    #[test]
+    fn read_only_cursor_read_ahead_preserves_order_across_batches() {
+        use crate::kv::OwnedSessionFactory;
+
+        let store = Arc::new(MemoryKV::new());
+        let row = |index: usize| key(&format!("row:{index:05}"));
+        let commit = |puts: Vec<usize>, deletes: Vec<usize>, text: &str| {
+            let writer = store
+                .clone()
+                .begin_owned_transaction(TxnMode::ReadWrite)
+                .unwrap();
+            writer
+                .with_transaction(|transaction| {
+                    for index in &puts {
+                        transaction.put(row(*index), value(text))?;
+                    }
+                    for index in &deletes {
+                        transaction.delete(row(*index))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            writer.commit().unwrap();
+        };
+        // More rows than one full read-ahead batch, with a tombstone inside it.
+        commit((0..1_000).collect(), Vec::new(), "old");
+        commit(Vec::new(), vec![3], "old");
+
+        let reader = store.clone().begin_owned_read(Default::default()).unwrap();
+        let lease = reader.acquire_lease().unwrap();
+        let mut cursor = lease
+            .with_transaction(|transaction| transaction.scan_prefix(b"row:"))
+            .unwrap();
+        let mut seen = vec![cursor.next_entry().unwrap().unwrap()];
+        while let Some(entry) = cursor.next_entry().unwrap() {
+            seen.push(entry);
+        }
+        assert_eq!(cursor.next_entry().unwrap(), None);
+
+        let expected: Vec<_> = (0..1_000)
+            .filter(|index| *index != 3)
+            .map(|index| (row(index), value("old")))
+            .collect();
+        assert_eq!(seen, expected);
     }
 
     #[test]
