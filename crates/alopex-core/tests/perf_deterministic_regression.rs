@@ -118,7 +118,7 @@ fn memory_kv_scan_prefix_bounded_allocations() {
 
 #[test]
 fn owned_memory_cursor_batch_visit_allocates_per_batch_not_per_entry() {
-    use alopex_core::kv::{OwnedKVScan, OwnedSessionFactory, ScanBatchEnd};
+    use alopex_core::kv::{OwnedSessionFactory, ScanBatchEnd};
     use std::sync::Arc;
 
     let store = Arc::new(MemoryKV::new());
