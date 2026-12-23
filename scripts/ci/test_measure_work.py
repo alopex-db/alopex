@@ -6,6 +6,15 @@ from measure_work import attach_events, attach_usage, read_scoped_telemetry
 
 
 class TelemetryTests(unittest.TestCase):
+    def test_elapsed_from_explicit_work_boundaries(self):
+        from prepare_work_body import prepare
+        from work_evidence import extract
+        record = dict(work_id="w", attempt_id="a", agent_id="explicit", kind="fix",
+                      difficulty="medium", risk="low", started_at="2026-12-23T00:00:00Z",
+                      ended_at="2026-12-23T00:01:30Z", acceptance_conditions=["tests"],
+                      acceptance_result="pending")
+        self.assertEqual(extract(prepare("PR", record), 1, "sha")["elapsed_seconds"], 90)
+
     def test_measurement_cannot_cross_attempts(self):
         from prepare_work_body import merge_measurement
         record = dict(work_id="w", attempt_id="a", agent_id="explicit")

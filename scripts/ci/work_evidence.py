@@ -48,7 +48,13 @@ def extract(body, number, sha):
         raise ValueError("Cost requires currency")
     if row.get("attempt_index") is not None and (type(row["attempt_index"]) is not int or row["attempt_index"] < 1):
         raise ValueError("Invalid attempt index")
-    return {**{k: row[k] for k in FIELDS if k in row}, "pr": number, "sha": sha}
+    result = {**{k: row[k] for k in FIELDS if k in row}, "pr": number, "sha": sha}
+    # Only explicit work boundaries can supply elapsed execution time.
+    if result.get("elapsed_seconds") is None and row.get("ended_at"):
+        start = datetime.fromisoformat(row["started_at"].replace("Z", "+00:00"))
+        end = datetime.fromisoformat(row["ended_at"].replace("Z", "+00:00"))
+        result["elapsed_seconds"] = (end - start).total_seconds()
+    return result
 
 
 if __name__ == "__main__":
