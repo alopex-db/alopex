@@ -172,6 +172,11 @@ jobs:
           if command -v patchelf &> /dev/null; then
             exit 0
           fi
+          if [[ "${{ runner.environment }}" == self-hosted ]]; then
+            python -m pip install --only-binary=:all: patchelf==0.17.2.4
+            patchelf --version
+            exit 0
+          fi
           if [[ -n "${ACT:-}" ]]; then
             if command -v sudo &> /dev/null; then
               echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4 > /dev/null
@@ -481,6 +486,11 @@ jobs:
           if command -v patchelf &> /dev/null; then
             exit 0
           fi
+          if [[ "${{ runner.environment }}" == self-hosted ]]; then
+            python -m pip install --only-binary=:all: patchelf==0.17.2.4
+            patchelf --version
+            exit 0
+          fi
           if [[ -n "${ACT:-}" ]]; then
             if command -v sudo &> /dev/null; then
               echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4 > /dev/null
@@ -560,6 +570,11 @@ jobs:
       - name: Install patchelf
         run: |
           if command -v patchelf &> /dev/null; then
+            exit 0
+          fi
+          if [[ "${{ runner.environment }}" == self-hosted ]]; then
+            python -m pip install --only-binary=:all: patchelf==0.17.2.4
+            patchelf --version
             exit 0
           fi
           sudo apt-get update

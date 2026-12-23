@@ -36,6 +36,8 @@ def reclaim(root, phase):
         raise RuntimeError("Insufficient space for build")
 
     if phase == "start":
+        # The runner creates its checkout directory before invoking the hook.
+        (work / "alopex" / "alopex").mkdir(parents=True)
         mount.mkdir()
         subprocess.run(["hdiutil", "create", "-size", "40g", "-type", "SPARSE",
                         "-fs", "APFS", "-volname", "AlopexJob", str(image)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
