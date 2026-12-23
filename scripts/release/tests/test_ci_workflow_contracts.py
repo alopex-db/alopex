@@ -215,6 +215,69 @@ class CiWorkflowContractTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, expected, result.stderr)
 
+    def test_nim_selection_skips_home_dependent_proxies_on_path(self) -> None:
+        action = (WORKFLOW_DIR.parent / "actions/setup-nim-parser-toolchain/setup.sh").read_text(
+            encoding="utf-8"
+        )
+        block = 'nim_path="${NIM_BINARY_OVERRIDE}"' + action.split(
+            'nim_path="${NIM_BINARY_OVERRIDE}"', 1
+        )[1].split('if [[ -n "${NIMBLE_SOURCE_OVERRIDE}" ]]; then\n  source_dir=', 1)[0]
+        real_nim = (
+            "#!/bin/bash\n"
+            'echo "Nim Compiler Version ${REAL_VERSION:-2.2.10} [Linux: amd64]"\n'
+        )
+        # A choosenim-style proxy resolves its toolchain from $HOME and exits 1
+        # without output when the setup script isolates HOME.
+        proxy_nim = (
+            "#!/bin/bash\n"
+            "[ -e \"$HOME/.choosenim/current\" ] || exit 1\n"
+            "echo 'Nim Compiler Version 2.2.10 [Linux: amd64]'\n"
+        )
+
+        def run(proxy: bool, real: bool, real_version: str = "2.2.10") -> subprocess.CompletedProcess[str]:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for name, enabled, text in [("proxy", proxy, proxy_nim), ("real", real, real_nim)]:
+                    if enabled:
+                        (root / name).mkdir()
+                        nim = root / name / "nim"
+                        nim.write_text(text, encoding="utf-8")
+                        nim.chmod(0o755)
+                search = ":".join(str(root / name) for name in ("proxy", "real"))
+                script = (
+                    "set -euo pipefail\n"
+                    "required_nim_version=2.2.10\n"
+                    f"setup_home_env={shlex.quote(str(root / 'home'))}\n"
+                    f"setup_cache_env={shlex.quote(str(root / 'cache'))}\n"
+                    f"setup_tmp_env={shlex.quote(str(root / 'tmp'))}\n"
+                    "NIM_BINARY_OVERRIDE=''\n"
+                    f"export REAL_VERSION={real_version}\n"
+                    f"PATH={shlex.quote(search)}:/usr/bin:/bin\n"
+                    + block
+                    + 'echo "selected=${nim_path}"\n'
+                )
+                (root / "home").mkdir()
+                return subprocess.run(
+                    ["bash", "-c", script], capture_output=True, text=True, timeout=10,
+                    env={"PATH": "/usr/bin:/bin"},
+                )
+
+        selected = run(proxy=True, real=True)
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertRegex(selected.stdout, r"selected=.*/real/nim")
+
+        only_proxy = run(proxy=True, real=False)
+        self.assertEqual(only_proxy.returncode, 2, only_proxy.stderr)
+        self.assertIn("Nim 2.2.10 is required, found unknown", only_proxy.stderr)
+
+        wrong_version = run(proxy=True, real=True, real_version="2.0.0")
+        self.assertEqual(wrong_version.returncode, 2, wrong_version.stderr)
+        self.assertIn("found 2.0.0", wrong_version.stderr)
+
+        missing = run(proxy=False, real=False)
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertIn("did not place Nim on PATH", missing.stderr)
+
     def workflow(self, name: str) -> str:
         return (WORKFLOW_DIR / name).read_text(encoding="utf-8")
 

@@ -89,10 +89,17 @@ nim_path="${NIM_BINARY_OVERRIDE}"
 if [[ -n "${nim_path}" && "${RUNNER_OS:-}" == 'Windows' ]]; then
   nim_path="$(cygpath -u "${nim_path}")"
 fi
-if [[ -z "${nim_path}" ]]; then
-  nim_path="$(command -v nim)"
+nim_candidates=()
+if [[ -n "${nim_path}" ]]; then
+  nim_candidates=("${nim_path}")
+else
+  while IFS= read -r nim_candidate; do
+    if [[ -n "${nim_candidate}" ]]; then
+      nim_candidates+=("${nim_candidate}")
+    fi
+  done < <(type -ap nim 2>/dev/null || true)
 fi
-[[ -n "${nim_path}" ]] || {
+[[ "${#nim_candidates[@]}" != '0' ]] || {
   echo 'setup-nim-action did not place Nim on PATH' >&2
   exit 1
 }
@@ -111,10 +118,26 @@ run_setup_nim() {
   fi
 }
 
-nim_version="$(run_setup_nim --version | sed -n \
-  's/.*Version \([0-9][0-9.]*\).*/\1/p' | head -n 1)"
-if [[ "${nim_version}" != "${required_nim_version}" ]]; then
+# Select the first PATH candidate that runs under the isolated HOME and reports
+# the exact version. A HOME-dependent proxy (for example a choosenim shim in
+# ~/.nimble/bin) fails there without output and must not hide the real Nim.
+nim_version=''
+nim_path=''
+for nim_candidate in "${nim_candidates[@]}"; do
+  nim_path="${nim_candidate}"
+  candidate_output="$(run_setup_nim --version 2>/dev/null || true)"
+  candidate_version="$(sed -n 's/.*Version \([0-9][0-9.]*\).*/\1/p' \
+    <<<"${candidate_output}" | head -n 1)"
+  if [[ "${candidate_version}" == "${required_nim_version}" ]]; then
+    nim_version="${candidate_version}"
+    break
+  fi
+  nim_version="${nim_version:-${candidate_version}}"
+  nim_path=''
+done
+if [[ -z "${nim_path}" ]]; then
   echo "Nim ${required_nim_version} is required, found ${nim_version:-unknown}" >&2
+  printf 'checked candidates: %s\n' "${nim_candidates[*]}" >&2
   exit 2
 fi
 
