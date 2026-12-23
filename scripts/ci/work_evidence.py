@@ -14,7 +14,8 @@ def extract(body, number, sha):
     if not match:
         return None
     row = json.loads(match.group(1))
-    required = FIELDS[:10]
+    required = ("work_id", "attempt_id", "agent_id", "kind", "difficulty", "risk",
+                "started_at", "acceptance_conditions", "acceptance_result")
     if not isinstance(row, dict):
         raise ValueError("Work evidence must be an object")
     missing = [k for k in required if not row.get(k)]
@@ -22,6 +23,18 @@ def extract(body, number, sha):
         raise ValueError("Missing work evidence fields: " + ", ".join(missing))
     if row["acceptance_result"] not in ("accepted", "rejected", "pending"):
         raise ValueError("Invalid acceptance result")
+    from datetime import datetime
+    import math
+    for field in ("started_at", "ended_at"):
+        if row.get(field):
+            value = datetime.fromisoformat(row[field].replace("Z", "+00:00"))
+            if value.tzinfo is None:
+                raise ValueError(field + " requires timezone")
+    for field in ("tokens", "cost", "elapsed_seconds"):
+        if row.get(field) is not None and (type(row[field]) not in (int, float) or not math.isfinite(row[field]) or row[field] < 0):
+            raise ValueError("Invalid " + field)
+    if row.get("ended_at") and datetime.fromisoformat(row["ended_at"].replace("Z", "+00:00")) < datetime.fromisoformat(row["started_at"].replace("Z", "+00:00")):
+        raise ValueError("ended_at precedes started_at")
     if row.get("cost") is not None and not row.get("currency"):
         raise ValueError("Cost requires currency")
     if row.get("attempt_index") is not None and (type(row["attempt_index"]) is not int or row["attempt_index"] < 1):
@@ -34,6 +47,14 @@ if __name__ == "__main__":
     event = json.loads(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8").read())
     pr = event["pull_request"]
     row = extract(pr.get("body"), pr["number"], pr["head"]["sha"])
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            summary.write("## Work evidence" + chr(10) * 2)
+            summary.write("Record: " + ("present" if row else "missing") + chr(10) * 2)
+            if row:
+                for field in ("tokens", "cost", "elapsed_seconds", "interventions", "attempt_index"):
+                    summary.write("- " + field + ": " + ("provided" if row.get(field) is not None else "unknown") + chr(10))
+            summary.write("Acceptance is verified by the collector after merge." + chr(10))
     if row is None:
         print("::warning::Work evidence missing. For API creation use scripts/ci/prepare_work_body.py "
               "with the actual work record and read back the PR body. Add a flow-work-evidence JSON block; "
