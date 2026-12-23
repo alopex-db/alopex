@@ -246,17 +246,13 @@ impl MemorySnapshot {
         self.generation == self.state.generation.load(Ordering::Acquire)
     }
 
-    fn release_locked(
-        &mut self,
-        data: &mut BTreeMap<Key, VersionedValue>,
-        snapshots: &mut MemorySnapshots,
-    ) {
+    fn unregister(&mut self, snapshots: &mut MemorySnapshots) -> bool {
         if !self.registered {
-            return;
+            return false;
         }
         self.registered = false;
         if !self.is_current() {
-            return; // An administrative reset already released this generation.
+            return false; // An administrative reset already released this generation.
         }
         let count = snapshots
             .active
@@ -266,7 +262,18 @@ impl MemorySnapshot {
         if *count == 0 {
             snapshots.active.remove(&self.version);
         } else {
-            return; // Other transactions still select exactly the same versions.
+            return false; // Other transactions still select exactly the same versions.
+        }
+        true
+    }
+
+    fn release_locked(
+        &mut self,
+        data: &mut BTreeMap<Key, VersionedValue>,
+        snapshots: &mut MemorySnapshots,
+    ) {
+        if !self.unregister(snapshots) || snapshots.history_keys.is_empty() {
+            return;
         }
         let mut released = 0;
         // Visit changed keys only; transaction end never copies or scans the DB.
@@ -302,6 +309,13 @@ impl Drop for MemorySnapshot {
     fn drop(&mut self) {
         if self.registered && self.is_current() {
             let state = self.state.clone();
+            {
+                let mut snapshots = state.snapshots.lock().unwrap();
+                if snapshots.history_keys.is_empty() {
+                    self.unregister(&mut snapshots);
+                    return;
+                }
+            }
             let mut data = state.data.write().unwrap();
             let mut snapshots = state.snapshots.lock().unwrap();
             self.release_locked(&mut data, &mut snapshots);
