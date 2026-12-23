@@ -140,6 +140,12 @@ if [[ -z "${nim_path}" ]]; then
   printf 'checked candidates: %s\n' "${nim_candidates[*]}" >&2
   exit 2
 fi
+# Nimble locates the Nim package (nim.nimble) from the directory two levels
+# above the path given to --nim, so a symlinked Nim must be resolved first.
+resolved_nim_path="$(readlink -f -- "${nim_path}" 2>/dev/null || true)"
+if [[ -n "${resolved_nim_path}" ]]; then
+  nim_path="${resolved_nim_path}"
+fi
 
 if [[ -n "${NIMBLE_SOURCE_OVERRIDE}" ]]; then
   source_dir="${NIMBLE_SOURCE_OVERRIDE}"

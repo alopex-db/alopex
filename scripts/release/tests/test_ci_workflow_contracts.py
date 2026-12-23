@@ -234,7 +234,9 @@ class CiWorkflowContractTests(unittest.TestCase):
             "echo 'Nim Compiler Version 2.2.10 [Linux: amd64]'\n"
         )
 
-        def run(proxy: bool, real: bool, real_version: str = "2.2.10") -> subprocess.CompletedProcess[str]:
+        def run(
+            proxy: bool, real: bool, real_version: str = "2.2.10", link: bool = False
+        ) -> subprocess.CompletedProcess[str]:
             with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 for name, enabled, text in [("proxy", proxy, proxy_nim), ("real", real, real_nim)]:
@@ -243,7 +245,12 @@ class CiWorkflowContractTests(unittest.TestCase):
                         nim = root / name / "nim"
                         nim.write_text(text, encoding="utf-8")
                         nim.chmod(0o755)
-                search = ":".join(str(root / name) for name in ("proxy", "real"))
+                if link:
+                    # Nimble derives the Nim package dir from the path it is given,
+                    # so a symlinked Nim must be reported by its real location.
+                    (root / "link").mkdir()
+                    (root / "link" / "nim").symlink_to(root / "real" / "nim")
+                search = ":".join(str(root / name) for name in ("proxy", "link", "real"))
                 script = (
                     "set -euo pipefail\n"
                     "required_nim_version=2.2.10\n"
@@ -265,6 +272,11 @@ class CiWorkflowContractTests(unittest.TestCase):
         selected = run(proxy=True, real=True)
         self.assertEqual(selected.returncode, 0, selected.stderr)
         self.assertRegex(selected.stdout, r"selected=.*/real/nim")
+
+        linked = run(proxy=True, real=True, link=True)
+        self.assertEqual(linked.returncode, 0, linked.stderr)
+        self.assertRegex(linked.stdout, r"selected=\S*/real/nim\s*$")
+        self.assertNotIn("/link/", linked.stdout)
 
         only_proxy = run(proxy=True, real=False)
         self.assertEqual(only_proxy.returncode, 2, only_proxy.stderr)
