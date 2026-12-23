@@ -1,6 +1,7 @@
 """Render explicit work evidence for API-created pull requests."""
 import argparse
 import json
+import os
 from pathlib import Path
 from work_evidence import extract
 
@@ -31,7 +32,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--body", type=Path, required=True)
     parser.add_argument("--record", type=Path, required=True)
-    parser.add_argument("--measurement", type=Path, help="Output of measure_work.py for this attempt")
+    parser.add_argument("--measurement", type=Path, default=os.environ.get("ALOPEX_WORK_MEASUREMENT"),
+                        help="Output of measure_work.py for this attempt")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     record = json.loads(args.record.read_text(encoding="utf-8"))
