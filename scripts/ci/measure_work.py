@@ -41,11 +41,12 @@ def attach_events(record, payload):
         raise ValueError("Interventions must be a list")
     clean = []
     for event in events:
-        if not isinstance(event, dict) or event.get("kind") not in ("correction", "review", "rejection"):
+        if not isinstance(event, dict) or event.get("kind") not in ("correction", "review", "return", "other"):
             raise ValueError("Invalid intervention kind")
-        if event.get("severity") not in ("low", "medium", "high", None):
-            raise ValueError("Invalid intervention severity")
-        clean.append({"kind": event["kind"], "severity": event.get("severity")})
+        weight = event.get("weight", "unknown")
+        if weight not in ("minor", "major", "unknown"):
+            raise ValueError("Invalid intervention weight")
+        clean.append({"kind": event["kind"], "weight": weight})
     record["interventions"] = clean
 
 

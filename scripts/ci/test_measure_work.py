@@ -9,9 +9,9 @@ class TelemetryTests(unittest.TestCase):
     def test_only_valid_scoped_measurements_are_published(self):
         record = {}
         attach_usage(record, {"tokens": 0, "cost": 2, "currency": "USD", "secret": "omitted"})
-        attach_events(record, {"interventions": [{"kind": "review", "severity": "high", "body": "omitted"}]})
+        attach_events(record, {"interventions": [{"kind": "review", "weight": "major", "body": "omitted"}]})
         self.assertEqual(record, {"tokens": 0, "cost": 2, "currency": "USD",
-                                  "interventions": [{"kind": "review", "severity": "high"}]})
+                                  "interventions": [{"kind": "review", "weight": "major"}]})
         with self.assertRaises(ValueError):
             attach_usage({}, {"cost": 2})
 
