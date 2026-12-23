@@ -1,5 +1,7 @@
 # Evidence: FM-SQL-SKETCH-001 (design stage)
 
+> Superseded by `FM-SQL-SKETCH-001_20261223_summary.md` after the review of alopex-db/alopex#1046 (2026-12-23). Kept as the record of the first run; its rule names and results do not match the current model.
+
 ## Date
 
 2026-12-20 (Asia/Tokyo)
