@@ -89,7 +89,11 @@ def main():
             reason = ("file_unavailable" if isinstance(error, OSError) else
                       "invalid_or_mismatched_record")
             print(f"{label} telemetry: {reason}", file=sys.stderr)
-    Path(args.output).write_text(json.dumps(record, indent=2), encoding="utf-8")
+    # Publish a complete file only after all measurements have been processed.
+    output = Path(args.output)
+    temporary = output.with_name(output.name + ".tmp")
+    temporary.write_text(json.dumps(record, indent=2, allow_nan=False), encoding="utf-8")
+    temporary.replace(output)
     return exit_code
 
 
