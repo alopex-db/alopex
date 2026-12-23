@@ -325,7 +325,9 @@ class CiWorkflowContractTests(unittest.TestCase):
             with self.subTest(workflow=workflow_name):
                 workflow = self.workflow(workflow_name)
                 self.assertNotIn(FLOATING_SETUP, workflow)
-                self.assertEqual(workflow.count(EXACT_SETUP), 1)
+                native_linux_steps = workflow.count("name: Set up the native Linux parser toolchain")
+                self.assertGreater(native_linux_steps, 0)
+                self.assertEqual(workflow.count(EXACT_SETUP), 1 + native_linux_steps)
 
                 setup_offset = workflow.index(
                     "name: Setup exact Nim parser toolchain (macOS/Windows)"

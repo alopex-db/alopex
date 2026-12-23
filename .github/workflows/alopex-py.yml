@@ -64,6 +64,7 @@ defaults:
     shell: bash
 
 env:
+  CARGO_BUILD_JOBS: 2
   NIM_SQL_PARSER_DIR: crates/alopex-sql/nim-sql-parser
   ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
   NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
@@ -71,17 +72,32 @@ env:
 jobs:
   rust-check:
     name: rust-check
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     steps:
+      - name: Check Linux runner prerequisites
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        run: |
+          set -eu
+          for tool in cargo rustc python3; do "$tool" --version; done
+          if command -v nim >/dev/null; then nim --version; fi
+          available=$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')
+          test "$available" -ge 33554432
+          echo "Linux build storage admission passed"
       - name: Checkout
         uses: actions/checkout@v4
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        run: bash scripts/build-nim-parser.sh --backend docker
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       - name: Cargo fmt
         run: cargo fmt --all -- --check
       - name: Cargo clippy
@@ -94,8 +110,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_BUILD_JOBS: "2"
-    # Opt in only for trusted candidate pushes; PRs retain hosted runners.
-    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted' && 'alopex-v0816-macos' || matrix.os }}
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && startsWith(matrix.os, 'ubuntu-') && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || (github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && matrix.os == 'macos-latest' && '["self-hosted","macOS","ARM64","alopex","alopex-ci","alopex-macos"]' || format('["{0}"]', matrix.os)) }}
     strategy:
       fail-fast: false
       matrix:
@@ -112,10 +128,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare bounded temporary macOS runner
-        if: runner.environment == 'self-hosted'
-        run: bash scripts/ci/prepare-temporary-macos-runner.sh
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: bash scripts/ci/prepare-ci-macos.sh
       - name: Setup Python
-        if: ${{ !env.ACT && runner.environment != 'self-hosted' }}
+        if: ${{ !env.ACT && (runner.os != 'macOS' || runner.environment != 'self-hosted') }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -160,6 +176,11 @@ jobs:
           if command -v patchelf &> /dev/null; then
             exit 0
           fi
+          if [[ "${{ runner.environment }}" == self-hosted ]]; then
+            python -m pip install --only-binary=:all: patchelf==0.17.2.4
+            patchelf --version
+            exit 0
+          fi
           if [[ -n "${ACT:-}" ]]; then
             if command -v sudo &> /dev/null; then
               echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4 > /dev/null
@@ -174,9 +195,14 @@ jobs:
           fi
           apt-get update
           apt-get install -y patchelf
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        run: bash scripts/build-nim-parser.sh --backend docker
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       # macOS/Windows はホストビルドを行うため、Linux/Windows の正規
       # リリースゲートと同じ exact toolchain と隔離 package store を使う。
       - name: Setup exact Nim parser toolchain (macOS/Windows)
@@ -401,16 +427,10 @@ jobs:
             --log "${RUNNER_TEMP}/alopex-upgrade-compatibility/storage.jsonl" \
             --additional-bytes 3000000000 -- python scripts/compatibility/source_config.py \
             --output "${RUNNER_TEMP}/alopex-upgrade-compatibility/results/source-config"
-      - name: Upload cross-version compatibility evidence
+      - name: Record cross-version compatibility evidence in job log
         if: ${{ always() && !env.ACT && matrix.os == 'ubuntu-latest' && matrix.numpy_runtime == 'with-numpy' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: upgrade-compatibility-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/alopex-upgrade-compatibility/results
-            ${{ runner.temp }}/alopex-upgrade-compatibility/storage.jsonl
-          if-no-files-found: error
-          retention-days: 14
+        shell: bash
+        run: python scripts/ci/log-evidence.py '$RUNNER_TEMP/alopex-upgrade-compatibility/**/*'
       - name: Verify HNSW runtime and source inventory
         if: ${{ (!env.ACT || (matrix.os == 'ubuntu-latest' && matrix.python == '3.11')) && matrix.numpy_runtime == 'with-numpy' }}
         run: |
@@ -443,7 +463,8 @@ jobs:
 
   polars-test:
     name: polars-test py${{ matrix.python }} polars-${{ matrix.polars }}
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     strategy:
       fail-fast: false
       matrix:
@@ -474,6 +495,11 @@ jobs:
           if command -v patchelf &> /dev/null; then
             exit 0
           fi
+          if [[ "${{ runner.environment }}" == self-hosted ]]; then
+            python -m pip install --only-binary=:all: patchelf==0.17.2.4
+            patchelf --version
+            exit 0
+          fi
           if [[ -n "${ACT:-}" ]]; then
             if command -v sudo &> /dev/null; then
               echo 'Acquire::ForceIPv4 "true";' | sudo tee /etc/apt/apt.conf.d/99force-ipv4 > /dev/null
@@ -488,9 +514,14 @@ jobs:
           fi
           apt-get update
           apt-get install -y patchelf
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        run: bash scripts/build-nim-parser.sh --backend docker
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       - name: Maturin develop
         run: |
           maturin develop -m crates/alopex-py/Cargo.toml
@@ -522,9 +553,11 @@ jobs:
 
   server-e2e:
     name: server-e2e
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     steps:
       - name: Free disk space
+        if: runner.environment == 'github-hosted'
         run: |
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
@@ -553,10 +586,21 @@ jobs:
           if command -v patchelf &> /dev/null; then
             exit 0
           fi
+          if [[ "${{ runner.environment }}" == self-hosted ]]; then
+            python -m pip install --only-binary=:all: patchelf==0.17.2.4
+            patchelf --version
+            exit 0
+          fi
           sudo apt-get update
           sudo apt-get install -y patchelf
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
-        run: bash scripts/build-nim-parser.sh --backend docker
+        if: runner.os == 'Linux'
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       - name: Maturin develop
         run: maturin develop -m crates/alopex-py/Cargo.toml
       - name: Build alopex-server
@@ -573,7 +617,8 @@ jobs:
 
   typecheck:
     name: typecheck
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -609,7 +654,8 @@ jobs:
     name: ci-success
     if: ${{ !cancelled() }}
     needs: [rust-check, test, polars-test, server-e2e, typecheck]
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     steps:
       - name: Check results
         run: |

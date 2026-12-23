@@ -74,7 +74,8 @@ class PilotAttestationTests(unittest.TestCase):
         }]}
 
     def check(self):
-        artifact = admission.validate_metadata(
+        from windows_pilot_attestation import validate_metadata
+        artifact = validate_metadata(
             self.run, self.workflow, self.artifacts, repository=REPO, **self.identity,
             run_id=RUN_ID, run_attempt=ATTEMPT)
         admission.verify_zip(self.archive.read_bytes(), artifact, self.identity,
@@ -282,15 +283,18 @@ class PilotAttestationTests(unittest.TestCase):
     def test_main_mocks_http_and_prints_only_fixed_codes(self):
         output = Path(self.temp.name) / "admission.json"
         args = ["admit", str(output)]
+        digest = "a" * 64
+        jobs = {"total_count": 1, "jobs": [{"name": "Windows pilot SHA256 " + digest,
+                                            "conclusion": "success"}]}
         with mock.patch.dict("os.environ", self.env), \
              mock.patch.object(admission, "checkout_identity", return_value=self.identity), \
              mock.patch.object(admission, "download_public_zip", return_value=self.archive.read_bytes()), \
              mock.patch.object(admission, "github_json",
-                               side_effect=[self.run, self.workflow, self.artifacts]) as api:
+                               side_effect=[self.run, self.workflow, jobs]) as api:
             self.assertEqual(admission.main(args), 0)
             receipt = admission.validate_admission(output)
         self.assertEqual(api.call_count, 3)
-        self.assertEqual(receipt["artifact_sha256"], admission.sha256_file(self.archive))
+        self.assertEqual(receipt["artifact_sha256"], digest)
         output.unlink()
         with mock.patch.dict("os.environ", self.env), \
              mock.patch.object(admission, "checkout_identity", return_value=self.identity), \

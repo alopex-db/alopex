@@ -28,7 +28,7 @@ class BuildResponsibilityContractTests(unittest.TestCase):
         self.assertNotIn("os: [ubuntu-latest, macos-latest, windows-latest]", compatibility_test)
         self.assertNotIn("name: Run doc tests", compatibility_test)
         self.assertIn("scripts/ci/run_with_metrics.py", compatibility_test)
-        self.assertIn("Upload compatibility build metrics", compatibility_test)
+        self.assertIn("Record compatibility build metrics in job log", compatibility_test)
         self.assertIn("os: [ubuntu-latest, macos-latest, windows-latest]", build)
         self.assertIn("- os: ubuntu-latest\n            rust_suite: full", current)
         self.assertIn("rust_suite: full", current)
@@ -69,12 +69,12 @@ class BuildResponsibilityContractTests(unittest.TestCase):
 
         self.assertIn("workflow_dispatch:", compatibility)
         self.assertIn("schedule:", compatibility)
-        self.assertIn("historical-parser:", compatibility)
+        self.assertIn("bash scripts/test-nim-parser.sh --backend host", compatibility)
         self.assertIn("historical-contract:", compatibility)
         self.assertIn("current-windows-full:", compatibility)
         self.assertIn("gate: [v06, v07]", compatibility)
-        self.assertIn("actions/upload-artifact@v4", compatibility)
-        self.assertIn("actions/download-artifact@v4", compatibility)
+        self.assertIn("sha256sum -c SHA256SUMS", compatibility)
+        self.assertNotIn("actions/download-artifact@", compatibility)
         self.assertNotIn("actions/cache@v3", compatibility)
         self.assertIn("version: v0.15.0", compatibility)
         self.assertNotIn("version: latest", compatibility)
@@ -116,15 +116,16 @@ class BuildResponsibilityContractTests(unittest.TestCase):
         profile = workspace.split("[profile.test]", 1)[1].split("\n[", 1)[0]
         self.assertIn('debug = "line-tables-only"', profile)
 
-    def test_ci_uploads_owner_metrics_and_final_gate_is_status_only(self) -> None:
+    def test_ci_logs_owner_metrics_and_final_gate_is_status_only(self) -> None:
         workflow = self.read(".github/workflows/ci.yml")
         current = workflow.split("  v08-release-gate:\n", 1)[1].split(
             "\n  ci-success:", 1
         )[0]
         final = workflow.split("  ci-success:\n", 1)[1]
 
-        self.assertIn("Upload current implementation build metrics", current)
-        self.assertIn("actions/upload-artifact@v4", current)
+        self.assertIn("Record current implementation build metrics in job log", current)
+        self.assertNotIn("actions/upload-artifact@", current)
+        self.assertIn("scripts/ci/log-evidence.py", current)
         self.assertNotIn("cargo test", final)
         self.assertNotIn("cargo build", final)
 

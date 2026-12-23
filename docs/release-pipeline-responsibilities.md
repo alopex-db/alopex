@@ -96,7 +96,7 @@ original run/attempt and verifier identity.
 | `ci.yml:v08-release-gate` | Development CI | exact-SHA implementation-surface result |
 | `ci.yml:ci-success` | Development CI | required status-only join |
 | `main-merge-scope.yml:main-merge-scope` | Development CI | PR-to-main product change scope result (RELEASING.md) |
-| `compatibility.yml:historical-parser` | Extended Verification | historical parser matrix result |
+| `compatibility.yml:pilot-receipt` | Extended Verification | audited Windows pilot report digest |
 | `compatibility.yml:historical-contract` | Extended Verification | historical API matrix result |
 | `compatibility.yml:current-windows-full` | Extended Verification | Windows full-workspace result |
 | `compatibility.yml:japanese-distribution` | Extended Verification | Manual offline verification of the v0.8.17 release wheel and Japanese dictionary bundle on Linux and Windows, including indexed search after reopening and rebuilding the database |

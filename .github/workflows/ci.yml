@@ -20,6 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  CARGO_BUILD_JOBS: 2
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -31,12 +32,22 @@ env:
 jobs:
   scope:
     name: Change scope
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     outputs:
       production: ${{ steps.classify.outputs.production }}
       security: ${{ steps.classify.outputs.security }}
       hnsw_contract: ${{ steps.classify.outputs.hnsw_contract }}
     steps:
+      - name: Check Linux runner prerequisites
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        run: |
+          set -eu
+          for tool in cargo rustc python3; do "$tool" --version; done
+          if command -v nim >/dev/null; then nim --version; fi
+          available=$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')
+          test "$available" -ge 33554432
+          echo "Linux build storage admission passed"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -112,7 +123,8 @@ jobs:
     name: HNSW public harness contract
     needs: [scope]
     if: needs.scope.outputs.hnsw_contract == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-24.04"]') }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -148,7 +160,8 @@ jobs:
     name: Rustfmt
     needs: [scope]
     if: needs.scope.outputs.production == 'true'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -160,7 +173,8 @@ jobs:
     name: SQL transaction model
     needs: [scope]
     if: needs.scope.outputs.production == 'true'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -182,7 +196,8 @@ jobs:
     name: Clippy
     needs: [scope]
     if: needs.scope.outputs.production == 'true'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     env:
       ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
       NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
@@ -203,7 +218,8 @@ jobs:
     name: Clippy (beta)
     needs: [scope]
     if: needs.scope.outputs.production == 'true'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     env:
       ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
       NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
@@ -223,9 +239,9 @@ jobs:
   test:
     name: Test Suite (${{ matrix.os }}, ${{ matrix.rust }})
     needs: [scope]
-    if: needs.scope.outputs.production == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted')
-    # Opt in only for trusted candidate pushes; PRs retain hosted runners.
-    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted' && 'alopex-v0816-macos' || matrix.os }}
+    if: needs.scope.outputs.production == 'true'
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && startsWith(matrix.os, 'ubuntu-') && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || format('["{0}"]', matrix.os)) }}
     env:
       ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
       NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
@@ -241,7 +257,7 @@ jobs:
             rust: beta
     steps:
       - name: Free disk space (Ubuntu)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
@@ -252,10 +268,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare bounded temporary macOS runner
-        if: runner.environment == 'self-hosted'
-        run: bash scripts/ci/prepare-temporary-macos-runner.sh
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: bash scripts/ci/prepare-ci-macos.sh
       - name: Setup Python
-        if: runner.environment != 'self-hosted'
+        if: runner.os != 'macOS' || runner.environment != 'self-hosted'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -309,7 +325,7 @@ jobs:
         if: runner.environment != 'self-hosted'
 
       - name: Set up Python
-        if: runner.environment != 'self-hosted'
+        if: runner.os != 'macOS' || runner.environment != 'self-hosted'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -359,27 +375,23 @@ jobs:
           LD_LIBRARY_PATH: ${{ github.workspace }}/${{ env.NIM_SQL_PARSER_DIR }}:${{ env.LD_LIBRARY_PATH }}
         run: cargo nextest run -p alopex-py --features lane_ci --no-fail-fast
 
-      - name: Upload compatibility build metrics
+      - name: Record compatibility build metrics in job log
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-metrics-compatibility-${{ runner.os }}-${{ matrix.rust }}
-          path: |
-            artifacts/build-metrics/*.json
-            target/cargo-timings/*.html
-          if-no-files-found: error
-          retention-days: 14
+        shell: bash
+        run: python scripts/ci/log-evidence.py 'artifacts/build-metrics/*.json'
 
   coverage:
     name: Code Coverage
     needs: [scope]
     if: needs.scope.outputs.production == 'true'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     env:
       ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
       NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
     steps:
       - name: Free disk space
+        if: runner.environment == 'github-hosted'
         run: |
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
@@ -472,6 +484,7 @@ jobs:
     name: Security Audit
     needs: [scope]
     if: needs.scope.outputs.security == 'true'
+    # The pinned cargo-deny action requires the hosted Docker engine.
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -513,9 +526,9 @@ jobs:
   build:
     name: Build (${{ matrix.os }})
     needs: [scope]
-    if: needs.scope.outputs.production == 'true' || (github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted')
-    # Opt in only for trusted candidate pushes; PRs retain hosted runners.
-    runs-on: ${{ matrix.os == 'macos-latest' && github.event_name == 'push' && github.ref == 'refs/heads/integration/v0.8.17-candidate' && vars.ALOPEX_V0816_MACOS_RUNNER == 'self-hosted' && 'alopex-v0816-macos' || matrix.os }}
+    if: needs.scope.outputs.production == 'true'
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && startsWith(matrix.os, 'ubuntu-') && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || (github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && matrix.os == 'macos-latest' && '["self-hosted","macOS","ARM64","alopex","alopex-ci","alopex-macos"]' || format('["{0}"]', matrix.os)) }}
     env:
       PYO3_PYTHON: python
       PYTHON_SYS_EXECUTABLE: python
@@ -530,10 +543,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Prepare bounded temporary macOS runner
-        if: runner.environment == 'self-hosted'
-        run: bash scripts/ci/prepare-temporary-macos-runner.sh
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: bash scripts/ci/prepare-ci-macos.sh
       - name: Setup Python
-        if: runner.environment != 'self-hosted'
+        if: runner.os != 'macOS' || runner.environment != 'self-hosted'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -582,13 +595,9 @@ jobs:
         # Run serially on the same host/target; no extra build or test copies.
         run: python scripts/ci/windows-wal-contract.py --phase hnsw-contracts
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: alopex-${{ matrix.os }}
-          path: |
-            target/release/alopex-cli
-            target/release/alopex-cli.exe
+      - name: Record artifacts in job log
+        shell: bash
+        run: python scripts/ci/log-evidence.py 'target/release/alopex${{ runner.os == 'Windows' && '.exe' || '' }}'
 
       - name: Clean Windows validation outputs
         if: always() && runner.os == 'Windows'
@@ -597,19 +606,17 @@ jobs:
           if (Test-Path target) { throw "Windows validation target remains after cleanup" }
           python scripts/compatibility/storage.py --log artifacts/windows-wal/storage-cleanup.jsonl
 
-      - name: Upload Windows WAL source and storage evidence
+      - name: Record Windows WAL source and storage evidence in job log
         if: always() && runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-wal-contract
-          path: artifacts/windows-wal/
-          if-no-files-found: error
+        shell: bash
+        run: python scripts/ci/log-evidence.py 'artifacts/windows-wal/**/*'
 
   v08-release-gate:
     name: v0.8 Implementation Surface Contract (${{ matrix.os }})
     needs: [scope]
     if: needs.scope.outputs.production == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && startsWith(matrix.os, 'ubuntu-') && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || format('["{0}"]', matrix.os)) }}
     strategy:
       fail-fast: false
       matrix:
@@ -623,7 +630,7 @@ jobs:
       NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
     steps:
       - name: Free disk space
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         run: |
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
@@ -744,21 +751,16 @@ jobs:
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/${{ env.NIM_SQL_PARSER_DIR }}:${{ env.LD_LIBRARY_PATH }}
         run: cargo run --manifest-path crates/alopex-tools/Cargo.toml --bin verify-sql-transaction-failures
-      - name: Upload current implementation build metrics
+      - name: Record current implementation build metrics in job log
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-metrics-current-${{ runner.os }}
-          path: |
-            artifacts/build-metrics/*.json
-            target/cargo-timings/*.html
-          if-no-files-found: error
-          retention-days: 14
+        shell: bash
+        run: python scripts/ci/log-evidence.py 'artifacts/build-metrics/*.json'
 
   ci-success:
     name: CI Success
     needs: [scope, hnsw-contract, fmt, formal, clippy, clippy-beta, test, coverage, security-audit, build, v08-release-gate]
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     if: ${{ !cancelled() }}
     steps:
       - name: Check all jobs passed
