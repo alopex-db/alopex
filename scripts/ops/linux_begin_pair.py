@@ -9,6 +9,7 @@ machine details stay in the private evidence archive.
 
 import argparse
 import copy
+from email.parser import BytesParser
 import hashlib
 import json
 import math
@@ -19,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
+import zipfile
 
 OPS = Path(__file__).resolve().parent
 REPO = OPS.parents[1]
@@ -31,7 +34,7 @@ from native_begin_matrix import execute_cell, plan, prepare_cell
 from native_begin_supervisor import extension_digest, require
 
 BASELINE = "b5ad28540edcd8aacb91ff0d2d3dae8f4fd873bf"
-BASELINE_MANIFEST = "b5ceb545eae974a8929b6b9bbf8c8652d30dba68786eaf1b071d48ce3677a413"
+BASELINE_MANIFEST = "bac11edf712aeb7960c28b081b50b088223deb9f5a34ca1053945cd1d9a66b4e"
 OPERATORS = {
     "measurement_controller": (
         "native_begin_supervisor.py",
@@ -51,6 +54,15 @@ def operators():
         require(digest(path) == expected, "measurement operator changed")
         result[role] = dict(path=path, sha256=expected)
     return result
+
+
+def check_wheel_version(wheel, version):
+    with zipfile.ZipFile(wheel) as archive:
+        metadata = [item for item in archive.infolist() if item.filename.endswith(".dist-info/METADATA")]
+        require(len(metadata) == 1 and metadata[0].file_size <= 1_048_576, "invalid wheel metadata")
+        headers = BytesParser().parsebytes(archive.read(metadata[0]), headersonly=True)
+    require(headers.get_all("Name") == ["alopex"] and headers.get_all("Version") == [version],
+            "wheel distribution identity differs")
 
 
 def identity(manifest_path, source, expected_digest):
@@ -78,13 +90,15 @@ def identity(manifest_path, source, expected_digest):
     )
     lock = hashlib.sha256(git("show", source + ":Cargo.lock")).hexdigest()
     require(receipt["cargo_lock_sha256"] == lock, "source lockfile differs")
+    version = tomllib.loads(git("show", source + ":Cargo.toml").decode())["workspace"]["package"]["version"]
+    require(receipt.get("version") == version, "source package version differs")
+    wheel = contained(manifest_path.parent, entries["wheel"]["path"])
+    check_wheel_version(wheel, version)
     return dict(
         source_commit=source,
         source_tree=tree,
         assets_digest=expected_digest,
-        extension_sha256=extension_digest(
-            contained(manifest_path.parent, entries["wheel"]["path"])
-        ),
+        extension_sha256=extension_digest(wheel),
         harness_sha256=entries["harness"]["sha256"],
         wheel_sha256=entries["wheel"]["sha256"],
     )
@@ -183,6 +197,16 @@ def execute_admitted_matrix(
     rows = []
     cells = plan()
     require(len(pair["cells"]) == len(cells), "incomplete prepared matrix")
+    for expected, prepared in zip(cells, pair["cells"], strict=True):
+        require(
+            all(prepared.get(key) == value for key, value in expected.items()),
+            "cell order differs",
+        )
+        require(
+            isinstance(prepared.get("assets_digest"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", prepared["assets_digest"]),
+            "invalid staged manifest digest",
+        )
     require(os.environ.get("RUNNER_TEMP"), "selected runner is required")
     qualified, *_ = accepted_inputs(
         Path(os.environ["RUNNER_TEMP"]) / "alopex-804-qualification"
