@@ -58,10 +58,10 @@ def _exact_int(value: object, expected: int) -> bool:
     return type(value) is int and value == expected
 
 
-def validate_metadata(run: dict, workflow: dict, artifacts: dict, *,
+def validate_run(run: dict, workflow: dict, *,
                       repository: str, source_sha: str, source_tree: str,
                       workflow_sha256: str, driver_sha256: str,
-                      run_id: int, run_attempt: int) -> dict:
+                      run_id: int, run_attempt: int) -> None:
     """Validate REST provenance before any artifact download."""
     require(bool(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)), "INPUT")
     require(all(_hex(v, n) for v, n in ((source_sha, 40), (source_tree, 40),
@@ -85,6 +85,14 @@ def validate_metadata(run: dict, workflow: dict, artifacts: dict, *,
             "RUN")
     require(isinstance(workflow, dict) and workflow.get("path") == WORKFLOW
             and _exact_int(workflow.get("id"), run.get("workflow_id")), "WORKFLOW")
+
+
+def validate_metadata(run: dict, workflow: dict, artifacts: dict, *,
+                      repository: str, source_sha: str, source_tree: str,
+                      workflow_sha256: str, driver_sha256: str,
+                      run_id: int, run_attempt: int) -> dict:
+    validate_run(run, workflow, repository=repository, source_sha=source_sha, source_tree=source_tree,
+                 workflow_sha256=workflow_sha256, driver_sha256=driver_sha256, run_id=run_id, run_attempt=run_attempt)
     require(isinstance(artifacts, dict) and isinstance(artifacts.get("artifacts"), list)
             and _exact_int(artifacts.get("total_count"), len(artifacts["artifacts"])),
             "ARTIFACT")

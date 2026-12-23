@@ -41,6 +41,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  CARGO_BUILD_JOBS: 2
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
   NIM_SQL_PARSER_DIR: crates/alopex-sql/nim-sql-parser
@@ -53,8 +54,19 @@ jobs:
   # ============================================================================
   cli-check:
     name: CLI Checks (fmt, clippy, test)
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     steps:
+      - name: Check Linux runner prerequisites
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        run: |
+          set -eu
+          for tool in cargo rustc python3 docker; do "$tool" --version; done
+          docker info --format '{{.ServerVersion}}'
+          if command -v nim >/dev/null; then nim --version; fi
+          available=$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')
+          test "$available" -ge 33554432
+          echo "Linux build storage admission passed"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -83,7 +95,8 @@ jobs:
   # ============================================================================
   functional-tests:
     name: Functional Tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && startsWith(matrix.os, 'ubuntu-') && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || (github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && matrix.os == 'macos-latest' && '["self-hosted","macOS","ARM64","alopex","alopex-ci","alopex-macos"]' || format('["{0}"]', matrix.os)) }}
     needs: cli-check
     env:
       # build.rs の rpath だけでは解決できない実行経路（テストバイナリや
@@ -96,8 +109,12 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+      - name: Prepare isolated macOS job directories
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        run: bash scripts/ci/prepare-ci-macos.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
 
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
@@ -130,7 +147,7 @@ jobs:
           fi
 
           # Create temp SQL file for multi-statement test
-          cat > /tmp/test_sql.sql << 'EOF'
+          cat > "$RUNNER_TEMP/test_sql.sql" << 'EOF'
           CREATE TABLE test_users (id INTEGER PRIMARY KEY, name TEXT);
           INSERT INTO test_users (id, name) VALUES (1, 'Alice');
           SELECT * FROM test_users;
@@ -138,13 +155,13 @@ jobs:
 
           # Note: --output is a GLOBAL option, must come before subcommand
           # Test SELECT with different output formats
-          $CLI --in-memory --output table sql --file /tmp/test_sql.sql
-          $CLI --in-memory --output json sql --file /tmp/test_sql.sql
-          $CLI --in-memory --output jsonl sql --file /tmp/test_sql.sql
-          $CLI --in-memory --output csv sql --file /tmp/test_sql.sql
-          $CLI --in-memory --output tsv sql --file /tmp/test_sql.sql
+          $CLI --in-memory --output table sql --file "$RUNNER_TEMP/test_sql.sql"
+          $CLI --in-memory --output json sql --file "$RUNNER_TEMP/test_sql.sql"
+          $CLI --in-memory --output jsonl sql --file "$RUNNER_TEMP/test_sql.sql"
+          $CLI --in-memory --output csv sql --file "$RUNNER_TEMP/test_sql.sql"
+          $CLI --in-memory --output tsv sql --file "$RUNNER_TEMP/test_sql.sql"
 
-          rm -f /tmp/test_sql.sql
+          rm -f "$RUNNER_TEMP/test_sql.sql"
 
       - name: Test KV subcommand
         shell: bash
@@ -211,7 +228,7 @@ jobs:
             CLI="./target/release/alopex.exe"
           fi
 
-          cat > /tmp/limit_test.sql << 'EOF'
+          cat > "$RUNNER_TEMP/limit_test.sql" << 'EOF'
           CREATE TABLE limit_test (id INTEGER PRIMARY KEY);
           INSERT INTO limit_test (id) VALUES (1);
           INSERT INTO limit_test (id) VALUES (2);
@@ -225,21 +242,22 @@ jobs:
           # Since #26 the sql command emits one result block per statement, so
           # jsonl output includes DDL/DML status lines; --quiet suppresses
           # them so only the SELECT rows (limited to 2) are counted.
-          OUTPUT=$($CLI --in-memory --quiet --output jsonl --limit 2 sql --file /tmp/limit_test.sql 2>&1 | grep -c "^{" || echo "0")
+          OUTPUT=$($CLI --in-memory --quiet --output jsonl --limit 2 sql --file "$RUNNER_TEMP/limit_test.sql" 2>&1 | grep -c "^{" || echo "0")
           if [[ "$OUTPUT" -ne 2 ]]; then
             echo "FAIL: --limit 2 should return exactly 2 rows, got $OUTPUT"
             exit 1
           fi
           echo "PASS: --limit option works correctly ($OUTPUT rows)"
 
-          rm -f /tmp/limit_test.sql
+          rm -f "$RUNNER_TEMP/limit_test.sql"
 
   # ============================================================================
   # Streaming output and table byte-limit acceptance
   # ============================================================================
   streaming-fallback-test:
     name: Streaming Output and Table Byte Limit
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     needs: cli-check
     env:
       # build.rs の rpath だけでは解決できない実行経路（テストバイナリや
@@ -267,7 +285,8 @@ jobs:
   # ============================================================================
   signal-handling-test:
     name: Signal Handling Test (Ctrl-C)
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     needs: cli-check
     env:
       # build.rs の rpath だけでは解決できない実行経路（テストバイナリや
@@ -339,7 +358,8 @@ jobs:
   # ============================================================================
   s3-compatibility-test:
     name: S3 URI Environment Contract
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     needs: cli-check
     env:
       # build.rs の rpath だけでは解決できない実行経路（テストバイナリや
@@ -380,7 +400,8 @@ jobs:
   cli-success:
     name: CLI Tests Success
     needs: [cli-check, functional-tests, streaming-fallback-test, signal-handling-test, s3-compatibility-test]
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     if: ${{ !cancelled() }}
     steps:
       - name: Check all jobs passed
