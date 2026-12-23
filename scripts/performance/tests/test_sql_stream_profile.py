@@ -124,6 +124,24 @@ class Contracts(unittest.TestCase):
             self.assertIn("forbidden in CI", result.stderr)
             self.assertFalse(work.exists())
 
+    def test_preliminary_job_may_start_the_same_worker_but_other_ci_is_still_rejected(self):
+        from sql_delete_profile import manual_diagnosis_forbidden as forbidden
+        self.assertFalse(forbidden({}))
+        self.assertTrue(forbidden({"CI": "true"}))
+        self.assertTrue(forbidden({"GITHUB_ACTIONS": "true"}))
+        self.assertTrue(forbidden({"CI": "true", "ALOPEX_PERF_PRELIMINARY": "0"}))
+        self.assertFalse(forbidden({"CI": "true", "ALOPEX_PERF_PRELIMINARY": "1"}))
+        self.assertFalse(forbidden({"GITHUB_ACTIONS": "true", "ALOPEX_PERF_PRELIMINARY": "1"}))
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp)  # an existing work directory fails right after the CI guard
+            result = subprocess.run([sys.executable, "-B", d.__file__, "--manual", "--surface", "embedded",
+                                     "--rows", "3", "--operation", "alopex-original", "--work", str(existing)],
+                                    env=dict(os.environ, CI="true", ALOPEX_PERF_PRELIMINARY="1"),
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("forbidden in CI", result.stderr)
+            self.assertIn("FileExistsError", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

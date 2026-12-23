@@ -10,7 +10,7 @@ import time
 
 from dataframe_profile import profile
 import parity_v0811_measure as original_helpers
-from sql_delete_profile import digest, emit, require
+from sql_delete_profile import digest, emit, manual_diagnosis_forbidden, require
 
 QUERY = original_helpers.SQL_STREAM_QUERY
 OPERATIONS = ("alopex-original", "datafusion-original", "alopex-rows", "datafusion-rows")
@@ -110,8 +110,7 @@ def main():
     parser.add_argument("--operation", choices=OPERATIONS, required=True)
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
-    require(not os.environ.get("CI") and not os.environ.get("GITHUB_ACTIONS"),
-            "manual SQL stream diagnosis forbidden in CI")
+    require(not manual_diagnosis_forbidden(), "manual SQL stream diagnosis forbidden in CI")
     args.work.mkdir(parents=True, exist_ok=False)
     engine, lane = args.operation.split("-")
     expected = [{"id": i, "value": float(i)} for i in range(0, args.rows, 2)]

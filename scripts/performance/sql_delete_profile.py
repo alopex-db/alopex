@@ -19,6 +19,17 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def manual_diagnosis_forbidden(environ=None):
+    """True in CI unless the official preliminary job explicitly opts in.
+
+    ``ALOPEX_PERF_PRELIMINARY=1`` lets that job start the same existing worker it would run by
+    hand; any other CI invocation stays rejected, as does a CI run with any other value.
+    """
+    environ = os.environ if environ is None else environ
+    in_ci = bool(environ.get("CI") or environ.get("GITHUB_ACTIONS"))
+    return in_ci and environ.get("ALOPEX_PERF_PRELIMINARY") != "1"
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 

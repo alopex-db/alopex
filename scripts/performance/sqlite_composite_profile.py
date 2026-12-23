@@ -9,7 +9,7 @@ import pstats
 import resource
 import time
 
-from sql_delete_profile import digest, emit, require
+from sql_delete_profile import digest, emit, manual_diagnosis_forbidden, require
 from sql_stream_profile import file_hash
 from workloads import sqlite_composite_v0816 as original
 
@@ -173,7 +173,7 @@ def main():
     parser.add_argument("--operation", choices=OPERATIONS, required=True)
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
-    require(not os.environ.get("CI") and not os.environ.get("GITHUB_ACTIONS"), "manual diagnosis forbidden in CI")
+    require(not manual_diagnosis_forbidden(), "manual diagnosis forbidden in CI")
     require(not os.environ.get("ALOPEX_PERF_RAW_PATH"), "original raw logging must be disabled")
     engine, lane = args.operation.split("-")
     require(not args.profile or lane == "checked", "profile only the checked composite")
