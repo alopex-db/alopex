@@ -6,6 +6,33 @@ from measure_work import attach_events, attach_usage, read_scoped_telemetry
 
 
 class TelemetryTests(unittest.TestCase):
+    def test_measurement_cannot_cross_attempts(self):
+        from prepare_work_body import merge_measurement
+        record = dict(work_id="w", attempt_id="a", agent_id="explicit")
+        measurement = dict(record, tokens=42, elapsed_seconds=5, secret="omitted")
+        merged = merge_measurement(record, measurement)
+        self.assertEqual(merged["tokens"], 42)
+        self.assertNotIn("secret", merged)
+        with self.assertRaises(ValueError):
+            merge_measurement(record, dict(measurement, attempt_id="other"))
+
+    def test_command_start_failure_preserves_attempt(self):
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "measurement.json"
+            result = subprocess.run([
+                sys.executable, str(Path(__file__).with_name("measure_work.py")),
+                "--output", str(output), "--work-id", "w", "--attempt-id", "a",
+                "--agent-id", "explicit", "--", str(Path(directory) / "missing-command")
+            ], capture_output=True)
+            self.assertEqual(result.returncode, 127)
+            row = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(row["exit_code"], 127)
+            self.assertEqual(row["work_id"], "w")
+            self.assertGreaterEqual(row["elapsed_seconds"], 0)
+            self.assertNotIn("tokens", row)
+
     def test_measured_interventions_survive_publication(self):
         from prepare_work_body import prepare
         from work_evidence import extract
