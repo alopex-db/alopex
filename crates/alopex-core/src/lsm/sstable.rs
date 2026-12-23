@@ -35,7 +35,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 use crate::lsm::buffer_pool::{BlockId, BufferPool, DataBlock};
@@ -1441,13 +1441,32 @@ impl SSTableReader {
     }
 }
 
+/// Reader behind an [`SSTableCursor`]: either a private file handle or a store-wide shared one.
+enum CursorReader {
+    Owned(Box<SSTableReader>),
+    /// The store's cached reader.  Its CRC-verified header, index and bloom are parsed once per
+    /// table, so opening a scan does not re-read the whole file.  The lock is held only while one
+    /// block is fetched and decoded.
+    Shared(Arc<Mutex<SSTableReader>>),
+}
+
+impl CursorReader {
+    fn with<T>(&mut self, f: impl FnOnce(&mut SSTableReader) -> T) -> T {
+        match self {
+            Self::Owned(reader) => f(reader),
+            Self::Shared(reader) => f(&mut reader.lock().expect("sstable reader lock poisoned")),
+        }
+    }
+}
+
 /// Incremental, snapshot-bounded reader for one SSTable.
 ///
-/// The cursor owns its `SSTableReader` and retains at most one decoded on-disk block.  It is
-/// intentionally separate from the legacy `scan_*` helpers above, which return a complete
-/// `Vec` for compatibility callers.  Owned sessions advance this cursor one key at a time.
+/// The cursor retains at most one decoded on-disk block.  It is intentionally separate from the
+/// legacy `scan_*` helpers above, which return a complete `Vec` for compatibility callers.  Owned
+/// sessions advance this cursor one key at a time.
 pub struct SSTableCursor {
-    reader: SSTableReader,
+    reader: CursorReader,
+    block_count: usize,
     file_id: u64,
     read_timestamp: u64,
     start: Key,
@@ -1469,14 +1488,52 @@ impl SSTableCursor {
         read_timestamp: u64,
     ) -> Result<Self> {
         let reader = SSTableReader::open(path)?;
-        let mut next_block = 0;
-        while next_block < reader.index.len()
-            && reader.index[next_block].last_key.as_slice() < start.as_slice()
-        {
-            next_block += 1;
-        }
-        Ok(Self {
+        Ok(Self::with_reader(
+            CursorReader::Owned(Box::new(reader)),
+            file_id,
+            start,
+            end,
+            read_timestamp,
+        ))
+    }
+
+    /// Open a cursor over `[start, end)` on an already validated, shared reader.
+    pub fn open_shared(
+        reader: Arc<Mutex<SSTableReader>>,
+        file_id: u64,
+        start: Key,
+        end: Option<Key>,
+        read_timestamp: u64,
+    ) -> Self {
+        Self::with_reader(
+            CursorReader::Shared(reader),
+            file_id,
+            start,
+            end,
+            read_timestamp,
+        )
+    }
+
+    fn with_reader(
+        mut reader: CursorReader,
+        file_id: u64,
+        start: Key,
+        end: Option<Key>,
+        read_timestamp: u64,
+    ) -> Self {
+        // Blocks are ordered by key range, so the first block that can contain `start` is found
+        // by binary search instead of a linear walk over the index.
+        let (block_count, next_block) = reader.with(|reader| {
+            (
+                reader.index.len(),
+                reader
+                    .index
+                    .partition_point(|block| block.last_key.as_slice() < start.as_slice()),
+            )
+        });
+        Self {
             reader,
+            block_count,
             file_id,
             read_timestamp,
             start,
@@ -1486,7 +1543,7 @@ impl SSTableCursor {
             entry_index: 0,
             last_user_key: None,
             exhausted: false,
-        })
+        }
     }
 
     /// Return one visible entry, decoding only the current bounded SSTable block as needed.
@@ -1501,22 +1558,26 @@ impl SSTableCursor {
 
         loop {
             if self.entry_index == self.entries.len() {
-                if self.next_block == self.reader.index.len() {
+                if self.next_block == self.block_count {
                     self.exhausted = true;
                     return Ok(None);
                 }
-                let block = self.reader.read_block_cached(
-                    Some(buffer_pool),
-                    Some(metrics),
-                    self.file_id,
-                    self.next_block,
-                )?;
-                self.entries = self.reader.decode_block_entries(&block)?;
+                let file_id = self.file_id;
+                let block_index = self.next_block;
+                self.entries = self.reader.with(|reader| {
+                    let block = reader.read_block_cached(
+                        Some(buffer_pool),
+                        Some(metrics),
+                        file_id,
+                        block_index,
+                    )?;
+                    reader.decode_block_entries(&block)
+                })?;
                 self.entry_index = 0;
                 self.next_block += 1;
             }
 
-            let entry = self.entries[self.entry_index].clone();
+            let entry = &mut self.entries[self.entry_index];
             self.entry_index += 1;
             if entry.key < self.start {
                 continue;
@@ -1525,14 +1586,26 @@ impl SSTableCursor {
                 self.exhausted = true;
                 return Ok(None);
             }
-            if self.last_user_key.as_ref() == Some(&entry.key) {
+            if self.last_user_key.as_deref() == Some(entry.key.as_slice()) {
                 continue;
             }
             if entry.timestamp > self.read_timestamp {
                 continue;
             }
-            self.last_user_key = Some(entry.key.clone());
-            return Ok(Some(entry));
+            match &mut self.last_user_key {
+                Some(last) => {
+                    last.clear();
+                    last.extend_from_slice(&entry.key);
+                }
+                None => self.last_user_key = Some(entry.key.clone()),
+            }
+            // A consumed slot is never revisited, so its buffers move out instead of being cloned.
+            return Ok(Some(SSTableEntry {
+                key: std::mem::take(&mut entry.key),
+                value: entry.value.take(),
+                timestamp: entry.timestamp,
+                sequence: entry.sequence,
+            }));
         }
     }
 }

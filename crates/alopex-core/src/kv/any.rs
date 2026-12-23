@@ -242,6 +242,7 @@ impl OwnedLsmTransaction {
             return Err(Error::TxnClosed);
         }
         state.cursor_open = true;
+        let (read_timestamp, mode) = (state.start_timestamp, state.mode);
         drop(state);
         Ok(Box::new(OwnedLsmCursor {
             store: self.store.clone(),
@@ -250,6 +251,8 @@ impl OwnedLsmTransaction {
             bounds,
             tables: tables.into_iter().map(OwnedLsmTableCursor::new).collect(),
             last_key: None,
+            read_timestamp,
+            mode,
         }))
     }
 }
@@ -342,7 +345,11 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
             return Ok(value.clone());
         }
         let entry = self.lsm()?.owned_visible_at(key, state.start_timestamp)?;
-        state.read_set.insert(key.clone());
+        // A read-only transaction never validates its read set, so recording the key would only
+        // clone, hash and retain it.
+        if state.mode != TxnMode::ReadOnly {
+            state.read_set.insert(key.clone());
+        }
         Ok(entry.and_then(|entry| entry.value))
     }
 
@@ -596,20 +603,12 @@ struct OwnedLsmCursor {
     bounds: OwnedLsmScanBounds,
     tables: Vec<OwnedLsmTableCursor>,
     last_key: Option<Key>,
+    /// Snapshot timestamp and mode are fixed for the transaction's lifetime.
+    read_timestamp: u64,
+    mode: TxnMode,
 }
 
 impl OwnedLsmCursor {
-    fn read_timestamp(&self) -> Result<u64> {
-        let state = self
-            .transaction
-            .lock()
-            .expect("owned LSM transaction mutex poisoned");
-        if state.state != TxnState::Active || !state.cursor_open {
-            return Err(Error::TxnClosed);
-        }
-        Ok(state.start_timestamp)
-    }
-
     fn table_candidate(
         tables: &mut [OwnedLsmTableCursor],
         last_key: Option<&Key>,
@@ -654,6 +653,11 @@ impl OwnedLsmCursor {
     }
 
     fn record_read(&self, key: Key) -> Result<()> {
+        // A read-only transaction never validates its read set at commit, so recording it would
+        // only clone, hash and retain every scanned key.
+        if self.mode == TxnMode::ReadOnly {
+            return Ok(());
+        }
         let mut state = self
             .transaction
             .lock()
@@ -663,6 +667,61 @@ impl OwnedLsmCursor {
         }
         state.read_set.insert(key);
         Ok(())
+    }
+
+    /// Resolve the value of `key` at the snapshot: `None` when no version is visible, otherwise
+    /// the visible value (itself `None` for a tombstone).
+    ///
+    /// A key that no MemTable holds is fully described by the table candidates already positioned
+    /// on it: each table cursor yields the newest version of the key, so when every such version
+    /// is within the snapshot the newest of them is what a point lookup across all tables would
+    /// return.  Any MemTable involvement or post-snapshot version falls back to that exact lookup.
+    fn resolve_visible(
+        tables: &mut [OwnedLsmTableCursor],
+        read_timestamp: u64,
+        lsm: &LsmKV,
+        key: &Key,
+        memtable_key: Option<&Key>,
+    ) -> Result<Option<Option<Value>>> {
+        if memtable_key != Some(key) {
+            let mut best: Option<usize> = None;
+            let mut complete = true;
+            for (index, table) in tables.iter().enumerate() {
+                let Some(candidate) = &table.candidate else {
+                    continue;
+                };
+                if candidate.key != *key {
+                    continue;
+                }
+                if candidate.timestamp > read_timestamp {
+                    complete = false;
+                    break;
+                }
+                let newer = match best.and_then(|best| tables[best].candidate.as_ref()) {
+                    None => true,
+                    Some(current) => {
+                        candidate.timestamp > current.timestamp
+                            || (candidate.timestamp == current.timestamp
+                                && candidate.sequence > current.sequence)
+                    }
+                };
+                if newer {
+                    best = Some(index);
+                }
+            }
+            if complete {
+                if let Some(best) = best {
+                    let value = tables[best]
+                        .candidate
+                        .as_mut()
+                        .and_then(|candidate| candidate.value.take());
+                    return Ok(Some(value));
+                }
+            }
+        }
+        Ok(lsm
+            .owned_visible_at(key, read_timestamp)?
+            .map(|entry| entry.value))
     }
 
     fn finish(&mut self) {
@@ -691,17 +750,21 @@ impl OwnedKVScan for OwnedLsmCursor {
         if self.snapshot.is_none() {
             return Ok(None);
         }
-        let read_timestamp = self.read_timestamp()?;
         let lsm = OwnedLsmTransaction::lsm_from(&self.store)?;
+        // Validates that the transaction is still active with this cursor open.
+        let write = self.write_candidate()?;
         let memtable_key = lsm.owned_next_memtable_key_after(self.last_key.as_ref(), &self.bounds);
         let table_key = Self::table_candidate(&mut self.tables, self.last_key.as_ref(), lsm)?;
-        let base_key = match (memtable_key, table_key) {
-            (Some(memory), Some(table)) => Some(memory.min(table)),
-            (Some(memory), None) => Some(memory),
+        let base_key = match (memtable_key.as_ref(), table_key) {
+            (Some(memory), Some(table)) => Some(if *memory < table {
+                memory.clone()
+            } else {
+                table
+            }),
+            (Some(memory), None) => Some(memory.clone()),
             (None, Some(table)) => Some(table),
             (None, None) => None,
         };
-        let write = self.write_candidate()?;
 
         let next = match (base_key, write) {
             (Some(base_key), Some((write_key, write_value))) if base_key == write_key => {
@@ -709,24 +772,34 @@ impl OwnedKVScan for OwnedLsmCursor {
                 (base_key, write_value)
             }
             (Some(base_key), Some((write_key, _))) if base_key < write_key => {
-                let entry = lsm.owned_visible_at(&base_key, read_timestamp)?;
+                let entry = Self::resolve_visible(
+                    &mut self.tables,
+                    self.read_timestamp,
+                    lsm,
+                    &base_key,
+                    memtable_key.as_ref(),
+                )?;
                 if entry.is_some() {
                     self.record_read(base_key.clone())?;
                 }
-                let value = entry.and_then(|entry| entry.value);
-                (base_key, value)
+                (base_key, entry.flatten())
             }
             (Some(_), Some((write_key, write_value))) => {
                 self.record_read(write_key.clone())?;
                 (write_key, write_value)
             }
             (Some(base_key), None) => {
-                let entry = lsm.owned_visible_at(&base_key, read_timestamp)?;
+                let entry = Self::resolve_visible(
+                    &mut self.tables,
+                    self.read_timestamp,
+                    lsm,
+                    &base_key,
+                    memtable_key.as_ref(),
+                )?;
                 if entry.is_some() {
                     self.record_read(base_key.clone())?;
                 }
-                let value = entry.and_then(|entry| entry.value);
-                (base_key, value)
+                (base_key, entry.flatten())
             }
             (None, Some((write_key, write_value))) => {
                 self.record_read(write_key.clone())?;
@@ -737,7 +810,13 @@ impl OwnedKVScan for OwnedLsmCursor {
                 return Ok(None);
             }
         };
-        self.last_key = Some(next.0.clone());
+        match &mut self.last_key {
+            Some(last) => {
+                last.clear();
+                last.extend_from_slice(&next.0);
+            }
+            None => self.last_key = Some(next.0.clone()),
+        }
         Ok(Some(next))
     }
 
@@ -1331,6 +1410,140 @@ mod tests {
         assert_eq!(cursor.next_entry().unwrap(), None);
         drop(cursor);
         lease.finish(OwnedLeaseOutcome::Exhausted).unwrap();
+    }
+
+    /// Drain each range through owned cursors of one read session (a lease is single use).
+    fn owned_ranges(
+        read: &crate::kv::OwnedReadSession,
+        ranges: &[(Vec<u8>, Vec<u8>)],
+    ) -> Vec<Vec<(Vec<u8>, Vec<u8>)>> {
+        let lease = read.acquire_lease().unwrap();
+        let mut all = Vec::new();
+        for (start, end) in ranges {
+            let mut cursor = lease
+                .with_transaction(|transaction| transaction.scan_range(start, end))
+                .unwrap();
+            let mut entries = Vec::new();
+            while let Some(entry) = cursor.next_entry().unwrap() {
+                entries.push(entry);
+            }
+            all.push(entries);
+        }
+        lease.finish(OwnedLeaseOutcome::Exhausted).unwrap();
+        all
+    }
+
+    /// Model-based check of the owned LSM range cursor over several overlapping tables, tombstones,
+    /// a live MemTable and snapshots older than some persisted versions.
+    #[test]
+    fn owned_lsm_range_matches_a_snapshot_model_across_tables_and_memtable() {
+        use std::collections::BTreeMap;
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+        }
+        let key = |n: u64| format!("k{n:04}").into_bytes();
+        let directory = tempfile::tempdir().unwrap();
+        let store = disk_store(directory.path());
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut snapshots = Vec::new();
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for round in 0..24u64 {
+            // Keep a read snapshot before this round's writes; later rounds must not leak in.
+            if round.is_multiple_of(3) {
+                let read = store
+                    .clone()
+                    .begin_owned_read(OwnedReadOptions::default())
+                    .unwrap();
+                snapshots.push((read, model.clone()));
+            }
+            let transaction = store
+                .clone()
+                .begin_owned_transaction(TxnMode::ReadWrite)
+                .unwrap();
+            let lease = transaction.acquire_lease().unwrap();
+            lease
+                .with_transaction(|transaction| {
+                    for _ in 0..40 {
+                        let n = rng.next() % 120;
+                        if rng.next().is_multiple_of(4) {
+                            transaction.delete(key(n))?;
+                            model.remove(&key(n));
+                        } else {
+                            let value = format!("v{round}-{n}-{}", rng.next() % 1000).into_bytes();
+                            transaction.put(key(n), value.clone())?;
+                            model.insert(key(n), value);
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            lease.finish(OwnedLeaseOutcome::Exhausted).unwrap();
+            transaction.commit().unwrap();
+            // Persist some rounds and leave others in the MemTable so keys live in both.
+            if round % 2 == 1 {
+                match store.as_ref() {
+                    AnyKV::Lsm(lsm) => lsm.checkpoint().unwrap(),
+                    _ => panic!("disk store must use LSM"),
+                };
+            }
+        }
+
+        let expected = |map: &BTreeMap<Vec<u8>, Vec<u8>>, start: &[u8], end: &[u8]| {
+            map.range(start.to_vec()..end.to_vec())
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<Vec<_>>()
+        };
+        let ranges = [(0u64, 120u64), (10, 11), (30, 90), (0, 1), (119, 130)]
+            .map(|(start, end)| (key(start), key(end)))
+            .to_vec();
+        let expected_all = |map: &BTreeMap<Vec<u8>, Vec<u8>>| {
+            ranges
+                .iter()
+                .map(|(start, end)| expected(map, start, end))
+                .collect::<Vec<_>>()
+        };
+        let read = store
+            .clone()
+            .begin_owned_read(OwnedReadOptions::default())
+            .unwrap();
+        assert_eq!(
+            owned_ranges(&read, &ranges),
+            expected_all(&model),
+            "current snapshot"
+        );
+        for (index, (snapshot, saved)) in snapshots.iter().enumerate() {
+            assert_eq!(
+                owned_ranges(snapshot, &ranges),
+                expected_all(saved),
+                "snapshot {index}"
+            );
+        }
+
+        // Repeated scans share each table's reader: results are stable across a reopen too.
+        let full = vec![(key(0), key(120))];
+        let first = {
+            let read = store
+                .clone()
+                .begin_owned_read(OwnedReadOptions::default())
+                .unwrap();
+            owned_ranges(&read, &full)
+        };
+        drop(store);
+        let reopened = disk_store(directory.path());
+        for _ in 0..2 {
+            let read = reopened
+                .clone()
+                .begin_owned_read(OwnedReadOptions::default())
+                .unwrap();
+            assert_eq!(owned_ranges(&read, &full), first);
+        }
     }
 
     #[test]

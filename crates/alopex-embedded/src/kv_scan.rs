@@ -165,7 +165,9 @@ fn read_page(scan: &mut PageScan<'_>, options: &KeyScanOptions) -> Result<KeySea
         has_more: false,
     };
     let mut response_bytes = 0usize;
-    let mut last_processed = None;
+    // The last processed key is the last delivered entry unless a hidden key followed it, so only
+    // hidden keys are retained; delivered keys are not cloned per entry.
+    let mut last_hidden: Option<Key> = None;
     while let Some((key, value)) = scan.next()? {
         let visible = value.is_some() && (options.include_internal || !is_internal_key(&key));
         if page.entries.len() == options.limit && visible {
@@ -201,15 +203,16 @@ fn read_page(scan: &mut PageScan<'_>, options: &KeyScanOptions) -> Result<KeySea
                 break;
             }
             response_bytes += entry_bytes;
-            last_processed = Some(key.clone());
+            last_hidden = None;
             page.entries.push(KeySearchEntry { key, value });
         } else {
-            last_processed = Some(key);
+            last_hidden = Some(key);
         }
         page.scanned += 1;
     }
     if page.has_more {
-        page.next_cursor = last_processed;
+        page.next_cursor =
+            last_hidden.or_else(|| page.entries.last().map(|entry| entry.key.clone()));
     }
     Ok(page)
 }
