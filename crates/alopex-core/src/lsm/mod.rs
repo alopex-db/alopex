@@ -1739,18 +1739,12 @@ impl LsmKV {
             levels
                 .iter()
                 .flatten()
-                .map(|meta| {
-                    (
-                        meta.id,
-                        self.sstable_path_for(meta.id),
-                        meta.key_range.clone(),
-                    )
-                })
+                .map(|meta| (meta.id, meta.key_range.clone()))
                 .collect::<Vec<_>>()
         };
 
         let mut cursors = Vec::new();
-        for (file_id, path, key_range) in tables {
+        for (file_id, key_range) in tables {
             if key_range.last_key.as_slice() < bounds.start().as_slice()
                 || bounds
                     .end()
@@ -1758,15 +1752,16 @@ impl LsmKV {
             {
                 continue;
             }
-            #[cfg(feature = "test-utils")]
-            record_test_sstable_open();
-            cursors.push(SSTableCursor::open(
-                &path,
+            // The cached reader was CRC-verified when it was first opened; tables are immutable
+            // and file ids are never reused, so every cursor shares it instead of re-reading the
+            // whole file.  `get_or_open` records the open when it really touches the file.
+            cursors.push(SSTableCursor::open_shared(
+                self.sstable_reader(file_id)?,
                 file_id,
                 bounds.start().clone(),
                 bounds.end().cloned(),
                 u64::MAX,
-            )?);
+            ));
         }
         Ok(cursors)
     }
