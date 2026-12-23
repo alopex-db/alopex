@@ -72,9 +72,14 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
 
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        uses: ./.github/actions/build-linux-parser
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       - name: Format check
         run: cargo fmt -p alopex-cli -- --check
 
@@ -115,9 +120,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
 
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        uses: ./.github/actions/build-linux-parser
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       # macOS/Windows はホストビルドを行うため、Linux/Windows の正規
       # リリースゲートと同じ exact toolchain と隔離 package store を使う。
       - name: Setup exact Nim parser toolchain (macOS/Windows)
@@ -268,9 +278,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        uses: ./.github/actions/build-linux-parser
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       - name: Build CLI
         run: cargo build -p alopex-cli --release
 
@@ -297,9 +312,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        uses: ./.github/actions/build-linux-parser
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       - name: Build CLI
         run: cargo build -p alopex-cli --release
 
@@ -370,9 +390,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        uses: ./.github/actions/build-linux-parser
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       - name: Build CLI
         run: cargo build -p alopex-cli --release
 

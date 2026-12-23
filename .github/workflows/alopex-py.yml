@@ -90,9 +90,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        uses: ./.github/actions/build-linux-parser
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       - name: Cargo fmt
         run: cargo fmt --all -- --check
       - name: Cargo clippy
@@ -190,9 +195,14 @@ jobs:
           fi
           apt-get update
           apt-get install -y patchelf
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        uses: ./.github/actions/build-linux-parser
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       # macOS/Windows はホストビルドを行うため、Linux/Windows の正規
       # リリースゲートと同じ exact toolchain と隔離 package store を使う。
       - name: Setup exact Nim parser toolchain (macOS/Windows)
@@ -504,9 +514,14 @@ jobs:
           fi
           apt-get update
           apt-get install -y patchelf
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        uses: ./.github/actions/build-linux-parser
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       - name: Maturin develop
         run: |
           maturin develop -m crates/alopex-py/Cargo.toml
@@ -578,8 +593,14 @@ jobs:
           fi
           sudo apt-get update
           sudo apt-get install -y patchelf
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
-        uses: ./.github/actions/build-linux-parser
+        if: runner.os == 'Linux'
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       - name: Maturin develop
         run: maturin develop -m crates/alopex-py/Cargo.toml
       - name: Build alopex-server

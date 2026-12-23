@@ -494,9 +494,14 @@ jobs:
             *) echo "FEATURE_FLAGS=" >> $GITHUB_ENV ;;
           esac
 
+      - name: Set up the native Linux parser toolchain
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        uses: ./.github/actions/setup-nim-parser-toolchain
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        uses: ./.github/actions/build-linux-parser
+        env:
+          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
+        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
       - name: Run compatibility tests
         env:
           ALOPEX_COMPAT_COMPRESSION: ${{ matrix.compression }}
