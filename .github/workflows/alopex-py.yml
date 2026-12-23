@@ -79,8 +79,7 @@ jobs:
         if: runner.os == 'Linux' && runner.environment == 'self-hosted'
         run: |
           set -eu
-          for tool in cargo rustc python3 docker; do "$tool" --version; done
-          docker info --format '{{.ServerVersion}}'
+          for tool in cargo rustc python3; do "$tool" --version; done
           if command -v nim >/dev/null; then nim --version; fi
           available=$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')
           test "$available" -ge 33554432
@@ -93,7 +92,7 @@ jobs:
           components: rustfmt, clippy
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        run: bash scripts/build-nim-parser.sh --backend docker
+        uses: ./.github/actions/build-linux-parser
       - name: Cargo fmt
         run: cargo fmt --all -- --check
       - name: Cargo clippy
@@ -193,7 +192,7 @@ jobs:
           apt-get install -y patchelf
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        run: bash scripts/build-nim-parser.sh --backend docker
+        uses: ./.github/actions/build-linux-parser
       # macOS/Windows はホストビルドを行うため、Linux/Windows の正規
       # リリースゲートと同じ exact toolchain と隔離 package store を使う。
       - name: Setup exact Nim parser toolchain (macOS/Windows)
@@ -507,7 +506,7 @@ jobs:
           apt-get install -y patchelf
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        run: bash scripts/build-nim-parser.sh --backend docker
+        uses: ./.github/actions/build-linux-parser
       - name: Maturin develop
         run: |
           maturin develop -m crates/alopex-py/Cargo.toml
@@ -580,7 +579,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y patchelf
       - name: Build Nim SQL parser library
-        run: bash scripts/build-nim-parser.sh --backend docker
+        uses: ./.github/actions/build-linux-parser
       - name: Maturin develop
         run: maturin develop -m crates/alopex-py/Cargo.toml
       - name: Build alopex-server

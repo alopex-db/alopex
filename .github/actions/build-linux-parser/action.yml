@@ -1,0 +1,13 @@
+name: Build Linux SQL parser
+description: Build with the exact native toolchain on dedicated runners or Docker on hosted runners.
+runs:
+  using: composite
+  steps:
+    - if: runner.environment == 'self-hosted'
+      uses: ./.github/actions/setup-nim-parser-toolchain
+    - if: runner.environment == 'self-hosted'
+      shell: bash
+      run: bash scripts/build-nim-parser.sh --backend host
+    - if: runner.environment != 'self-hosted'
+      shell: bash
+      run: bash scripts/build-nim-parser.sh --backend docker

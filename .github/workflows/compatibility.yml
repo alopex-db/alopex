@@ -496,7 +496,7 @@ jobs:
 
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        run: bash scripts/build-nim-parser.sh --backend docker
+        uses: ./.github/actions/build-linux-parser
       - name: Run compatibility tests
         env:
           ALOPEX_COMPAT_COMPRESSION: ${{ matrix.compression }}

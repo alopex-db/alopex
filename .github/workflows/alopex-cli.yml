@@ -61,8 +61,7 @@ jobs:
         if: runner.os == 'Linux' && runner.environment == 'self-hosted'
         run: |
           set -eu
-          for tool in cargo rustc python3 docker; do "$tool" --version; done
-          docker info --format '{{.ServerVersion}}'
+          for tool in cargo rustc python3; do "$tool" --version; done
           if command -v nim >/dev/null; then nim --version; fi
           available=$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')
           test "$available" -ge 33554432
@@ -75,7 +74,7 @@ jobs:
 
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        run: bash scripts/build-nim-parser.sh --backend docker
+        uses: ./.github/actions/build-linux-parser
       - name: Format check
         run: cargo fmt -p alopex-cli -- --check
 
@@ -118,7 +117,7 @@ jobs:
 
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        run: bash scripts/build-nim-parser.sh --backend docker
+        uses: ./.github/actions/build-linux-parser
       # macOS/Windows はホストビルドを行うため、Linux/Windows の正規
       # リリースゲートと同じ exact toolchain と隔離 package store を使う。
       - name: Setup exact Nim parser toolchain (macOS/Windows)
@@ -271,7 +270,7 @@ jobs:
 
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        run: bash scripts/build-nim-parser.sh --backend docker
+        uses: ./.github/actions/build-linux-parser
       - name: Build CLI
         run: cargo build -p alopex-cli --release
 
@@ -300,7 +299,7 @@ jobs:
 
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        run: bash scripts/build-nim-parser.sh --backend docker
+        uses: ./.github/actions/build-linux-parser
       - name: Build CLI
         run: cargo build -p alopex-cli --release
 
@@ -373,7 +372,7 @@ jobs:
 
       - name: Build Nim SQL parser library
         if: runner.os == 'Linux'
-        run: bash scripts/build-nim-parser.sh --backend docker
+        uses: ./.github/actions/build-linux-parser
       - name: Build CLI
         run: cargo build -p alopex-cli --release
 

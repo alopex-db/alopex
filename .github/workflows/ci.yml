@@ -43,8 +43,7 @@ jobs:
         if: runner.os == 'Linux' && runner.environment == 'self-hosted'
         run: |
           set -eu
-          for tool in cargo rustc python3 docker; do "$tool" --version; done
-          docker info --format '{{.ServerVersion}}'
+          for tool in cargo rustc python3; do "$tool" --version; done
           if command -v nim >/dev/null; then nim --version; fi
           available=$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')
           test "$available" -ge 33554432
