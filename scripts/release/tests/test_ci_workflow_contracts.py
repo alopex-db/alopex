@@ -109,8 +109,9 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertEqual(steps[2]["run"],
                          "python3 -B scripts/performance/issue681_hosted_fixture_measure.py")
         self.assertEqual(steps[3]["if"], "success()")
-        self.assertEqual(steps[3]["uses"], "actions/upload-artifact@v4")
-        self.assertEqual(steps[3]["with"]["path"], "${{ runner.temp }}/issue681-public-export/")
+        self.assertEqual(steps[3]["name"], "Publish audited public JSON to job summary")
+        self.assertIn("issue681-public-export", steps[3]["run"])
+        self.assertIn("GITHUB_STEP_SUMMARY", steps[3]["run"])
 
     def test_issue682_wal_cost_is_public_allowlist_and_bounded(self) -> None:
         workflow = self.workflow("alopex-performance.yml")
@@ -161,8 +162,9 @@ class CiWorkflowContractTests(unittest.TestCase):
             },
         )
         self.assertEqual(steps[4]["if"], steps[3]["if"])
-        self.assertEqual(steps[4]["uses"], "actions/upload-artifact@v4")
-        self.assertEqual(steps[4]["with"]["path"], "${{ runner.temp }}/issue682-public-export/issue682-wal-cost-public.json")
+        self.assertEqual(steps[4]["name"], "Publish audited public WAL cost JSON to job summary")
+        self.assertIn("issue682-wal-cost-public.json", steps[4]["run"])
+        self.assertIn("GITHUB_STEP_SUMMARY", steps[4]["run"])
         serialized = json.dumps(wal_job)
         for forbidden in ("private-evidence.cms", "native-evidence-cert.pem", "docker"):
             self.assertNotIn(forbidden, serialized)
@@ -228,7 +230,7 @@ class CiWorkflowContractTests(unittest.TestCase):
 
     def test_trusted_audit_runs_only_for_declared_security_owner(self) -> None:
         workflow = self.workflow("trusted-security-audit.yml")
-        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", workflow)
+        self.assertIn("ref: ${{ github.sha }}", workflow)
         self.assertIn("from scripts.ci.select_verification_domains import changed_paths, owners", workflow)
         self.assertIn("print(str('security' in domains).lower())", workflow)
         self.assertIn("[[ \"${security}\" == 'true' ]] || exit 0", workflow)
@@ -521,10 +523,45 @@ class CiWorkflowContractTests(unittest.TestCase):
             self.assertIn(argument, workflow)
         self.assertIn("tlc2.TLC formal/tla/sql/SqlTransactionLifecycle.tla", workflow)
 
+    def test_trusted_guard_checks_reachable_versions_in_the_real_cargo_graph(self) -> None:
+        workflow = self.workflow("trusted-security-audit.yml")
+        step = workflow.split("- name: Verify ignored rkyv advisory remains unreachable", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n      - ", 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "src").mkdir()
+            (root / "src/lib.rs").touch()
+            package = root / "dependency"
+            (package / "src").mkdir(parents=True)
+            (package / "src/lib.rs").touch()
+            for name, version, expected in (("rkyv", "0.7.46", 1), ("rkyv", "0.7.47", 1),
+                                            ("rkyv", "0.8.17", 1), ("rkyv-helper", "0.8.17", 0)):
+                with self.subTest(name=name, version=version):
+                    (package / "Cargo.toml").write_text(
+                        f'[package]\nname="{name}"\nversion="{version}"\nedition="2021"\n'
+                    )
+                    (root / "Cargo.toml").write_text(
+                        '[package]\nname="audit-probe"\nversion="1.0.0"\nedition="2021"\n'
+                        '[features]\nprobe=["dep:subject"]\n[target."cfg(windows)".dependencies]\n'
+                        f'subject={{package="{name}",path="dependency",optional=true}}\n'
+                    )
+                    subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=root,
+                                   check=True, capture_output=True)
+                    result = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True,
+                                            env={**os.environ, "RUNNER_TEMP": directory,
+                                                 "CARGO_NET_OFFLINE": "true"})
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    self.assertIn(f"{name} v{version}",
+                                  (root / "alopex-security-dependency-tree.txt").read_text())
+
     def test_trusted_security_audit_uses_base_controller_and_pr_data_only(self) -> None:
         workflow = self.workflow("trusted-security-audit.yml")
         self.assertIn("pull_request_target:", workflow)
-        self.assertIn("branches: [main]", workflow)
+        self.assertIn("branches: [main, integration/v0.8.18-candidate]", workflow)
+        checkout = workflow.split("uses: actions/checkout@", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("ref: ${{ github.sha }}", checkout)
+        self.assertNotIn("github.event.pull_request.", checkout)
+        self.assertIn("if grep -Eq '^rkyv v[0-9]'", workflow)
         self.assertIn("types: [opened, synchronize, reopened, ready_for_review, edited]", workflow)
         self.assertIn("contents: read", workflow)
         self.assertNotIn("pull-requests: write", workflow)
@@ -543,6 +580,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn('if not manifest.is_relative_to(root) or not manifest.is_file():', workflow)
         self.assertIn('name: Select trusted dependency duplication policy', workflow)
         self.assertIn('python3 scripts/release/select_trusted_deny_config.py', workflow)
+        self.assertIn('--staged-lock audit-input/Cargo.lock', workflow)
         self.assertIn('--output trusted-deny.toml', workflow)
         self.assertIn('manifest-path: audit-input/Cargo.toml', workflow)
         self.assertIn('arguments: --all-features --locked --config trusted-deny.toml', workflow)
@@ -568,7 +606,7 @@ class CiWorkflowContractTests(unittest.TestCase):
     def test_release_verdict_reuses_approved_ci_and_checks_delivery_only(self) -> None:
         workflow = self.workflow("release.yml")
         approval = workflow.split("  ci-gate:", maxsplit=1)[1].split(
-            "\n  build-release:", maxsplit=1
+            "\n  create-rc-draft:", maxsplit=1
         )[0]
 
         self.assertIn("Approved source evidence", approval)
@@ -593,7 +631,10 @@ class CiWorkflowContractTests(unittest.TestCase):
         for target in ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin",
                        "x86_64-pc-windows-msvc"):
             self.assertIn(target, parser_host)
-        self.assertIn('test "${#records[@]}" -eq 3', parser_manifest)
+        self.assertIn("needs: [contract, parser-host, release-reuse]", parser_manifest)
+        self.assertIn("completeness gate", parser_manifest)
+        self.assertNotIn("download-artifact", parser_manifest)
+        self.assertNotIn("upload-artifact", parser_host)
 
     def test_release_process_changes_have_a_short_dedicated_lane(self) -> None:
         process = self.workflow("release-process.yml")

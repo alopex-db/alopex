@@ -65,7 +65,7 @@ jobs:
               assert resolved.scheme == "https" and resolved.hostname == "raw.githubusercontent.com"
               body = response.read(100_001)
           assert 0 < len(body) <= 100_000
-          assert hashlib.sha256(body).hexdigest() == "9bb4d5960210ec0ba73c37d43692d09c9b8f4b31f52afe3c60b1766965222b1a"
+          assert hashlib.sha256(body).hexdigest() == "dd5136609d21e737db3040a02d2436b759391d27b21a9aea531bbb7312fa8310"
           destination = Path(os.environ["TMPDIR"]) / "stress-monitored-checkout.py"
           with destination.open("xb") as stream:
               stream.write(body)
@@ -116,7 +116,7 @@ jobs:
           STRESS_OUTCOME: ${{ steps.stress_case.outcome == 'success' && 'passed' || 'failed' }}
         run: python3 scripts/ci/stress_guarded_command.py --case stress --phase seal -- python3 scripts/ci/stress_public_case.py --case stress --outcome "${STRESS_OUTCOME}"
 
-      - name: Upload stress public evidence
+      - name: Publish stress public evidence
         if: ${{ always() && steps.stress_evidence.outcome == 'success' }}
         uses: ./.github/actions/stress-upload
         with:
@@ -199,7 +199,7 @@ jobs:
           STRESS_OUTCOME: ${{ steps.sanitizer_case.outcome == 'success' && 'passed' || 'failed' }}
         run: python3 scripts/ci/stress_guarded_command.py --case "${STRESS_CASE_ID}" --phase seal -- python3 scripts/ci/stress_public_case.py --case "${STRESS_CASE_ID}" --outcome "${STRESS_OUTCOME}"
 
-      - name: Upload sanitizer public evidence
+      - name: Publish sanitizer public evidence
         if: ${{ always() && steps.sanitizer_evidence.outcome == 'success' }}
         uses: ./.github/actions/stress-upload
         with:
@@ -271,13 +271,13 @@ jobs:
           STRESS_OUTCOME: ${{ steps.dataframe_fuzz.outcome == 'success' && 'passed' || 'failed' }}
         run: python3 scripts/ci/stress_guarded_command.py --case dataframe_conversion --phase seal -- python3 scripts/ci/stress_public_case.py --case dataframe_conversion --outcome "${STRESS_OUTCOME}"
 
-      - name: Upload SQL fuzz public evidence
+      - name: Publish SQL fuzz public evidence
         if: ${{ always() && steps.sql_fuzz_evidence.outcome == 'success' }}
         uses: ./.github/actions/stress-upload
         with:
           case_id: sql_parser
 
-      - name: Upload DataFrame fuzz public evidence
+      - name: Publish DataFrame fuzz public evidence
         if: ${{ always() && steps.dataframe_fuzz_evidence.outcome == 'success' }}
         uses: ./.github/actions/stress-upload
         with:
@@ -338,7 +338,7 @@ jobs:
           STRESS_OUTCOME: ${{ steps.perf_case.outcome == 'success' && 'passed' || 'failed' }}
         run: python3 scripts/ci/stress_guarded_command.py --case perf --phase seal -- python3 scripts/ci/stress_public_case.py --case perf --outcome "${STRESS_OUTCOME}"
 
-      - name: Upload perf public evidence
+      - name: Publish perf public evidence
         if: ${{ always() && steps.perf_evidence.outcome == 'success' }}
         uses: ./.github/actions/stress-upload
         with:

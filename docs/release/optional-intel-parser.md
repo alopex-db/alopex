@@ -122,16 +122,18 @@ statement through the strict supplemental resolver. Source builds and the public
 consumer share one Cargo target directory and execute serially under the storage
 watchdog. No load/performance checks are added to ordinary CI.
 
-Only after these checks succeed does `optional-intel-qualified` contain the
-sealed `intel-release-vX.Y.Z.json`, parser target record/archive, parser supplement,
-CLI, wheel and four smoke logs. The manifest binds the primary and candidate
-manifest digests, exact source SHA, qualification run ID, and artifact hashes and
-sizes. Artifact retention is 90 days; successful publication preserves the
-manifest and logs on the Core release.
+Only after these checks succeed does the qualification job transfer the sealed
+`intel-release-vX.Y.Z.json`, parser target record/archive, parser supplement,
+CLI, wheel and four smoke logs to the publication job on the per-run
+`intel-transfer/<run_id>-<attempt>` Git branch (Actions artifact uploads are
+banned). The manifest binds the primary and candidate manifest digests, exact
+source SHA, qualification run ID, and asset hashes and sizes. Successful
+publication preserves the manifest and logs on the Core release; the transfer
+branch remains as the recovery copy.
 
 Publication rechecks that the native job succeeded at the expected source, then
 compares existing assets on Core GitHub Releases, Python GitHub Releases and
-PyPI. An absent artifact can be added; an identical artifact is reused; the same
+PyPI. An absent asset can be added; an identical asset is reused; the same
 name with a different size/hash aborts. GitHub uploads never use `--clobber` and
 PyPI never silently skips an unchecked existing file. The frozen primary assets
 and candidate manifest are not replaced. A final check verifies the new GitHub

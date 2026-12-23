@@ -169,10 +169,12 @@ check_release_workflow_contract() {
         "release workflow publishes macOS aarch64 CLI artifact"
     require_file_contains "${release_workflow}" "alopex-windows-x86_64\\.exe" \
         "release workflow publishes Windows CLI artifact"
-    require_file_contains "${release_workflow}" "actions/upload-artifact@v4" \
-        "release workflow uploads build artifacts"
-    require_file_contains "${release_workflow}" "actions/download-artifact@v4" \
-        "release workflow downloads build artifacts before release"
+    require_file_not_contains "${release_workflow}" "actions/upload-artifact" \
+        "release workflow stages assets on the release, not Actions artifacts"
+    require_file_not_contains "${release_workflow}" "actions/download-artifact" \
+        "release workflow reads staged assets from the release, not Actions artifacts"
+    require_file_contains "${release_workflow}" "create-rc-draft" \
+        "release workflow stages matrix assets on an RC draft release"
     require_file_contains "${release_workflow}" "softprops/action-gh-release@v2" \
         "release workflow creates GitHub release"
     require_file_contains "${py_release_workflow}" "core_run_id:" \

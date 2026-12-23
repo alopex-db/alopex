@@ -234,7 +234,8 @@ class PythonReleaseTests(unittest.TestCase):
             self.assertIn("cleanup_rc_build.py --kind python", block)
             self.assertIn("after.jsonl", block)
             self.assertIn("if: always()", block)
-            self.assertIn("path: dist/*", block)
+            self.assertIn("release_asset_retry.py", block)
+            self.assertNotIn("upload-artifact", block)
             self.assertNotIn("uses: PyO3/maturin-action", block)
         linux = text.split("\n  linux:\n", 1)[1].split("\n  macos:\n", 1)[0]
         self.assertEqual(linux.count("release_storage.py --docker"), 4)

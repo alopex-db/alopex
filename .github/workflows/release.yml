@@ -78,11 +78,61 @@ jobs:
           version="${RELEASE_TAG_NAME#v}"
           python scripts/release/type_capability_gate.py --release-version "${version%-rc.*}"
 
+  create-rc-draft:
+    name: Create RC draft release for direct asset staging
+    needs: [ci-gate]
+    if: ${{ needs.ci-gate.outputs.kind == 'rc' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.release_tag || github.ref }}
+      - name: Verify release workflow contract
+        shell: bash
+        run: bash scripts/release/v07_gate.sh --workflow-contract-only
+      - name: Verify peeled release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --force --tags origin
+          test "$(git rev-parse "${RELEASE_TAG_NAME}^{commit}")" = "${RELEASE_TARGET_SHA}"
+          test "$(git rev-parse HEAD)" = "${RELEASE_TARGET_SHA}"
+      - name: Detect existing RC release state
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG_NAME}" >/dev/null 2>&1; then
+            echo "state=published" >> "$GITHUB_OUTPUT"
+          elif gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' | grep -Fxq "${RELEASE_TAG_NAME}"; then
+            echo "state=draft" >> "$GITHUB_OUTPUT"
+          else
+            echo "state=none" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Create RC draft release
+        if: steps.existing.outputs.state == 'none'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG_NAME }}
+          generate_release_notes: true
+          draft: true
+          prerelease: true
+          overwrite_files: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   build-release:
     name: Build Release (${{ matrix.target }})
     timeout-minutes: 90
-    needs: [ci-gate]
+    needs: [ci-gate, create-rc-draft]
     if: ${{ needs.ci-gate.outputs.kind == 'rc' }}
+    permissions:
+      contents: write
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -188,14 +238,17 @@ jobs:
           mkdir -p artifacts
           cp target/${{ matrix.target }}/release/${{ matrix.artifact_name }} artifacts/${{ matrix.asset_name }}
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.asset_name }}
-          path: |
-            artifacts/${{ matrix.asset_name }}
-            artifacts/parser/*.json
-            artifacts/parser/*.tar.gz
+      - name: Attach CLI and parser assets to RC draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          staging="$(mktemp -d)"
+          cp "artifacts/${{ matrix.asset_name }}" "$staging/"
+          cp artifacts/parser/*.json artifacts/parser/*.tar.gz "$staging/"
+          python scripts/release/release_asset_retry.py \
+            --repo "${GITHUB_REPOSITORY}" --tag "${RELEASE_TAG_NAME}" --directory "$staging"
 
       - name: Clean regenerable RC build outputs
         if: always()
@@ -205,13 +258,17 @@ jobs:
         if: always()
         run: python scripts/compatibility/storage.py --log artifacts/rc-storage/after.jsonl
 
-      - name: Retain RC storage evidence
+      - name: Publish RC storage evidence to job summary
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: rc-storage-${{ matrix.target }}
-          path: artifacts/rc-storage/
-          if-no-files-found: error
+        shell: bash
+        run: |
+          {
+            echo '### Publish RC storage evidence to job summary'
+            echo '#### artifacts/rc-storage/*.jsonl'
+            echo '```'
+            cat artifacts/rc-storage/*.jsonl 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   create-release:
     name: Create RC GitHub Release
@@ -238,29 +295,23 @@ jobs:
           test "$(git rev-parse "${RELEASE_TAG_NAME}^{commit}")" = "${RELEASE_TARGET_SHA}"
           test "$(git rev-parse HEAD)" = "${RELEASE_TARGET_SHA}"
 
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          merge-multiple: true
-
-      - name: Flatten parser artifact payloads
+      - name: Download staged RC assets from draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          parser_dir="artifacts/parser"
-          test -d "$parser_dir"
-          mapfile -t parser_records < <(find "$parser_dir" -maxdepth 1 -name 'alopex-parser-*.json' -type f | sort)
-          mapfile -t parser_archives < <(find "$parser_dir" -maxdepth 1 -name 'alopex-parser-*.tar.gz' -type f | sort)
-          test "${#parser_records[@]}" -eq 3
-          test "${#parser_archives[@]}" -eq 3
-          for asset in "${parser_records[@]}" "${parser_archives[@]}"; do
-            destination="artifacts/$(basename "$asset")"
-            test ! -e "$destination"
-            mv -- "$asset" "$destination"
+          mkdir -p artifacts
+          gh release download "${RELEASE_TAG_NAME}" --repo "${GITHUB_REPOSITORY}" \
+            --pattern "alopex-linux-x86_64" \
+            --pattern "alopex-macos-aarch64" \
+            --pattern "alopex-windows-x86_64.exe" \
+            --pattern "alopex-parser-*.json" \
+            --pattern "alopex-parser-*.tar.gz" \
+            --dir artifacts --clobber
+          for asset in alopex-linux-x86_64 alopex-macos-aarch64 alopex-windows-x86_64.exe; do
+            test -s "artifacts/${asset}"
           done
-          test -z "$(find "$parser_dir" -mindepth 1 -print -quit)"
-          rmdir "$parser_dir"
 
       - name: Assemble and verify parser manifest
         shell: bash
@@ -283,22 +334,31 @@ jobs:
             --asset-dir artifacts --tag "$RELEASE_TAG_NAME" --tag-sha "$RELEASE_TARGET_SHA" \
             --output "${envelope}"
 
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.RELEASE_TAG_NAME }}
-          generate_release_notes: true
-          prerelease: true
-          overwrite_files: false
+      - name: Attach parser manifest and envelope to RC release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Attach immutable RC assets
-        env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
         run: |
+          set -euo pipefail
+          version="${RELEASE_TAG_NAME#v}"
+          version="${version%-rc.*}"
+          staging="$(mktemp -d)"
+          cp "artifacts/parser-vendor-manifest-v${version}.json" \
+             "artifacts/parser-assets-v${version}.json" "$staging/"
           python scripts/release/release_asset_retry.py \
-            --repo "${GITHUB_REPOSITORY}" --tag "${RELEASE_TAG_NAME}" \
-            --directory artifacts
+            --repo "${GITHUB_REPOSITORY}" --tag "${RELEASE_TAG_NAME}" --directory "$staging"
+      - name: Publish RC draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG_NAME}" >/dev/null 2>&1; then
+            echo "RC release is already published; leaving it unchanged."
+          else
+            gh release edit "${RELEASE_TAG_NAME}" --repo "${GITHUB_REPOSITORY}" \
+              --draft=false --prerelease
+          fi
 
   package-crates:
     name: Package qualified crate archives
@@ -427,15 +487,6 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" --tag "${RELEASE_TAG_NAME}" \
             --directory "${CRATE_ASSETS}"
 
-      - name: Retain qualified crate archives before cleanup
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: rc-crate-archives
-          path: |
-            ${{ runner.temp }}/alopex-crate-assets/*.crate
-            ${{ runner.temp }}/alopex-crate-assets/*-publish-metadata.json
-          if-no-files-found: warn
 
       - name: Clean regenerable crate qualification outputs
         if: always()
@@ -445,13 +496,17 @@ jobs:
         if: always()
         run: python scripts/compatibility/storage.py --log artifacts/rc-storage/after.jsonl
 
-      - name: Retain crate storage evidence
+      - name: Publish crate storage evidence to job summary
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: rc-storage-crates
-          path: artifacts/rc-storage/
-          if-no-files-found: error
+        shell: bash
+        run: |
+          {
+            echo '### Publish crate storage evidence to job summary'
+            echo '#### artifacts/rc-storage/*.jsonl'
+            echo '```'
+            cat artifacts/rc-storage/*.jsonl 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   qualify-python:
     name: Qualify Python candidate artifacts
@@ -794,13 +849,17 @@ jobs:
             --repository "${GITHUB_REPOSITORY}" --version "${PYTHON_TAG#alopex-py-v}" \
             --output "${RUNNER_TEMP}/core-latest-release.json"
 
-      - name: Record final Core release identity
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: core-release-identities-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/core-latest-release.json
-          if-no-files-found: error
+      - name: Publish final Core release identity to job summary
+        shell: bash
+        run: |
+          {
+            echo '### Publish final Core release identity to job summary'
+            echo '#### ${RUNNER_TEMP}/core-latest-release.json'
+            sha256sum "${RUNNER_TEMP}/core-latest-release.json" 2>/dev/null || echo '(missing: ${RUNNER_TEMP}/core-latest-release.json)'
+            echo '```'
+            cat "${RUNNER_TEMP}/core-latest-release.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Dispatch independent public verification report
         env:

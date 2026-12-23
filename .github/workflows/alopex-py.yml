@@ -417,16 +417,21 @@ jobs:
             --log "${RUNNER_TEMP}/alopex-upgrade-compatibility/storage.jsonl" \
             --additional-bytes 3000000000 -- python scripts/compatibility/source_config.py \
             --output "${RUNNER_TEMP}/alopex-upgrade-compatibility/results/source-config"
-      - name: Upload cross-version compatibility evidence
+      - name: Publish cross-version compatibility evidence to job summary
         if: ${{ always() && !env.ACT && matrix.os == 'ubuntu-latest' && matrix.numpy_runtime == 'with-numpy' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: upgrade-compatibility-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/alopex-upgrade-compatibility/results
-            ${{ runner.temp }}/alopex-upgrade-compatibility/storage.jsonl
-          if-no-files-found: error
-          retention-days: 14
+        shell: bash
+        run: |
+          {
+            echo '### Publish cross-version compatibility evidence to job summary'
+            echo '#### ${RUNNER_TEMP}/alopex-upgrade-compatibility/results/*'
+            echo '```'
+            cat ${RUNNER_TEMP}/alopex-upgrade-compatibility/results/* 2>/dev/null || echo '(not produced)'
+            echo '```'
+            echo '#### ${RUNNER_TEMP}/alopex-upgrade-compatibility/storage.jsonl'
+            echo '```'
+            cat "${RUNNER_TEMP}/alopex-upgrade-compatibility/storage.jsonl" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify HNSW runtime and source inventory
         if: ${{ (!env.ACT || (matrix.os == 'ubuntu-latest' && matrix.python == '3.11')) && matrix.numpy_runtime == 'with-numpy' }}
         run: |

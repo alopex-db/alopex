@@ -2,7 +2,7 @@ name: Trusted Security Audit
 
 on:
   pull_request_target:
-    branches: [main]
+    branches: [main, integration/v0.8.18-candidate]
     types: [opened, synchronize, reopened, ready_for_review, edited]
 
 # The workflow and deny.toml come from main. PR content is read only as Cargo
@@ -22,7 +22,7 @@ jobs:
       - name: Check out trusted base policy
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Fetch and stage PR dependency data
@@ -37,7 +37,8 @@ jobs:
           [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]
           [[ "${PR_BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]
           [[ "${PR_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$(git rev-parse HEAD)" == "${PR_BASE_SHA}" ]]
+          [[ "$(git rev-parse HEAD)" == "${GITHUB_SHA}" ]]
+          git cat-file -e "${PR_BASE_SHA}^{commit}"
           git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
           [[ "$(git rev-parse FETCH_HEAD)" == "${PR_HEAD_SHA}" ]]
           security="$(python3 - <<'PY'
@@ -152,6 +153,7 @@ jobs:
             --base "${PR_BASE_SHA}" \
             --head "${PR_HEAD_SHA}" \
             --stable-releases "${stable}" \
+            --staged-lock audit-input/Cargo.lock \
             --output trusted-deny.toml
       - name: Enforce trusted dependency duplication policy
         if: steps.scope.outputs.security == 'true'
@@ -173,8 +175,8 @@ jobs:
           set -euo pipefail
           tree_file="${RUNNER_TEMP}/alopex-security-dependency-tree.txt"
           cargo tree --locked --workspace --all-features --target all --prefix none --format '{p}' > "${tree_file}"
-          if grep -Eq '^rkyv v0\.7\.46([[:space:]]|$)' "${tree_file}"; then
-            echo "::error::RUSTSEC-2026-0235 is reachable; remove the exception and upgrade rkyv"
+          if grep -Eq '^rkyv v[0-9]' "${tree_file}"; then
+            echo "::error::rkyv is reachable; remove the unreachable-advisory exception and run the unignored audit"
             exit 1
           fi
       - name: Install pinned cargo-audit
@@ -184,5 +186,5 @@ jobs:
         if: steps.scope.outputs.security == 'true'
         working-directory: audit-input
         # The preceding full dependency-tree check must fail before the
-        # unreachable rkyv 0.7.46 exception can be applied. Tracking: #94.
+        # unreachable rkyv exception can be applied. Tracking: #94.
         run: cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0235

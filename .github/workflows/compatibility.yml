@@ -260,49 +260,9 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  historical-parser:
-    name: Historical parser artifact owner
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.acceptance_suite == 'full')
-    runs-on: ubuntu-latest
-    env:
-      ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
-      NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Setup exact Nim parser toolchain
-        uses: ./.github/actions/setup-nim-parser-toolchain
-      - name: Build and test historical parser owner
-        run: |
-          bash scripts/build-nim-parser.sh --backend host
-          bash scripts/test-nim-parser.sh --backend host
-      - name: Stage verified historical parser artifact
-        run: |
-          stage="${RUNNER_TEMP}/alopex-historical-parser"
-          mkdir -p "$stage"
-          for candidate in \
-            libalopex_sql_parser.so \
-            libalopex_sql_parser.a \
-            CONTRACT_VERSION \
-            PARSER_CONTRACT_VERSION \
-            SHA256SUMS; do
-            test -f "${NIM_SQL_PARSER_DIR}/${candidate}"
-            test ! -L "${NIM_SQL_PARSER_DIR}/${candidate}"
-            cp -- "${NIM_SQL_PARSER_DIR}/${candidate}" "$stage/${candidate}"
-          done
-          (cd "$stage" && sha256sum -c SHA256SUMS)
-      - name: Upload historical parser artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: historical-parser-linux
-          path: ${{ runner.temp }}/alopex-historical-parser
-          if-no-files-found: error
-          retention-days: 7
-
   historical-contract:
     name: Historical contract (${{ matrix.gate }})
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.acceptance_suite == 'full')
-    needs: historical-parser
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -324,12 +284,29 @@ jobs:
           key: historical-${{ matrix.gate }}
       - name: Install historical gate dependencies
         run: python -m pip install --upgrade pip maturin pytest numpy
-      - name: Download historical parser artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: historical-parser-linux
-          path: artifacts/historical-parser
-      - name: Verify historical parser artifact
+      - name: Setup exact Nim parser toolchain
+        uses: ./.github/actions/setup-nim-parser-toolchain
+      - name: Build and test historical parser in this job
+        env:
+          NIM_SQL_PARSER_DIR: crates/alopex-sql/nim-sql-parser
+          NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
+        run: |
+          bash scripts/build-nim-parser.sh --backend host
+          bash scripts/test-nim-parser.sh --backend host
+          stage="${NIM_SQL_PARSER_DIR}"
+          mkdir -p artifacts/historical-parser
+          for candidate in \
+            libalopex_sql_parser.so \
+            libalopex_sql_parser.a \
+            CONTRACT_VERSION \
+            PARSER_CONTRACT_VERSION \
+            SHA256SUMS; do
+            test -f "crates/alopex-sql/nim-sql-parser/${candidate}"
+            test ! -L "crates/alopex-sql/nim-sql-parser/${candidate}"
+            cp -- "crates/alopex-sql/nim-sql-parser/${candidate}" "artifacts/historical-parser/${candidate}"
+          done
+          (cd artifacts/historical-parser && sha256sum -c SHA256SUMS)
+      - name: Verify historical parser files
         run: |
           for candidate in \
             libalopex_sql_parser.so \
@@ -353,14 +330,17 @@ jobs:
             --output "artifacts/build-metrics/historical-${{ matrix.gate }}.json" \
             --target-dir "${CARGO_TARGET_DIR}" \
             -- bash "$gate_script"
-      - name: Upload historical build metrics
+      - name: Publish historical build metrics to job summary
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-metrics-historical-${{ matrix.gate }}
-          path: artifacts/build-metrics/*.json
-          if-no-files-found: error
-          retention-days: 14
+        shell: bash
+        run: |
+          {
+            echo '### Publish historical build metrics to job summary'
+            echo '#### artifacts/build-metrics/*.json'
+            echo '```'
+            cat artifacts/build-metrics/*.json 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   current-windows-full:
     name: Full Windows current compatibility
@@ -419,16 +399,17 @@ jobs:
             --output "artifacts/build-metrics/current-windows-full.json" \
             --target-dir "${CARGO_TARGET_DIR}" \
             -- cargo test --workspace --features lane_ci --locked --timings
-      - name: Upload full Windows build metrics
+      - name: Publish full Windows build metrics to job summary
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-metrics-current-windows-full
-          path: |
-            artifacts/build-metrics/*.json
-            target/current-windows-full/cargo-timings/*.html
-          if-no-files-found: error
-          retention-days: 14
+        shell: bash
+        run: |
+          {
+            echo '### Publish full Windows build metrics to job summary'
+            echo '#### artifacts/build-metrics/*.json'
+            echo '```'
+            cat artifacts/build-metrics/*.json 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   native:
     name: Native Compatibility (${{ matrix.target }} | ${{ matrix.compression }})

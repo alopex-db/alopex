@@ -138,7 +138,7 @@ class CleanupTests(unittest.TestCase):
                                     run_id=RUN, cases="stress")
             self.assertTrue((workspace / "target").exists())
 
-    def test_workflow_cleanup_is_last_after_all_uploads(self):
+    def test_workflow_cleanup_is_last_after_all_publications(self):
         workflow = (cleanup.WORKSPACE / ".github/workflows/stress-tests.yml").read_text()
         for job in ("stress-tests", "sanitizer-lane", "fuzz-lane", "perf-lane"):
             start = workflow.index(f"  {job}:\n")
@@ -156,7 +156,9 @@ class CleanupTests(unittest.TestCase):
         fuzz = workflow[workflow.index("  fuzz-lane:\n"):workflow.index("  perf-lane:\n")]
         self.assertEqual(fuzz.count("uses: ./.github/actions/stress-upload"), 2)
         action = (cleanup.WORKSPACE / ".github/actions/stress-upload/action.yml").read_text()
-        self.assertEqual(action.count("RUNNER_ENVIRONMENT: ${{ runner.environment }}"), 3)
+        self.assertEqual(action.count("RUNNER_ENVIRONMENT: ${{ runner.environment }}"), 2)
+        self.assertNotIn("upload-artifact", action)
+        self.assertIn("GITHUB_STEP_SUMMARY", action)
 
     def test_cli_failure_exposes_fixed_code_only(self):
         result = subprocess.run(

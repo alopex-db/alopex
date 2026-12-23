@@ -67,7 +67,7 @@ original run/attempt and verifier identity.
 | `alopex-py-release.yml:windows` | RC Qualification | qualified Windows wheels |
 | `alopex-py-release.yml:japanese-bundle` | RC Qualification | verified offline Japanese analyzer bundles for Linux, macOS, and Windows |
 | `alopex-py-release.yml:sdist` | RC Qualification | qualified source distribution |
-| `alopex-py-release.yml:candidate-release` | RC Qualification | immutable qualified wheel, sdist, and three-target Japanese bundle attachment |
+| `alopex-py-release.yml:candidate-release` | RC Qualification | complete qualified wheel, sdist, and three-target Japanese bundle set verified on the core release (build jobs attach directly) |
 | `alopex-py-release.yml:publish-pypi` | Stable Delivery | exact wheel/sdist publication |
 | `alopex-py-release.yml:github-release` | Stable Delivery | exact wheel/sdist and Japanese bundle promotion |
 | `alopex-py-release.yml:final-release-join` | Stable Delivery | publication identity join |
@@ -98,8 +98,7 @@ original run/attempt and verifier identity.
 | `ci.yml:ci-success` | Development CI | required status-only join |
 | `compatibility.yml:domain-scope` | Compatibility | exact-source product domain selection for main push |
 | `main-merge-scope.yml:main-merge-scope` | Development CI | PR-to-main product change scope result (RELEASING.md) |
-| `compatibility.yml:historical-parser` | Extended Verification | historical parser matrix result |
-| `compatibility.yml:historical-contract` | Extended Verification | historical API matrix result |
+| `compatibility.yml:historical-contract` | Extended Verification | historical API matrix result; builds and tests the historical parser in the same job |
 | `compatibility.yml:current-windows-full` | Extended Verification | Windows full-workspace result |
 | `compatibility.yml:windows-overflow-public` | Extended Verification | manually selected Windows public overflow, fault/exit recovery and published old-reader receipts; source identity and cleanup |
 | `compatibility.yml:windows-overflow-pilot` | Extended Verification | bounded 30-minute Windows overflow pilot attestation preceding full `windows-overflow-public` acceptance, verifying storage capacity, timing extrapolation, and clean teardown |
@@ -121,12 +120,12 @@ original run/attempt and verifier identity.
 | `public-release-embedded-recheck.yml:verify` | Post-release Verification | reviewed baseline digest, sixteen retained successes and eleven rechecked Embedded scenarios |
 | `public-release-embedded-recheck.yml:publish` | Stable Delivery | immutable composed JSON/Markdown with per-step execution provenance |
 | `publish-public-report.yml:publish` | Stable Delivery | source-run-bound JSON/Markdown published on a data-only branch based on current main; no workflow commits transported |
-| `public-release-verification.yml:publish-retained` | Stable Delivery | publish an existing qualified report artifact without rerunning scenarios |
+| `public-release-verification.yml:publish-retained` | Stable Delivery | publish an existing qualified report from its git transfer branch without rerunning scenarios |
 | `public-release-verification.yml:publish` | Stable Delivery | immutable public run report |
 | `public-release-verification.yml:publish-vector-benchmark` | Stable Delivery | selected successful run authentication and byte-identical public pair in docs |
 | `public-release-verification.yml:notify-vector-benchmark-failure` | Stable Delivery | version-scoped benchmark publication failure notification |
-| `public-release-verification.yml:publish-publication-failure-report` | Stable Delivery | retain original verification artifact after report publication failure without rewriting its outcome |
-| `public-release-verification.yml:recover-publication` | Stable Delivery | replay a preserved publication-recovery artifact through the docs receiver and clean source branches only after every public byte matches |
+| `public-release-verification.yml:publish-publication-failure-report` | Stable Delivery | retain original verification report after report publication failure without rewriting its outcome |
+| `public-release-verification.yml:recover-publication` | Stable Delivery | replay a preserved publication-recovery report through the docs receiver and clean source branches only after every public byte matches |
 | `public-release-verification.yml:notify-publication-failure` | Stable Delivery | report-publication failure notification |
 | `public-release-verification.yml:notify-scheduled-failure` | Post-release Verification | scheduled public-package scenario failure notification |
 | `release-process.yml:contract` | Development CI | workflow contract tests |
@@ -134,10 +133,11 @@ original run/attempt and verifier identity.
 | `release-process.yml:release-reuse` | Development CI | source-bound published-main reuse decision or false on other events |
 | `test-env.yml:contracts` | Development CI | tiny container-controller and observer regressions; no image builds or load tests |
 | `release-process.yml:parser-host` | Development CI | four native hosts: parser regression tests, real shared/static archives, strict target verification and native load smoke |
-| `release-process.yml:parser-manifest` | Development CI | complete four-target manifest and downloadable development assets tied to the workflow source SHA and run; not release qualification |
+| `release-process.yml:parser-manifest` | Development CI | complete target-matrix completeness gate tied to the workflow source SHA and run; each parser-host job publishes its record to its job summary; not release qualification |
 | `release-process.yml:state-model` | Development CI | legal transition model result |
 | `release.yml:ci-gate` | Stable Delivery | immutable tag and exact-SHA CI identity check |
-| `release.yml:build-release` | RC Qualification | qualified CLI and parser assets |
+| `release.yml:create-rc-draft` | RC Qualification | RC draft release created once for direct matrix asset staging |
+| `release.yml:build-release` | RC Qualification | qualified CLI and parser assets attached directly to the RC draft release |
 | `release.yml:create-release` | RC Qualification | immutable RC GitHub asset attachment |
 | `release.yml:package-crates` | RC Qualification | exact `.crate` archives and API metadata |
 | `release.yml:qualify-python` | RC Qualification | immutable Python artifact qualification dispatch |
@@ -191,7 +191,7 @@ contract test then requires their new workflow-qualified names.
 | Job | Responsibility | Evidence |
 |---|---|---|
 | `alopex-py-advisory.yml:release-reuse` | Select source-bound published-main reuse route or false on other events | Exact release receipt or false |
-| `alopex-py-release.yml:intel-qualify` | Build and execute the optional Intel CLI/parser/wheel and a published-crate consumer from the same immutable Core source, in an independent `mode=intel` run | Sealed `optional-intel-qualified` artifact with exact digests and four native smoke logs |
+| `alopex-py-release.yml:intel-qualify` | Build and execute the optional Intel CLI/parser/wheel and a published-crate consumer from the same immutable Core source, in an independent `mode=intel` run | Sealed Intel set on the per-run `intel-transfer/<run_id>-<attempt>` Git branch with exact digests and four native smoke logs |
 | `alopex-py-release.yml:intel-publish` | Reverify the qualification run and frozen Core identity, compare existing PyPI/GitHub bytes, then publish only missing Intel artifacts | Versioned Intel manifest; byte-identical retries reuse the qualification run without rebuilding |
 
 Neither job is in the primary Core/RC/Python dependency graph. Primary Linux,
@@ -206,6 +206,25 @@ For review of WAL measurements and historical encrypted artifacts, see the [publ
 | Job | Responsibility | Evidence |
 |---|---|---|
 | `alopex-py-advisory.yml:scope` | Select advisory measurement from the exact main before/after diff while preserving full scheduled, tag and manual runs | Source-bound product/process route |
-| `alopex-py-advisory.yml:measure` | Run the pinned Python measurement with read-only permissions and validate public records | Audited current record, comparison, rendered report and pipeline status |
+| `alopex-py-advisory.yml:measure` | Run the pinned Python measurement, validate public records and transfer evidence via a per-run git branch | Audited current record, comparison, rendered report and pipeline status |
 | `alopex-py-advisory.yml:persist` | Update canonical history and release reports for trusted refs and notify advisory regressions | Idempotent history commits, release measurement or missing-measurement reports |
 | `alopex-py-advisory.yml:persist-public-record` | Persist only the minimal public measurement record for the intended source commit, then verify the committed bytes | Public record in `advisory-public-records`, source identity check and Git readback equality; independent of optional runtime debug output |
+| `alopex-py-advisory.yml:cleanup-transfer` | Delete the per-run advisory transfer branch after both persistence jobs succeed | Transfer branch removed; retained on failure for recovery |
+
+## Work evidence
+
+| Job | Responsibility | Evidence |
+|---|---|---|
+| `work-evidence.yml:validate` | Validate explicitly supplied PR work evidence | Schema validation result |
+
+## Release completion after Stable Delivery
+
+Before v0.8.18 tagging and publication, require milestone 34 and its tracker #915 open, every other required issue closed, and no other open issue in that milestone.
+
+The release owner verifies publication, the release commit's integration into main,
+and required main checks. Reconcile the original milestone inventory against
+issue acceptance records. Close each individual issue on its own deliverable evidence. The tracker aggregates closed issues’ evidence and verifies the final composition. The tracker alone owns main integration and all subsequent obligations.
+Close the release tracker after all other milestone issues, then close the
+milestone. Record the successful read-only milestone check from
+[RELEASING.md](../RELEASING.md#リリース完了の判定). An open milestone or issue
+keeps the release incomplete.

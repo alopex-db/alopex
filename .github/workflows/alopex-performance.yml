@@ -1329,14 +1329,18 @@ jobs:
           RUNNER_KIND: github_hosted_ubuntu2404
           GH_ACTIONS_READ_TOKEN: ${{ github.token }}
         run: python3 -B scripts/performance/issue681_hosted_fixture_measure.py
-      - name: Upload audited public JSON artifact
+      - name: Publish audited public JSON to job summary
         if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: issue681-public-${{ inputs.hnsw_finish }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/issue681-public-export/
-          if-no-files-found: error
-          retention-days: 14
+        shell: bash
+        run: |
+          {
+            echo '### Publish audited public JSON to job summary'
+            echo '#### ${RUNNER_TEMP}/issue681-public-export/*.json'
+            sha256sum ${RUNNER_TEMP}/issue681-public-export/*.json 2>/dev/null || echo '(missing: ${RUNNER_TEMP}/issue681-public-export/*.json)'
+            echo '```'
+            cat ${RUNNER_TEMP}/issue681-public-export/*.json 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
   s04_socket_inventory:
     if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.s04_socket_inventory_mode && inputs.issue_number == '684' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode }}
     runs-on: ubuntu-24.04
@@ -1503,15 +1507,18 @@ jobs:
         env:
           COLLECT_OUTCOME: ${{ steps.collect.outcome }}
         run: python3 -B scripts/ops/s04_socket_inventory_seal.py
-      - name: Upload public socket inventory status
+      - name: Publish public socket inventory status to job summary
         if: always() && steps.socket_status.outputs.status_ready == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: s04-socket-metadata-inventory
-          path: native-s04-socket-inventory-export/public.json
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+        shell: bash
+        run: |
+          {
+            echo '### Publish public socket inventory status to job summary'
+            echo '#### native-s04-socket-inventory-export/public.json'
+            sha256sum "native-s04-socket-inventory-export/public.json" 2>/dev/null || echo '(missing: native-s04-socket-inventory-export/public.json)'
+            echo '```'
+            cat "native-s04-socket-inventory-export/public.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
   inventory:
     if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode }}
     runs-on: ubuntu-24.04
@@ -1526,14 +1533,17 @@ jobs:
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python3 -B scripts/ops/hosted_test_env_inventory.py
-      - name: Upload public host inventory status
-        uses: actions/upload-artifact@v4
-        with:
-          name: host-preflight-inventory
-          path: native-inventory-export/public.json
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+      - name: Publish public host inventory status to job summary
+        shell: bash
+        run: |
+          {
+            echo '### Publish public host inventory status to job summary'
+            echo '#### native-inventory-export/public.json'
+            sha256sum "native-inventory-export/public.json" 2>/dev/null || echo '(missing: native-inventory-export/public.json)'
+            echo '```'
+            cat "native-inventory-export/public.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
   qualification:
     if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.qualification_mode && !inputs.wal_cost_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && ((inputs.issue_number == '804' && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.sql_diagnostic_mode && !inputs.s04_capture_mode) || (inputs.issue_number == '712' && !inputs.s04_capture_mode && ((inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.sql_diagnostic_mode) || (inputs.sql_final_mode && !inputs.sql_four_case_mode && !inputs.sql_diagnostic_mode) || (inputs.sql_diagnostic_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode))) || (inputs.issue_number == '684' && inputs.s04_capture_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.sql_diagnostic_mode)) && !inputs.public_native_build_mode }}
     runs-on: ubuntu-24.04
@@ -1774,24 +1784,30 @@ jobs:
           ALOPEX_804_ASSETS: ${{ runner.temp }}/alopex-804-candidate
           ALOPEX_FOUR_CASE_LOCK_SHA256: ${{ inputs.four_case_lock_sha256 }}
         run: python3 -B scripts/ops/hosted_test_env_qualification_four_case.py --execute
-      - name: Upload public qualification status
+      - name: Publish public qualification status to job summary
         if: always() && !inputs.sql_four_case_mode && !inputs.sql_final_mode
-        uses: actions/upload-artifact@v4
-        with:
-          name: hosted-test-env-qualification
-          path: native-qualification-export/public.json
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-      - name: Publish public four-case qualification
+        shell: bash
+        run: |
+          {
+            echo '### Publish public qualification status to job summary'
+            echo '#### native-qualification-export/public.json'
+            sha256sum "native-qualification-export/public.json" 2>/dev/null || echo '(missing: native-qualification-export/public.json)'
+            echo '```'
+            cat "native-qualification-export/public.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish public four-case qualification to job summary
         if: (inputs.sql_four_case_mode || inputs.sql_final_mode) && steps.four_case_qualification.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: hosted-test-env-qualification
-          path: native-qualification-export/public.json
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+        shell: bash
+        run: |
+          {
+            echo '### Publish public four-case qualification to job summary'
+            echo '#### native-qualification-export/public.json'
+            sha256sum "native-qualification-export/public.json" 2>/dev/null || echo '(missing: native-qualification-export/public.json)'
+            echo '```'
+            cat "native-qualification-export/public.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Admit fixed final SQL source checkouts
         if: inputs.sql_final_mode && steps.four_case_qualification.outcome == 'success'
         id: final_source_budget
@@ -1829,15 +1845,18 @@ jobs:
           ALOPEX_FINAL_SQL_LOCK_SHA256: ${{ inputs.final_sql_lock_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/ops/final_sql_job.py run
-      - name: Publish verified public final SQL comparison
+      - name: Publish verified public final SQL comparison to job summary
         if: inputs.sql_final_mode && steps.final_sql.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: native-sql-final-comparison
-          path: native-final-sql-export/public.json
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+        shell: bash
+        run: |
+          {
+            echo '### Publish verified public final SQL comparison to job summary'
+            echo '#### native-final-sql-export/public.json'
+            sha256sum "native-final-sql-export/public.json" 2>/dev/null || echo '(missing: native-final-sql-export/public.json)'
+            echo '```'
+            cat "native-final-sql-export/public.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Capture selected CLI wire against offline fake socket
         if: inputs.s04_capture_mode
         id: s04_capture
@@ -1856,15 +1875,18 @@ jobs:
           python3 -B scripts/ops/s04_capture_seal.py \
             --private "$RUNNER_TEMP/alopex-804-qualification" \
             --export native-s04-wire-export --capture-outcome "$CAPTURE_OUTCOME"
-      - name: Upload public S04 wire status
+      - name: Publish public S04 wire status to job summary
         if: always() && steps.wire_status.outputs.status_ready == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: s04-offline-wire-capture
-          path: native-s04-wire-export/public.json
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+        shell: bash
+        run: |
+          {
+            echo '### Publish public S04 wire status to job summary'
+            echo '#### native-s04-wire-export/public.json'
+            sha256sum "native-s04-wire-export/public.json" 2>/dev/null || echo '(missing: native-s04-wire-export/public.json)'
+            echo '```'
+            cat "native-s04-wire-export/public.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Compare four independent server/client SQL cases
         if: inputs.sql_four_case_mode
         id: matrix
@@ -1887,15 +1909,18 @@ jobs:
         env:
           ALOPEX_FOUR_CASE_LOCK_SHA256: ${{ inputs.four_case_lock_sha256 }}
         run: python3 -B scripts/ops/four_case_job.py verify-public
-      - name: Publish verified four-case measurement
+      - name: Publish verified four-case measurement to job summary
         if: always() && inputs.sql_four_case_mode && steps.matrix_public.outcome == 'success'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: native-sql-four-case-matrix
-          path: native-sql-four-case-export/public.json
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+        shell: bash
+        run: |
+          {
+            echo '### Publish verified four-case measurement to job summary'
+            echo '#### native-sql-four-case-export/public.json'
+            sha256sum "native-sql-four-case-export/public.json" 2>/dev/null || echo '(missing: native-sql-four-case-export/public.json)'
+            echo '```'
+            cat "native-sql-four-case-export/public.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Run paired 12-cell SQL stage diagnostic
         if: inputs.sql_diagnostic_mode
         id: diagnostic
@@ -2069,14 +2094,18 @@ jobs:
           EXPECTED_CONTROLLER_SHA: ${{ inputs.expected_controller_sha }}
           EXPECTED_WAL_COST_SOURCE_TREE: ${{ inputs.expected_wal_cost_source_tree }}
         run: python3 -B scripts/performance/audit_wal_public_export.py --candidate-head "$RUNNER_TEMP/issue682-public-export"
-      - name: Upload audited public WAL cost JSON artifact
+      - name: Publish audited public WAL cost JSON to job summary
         if: ${{ success() && inputs.wal_quick == '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: issue682-wal-cost-public-${{ github.run_id }}
-          path: ${{ runner.temp }}/issue682-public-export/issue682-wal-cost-public.json
-          if-no-files-found: error
-          retention-days: 14
+        shell: bash
+        run: |
+          {
+            echo '### Publish audited public WAL cost JSON to job summary'
+            echo '#### ${RUNNER_TEMP}/issue682-public-export/issue682-wal-cost-public.json'
+            sha256sum "${RUNNER_TEMP}/issue682-public-export/issue682-wal-cost-public.json" 2>/dev/null || echo '(missing: ${RUNNER_TEMP}/issue682-public-export/issue682-wal-cost-public.json)'
+            echo '```'
+            cat "${RUNNER_TEMP}/issue682-public-export/issue682-wal-cost-public.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
   s04_inspect:
     if: ${{ !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode && inputs.s04_inspect_mode && inputs.issue_number == '684' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.sql_final_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.public_native_build_mode }}
     runs-on: ubuntu-24.04
@@ -2194,15 +2223,18 @@ jobs:
             --private "$RUNNER_TEMP/alopex-s04-inspect" \
             --export native-s04-inspect-export \
             --inspect-outcome "$INSPECT_OUTCOME"
-      - name: Upload public inspector status
+      - name: Publish public inspector status to job summary
         if: always() && steps.inspect_status.outputs.status_ready == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: s04-readonly-inspect
-          path: native-s04-inspect-export/public.json
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
+        shell: bash
+        run: |
+          {
+            echo '### Publish public inspector status to job summary'
+            echo '#### native-s04-inspect-export/public.json'
+            sha256sum "native-s04-inspect-export/public.json" 2>/dev/null || echo '(missing: native-s04-inspect-export/public.json)'
+            echo '```'
+            cat "native-s04-inspect-export/public.json" 2>/dev/null || echo '(not produced)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
   public_native_build:
     if: ${{ inputs.public_native_build_mode && inputs.issue_number == '712' && !inputs.qualification_mode && !inputs.sql_four_case_mode && !inputs.wal_cost_mode && !inputs.sql_diagnostic_mode && !inputs.s04_inspect_mode && !inputs.s04_socket_inventory_mode && !inputs.s04_capture_mode && !inputs.sql_final_mode && !inputs.hnsw_release_admission_mode && !inputs.hnsw_release_measure_mode }}
     runs-on: ${{ inputs.public_native_runner_label }}

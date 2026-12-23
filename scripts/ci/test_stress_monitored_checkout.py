@@ -46,12 +46,15 @@ class BootstrapTests(unittest.TestCase):
     def test_fetched_helper_requires_exact_digest(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            relative = "scripts/release/release_storage.py"
+            original = (Path(bootstrap.__file__).resolve().parents[2] / relative).read_bytes()
+            modified = bytes([original[0] ^ 1]) + original[1:]
+
             def synthetic_curl(argv, **_kwargs):
-                Path(argv[argv.index("--output") + 1]).write_bytes(b"wrong")
+                Path(argv[argv.index("--output") + 1]).write_bytes(modified)
             with patch.object(bootstrap.subprocess, "run", side_effect=synthetic_curl):
                 with self.assertRaises(ValueError):
-                    bootstrap.fetch_helper("a" * 40, "scripts/release/release_storage.py",
-                                           hashlib.sha256(b"expected").hexdigest(), root)
+                    bootstrap.fetch_helper("a" * 40, relative, bootstrap.HELPERS[relative], root)
 
     def test_bootstrap_scratch_lifetime(self):
         for fail in (False, True):

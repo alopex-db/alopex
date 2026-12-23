@@ -37,7 +37,9 @@ class SelectedInventoryTests(unittest.TestCase):
         self.assertIn("inputs.expected_inventory_sha == github.sha", inventory)
         self.assertIn("timeout-minutes: 10", inventory)
         self.assertNotIn("private-evidence.cms", inventory)
-        self.assertIn("path: parity-selected-inventory-export/public.json", inventory)
+        self.assertIn("Publish public inventory status to job summary", inventory)
+        self.assertIn("parity-selected-inventory-export/public.json", inventory)
+        self.assertNotIn("upload-artifact", inventory)
         self.assertIn("if: always() && steps.seal.outcome == 'success'", inventory)
         for forbidden in ("services:", "docker run", "podman run", "docker pull", "podman pull", "cargo build"):
             self.assertNotIn(forbidden, inventory)
