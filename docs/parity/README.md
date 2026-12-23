@@ -31,6 +31,13 @@ compaction remain extensions. The SQL ledger similarly records SQLite as the
 base dialect and selects PostgreSQL, DuckDB, or DataFusion per feature; it does
 not claim wholesale compatibility with any one database.
 
+## Execution routes
+
+DB-API conformance and Polars conformance are separate routes with separate
+comparison peers and result forms. `execute_sql`'s `list[dict]` is a
+compatibility and convenience form that belongs to neither. See
+[`execution-routes.md`](execution-routes.md).
+
 ## Vector capability coverage
 
 The HNSW ledger's `capabilities` is the sole declaration of query breadth,
