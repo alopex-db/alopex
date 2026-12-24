@@ -692,6 +692,21 @@ class CiWorkflowContractTests(unittest.TestCase):
             (WORKFLOW_DIR.parent / "scripts/checkout-chirps.sh").exists()
         )
 
+    def test_self_hosted_linux_jobs_keep_a_private_cargo_home(self) -> None:
+        cargo_home = "CARGO_HOME: ${{ github.workspace }}/../.alopex-cargo-home"
+        for name in ("ci.yml", "alopex-py.yml", "alopex-cli.yml", "compatibility.yml"):
+            with self.subTest(workflow=name):
+                workflow = self.workflow(name)
+                self.assertIn(cargo_home, workflow)
+                self.assertIn(
+                    '["self-hosted","Linux","X64","alopex","alopex-ci"]',
+                    workflow,
+                )
+        compatibility = self.workflow("compatibility.yml")
+        self.assertIn('mkdir -p "${CARGO_HOME}/bin"', compatibility)
+        self.assertIn('echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"', compatibility)
+        self.assertIn("TMPDIR: ${{ env.CARGO_HOME }}/bin", compatibility)
+
 
 if __name__ == "__main__":
     unittest.main()

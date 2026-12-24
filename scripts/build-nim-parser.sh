@@ -371,10 +371,14 @@ build_host() (
   fi
 
   # Nim derives private RTTI identities from dependency source paths. A random
-  # build root therefore changes otherwise identical native bytes. Use one
-  # target-qualified canonical path, with an atomic lock, and remove only paths
-  # created by this invocation.
-  build_root="/tmp/alopex-nim-parser-v${REQUIRED_ALOPEX_VERSION}-contract-${REQUIRED_CONTRACT_VERSION}-${HOST_TARGET}"
+  # build root therefore changes otherwise identical native bytes. Keep one
+  # deterministic path per checkout, under that checkout's target directory,
+  # so repeated builds of this tree match and two runner instances that share
+  # a home do not take the same lock. Cleanup below still removes only the
+  # root and lock this invocation created. Issue #179 byte identity holds for
+  # one checkout path, not across different checkout paths.
+  mkdir -p "${ROOT_DIR}/target"
+  build_root="${ROOT_DIR}/target/alopex-nim-parser-v${REQUIRED_ALOPEX_VERSION}-contract-${REQUIRED_CONTRACT_VERSION}-${HOST_TARGET}"
   build_lock="${build_root}.lock"
   # Called indirectly by the EXIT trap below.
   # shellcheck disable=SC2329
