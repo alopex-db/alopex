@@ -2540,6 +2540,7 @@ where
                 let needed = prune_hint.map(|hint| FtsNeededColumns {
                     document: hint.early_mask.get(1).copied().unwrap_or(true),
                     headline: hint.early_mask.get(3).copied().unwrap_or(true),
+                    score: hint.early_mask.get(2).copied().unwrap_or(true),
                     primary_keys: hint.early_mask.iter().skip(4).copied().collect(),
                 });
                 let schema = schema.clone();
@@ -2615,8 +2616,35 @@ where
                     return Ok((iter, projection, schema, PhysicalOrdering::None, None));
                 }
             }
-            let (input_iter, _projection, input_schema, _, _) =
-                build_pipeline_node(txn, catalog, *input, memory, outer, context, None)?;
+            let count_star = grouping_sets.is_none()
+                && group_keys.is_empty()
+                && having.is_none()
+                && aggregates.iter().all(|aggregate| {
+                    matches!(aggregate.function, crate::planner::AggregateFunction::Count)
+                        && aggregate.arg.is_none()
+                        && aggregate.extra_args.is_empty()
+                        && !aggregate.distinct
+                        && aggregate.filter.is_none()
+                        && aggregate.order_by.is_empty()
+                });
+            let child_prune = if count_star && outer.is_none() {
+                analyze_linear_prune(
+                    input.as_ref(),
+                    Some(&Projection::Columns(Vec::new())),
+                    catalog,
+                )
+            } else {
+                None
+            };
+            let (input_iter, _projection, input_schema, _, _) = build_pipeline_node(
+                txn,
+                catalog,
+                *input,
+                memory,
+                outer,
+                context,
+                child_prune.as_ref(),
+            )?;
             let input_iter: Box<dyn RowIterator + 'a> = match outer {
                 Some(outer_row) => {
                     let rows = widen_rows_with_outer(input_iter, outer_row)?;
