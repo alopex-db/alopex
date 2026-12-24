@@ -46,6 +46,8 @@ def extract(body, number, sha):
                 raise ValueError("Invalid intervention kind")
             if event.get("weight") not in ("minor", "major", "unknown"):
                 raise ValueError("Invalid intervention weight")
+    if row.get("elapsed_seconds") is not None and not row.get("ended_at"):
+        raise ValueError("Elapsed work time requires ended_at")
     if row.get("cost") is not None and not row.get("currency"):
         raise ValueError("Cost requires currency")
     if row.get("cost_basis") is not None and row["cost_basis"] not in ("api_estimate", "reported"):
