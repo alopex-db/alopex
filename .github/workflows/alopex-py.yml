@@ -293,14 +293,16 @@ jobs:
           tar -xzf "$archive" -C "$dict_dir/source"
           cargo run --locked -p alopex-fts-japanese --example build_test_dictionary -- \
             "$dict_dir/source/mecab-ipadic-2.7.0-20070801" "$dict_dir/compiled"
-          cargo build --locked -p alopex-fts-japanese --lib
+          # The HTTP boundary test keeps the 30s query timeout. A debug
+          # cdylib makes the 100001-document Japanese index build exceed it.
+          cargo build --locked --release -p alopex-fts-japanese --lib
           case "$RUNNER_OS" in
             Linux) module="libalopex_fts_japanese.so" ;;
             macOS) module="libalopex_fts_japanese.dylib" ;;
             Windows) module="alopex_fts_japanese.dll" ;;
             *) echo "unsupported runner OS: $RUNNER_OS" >&2; exit 2 ;;
           esac
-          library="$PWD/target/debug/$module"
+          library="$PWD/target/release/$module"
           test -s "$library"
           python plugins/alopex-fts-japanese/package_offline.py \
             "$library" "$dict_dir/compiled" "$dict_dir/plugin.tgz"
