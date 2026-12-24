@@ -706,6 +706,22 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn('mkdir -p "${CARGO_HOME}/bin"', compatibility)
         self.assertIn('echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"', compatibility)
         self.assertIn("TMPDIR: ${{ env.CARGO_HOME }}/bin", compatibility)
+        proxy_path = 'echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"'
+        proxy_export = 'export PATH="${HOME}/.cargo/bin:${PATH}"'
+        for name in ("ci.yml", "alopex-py.yml", "alopex-cli.yml"):
+            with self.subTest(workflow=name):
+                workflow = self.workflow(name)
+                path_at = workflow.index(proxy_path)
+                export_at = workflow.index(proxy_export)
+                cargo_at = workflow.index(
+                    'for tool in cargo rustc python3; do "$tool" --version; done'
+                )
+                self.assertLess(path_at, cargo_at)
+                self.assertLess(export_at, cargo_at)
+                self.assertIn(
+                    'echo "rustup cargo proxy is missing: ${HOME}/.cargo/bin/cargo"',
+                    workflow,
+                )
 
 
 if __name__ == "__main__":

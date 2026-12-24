@@ -62,6 +62,14 @@ jobs:
         if: runner.os == 'Linux' && runner.environment == 'self-hosted'
         run: |
           set -eu
+          # Rustup proxies stay in ~/.cargo/bin. A private CARGO_HOME does not
+          # contain them and is not on PATH.
+          if [[ ! -x "${HOME}/.cargo/bin/cargo" ]]; then
+            echo "rustup cargo proxy is missing: ${HOME}/.cargo/bin/cargo" >&2
+            exit 127
+          fi
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="${HOME}/.cargo/bin:${PATH}"
           for tool in cargo rustc python3; do "$tool" --version; done
           if command -v nim >/dev/null; then nim --version; fi
           available=$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')
