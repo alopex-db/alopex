@@ -708,6 +708,11 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn("TMPDIR: ${{ env.CARGO_HOME }}/bin", compatibility)
         proxy_path = 'echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"'
         proxy_export = 'export PATH="${HOME}/.cargo/bin:${PATH}"'
+        private_path = 'echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"'
+        private_export = 'export PATH="${CARGO_HOME}/bin:${PATH}"'
+        fallback = (
+            'echo "rust-toolchain will install cargo into the private CARGO_HOME"'
+        )
         for name in ("ci.yml", "alopex-py.yml", "alopex-cli.yml"):
             with self.subTest(workflow=name):
                 workflow = self.workflow(name)
@@ -718,10 +723,14 @@ class CiWorkflowContractTests(unittest.TestCase):
                 )
                 self.assertLess(path_at, cargo_at)
                 self.assertLess(export_at, cargo_at)
+                self.assertLess(workflow.index(private_path), cargo_at)
+                self.assertLess(workflow.index(private_export), cargo_at)
                 self.assertIn(
                     'echo "rustup cargo proxy is missing: ${HOME}/.cargo/bin/cargo"',
                     workflow,
                 )
+                self.assertIn(fallback, workflow)
+                self.assertNotIn("exit 127", workflow)
 
 
 if __name__ == "__main__":

@@ -80,15 +80,25 @@ jobs:
         if: runner.os == 'Linux' && runner.environment == 'self-hosted'
         run: |
           set -eu
-          # Rustup proxies stay in ~/.cargo/bin. A private CARGO_HOME does not
-          # contain them and is not on PATH.
-          if [[ ! -x "${HOME}/.cargo/bin/cargo" ]]; then
+          # Rustup proxies normally live in ~/.cargo/bin. A private CARGO_HOME
+          # does not contain them. rust-cache can remove the shared proxy
+          # while restoring ~/.cargo/bin. When both proxies are absent, skip
+          # cargo here and let dtolnay/rust-toolchain install into CARGO_HOME.
+          if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+            echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="${HOME}/.cargo/bin:${PATH}"
+          elif [[ -x "${CARGO_HOME}/bin/cargo" ]]; then
+            echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
+            export PATH="${CARGO_HOME}/bin:${PATH}"
+          else
             echo "rustup cargo proxy is missing: ${HOME}/.cargo/bin/cargo" >&2
-            exit 127
+            echo "rust-toolchain will install cargo into the private CARGO_HOME" >&2
           fi
-          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
-          export PATH="${HOME}/.cargo/bin:${PATH}"
-          for tool in cargo rustc python3; do "$tool" --version; done
+          if [[ -x "${HOME}/.cargo/bin/cargo" || -x "${CARGO_HOME}/bin/cargo" ]]; then
+            for tool in cargo rustc python3; do "$tool" --version; done
+          else
+            python3 --version
+          fi
           if command -v nim >/dev/null; then nim --version; fi
           available=$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')
           test "$available" -ge 33554432
