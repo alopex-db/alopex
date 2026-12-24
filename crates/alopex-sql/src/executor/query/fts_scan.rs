@@ -40,6 +40,8 @@ type PostingState = (Box<[TermPostingCursor]>, PostingHeap);
 pub(crate) struct FtsNeededColumns {
     pub(crate) document: bool,
     pub(crate) headline: bool,
+    /// `rank`. False when the parent does not read the score.
+    pub(crate) score: bool,
     pub(crate) primary_keys: Vec<bool>,
 }
 
@@ -49,6 +51,60 @@ struct FtsRowFields<'a> {
     column: usize,
     primary_key_indices: &'a [usize],
     needed: &'a FtsNeededColumns,
+    /// Index postings already are the admitted set, so rank can stay unread.
+    index_exact: bool,
+}
+
+/// `next_dedup_posting` emits the union of exact terms. That union is the
+/// admitted set for one term and for OR of exact terms. AND, phrases, prefix,
+/// and NOT still need `document_score` to drop rows the union over-includes.
+fn postings_are_exact(query: &fts::Query) -> bool {
+    match query {
+        fts::Query::Term { prefix: false, .. } => true,
+        fts::Query::Or(left, right) => postings_are_exact(left) && postings_are_exact(right),
+        _ => false,
+    }
+}
+
+fn push_posting_identity(
+    budget: &mut CheckedMemoryBudget,
+    buffer: &mut VecDeque<Row>,
+    row_id: u64,
+    pk_len: usize,
+) -> Result<()> {
+    let signed_row_id = i64::try_from(row_id).map_err(|_| ExecutorError::InvalidOperation {
+        operation: "FTS_SEARCH".into(),
+        reason: "row id exceeds BIGINT".into(),
+    })?;
+    let value_count = 4 + pk_len;
+    let payload = (value_count * size_of::<SqlValue>()) as u64;
+    let old_cap = buffer.capacity();
+    let new_cap = if buffer.len() == old_cap {
+        old_cap.max(1) + old_cap
+    } else {
+        0
+    };
+    let queue = (new_cap * size_of::<Row>()) as u64;
+    let limit = budget.limit_bytes();
+    checked_add_bytes(budget.used_bytes(), payload, limit)
+        .and_then(|live| checked_add_bytes(live, queue, limit))
+        .and_then(|peak| budget.check_single(peak))?;
+    budget.try_reserve(payload)?;
+    if new_cap != 0 {
+        if let Err(err) = budget.try_reserve(queue) {
+            let _ = budget.release(payload);
+            return Err(err);
+        }
+        let mut replacement = VecDeque::with_capacity(new_cap);
+        replacement.append(buffer);
+        *buffer = replacement;
+        budget.release((old_cap * size_of::<Row>()) as u64)?;
+    }
+    let mut values = Vec::with_capacity(value_count);
+    values.push(SqlValue::BigInt(signed_row_id));
+    values.resize(value_count, SqlValue::Null);
+    buffer.push_back(Row::new(row_id, values));
+    Ok(())
 }
 
 impl FtsNeededColumns {
@@ -56,8 +112,16 @@ impl FtsNeededColumns {
         Self {
             document: true,
             headline: true,
+            score: true,
             primary_keys: vec![true; pk_len],
         }
+    }
+
+    fn needs_table_row(&self) -> bool {
+        self.document
+            || self.headline
+            || self.score
+            || self.primary_keys.iter().any(|needed| *needed)
     }
 }
 
@@ -352,6 +416,7 @@ where
                             column: self.column,
                             primary_key_indices: &self.primary_key_indices,
                             needed: &self.needed,
+                            index_exact: false,
                         },
                         row_id,
                         &mut values,
@@ -411,6 +476,7 @@ where
                                 column: self.column,
                                 primary_key_indices: &self.primary_key_indices,
                                 needed: &self.needed,
+                                index_exact: false,
                             },
                             row_id,
                             &mut table_row,
@@ -480,6 +546,7 @@ where
                             column: self.column,
                             primary_key_indices: &self.primary_key_indices,
                             needed: &self.needed,
+                            index_exact: false,
                         },
                         row_id,
                         &mut table_row,
@@ -557,6 +624,28 @@ where
                         index_eof = true;
                         break;
                     };
+                    if postings_are_exact(&self.query) && !self.needed.needs_table_row() {
+                        match push_posting_identity(
+                            &mut self.budget,
+                            &mut self.row_buffer,
+                            row_id,
+                            self.primary_key_indices.len(),
+                        ) {
+                            Ok(()) => {
+                                self.budget.release(size_of::<u64>() as u64)?;
+                                continue;
+                            }
+                            Err(err) => {
+                                let _ = self.budget.release(size_of::<u64>() as u64);
+                                if !self.row_buffer.is_empty() {
+                                    self.pending_error = Some(err);
+                                    index_eof = false;
+                                    break;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
                     let mut prepaid = None;
                     let table_row =
                         if fts_bridge::admits_rows(txn_ref.mode(), &self.budget, &self.table) {
@@ -621,6 +710,7 @@ where
                                 column: self.column,
                                 primary_key_indices: &self.primary_key_indices,
                                 needed: &self.needed,
+                                index_exact: postings_are_exact(&self.query),
                             },
                             row_id,
                             &mut table_row,
@@ -680,8 +770,15 @@ where
             let SqlValue::Text(document) = &table_row[fields.column] else {
                 return Ok(None);
             };
-            let score = document_score(budget, fields.config, document, fields.query)?;
-            let Some(score) = score else { return Ok(None) };
+            let skip_rescore =
+                fields.index_exact && !fields.needed.score && !fields.needed.headline;
+            let score = if skip_rescore {
+                None
+            } else {
+                let score = document_score(budget, fields.config, document, fields.query)?;
+                let Some(score) = score else { return Ok(None) };
+                Some(score)
+            };
             let signed_row_id =
                 i64::try_from(row_id).map_err(|_| ExecutorError::InvalidOperation {
                     operation: "FTS_SEARCH".into(),
@@ -733,7 +830,10 @@ where
             let mut values = Vec::with_capacity(value_count);
             values.push(SqlValue::BigInt(signed_row_id));
             values.push(SqlValue::Null);
-            values.push(SqlValue::Double(score));
+            values.push(match score {
+                Some(score) => SqlValue::Double(score),
+                None => SqlValue::Null,
+            });
             values.push(headline_val);
             for (i, &idx) in fields.primary_key_indices.iter().enumerate() {
                 values.push(if !fields.needed.primary_keys[i] {
