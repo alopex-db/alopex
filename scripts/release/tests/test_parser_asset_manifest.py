@@ -151,14 +151,14 @@ class ParserAssetManifestTests(unittest.TestCase):
         return target
 
     def native_build_root(self) -> Path:
-        parent = (REPOSITORY_ROOT / "target").resolve()
+        temporary_root = Path("/tmp")
         if platform.system() == "Windows":
-            windows_root = subprocess.check_output(
-                [BASH, "-c", 'cygpath -w "$1"', "_", str(REPOSITORY_ROOT)],
-                text=True,
-            ).strip()
-            parent = Path(windows_root) / "target"
-        return parent / (
+            temporary_root = Path(
+                subprocess.check_output(
+                    [BASH, "-c", "cygpath -w /tmp"], text=True
+                ).strip()
+            )
+        return temporary_root / (
             f"alopex-nim-parser-v{MANIFEST.REQUIRED_ALOPEX_VERSION}"
             f"-contract-{MANIFEST.REQUIRED_CONTRACT_VERSION}-{self.native_target()}"
         )
@@ -1015,13 +1015,16 @@ print(matches[0])
     def test_build_script_uses_canonical_paths_and_preflights_inputs(self) -> None:
         text = BUILD_SCRIPT.read_text(encoding="utf-8")
         self.assertIn(
-            'build_root="${ROOT_DIR}/target/alopex-nim-parser-v${REQUIRED_ALOPEX_VERSION}-'
+            'build_root="/tmp/alopex-nim-parser-v${REQUIRED_ALOPEX_VERSION}-'
             'contract-${REQUIRED_CONTRACT_VERSION}-${HOST_TARGET}"',
             text,
         )
-        self.assertIn('mkdir -p "${ROOT_DIR}/target"', text)
+        self.assertIn("PARSER_LOCK_WAIT_SECONDS=900", text)
+        self.assertLess(
+            text.index("PARSER_LOCK_WAIT_SECONDS=900"),
+            text.index("canonical parser build root is already locked:"),
+        )
         self.assertNotIn("mktemp -d", text)
-        self.assertNotIn("/tmp/alopex-nim-parser-", text)
         self.assertIn(
             'npeg_source_arg="$(to_native_path "${npeg_resolved}")"', text
         )
