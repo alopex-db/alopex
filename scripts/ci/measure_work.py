@@ -22,7 +22,7 @@ def read_scoped_telemetry(path, identity):
 
 def attach_usage(record, usage):
     values = {}
-    for field in ("tokens", "cost"):
+    for field in ("tokens", "cost", "unpriced_tokens"):
         value = usage.get(field)
         if value is not None:
             if type(value) not in (int, float) or not 0 <= value < float("inf"):
@@ -32,6 +32,20 @@ def attach_usage(record, usage):
         if not re.fullmatch(r"[A-Z]{3}", str(usage.get("currency", ""))):
             raise ValueError("Cost requires an ISO currency code")
         values["currency"] = usage["currency"]
+    if usage.get("cost_basis") is not None:
+        if usage["cost_basis"] not in ("api_estimate", "reported"):
+            raise ValueError("Invalid cost_basis")
+        values["cost_basis"] = usage["cost_basis"]
+    if usage.get("unpriced_ratio") is not None:
+        ratio = usage["unpriced_ratio"]
+        if type(ratio) not in (int, float) or not 0 <= ratio <= 1:
+            raise ValueError("Invalid unpriced_ratio")
+        values["unpriced_ratio"] = ratio
+    for field in ("priced_turns", "unpriced_turns"):
+        if usage.get(field) is not None:
+            if type(usage[field]) is not int or usage[field] < 0:
+                raise ValueError("Invalid " + field)
+            values[field] = usage[field]
     record.update(values)
 
 
@@ -60,6 +74,16 @@ def main():
                         help="Local telemetry JSON scoped to work_id, attempt_id and agent_id")
     parser.add_argument("--events-json", default=os.environ.get("ALOPEX_WORK_EVENTS_JSON"),
                         help="Local intervention events scoped to the same work attempt")
+    parser.add_argument("--t3-userdata-dir", default=os.environ.get("ALOPEX_T3_USERDATA_DIR"),
+                        help="Optional T3 userdata directory for API-estimate usage extraction")
+    parser.add_argument("--t3-session-id", default=os.environ.get("ALOPEX_T3_SESSION_ID"),
+                        help="Explicit T3 session ID scoped to this attempt")
+    parser.add_argument("--t3-provider", default=os.environ.get("ALOPEX_T3_PROVIDER"),
+                        help="Explicit T3 provider name for time-bounded usage extraction")
+    parser.add_argument("--custom-rates", default=os.environ.get("ALOPEX_T3_CUSTOM_RATES"),
+                        help="Optional JSON file with custom USD per 1M token model rates")
+    parser.add_argument("--no-interventions", action="store_true",
+                        help="Explicitly record zero observed interventions for this attempt")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -89,6 +113,25 @@ def main():
             reason = ("file_unavailable" if isinstance(error, OSError) else
                       "invalid_or_mismatched_record")
             print(f"{label} telemetry: {reason}", file=sys.stderr)
+    if not args.usage_json and (args.t3_session_id or args.t3_provider):
+        try:
+            from t3_usage_telemetry import export_scoped_usage, locate_t3_userdata
+            t3_usage = export_scoped_usage(
+                userdata_dir=locate_t3_userdata(args.t3_userdata_dir),
+                work_id=args.work_id,
+                attempt_id=args.attempt_id,
+                agent_id=args.agent_id,
+                session_id=args.t3_session_id,
+                provider=args.t3_provider,
+                started_at=record["started_at"],
+                ended_at=record["ended_at"],
+                custom_rates_path=args.custom_rates,
+            )
+            attach_usage(record, t3_usage)
+        except (OSError, ValueError, TypeError):
+            print("t3 usage telemetry: unavailable_or_invalid", file=sys.stderr)
+    if args.no_interventions and "interventions" not in record:
+        record["interventions"] = []
     # Publish a complete file only after all measurements have been processed.
     output = Path(args.output)
     temporary = output.with_name(output.name + ".tmp")

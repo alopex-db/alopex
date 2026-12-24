@@ -22,7 +22,8 @@ def merge_measurement(record, measurement):
         raise ValueError("Measurement identity does not match work attempt")
     result = dict(record)
     for key in ("started_at", "ended_at", "elapsed_seconds", "tokens", "cost",
-                "currency", "interventions"):
+                "currency", "cost_basis", "unpriced_ratio", "unpriced_tokens",
+                "priced_turns", "unpriced_turns", "interventions", "commit_shas"):
         if key in measurement:
             result[key] = measurement[key]
     return result

@@ -6,7 +6,9 @@ import sys
 BLOCK = re.compile(r"```flow-work-evidence\s*\n(.*?)\n```", re.S)
 FIELDS = ("work_id", "attempt_id", "agent_id", "kind", "difficulty", "risk", "started_at",
           "ended_at", "acceptance_conditions", "acceptance_result", "review_rounds",
-          "interventions", "tokens", "cost", "currency", "elapsed_seconds", "followup", "attempt_index")
+          "interventions", "tokens", "cost", "currency", "cost_basis", "unpriced_ratio",
+          "unpriced_tokens", "priced_turns", "unpriced_turns", "elapsed_seconds",
+          "followup", "attempt_index", "commit_shas")
 
 
 def extract(body, number, sha):
@@ -46,6 +48,24 @@ def extract(body, number, sha):
                 raise ValueError("Invalid intervention weight")
     if row.get("cost") is not None and not row.get("currency"):
         raise ValueError("Cost requires currency")
+    if row.get("cost_basis") is not None and row["cost_basis"] not in ("api_estimate", "reported"):
+        raise ValueError("Invalid cost_basis")
+    if row.get("unpriced_ratio") is not None and (
+            type(row["unpriced_ratio"]) not in (int, float) or not math.isfinite(row["unpriced_ratio"])
+            or not 0 <= row["unpriced_ratio"] <= 1):
+        raise ValueError("Invalid unpriced_ratio")
+    if row.get("unpriced_tokens") is not None and (
+            type(row["unpriced_tokens"]) not in (int, float) or not math.isfinite(row["unpriced_tokens"])
+            or row["unpriced_tokens"] < 0):
+        raise ValueError("Invalid unpriced_tokens")
+    for field in ("priced_turns", "unpriced_turns"):
+        if row.get(field) is not None and (type(row[field]) is not int or row[field] < 0):
+            raise ValueError("Invalid " + field)
+    if row.get("commit_shas") is not None:
+        if not isinstance(row["commit_shas"], list) or any(
+                not isinstance(sha_val, str) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", sha_val)
+                for sha_val in row["commit_shas"]):
+            raise ValueError("Invalid commit_shas")
     if row.get("attempt_index") is not None and (type(row["attempt_index"]) is not int or row["attempt_index"] < 1):
         raise ValueError("Invalid attempt index")
     result = {**{k: row[k] for k in FIELDS if k in row}, "pr": number, "sha": sha}
