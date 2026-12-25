@@ -8,11 +8,21 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 
 
 URL = "https://nim-lang.org/download/nim-2.2.10_x64.zip"
+# The same archive is published as an asset of the nim-lang/nightlies release,
+# so a nim-lang.org outage must not stop the job. The pinned digest below still
+# decides whether the bytes are accepted, whichever source served them.
+MIRROR_URL = (
+    "https://github.com/nim-lang/nightlies/releases/download/"
+    "2026-04-24-version-2-2-bfeb3146d1638b39f69007a4ae5a23e23ae4e5ef/"
+    "nim-2.2.10-windows_x64.zip"
+)
+MIRROR_ASSET_HOSTS = frozenset({"release-assets.githubusercontent.com", "objects.githubusercontent.com"})
 SHA256 = "fe0686a9b298e5b13d0a983df37e002a8c6320f8b16cc45a51d15cf4046a109f"
 MAX_DOWNLOAD = 40_000_000
 MAX_MEMBER = 128_000_000
@@ -25,12 +35,13 @@ class BootstrapError(Exception):
     pass
 
 
-def download(archive: Path) -> None:
+def _fetch(url: str, archive: Path, allowed_hosts: frozenset[str]) -> None:
     digest = hashlib.sha256()
     size = 0
-    request = urllib.request.Request(URL, headers={"User-Agent": "alopex-windows-nim-bootstrap/1.0"})
+    request = urllib.request.Request(url, headers={"User-Agent": "alopex-windows-nim-bootstrap/1.0"})
     with urllib.request.urlopen(request, timeout=60) as response, archive.open("xb") as output:
-        if response.geturl() != URL:
+        final = urllib.parse.urlsplit(response.geturl())
+        if response.geturl() != url and (final.scheme != "https" or final.hostname not in allowed_hosts):
             raise BootstrapError("unexpected Nim archive URL")
         while chunk := response.read(1024 * 1024):
             size += len(chunk)
@@ -40,6 +51,19 @@ def download(archive: Path) -> None:
             output.write(chunk)
     if digest.hexdigest() != SHA256:
         raise BootstrapError("Nim archive SHA-256 mismatch")
+
+
+def download(archive: Path) -> None:
+    """Fetch the pinned archive, preferring the GitHub release over the origin."""
+    failure: Exception | None = None
+    for url, hosts in ((MIRROR_URL, MIRROR_ASSET_HOSTS), (URL, frozenset())):
+        try:
+            _fetch(url, archive, hosts)
+            return
+        except (BootstrapError, OSError) as error:
+            failure = error
+            archive.unlink(missing_ok=True)
+    raise BootstrapError("no source served the pinned Nim archive") from failure
 
 
 def _parts(info: zipfile.ZipInfo) -> tuple[str, ...]:

@@ -371,9 +371,12 @@ build_host() (
   fi
 
   # Nim derives private RTTI identities from dependency source paths. A random
-  # build root therefore changes otherwise identical native bytes. Use one
-  # target-qualified canonical path, with an atomic lock, and remove only paths
-  # created by this invocation.
+  # build root therefore changes otherwise identical native bytes. Keep one
+  # host-wide path so Linux builds match (issue #179). The tree is not a
+  # cache: this invocation removes only the root and lock it created. Two
+  # runners share the path safely by waiting on the exclusive lock. A waiter
+  # does not delete the holder's tree.
+  PARSER_LOCK_WAIT_SECONDS=900
   build_root="/tmp/alopex-nim-parser-v${REQUIRED_ALOPEX_VERSION}-contract-${REQUIRED_CONTRACT_VERSION}-${HOST_TARGET}"
   build_lock="${build_root}.lock"
   # Called indirectly by the EXIT trap below.
@@ -426,15 +429,20 @@ build_host() (
     exit "${cleanup_status}"
   }
 
-  if [[ "${RUNNER_IS_WINDOWS}" == "1" ]]; then
-    if ! mkdir "${build_lock}" 2>/dev/null; then
+  local waited=0
+  while true; do
+    if [[ "${RUNNER_IS_WINDOWS}" == "1" ]]; then
+      mkdir "${build_lock}" 2>/dev/null && break
+    elif mkdir -m 700 "${build_lock}" 2>/dev/null; then
+      break
+    fi
+    if [[ "${waited}" -ge "${PARSER_LOCK_WAIT_SECONDS}" ]]; then
       echo "canonical parser build root is already locked: ${build_lock}" >&2
       exit 2
     fi
-  elif ! mkdir -m 700 "${build_lock}" 2>/dev/null; then
-    echo "canonical parser build root is already locked: ${build_lock}" >&2
-    exit 2
-  fi
+    sleep 1
+    waited=$((waited + 1))
+  done
   build_lock_created=1
   trap cleanup_host_build EXIT
   if [[ -e "${build_root}" ]]; then

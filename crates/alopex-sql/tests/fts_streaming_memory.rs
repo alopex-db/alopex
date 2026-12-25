@@ -1231,18 +1231,37 @@ fn check_denial_and_limit(sql: &str, expected: SqlValue) {
             exec.set_memory_policy(Some(
                 MemoryPolicy::new(Some(16384), policy).with_metrics(sink.clone()),
             ));
-            let query_term_bytes = if sql.contains(" @@ ") { 2 } else { 7 };
-            let requested = query_term_bytes
-                + 96
-                + 8192
-                + 4096 * (56 + 1)
-                + if indexed { 89 + 32 + 8 } else { 0 };
-            let err = run(&mut exec, &catalog, sql).unwrap_err();
-            assert!(
-                matches!(err, ExecutorError::ResourceExhausted { ref message } if message == &format!("query memory limit exceeded: {requested} bytes (limit 16384)")),
-                "{err:?}"
-            );
-            assert_eq!(sink.0.lock().unwrap().last().unwrap().2, 0);
+            let exact_index_row = indexed && !sql.contains(" @@ ");
+            if exact_index_row {
+                // The posting list is the match set, so the 4096-token document
+                // is not decoded. Ample budget keeps one 256-id batch:
+                // query 7 + cursor 72+16+term1 + batch 2048 + candidate 8
+                // + identity row 5*48 + Row 32.
+                let peak = 7 + 72 + 16 + 1 + 256 * 8 + 8 + 5 * 48 + 32;
+                let result = run(&mut exec, &catalog, sql).unwrap().unwrap();
+                assert_eq!(
+                    result.rows,
+                    vec![vec![SqlValue::BigInt(1)], vec![SqlValue::BigInt(2)]]
+                );
+                let events = sink.0.lock().unwrap();
+                assert_eq!(events.iter().map(|event| event.3).max(), Some(peak));
+                assert!(events.iter().all(|event| event.2 < 8192));
+                assert_eq!(events.last().unwrap().2, 0);
+            } else {
+                let query_term_bytes = if sql.contains(" @@ ") { 2 } else { 7 };
+                let requested = query_term_bytes
+                    + 96
+                    + 8192
+                    + 4096 * (56 + 1)
+                    + if indexed { 89 + 32 + 8 } else { 0 };
+                let err = run(&mut exec, &catalog, sql);
+                assert!(
+                    matches!(err, Err(ExecutorError::ResourceExhausted { ref message }) if message == &format!("query memory limit exceeded: {requested} bytes (limit 16384)")),
+                    "indexed={indexed} requested={requested} err={err:?} events={:?}",
+                    sink.0.lock().unwrap()
+                );
+                assert_eq!(sink.0.lock().unwrap().last().unwrap().2, 0);
+            }
             sink.0.lock().unwrap().clear();
             assert_eq!(
                 run(&mut exec, &catalog, &format!("{sql} LIMIT 1"))
@@ -1264,6 +1283,10 @@ fn literal_fts_source_scan_posting_sql_boundaries() {
         "SELECT row_id FROM FTS_SEARCH('docs','body','token')",
         SqlValue::BigInt(1),
         373 + 11 - 32,
+        // Indexed exact row_id keeps the posting batch beside the identity row.
+        // query 11 + cursor 72+16+term5 + batch 34*8 + candidate 8
+        // + five slots 5*48 + one Row 32 = 656.
+        Some(11 + 72 + 16 + 5 + 34 * 8 + 8 + 5 * 48 + 32),
     );
 }
 
@@ -1389,6 +1412,7 @@ fn literal_headline_source() {
         "SELECT headline FROM FTS_SEARCH('docs','body','token')",
         SqlValue::Text("<b>token</b>".into()),
         385 + 11 - 32,
+        None,
     );
 }
 
@@ -1398,10 +1422,16 @@ fn literal_builtin_predicate_scan_posting_sql_boundaries() {
         "SELECT id FROM docs WHERE TO_TSVECTOR(body) @@ TO_TSQUERY('token')",
         SqlValue::Integer(1),
         162 + 5 + 5,
+        None,
     );
 }
 
-fn check_literal_source_boundaries(sql: &str, expected: SqlValue, scan_peak: u64) {
+fn check_literal_source_boundaries(
+    sql: &str,
+    expected: SqlValue,
+    scan_peak: u64,
+    indexed_fixed_point: Option<u64>,
+) {
     // Decoded slots 2*48 + document5 = 101. Token56 + text5 = 61.
     // Output slots 5*48 + Row32 = 272, live alongside the decoded row.
     // Indexed owner adds cursor72 + heap16 + term5 + bridge capacity32 + candidate8.
@@ -1429,7 +1459,11 @@ fn check_literal_source_boundaries(sql: &str, expected: SqlValue, scan_peak: u64
                 directory: spill_dir.path().to_path_buf(),
             },
         ] {
-            let minimum = scan_peak + if indexed { 133 } else { 0 };
+            let minimum = if indexed {
+                indexed_fixed_point.unwrap_or(scan_peak + 133)
+            } else {
+                scan_peak
+            };
             for limit in [
                 Some(0),
                 Some(minimum - 1),
@@ -1455,7 +1489,8 @@ fn check_literal_source_boundaries(sql: &str, expected: SqlValue, scan_peak: u64
                         minimum
                     };
                     assert!(
-                        matches!(result, Err(ExecutorError::ResourceExhausted { message }) if message == format!("query memory limit exceeded: {requested} bytes (limit {})", limit.unwrap()))
+                        matches!(result, Err(ExecutorError::ResourceExhausted { ref message }) if message == &format!("query memory limit exceeded: {requested} bytes (limit {})", limit.unwrap())),
+                        "sql={sql} indexed={indexed} limit={limit:?} minimum={minimum} requested={requested} result={result:?}"
                     );
                 } else {
                     assert_eq!(result.unwrap().unwrap().rows, vec![vec![expected.clone()]]);
@@ -2099,15 +2134,21 @@ fn fts_projected_decoder_skips_unused_text_and_blob() {
             },
         ] {
             let sql = "SELECT row_id FROM FTS_SEARCH('docs','body','token')";
-            // Four ordinal slots, five document bytes, eleven query bytes,
-            // five output slots. The index also owns 133 bytes of posting state.
-            let peak = 4 * 48 + 5 + 11 + 5 * 48 + if indexed { 133 } else { 0 };
+            // Scan still decodes four slots, five document bytes, eleven query
+            // bytes, and five output slots. An exact index does not decode the
+            // unused payload; its fixed point is the same 656-byte identity row.
+            let peak = if indexed {
+                11 + 72 + 16 + 5 + 34 * 8 + 8 + 5 * 48 + 32
+            } else {
+                4 * 48 + 5 + 11 + 5 * 48
+            };
             for limit in [peak - 1, peak] {
                 let rows = evaluate(sql, limit, policy.clone());
                 if limit < peak {
                     assert!(
-                        matches!(rows, Err(ExecutorError::ResourceExhausted { message })
-                        if message == format!("query memory limit exceeded: {peak} bytes (limit {limit})"))
+                        matches!(rows, Err(ExecutorError::ResourceExhausted { ref message })
+                        if message == &format!("query memory limit exceeded: {peak} bytes (limit {limit})")),
+                        "indexed={indexed} limit={limit} peak={peak} rows={rows:?}"
                     );
                 } else {
                     assert_eq!(rows.unwrap().len(), 2);
