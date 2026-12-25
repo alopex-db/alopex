@@ -49,9 +49,10 @@ pub use change_journal::{
     RangeChangePayload, RangeChangeRecord,
 };
 pub use owned::{
-    OwnedKVScan, OwnedKVStore, OwnedKVTransaction, OwnedKVTransactionAdapter, OwnedReadLease,
-    OwnedReadOptions, OwnedReadSession, OwnedReadSessionApi, OwnedSessionFactory,
-    OwnedTransactionLease, OwnedTransactionSession, OwnedTransactionSessionApi,
+    visit_batch_by_entry, OwnedKVScan, OwnedKVStore, OwnedKVTransaction, OwnedKVTransactionAdapter,
+    OwnedReadLease, OwnedReadOptions, OwnedReadSession, OwnedReadSessionApi, OwnedSessionFactory,
+    OwnedTransactionLease, OwnedTransactionSession, OwnedTransactionSessionApi, ScanBatchEnd,
+    ScanBatchVisitor,
 };
 pub use read_at::{ReadAtCapability, ReadAtError, ReadAtPoint, ReadAtResult};
 pub use search::{

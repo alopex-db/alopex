@@ -31,10 +31,55 @@ pub trait OwnedKVScan: Send {
             .map(|entry| entry.map(|(key, value)| (key, Some(value))))
     }
 
+    /// Lend up to `max_entries` consecutive live entries to `visitor` without allocating owned
+    /// copies, then report whether the cursor can still produce entries.
+    ///
+    /// The visitor may stop the batch early by returning [`std::ops::ControlFlow::Break`]. The
+    /// entry that made it stop has been consumed. A backend may hold storage guards for the
+    /// whole batch, so the visitor must not re-enter storage. The default implementation
+    /// advances one owned entry at a time and therefore preserves every backend's `next_entry`
+    /// semantics.
+    fn visit_batch(
+        &mut self,
+        max_entries: usize,
+        visitor: &mut ScanBatchVisitor<'_>,
+    ) -> Result<ScanBatchEnd> {
+        visit_batch_by_entry(self, max_entries, visitor)
+    }
+
     /// Release backend cursor resources.  Repeated calls must be harmless.
     fn close(&mut self) -> Result<()> {
         Ok(())
     }
+}
+
+/// Callback lent one live key/value pair by [`OwnedKVScan::visit_batch`].
+pub type ScanBatchVisitor<'a> = dyn FnMut(&[u8], &[u8]) -> std::ops::ControlFlow<()> + 'a;
+
+/// Whether a cursor batch reached the end of the scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanBatchEnd {
+    /// The cursor may yield more entries.
+    More,
+    /// The cursor reached its normal end and has released its backend resources.
+    Exhausted,
+}
+
+/// Reference batch semantics: advance with `next_entry` and lend each owned pair.
+pub fn visit_batch_by_entry<S: OwnedKVScan + ?Sized>(
+    scan: &mut S,
+    max_entries: usize,
+    visitor: &mut ScanBatchVisitor<'_>,
+) -> Result<ScanBatchEnd> {
+    for _ in 0..max_entries {
+        let Some((key, value)) = scan.next_entry()? else {
+            return Ok(ScanBatchEnd::Exhausted);
+        };
+        if visitor(&key, &value).is_break() {
+            return Ok(ScanBatchEnd::More);
+        }
+    }
+    Ok(ScanBatchEnd::More)
 }
 
 /// A transaction that owns its backend state instead of borrowing a [`crate::kv::KVStore`].

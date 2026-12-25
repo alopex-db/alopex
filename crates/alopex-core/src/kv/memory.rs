@@ -4,7 +4,10 @@
 use crate::error::{Error, Result};
 #[cfg(feature = "test-hooks")]
 use crate::kv::hooks::{CrashOperation, CrashSimulator, CrashTiming, IoHooks};
-use crate::kv::{KVStore, KVTransaction, OwnedKVScan, OwnedKVStore, OwnedKVTransaction};
+use crate::kv::{
+    visit_batch_by_entry, KVStore, KVTransaction, OwnedKVScan, OwnedKVStore, OwnedKVTransaction,
+    ScanBatchEnd, ScanBatchVisitor,
+};
 use crate::log::wal::{WalReader, WalRecord, WalWriter};
 use crate::storage::flush::write_empty_vector_segment;
 use crate::storage::sstable::{SstableReader, SstableWriter};
@@ -1943,6 +1946,98 @@ impl OwnedKVScan for OwnedMemoryCursor {
         Ok(Some(next))
     }
 
+    fn visit_batch(
+        &mut self,
+        max_entries: usize,
+        visitor: &mut ScanBatchVisitor<'_>,
+    ) -> Result<ScanBatchEnd> {
+        if self.snapshot.is_none() {
+            return Ok(ScanBatchEnd::Exhausted);
+        }
+        let (start_version, generation, mode, has_writes) = {
+            let transaction = self
+                .transaction
+                .lock()
+                .expect("owned memory transaction mutex poisoned");
+            OwnedMemoryTransaction::ensure_active(&transaction)?;
+            (
+                transaction.start_version,
+                transaction.snapshot.as_ref().unwrap().generation,
+                transaction.mode,
+                !transaction.writes.is_empty(),
+            )
+        };
+        // Pending writes interleave with the snapshot by key; keep their per-entry merge.
+        if has_writes {
+            return visit_batch_by_entry(self, max_entries, visitor);
+        }
+
+        // Read-only scans record nothing, so the batch never copies a key for them.
+        let track_reads = mode != TxnMode::ReadOnly;
+        let mut reads: Vec<(Key, u64)> = Vec::new();
+        let mut visited = 0usize;
+        let mut exhausted = false;
+        {
+            let data = self.manager.state.data.read().unwrap();
+            if generation != self.manager.state.generation.load(Ordering::Acquire) {
+                return Err(Error::TxnClosed);
+            }
+            let lower = match (&self.last_key, &self.start) {
+                (Some(last_key), _) => Excluded(last_key),
+                (None, Some(start)) => Included(start),
+                (None, None) => Unbounded,
+            };
+            let mut last_examined: Option<&Key> = None;
+            let mut entries = data.range::<Key, _>((lower, Unbounded));
+            loop {
+                let Some((key, entry)) = entries.next() else {
+                    exhausted = true;
+                    break;
+                };
+                if !self.key_is_in_scope(key) {
+                    exhausted = true;
+                    break;
+                }
+                last_examined = Some(key);
+                let visible = entry.at(start_version);
+                if track_reads {
+                    // Invisible post-snapshot candidates consume scan work, not the read set.
+                    let version = visible.map_or(entry.current.version, |v| v.version);
+                    if version <= start_version {
+                        reads.push((key.clone(), version));
+                    }
+                }
+                let Some(value) = visible.and_then(|v| v.value.as_ref()) else {
+                    continue;
+                };
+                visited += 1;
+                if visitor(key, value).is_break() || visited >= max_entries {
+                    break;
+                }
+            }
+            if let Some(key) = last_examined {
+                self.last_key = Some(key.clone());
+            }
+        }
+
+        if !reads.is_empty() {
+            let mut transaction = self
+                .transaction
+                .lock()
+                .expect("owned memory transaction mutex poisoned");
+            OwnedMemoryTransaction::ensure_active(&transaction)?;
+            if !transaction.cursor_open {
+                return Err(Error::TxnClosed);
+            }
+            transaction.read_set.extend(reads);
+        }
+        if exhausted {
+            self.finish();
+            return Ok(ScanBatchEnd::Exhausted);
+        }
+        Ok(ScanBatchEnd::More)
+    }
+
     fn close(&mut self) -> Result<()> {
         self.finish();
         Ok(())
@@ -2814,6 +2909,228 @@ mod tests {
         reader_lease
             .finish(crate::txn::OwnedLeaseOutcome::Exhausted)
             .unwrap();
+    }
+
+    /// Drain a cursor with `next_entry`, the reference semantics for every batch.
+    fn drain_by_entry(cursor: &mut dyn OwnedKVScan) -> Vec<(Key, Value)> {
+        let mut out = Vec::new();
+        while let Some(entry) = cursor.next_entry().unwrap() {
+            out.push(entry);
+        }
+        out
+    }
+
+    /// Drain a cursor with `visit_batch`, optionally stopping each batch after `stop_after`
+    /// visited entries to exercise resume-after-break.
+    fn drain_by_batch(
+        cursor: &mut dyn OwnedKVScan,
+        batch: usize,
+        stop_after: Option<usize>,
+    ) -> Vec<(Key, Value)> {
+        let mut out = Vec::new();
+        loop {
+            let mut seen = 0usize;
+            let end = cursor
+                .visit_batch(batch, &mut |k, v| {
+                    out.push((k.to_vec(), v.to_vec()));
+                    seen += 1;
+                    if stop_after.is_some_and(|limit| seen >= limit) {
+                        std::ops::ControlFlow::Break(())
+                    } else {
+                        std::ops::ControlFlow::Continue(())
+                    }
+                })
+                .unwrap();
+            if end == ScanBatchEnd::Exhausted {
+                return out;
+            }
+        }
+    }
+
+    #[test]
+    fn owned_memory_visit_batch_matches_next_entry_across_versions_and_modes() {
+        use crate::kv::OwnedSessionFactory;
+
+        let store = Arc::new(MemoryKV::new());
+        let commit = |ops: &[(&str, Option<&str>)]| {
+            let writer = store
+                .clone()
+                .begin_owned_transaction(TxnMode::ReadWrite)
+                .unwrap();
+            let lease = writer.acquire_lease().unwrap();
+            lease
+                .with_transaction(|transaction| {
+                    for (k, v) in ops {
+                        match v {
+                            Some(v) => transaction.put(key(k), value(v))?,
+                            None => transaction.delete(key(k))?,
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            lease
+                .finish(crate::txn::OwnedLeaseOutcome::Exhausted)
+                .unwrap();
+            writer.commit().unwrap();
+        };
+        let mut seed: Vec<(String, Option<String>)> = (0..40)
+            .map(|i| (format!("p:{i:03}"), Some(format!("v{i}"))))
+            .collect();
+        seed.push(("o:before".into(), Some("outside".into())));
+        seed.push(("q:after".into(), Some("outside".into())));
+        let seed_ops: Vec<(&str, Option<&str>)> = seed
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_deref()))
+            .collect();
+        commit(&seed_ops);
+        // A snapshot taken now must keep seeing the seeded values after later commits.
+        let old = store.clone().begin_owned_read(Default::default()).unwrap();
+        commit(&[
+            ("p:003", None),
+            ("p:010", Some("changed")),
+            ("p:041", Some("late")),
+            ("p:000", None),
+            ("p:039", None),
+        ]);
+        commit(&[("p:003", Some("again")), ("p:020", None)]);
+
+        let scan_all = |session: &crate::kv::OwnedReadSession,
+                        mode: Option<(usize, Option<usize>)>| {
+            let lease = session.acquire_lease().unwrap();
+            let mut cursor = lease
+                .with_transaction(|transaction| transaction.scan_prefix(b"p:"))
+                .unwrap();
+            let out = match mode {
+                None => drain_by_entry(cursor.as_mut()),
+                Some((batch, stop)) => drain_by_batch(cursor.as_mut(), batch, stop),
+            };
+            // Exhaustion is idempotent for both drains.
+            assert_eq!(cursor.next_entry().unwrap(), None);
+            drop(cursor);
+            lease
+                .finish(crate::txn::OwnedLeaseOutcome::Exhausted)
+                .unwrap();
+            out
+        };
+
+        let current = store.clone().begin_owned_read(Default::default()).unwrap();
+        let expected_current = scan_all(&current, None);
+        assert!(expected_current.len() > 30);
+        for (batch, stop) in [
+            (1, None),
+            (2, None),
+            (7, None),
+            (1000, None),
+            (1000, Some(1)),
+            (5, Some(3)),
+        ] {
+            let fresh = store.clone().begin_owned_read(Default::default()).unwrap();
+            assert_eq!(
+                scan_all(&fresh, Some((batch, stop))),
+                expected_current,
+                "current snapshot, batch {batch}, stop {stop:?}"
+            );
+        }
+        // The pre-commit snapshot must not see later versions through either path.
+        let old_entries = {
+            let lease = old.acquire_lease().unwrap();
+            let mut cursor = lease
+                .with_transaction(|transaction| transaction.scan_prefix(b"p:"))
+                .unwrap();
+            let out = drain_by_batch(cursor.as_mut(), 6, None);
+            drop(cursor);
+            lease
+                .finish(crate::txn::OwnedLeaseOutcome::Exhausted)
+                .unwrap();
+            out
+        };
+        assert_eq!(old_entries.len(), 40);
+        assert_eq!(old_entries[3], (key("p:003"), value("v3")));
+        assert_ne!(old_entries, expected_current);
+    }
+
+    #[test]
+    fn owned_memory_visit_batch_tracks_reads_and_merges_pending_writes() {
+        use crate::kv::OwnedSessionFactory;
+
+        for (batched, pending) in [(false, true), (true, true), (false, false), (true, false)] {
+            let store = Arc::new(MemoryKV::new());
+            let seed = store
+                .clone()
+                .begin_owned_transaction(TxnMode::ReadWrite)
+                .unwrap();
+            let lease = seed.acquire_lease().unwrap();
+            lease
+                .with_transaction(|transaction| {
+                    for i in 0..8 {
+                        transaction.put(key(&format!("p:{i}")), value("seed"))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            lease
+                .finish(crate::txn::OwnedLeaseOutcome::Exhausted)
+                .unwrap();
+            seed.commit().unwrap();
+
+            // A read-write scan with a pending write must interleave it by key.
+            let reader = store
+                .clone()
+                .begin_owned_transaction(TxnMode::ReadWrite)
+                .unwrap();
+            let lease = reader.acquire_lease().unwrap();
+            if pending {
+                lease
+                    .with_transaction(|transaction| {
+                        transaction.put(key("p:3x"), value("pending"))?;
+                        transaction.delete(key("p:5"))
+                    })
+                    .unwrap();
+            }
+            let mut cursor = lease
+                .with_transaction(|transaction| transaction.scan_prefix(b"p:"))
+                .unwrap();
+            let entries = if batched {
+                drain_by_batch(cursor.as_mut(), 3, None)
+            } else {
+                drain_by_entry(cursor.as_mut())
+            };
+            let keys: Vec<_> = entries.iter().map(|(k, _)| k.clone()).collect();
+            let expected: &[&str] = if pending {
+                &["p:0", "p:1", "p:2", "p:3", "p:3x", "p:4", "p:6", "p:7"]
+            } else {
+                &["p:0", "p:1", "p:2", "p:3", "p:4", "p:5", "p:6", "p:7"]
+            };
+            assert_eq!(keys, expected.iter().map(|k| key(k)).collect::<Vec<_>>());
+            drop(cursor);
+            if !pending {
+                // A commit needs a write to be validated against the scan's read set.
+                lease
+                    .with_transaction(|transaction| transaction.put(key("z:1"), value("w")))
+                    .unwrap();
+            }
+            lease
+                .finish(crate::txn::OwnedLeaseOutcome::Exhausted)
+                .unwrap();
+            // The scan's read set must make a later conflicting commit fail the same way.
+            let other = store
+                .clone()
+                .begin_owned_transaction(TxnMode::ReadWrite)
+                .unwrap();
+            let other_lease = other.acquire_lease().unwrap();
+            other_lease
+                .with_transaction(|transaction| transaction.put(key("p:1"), value("changed")))
+                .unwrap();
+            other_lease
+                .finish(crate::txn::OwnedLeaseOutcome::Exhausted)
+                .unwrap();
+            other.commit().unwrap();
+            assert!(
+                reader.commit().is_err(),
+                "read set of a scan must conflict (batched: {batched}, pending: {pending})"
+            );
+        }
     }
 
     #[test]
