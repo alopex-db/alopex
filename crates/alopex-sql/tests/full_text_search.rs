@@ -841,3 +841,181 @@ fn independently_built_plugin_uses_sql_analyzer_contract() {
     .rows;
     assert_eq!(rows, vec![vec![SqlValue::Text("'one two':1".into())]]);
 }
+
+fn bigint_cell(
+    executor: &mut Executor<MemoryKV, MemoryCatalog>,
+    catalog: &Arc<RwLock<MemoryCatalog>>,
+    sql: &str,
+) -> i64 {
+    match &run(executor, catalog, sql).unwrap().unwrap().rows[0][0] {
+        SqlValue::BigInt(value) => *value,
+        other => panic!("expected bigint, got {other:?}"),
+    }
+}
+
+#[test]
+fn exact_term_count_keeps_phrase_and_and_filters() {
+    let (mut executor, catalog) = setup();
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO docs VALUES (1, 'red blue'), (2, 'blue red'), (3, 'red'), (4, 'blue'), (5, 'green');
+        CREATE INDEX ix ON docs(body) USING FTS WITH (config = simple)",
+    )
+    .unwrap();
+    assert_eq!(
+        bigint_cell(
+            &mut executor,
+            &catalog,
+            "SELECT COUNT(*) FROM FTS_SEARCH('docs','body','red <-> blue','simple')"
+        ),
+        1
+    );
+    assert_eq!(
+        bigint_cell(
+            &mut executor,
+            &catalog,
+            "SELECT COUNT(*) FROM FTS_SEARCH('docs','body','red & blue','simple')"
+        ),
+        2
+    );
+    assert_eq!(
+        bigint_cell(
+            &mut executor,
+            &catalog,
+            "SELECT COUNT(*) FROM FTS_SEARCH('docs','body','red','simple')"
+        ),
+        3
+    );
+    assert_eq!(
+        bigint_cell(
+            &mut executor,
+            &catalog,
+            "SELECT COUNT(*) FROM FTS_SEARCH('docs','body','red | blue','simple')"
+        ),
+        4
+    );
+    let ranks = run(
+        &mut executor,
+        &catalog,
+        "SELECT rank FROM FTS_SEARCH('docs','body','red','simple')",
+    )
+    .unwrap()
+    .unwrap()
+    .rows;
+    assert_eq!(ranks.len(), 3);
+    assert!(
+        ranks
+            .iter()
+            .all(|row| matches!(row[0], SqlValue::Double(_)))
+    );
+}
+
+#[test]
+fn count_and_row_id_do_not_retokenize_exact_index_hits() {
+    use std::sync::Once;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use alopex_sql::fts::{Token, register_analyzer};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static READY: Once = Once::new();
+
+    fn tokens(_config: &str, text: &str) -> Result<Vec<Token>, String> {
+        if !text.is_empty() {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut found = Vec::new();
+        let mut cursor = 0usize;
+        for (offset, word) in text.split_whitespace().enumerate() {
+            let start = text[cursor..]
+                .find(word)
+                .map(|found_at| cursor + found_at)
+                .unwrap();
+            let end = start + word.len();
+            found.push(Token {
+                text: word.to_string(),
+                position: offset + 1,
+                position_length: 1,
+                start,
+                end,
+            });
+            cursor = end;
+        }
+        Ok(found)
+    }
+
+    READY.call_once(|| {
+        register_analyzer("wordgate", "test-v1", tokens).unwrap();
+    });
+    CALLS.store(0, Ordering::SeqCst);
+    let (mut executor, catalog) = setup();
+    run(
+        &mut executor,
+        &catalog,
+        "CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT);
+        INSERT INTO docs VALUES (1, 'red blue'), (2, 'blue red'), (3, 'red'), (4, 'blue');
+        CREATE INDEX ix ON docs(body) USING FTS WITH (config = wordgate)",
+    )
+    .unwrap();
+    let after_index = CALLS.load(Ordering::SeqCst);
+    assert!(after_index >= 4, "index build did not tokenize documents");
+    assert_eq!(
+        bigint_cell(
+            &mut executor,
+            &catalog,
+            "SELECT COUNT(*) FROM FTS_SEARCH('docs','body','red','wordgate')"
+        ),
+        3
+    );
+    let after_count = CALLS.load(Ordering::SeqCst);
+    assert_eq!(
+        after_count - after_index,
+        1,
+        "COUNT(*) retokenized documents ({after_index} -> {after_count})"
+    );
+    let ids = run(
+        &mut executor,
+        &catalog,
+        "SELECT row_id FROM FTS_SEARCH('docs','body','red','wordgate')",
+    )
+    .unwrap()
+    .unwrap()
+    .rows;
+    assert_eq!(ids.len(), 3);
+    let after_ids = CALLS.load(Ordering::SeqCst);
+    assert_eq!(
+        after_ids - after_count,
+        1,
+        "row_id projection retokenized documents ({after_count} -> {after_ids})"
+    );
+    assert_eq!(
+        bigint_cell(
+            &mut executor,
+            &catalog,
+            "SELECT COUNT(*) FROM FTS_SEARCH('docs','body','red <-> blue','wordgate')"
+        ),
+        1
+    );
+    let before_rank = CALLS.load(Ordering::SeqCst);
+    let ranks = run(
+        &mut executor,
+        &catalog,
+        "SELECT rank FROM FTS_SEARCH('docs','body','red','wordgate')",
+    )
+    .unwrap()
+    .unwrap()
+    .rows;
+    assert_eq!(ranks.len(), 3);
+    assert!(
+        ranks
+            .iter()
+            .all(|row| matches!(row[0], SqlValue::Double(_)))
+    );
+    let after_rank = CALLS.load(Ordering::SeqCst);
+    assert!(
+        after_rank >= before_rank + 4,
+        "rank projection did not rescore documents: before={before_rank} after={after_rank}"
+    );
+}
