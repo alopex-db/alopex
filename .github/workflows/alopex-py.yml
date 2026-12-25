@@ -65,6 +65,7 @@ defaults:
 
 env:
   CARGO_BUILD_JOBS: 2
+  CARGO_HOME: ${{ github.workspace }}/../.alopex-cargo-home
   NIM_SQL_PARSER_DIR: crates/alopex-sql/nim-sql-parser
   ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
   NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
@@ -79,13 +80,35 @@ jobs:
         if: runner.os == 'Linux' && runner.environment == 'self-hosted'
         run: |
           set -eu
-          for tool in cargo rustc python3; do "$tool" --version; done
+          # Rustup proxies normally live in ~/.cargo/bin. A private CARGO_HOME
+          # does not contain them. rust-cache can remove the shared proxy
+          # while restoring ~/.cargo/bin. When both proxies are absent, skip
+          # cargo here and let dtolnay/rust-toolchain install into CARGO_HOME.
+          if [[ -x "${HOME}/.cargo/bin/cargo" ]]; then
+            echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="${HOME}/.cargo/bin:${PATH}"
+          elif [[ -x "${CARGO_HOME}/bin/cargo" ]]; then
+            echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
+            export PATH="${CARGO_HOME}/bin:${PATH}"
+          else
+            echo "rustup cargo proxy is missing: ${HOME}/.cargo/bin/cargo" >&2
+            echo "rust-toolchain will install cargo into the private CARGO_HOME" >&2
+          fi
+          if [[ -x "${HOME}/.cargo/bin/cargo" || -x "${CARGO_HOME}/bin/cargo" ]]; then
+            for tool in cargo rustc python3; do "$tool" --version; done
+          else
+            python3 --version
+          fi
           if command -v nim >/dev/null; then nim --version; fi
           available=$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')
           test "$available" -ge 33554432
           echo "Linux build storage admission passed"
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -135,6 +158,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Setup Rust
         if: ${{ !env.ACT || (matrix.os == 'ubuntu-latest' && matrix.python == '3.11') }}
         uses: dtolnay/rust-toolchain@stable
@@ -479,6 +506,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Setup virtualenv
@@ -571,6 +602,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Setup virtualenv
@@ -629,6 +664,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Install mypy
         run: |
           if [[ -n "${ACT:-}" ]]; then

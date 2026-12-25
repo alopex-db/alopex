@@ -1019,6 +1019,11 @@ print(matches[0])
             'contract-${REQUIRED_CONTRACT_VERSION}-${HOST_TARGET}"',
             text,
         )
+        self.assertIn("PARSER_LOCK_WAIT_SECONDS=900", text)
+        self.assertLess(
+            text.index("PARSER_LOCK_WAIT_SECONDS=900"),
+            text.index("canonical parser build root is already locked:"),
+        )
         self.assertNotIn("mktemp -d", text)
         self.assertIn(
             'npeg_source_arg="$(to_native_path "${npeg_resolved}")"', text
