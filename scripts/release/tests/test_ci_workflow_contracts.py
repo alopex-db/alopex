@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
 import shlex
 import json
 import subprocess
@@ -704,8 +705,25 @@ class CiWorkflowContractTests(unittest.TestCase):
                 )
         compatibility = self.workflow("compatibility.yml")
         self.assertIn('mkdir -p "${CARGO_HOME}/bin"', compatibility)
-        self.assertIn('echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"', compatibility)
-        self.assertIn("TMPDIR: ${{ env.CARGO_HOME }}/bin", compatibility)
+        self.assertIn('echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"', compatibility)
+        self.assertIn(
+            "path: ${{ github.workspace }}/../.alopex-cargo-home/registry",
+            compatibility,
+        )
+        self.assertIn(
+            "path: ${{ github.workspace }}/../.alopex-cargo-home/git",
+            compatibility,
+        )
+        self.assertIn("compat-registry-v2-", compatibility)
+        self.assertIn("compat-git-v2-", compatibility)
+        self.assertNotIn("path: ~/.cargo/registry", compatibility)
+        self.assertNotIn("path: ~/.cargo/git", compatibility)
+        self.assertNotIn("jetli/wasm-pack-action", compatibility)
+        self.assertNotIn('echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"', compatibility)
+        self.assertIn(
+            "c09f971ecaed9a2efc80fdcea7a00ef6b53c7fadc8c57d1f61b53a6aa66b668a",
+            compatibility,
+        )
         proxy_path = 'echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"'
         proxy_export = 'export PATH="${HOME}/.cargo/bin:${PATH}"'
         private_path = 'echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"'
@@ -731,6 +749,83 @@ class CiWorkflowContractTests(unittest.TestCase):
                 )
                 self.assertIn(fallback, workflow)
                 self.assertNotIn("exit 127", workflow)
+
+    def test_self_hosted_jobs_select_private_rustup_and_pip_homes(self) -> None:
+        script = REPOSITORY_ROOT / "scripts/ci/select-runner-homes.sh"
+        source = script.read_text(encoding="utf-8")
+        self.assertIn('rustup_home="${parent}/.alopex-rustup-home"', source)
+        self.assertIn('pip_cache="${parent}/.alopex-pip-cache"', source)
+        self.assertNotRegex(source, r"(?m)^(?:export )?HOME=")
+        self.assertNotIn("nim-sql-parser", source)
+        marker = "bash scripts/ci/select-runner-homes.sh"
+        for name in ("ci.yml", "alopex-py.yml", "alopex-cli.yml", "compatibility.yml"):
+            workflow = self.workflow(name)
+            self.assertIn(marker, workflow)
+            lines = workflow.splitlines()
+            starts = [
+                index for index, line in enumerate(lines)
+                if re.match(r"^  [A-Za-z0-9_-]+:\s*$", line)
+            ]
+            ranges = list(zip(starts, starts[1:] + [len(lines)]))
+            for start, end in ranges:
+                job = lines[start:end]
+                uses_tool = [
+                    offset for offset, line in enumerate(job)
+                    if "dtolnay/rust-toolchain@" in line or "pip install" in line
+                ]
+                if not uses_tool:
+                    continue
+                selectors = [
+                    offset for offset, line in enumerate(job) if marker in line
+                ]
+                self.assertTrue(selectors, lines[start].strip())
+                self.assertLess(min(selectors), min(uses_tool), lines[start].strip())
+                self.assertTrue(
+                    any("actions/checkout@" in line for line in job[:min(selectors)]),
+                    lines[start].strip(),
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "work" / "alopex" / "alopex"
+            workspace.mkdir(parents=True)
+            env_file = root / "github.env"
+            env_file.write_text("", encoding="utf-8")
+            base_env = {
+                "PATH": os.environ["PATH"],
+                "GITHUB_WORKSPACE": str(workspace),
+                "GITHUB_ENV": str(env_file),
+            }
+            hosted = subprocess.run(
+                ["bash", str(script)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env={**base_env, "RUNNER_ENVIRONMENT": "github-hosted"},
+            )
+            self.assertEqual(hosted.returncode, 0, hosted.stderr)
+            self.assertEqual(env_file.read_text(encoding="utf-8"), "")
+            isolated = subprocess.run(
+                ["bash", str(script)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env={**base_env, "RUNNER_ENVIRONMENT": "self-hosted"},
+            )
+            self.assertEqual(isolated.returncode, 0, isolated.stderr)
+            recorded = env_file.read_text(encoding="utf-8")
+            parent = workspace.parent
+            self.assertIn(f"RUSTUP_HOME={parent / '.alopex-rustup-home'}\n", recorded)
+            self.assertIn(f"PIP_CACHE_DIR={parent / '.alopex-pip-cache'}\n", recorded)
+            self.assertTrue((parent / ".alopex-rustup-home").is_dir())
+            self.assertTrue((parent / ".alopex-pip-cache").is_dir())
+            refused = subprocess.run(
+                ["bash", str(script)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env={"PATH": os.environ["PATH"], "RUNNER_ENVIRONMENT": "self-hosted"},
+            )
+            self.assertNotEqual(refused.returncode, 0)
 
 
 if __name__ == "__main__":

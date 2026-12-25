@@ -183,6 +183,10 @@ jobs:
       ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -222,6 +226,10 @@ jobs:
       NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
     steps:
       - uses: actions/checkout@v4
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@1.90.0
         with:
           components: clippy
@@ -244,6 +252,10 @@ jobs:
       NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
     steps:
       - uses: actions/checkout@v4
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@beta
         with:
           components: clippy
@@ -294,6 +306,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Setup Python venv
         shell: bash
         run: |
@@ -422,6 +438,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Setup Python venv
         shell: bash
         run: |
@@ -519,6 +539,10 @@ jobs:
             --hide-inclusion-graph
             --deny unmatched-skip
             --deny unnecessary-skip
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@1.90.0
       - name: Verify the standalone stress dependency locks
         run: |
@@ -569,6 +593,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         if: runner.environment != 'self-hosted' && runner.os != 'Windows'
@@ -681,6 +709,10 @@ jobs:
           echo "PYO3_PYTHON=$VENV_PY" >> "$GITHUB_ENV"
           echo "PYTHON_SYS_EXECUTABLE=$VENV_PY" >> "$GITHUB_ENV"
           echo "ALOPEX_PYTHON=$VENV_PY" >> "$GITHUB_ENV"
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Check KV functional scenarios

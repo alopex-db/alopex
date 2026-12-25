@@ -105,6 +105,10 @@ jobs:
           echo "Linux build storage admission passed"
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -154,6 +158,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Setup Rust
         if: ${{ !env.ACT || (matrix.os == 'ubuntu-latest' && matrix.python == '3.11') }}
         uses: dtolnay/rust-toolchain@stable
@@ -498,6 +506,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Setup virtualenv
@@ -590,6 +602,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Setup virtualenv
@@ -648,6 +664,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Install mypy
         run: |
           if [[ -n "${ACT:-}" ]]; then

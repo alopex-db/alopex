@@ -176,6 +176,10 @@ jobs:
           python-version: '3.11'
       - name: Admit bounded hosted pilot and record source
         run: python scripts/compatibility/windows_overflow_public.py prepare
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@1.96.0
         timeout-minutes: 5
       - name: Prepare exact Nim parser toolchain
@@ -270,6 +274,10 @@ jobs:
         env:
           ALOPEX_PILOT_ADMISSION_PATH: ${{ runner.temp }}/alopex-pilot-admission.json
         run: python scripts/compatibility/windows_overflow_public.py prepare
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@1.96.0
         timeout-minutes: 5
       - name: Prepare exact Nim parser toolchain
@@ -330,6 +338,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -388,6 +400,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Set up Python venv
         shell: bash
         run: |
@@ -464,6 +480,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -472,14 +492,14 @@ jobs:
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-compat-registry-${{ hashFiles('**/Cargo.lock') }}
+          path: ${{ github.workspace }}/../.alopex-cargo-home/registry
+          key: ${{ runner.os }}-compat-registry-v2-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache cargo index
         uses: actions/cache@v4
         with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-compat-git-${{ hashFiles('**/Cargo.lock') }}
+          path: ${{ github.workspace }}/../.alopex-cargo-home/git
+          key: ${{ runner.os }}-compat-git-v2-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache target directory
         uses: actions/cache@v4
@@ -528,6 +548,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
@@ -538,21 +562,22 @@ jobs:
         with:
           node-version: 20
 
-      - name: Prepare private cargo home
-        run: mkdir -p "${CARGO_HOME}/bin"
-
-      - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@v0.4.0
-        env:
-          # jetli/wasm-pack-action still copies the binary into ~/.cargo/bin.
-          # Extract on the private cargo home, which is the same mount as that
-          # directory. /tmp can be a different mount.
-          TMPDIR: ${{ env.CARGO_HOME }}/bin
-        with:
-          version: v0.15.0
-
-      - name: Ensure wasm-pack in PATH
-        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install wasm-pack into the private cargo home
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=0.15.0
+          archive="wasm-pack-v${version}-x86_64-unknown-linux-musl.tar.gz"
+          url="https://github.com/rustwasm/wasm-pack/releases/download/v${version}/${archive}"
+          sha256=c09f971ecaed9a2efc80fdcea7a00ef6b53c7fadc8c57d1f61b53a6aa66b668a
+          mkdir -p "${CARGO_HOME}/bin"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          curl --proto '=https' --tlsv1.2 --retry 5 --retry-connrefused --location --silent --show-error --fail "$url" -o "$work/$archive"
+          echo "${sha256}  $work/$archive" | sha256sum -c -
+          tar -xzf "$work/$archive" -C "$work"
+          install -m 755 "$work/wasm-pack-v${version}-x86_64-unknown-linux-musl/wasm-pack" "${CARGO_HOME}/bin/wasm-pack"
+          echo "${CARGO_HOME}/bin" >> "$GITHUB_PATH"
 
       - name: Run wasm compatibility tests
         env:

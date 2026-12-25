@@ -86,6 +86,10 @@ jobs:
           test "$available" -ge 33554432
           echo "Linux build storage admission passed"
       - uses: actions/checkout@v4
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -135,6 +139,10 @@ jobs:
       - name: Prepare isolated macOS job directories
         if: runner.os == 'macOS' && runner.environment == 'self-hosted'
         run: bash scripts/ci/prepare-ci-macos.sh
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
@@ -294,6 +302,10 @@ jobs:
       LD_LIBRARY_PATH: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
     steps:
       - uses: actions/checkout@v4
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -328,6 +340,10 @@ jobs:
       LD_LIBRARY_PATH: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
     steps:
       - uses: actions/checkout@v4
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -406,6 +422,10 @@ jobs:
       LD_LIBRARY_PATH: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
     steps:
       - uses: actions/checkout@v4
+      - name: Use this runner's rustup and pip homes
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: bash scripts/ci/select-runner-homes.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
