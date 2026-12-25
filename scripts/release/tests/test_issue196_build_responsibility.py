@@ -76,7 +76,13 @@ class BuildResponsibilityContractTests(unittest.TestCase):
         self.assertIn("sha256sum -c SHA256SUMS", compatibility)
         self.assertNotIn("actions/download-artifact@", compatibility)
         self.assertNotIn("actions/cache@v3", compatibility)
-        self.assertIn("version: v0.15.0", compatibility)
+        self.assertIn("version=0.15.0", compatibility)
+        self.assertIn(
+            "sha256=c09f971ecaed9a2efc80fdcea7a00ef6b53c7fadc8c57d1f61b53a6aa66b668a",
+            compatibility,
+        )
+        self.assertNotIn("version: v0.15.0", compatibility)
+        self.assertNotIn("jetli/wasm-pack-action", compatibility)
         self.assertNotIn("version: latest", compatibility)
         self.assertIn(
             "CARGO_TARGET_DIR: ${{ github.workspace }}/target/historical-${{ matrix.gate }}",
