@@ -5,6 +5,7 @@ readonly required_nim_version='2.2.10'
 readonly required_nimble_version='0.22.3'
 readonly required_nimble_sha='42ef70c2102a942c46f13eb76872326edd525cec'
 readonly nimble_repository='https://github.com/nim-lang/nimble.git'
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 : "${GITHUB_ENV:?GITHUB_ENV is required}"
@@ -89,11 +90,18 @@ nim_path="${NIM_BINARY_OVERRIDE}"
 if [[ -n "${nim_path}" && "${RUNNER_OS:-}" == 'Windows' ]]; then
   nim_path="$(cygpath -u "${nim_path}")"
 fi
-if [[ -z "${nim_path}" ]]; then
-  nim_path="$(command -v nim)"
+nim_candidates=()
+if [[ -n "${nim_path}" ]]; then
+  nim_candidates=("${nim_path}")
+else
+  while IFS= read -r nim_candidate; do
+    if [[ -n "${nim_candidate}" ]]; then
+      nim_candidates+=("${nim_candidate}")
+    fi
+  done < <(type -ap nim 2>/dev/null || true)
 fi
-[[ -n "${nim_path}" ]] || {
-  echo 'setup-nim-action did not place Nim on PATH' >&2
+[[ "${#nim_candidates[@]}" != '0' ]] || {
+  echo 'the exact Nim installer did not place Nim on PATH' >&2
   exit 1
 }
 
@@ -111,11 +119,33 @@ run_setup_nim() {
   fi
 }
 
-nim_version="$(run_setup_nim --version | sed -n \
-  's/.*Version \([0-9][0-9.]*\).*/\1/p' | head -n 1)"
-if [[ "${nim_version}" != "${required_nim_version}" ]]; then
+# Select the first PATH candidate that runs under the isolated HOME and reports
+# the exact version. A HOME-dependent proxy (for example a choosenim shim in
+# ~/.nimble/bin) fails there without output and must not hide the real Nim.
+nim_version=''
+nim_path=''
+for nim_candidate in "${nim_candidates[@]}"; do
+  nim_path="${nim_candidate}"
+  candidate_output="$(run_setup_nim --version 2>/dev/null || true)"
+  candidate_version="$(sed -n 's/.*Version \([0-9][0-9.]*\).*/\1/p' \
+    <<<"${candidate_output}" | head -n 1)"
+  if [[ "${candidate_version}" == "${required_nim_version}" ]]; then
+    nim_version="${candidate_version}"
+    break
+  fi
+  nim_version="${nim_version:-${candidate_version}}"
+  nim_path=''
+done
+if [[ -z "${nim_path}" ]]; then
   echo "Nim ${required_nim_version} is required, found ${nim_version:-unknown}" >&2
+  printf 'checked candidates: %s\n' "${nim_candidates[*]}" >&2
   exit 2
+fi
+# Nimble locates the Nim package (nim.nimble) from the directory two levels
+# above the path given to --nim, so a symlinked Nim must be resolved first.
+resolved_nim_path="$(readlink -f -- "${nim_path}" 2>/dev/null || true)"
+if [[ -n "${resolved_nim_path}" ]]; then
+  nim_path="${resolved_nim_path}"
 fi
 
 if [[ -n "${NIMBLE_SOURCE_OVERRIDE}" ]]; then
@@ -294,6 +324,12 @@ else
   curl --fail --location --retry 3 --silent --show-error \
     "${package_list_url}" --output "${pinned_metadata_native}"
   cp "${pinned_metadata}" "${nimble_dir}/packages_temp.json"
+  # Nimble also fetches the list of official Nim release versions from
+  # nim-lang.org during install and the parser test harness requires that file
+  # in the seed. Pin a snapshot (it only lists versions, 2.2.10 among them) so
+  # an unreachable nim-lang.org cannot fail the job or make hosts diverge.
+  cp "${script_dir}/official-nim-releases.snapshot.json" \
+    "${nimble_dir}/official-nim-releases.json"
 fi
 
 npeg_path="$(run_setup_nimble --nimbleDir:"${nimble_dir_native}" \
