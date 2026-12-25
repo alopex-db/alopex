@@ -5,6 +5,7 @@ readonly required_nim_version='2.2.10'
 readonly required_nimble_version='0.22.3'
 readonly required_nimble_sha='42ef70c2102a942c46f13eb76872326edd525cec'
 readonly nimble_repository='https://github.com/nim-lang/nimble.git'
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 : "${RUNNER_TEMP:?RUNNER_TEMP is required}"
 : "${GITHUB_ENV:?GITHUB_ENV is required}"
@@ -323,6 +324,12 @@ else
   curl --fail --location --retry 3 --silent --show-error \
     "${package_list_url}" --output "${pinned_metadata_native}"
   cp "${pinned_metadata}" "${nimble_dir}/packages_temp.json"
+  # Nimble also fetches the list of official Nim release versions from
+  # nim-lang.org during install and the parser test harness requires that file
+  # in the seed. Pin a snapshot (it only lists versions, 2.2.10 among them) so
+  # an unreachable nim-lang.org cannot fail the job or make hosts diverge.
+  cp "${script_dir}/official-nim-releases.snapshot.json" \
+    "${nimble_dir}/official-nim-releases.json"
 fi
 
 npeg_path="$(run_setup_nimble --nimbleDir:"${nimble_dir_native}" \

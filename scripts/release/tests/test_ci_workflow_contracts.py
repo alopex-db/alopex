@@ -504,6 +504,19 @@ class CiWorkflowContractTests(unittest.TestCase):
         )
         self.assertIn("cp \"${pinned_metadata}\" \"${nimble_dir}/packages_temp.json\"", action)
 
+    def test_nimble_release_list_is_pinned_so_the_seed_never_needs_nim_lang_org(self) -> None:
+        action_dir = WORKFLOW_DIR.parent / "actions/setup-nim-parser-toolchain"
+        setup = (action_dir / "setup.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            'cp "${script_dir}/official-nim-releases.snapshot.json" \\\n'
+            '    "${nimble_dir}/official-nim-releases.json"',
+            setup,
+        )
+        snapshot = json.loads((action_dir / "official-nim-releases.snapshot.json").read_text(encoding="utf-8"))
+        self.assertIsInstance(snapshot, list)
+        self.assertIn("2.2.10", [entry["version"] for entry in snapshot])
+        self.assertTrue(all(set(entry) == {"version", "speSemanticVersion"} for entry in snapshot))
+
     def test_v08_gate_exposes_just_built_parser_dll_on_windows(self) -> None:
         workflow = self.workflow("ci.yml")
         stage_offset = workflow.index("name: Stage just-built parser for v0.8 surfaces")
