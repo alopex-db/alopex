@@ -100,7 +100,7 @@ else
   done < <(type -ap nim 2>/dev/null || true)
 fi
 [[ "${#nim_candidates[@]}" != '0' ]] || {
-  echo 'setup-nim-action did not place Nim on PATH' >&2
+  echo 'the exact Nim installer did not place Nim on PATH' >&2
   exit 1
 }
 

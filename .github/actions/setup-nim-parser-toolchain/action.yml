@@ -29,7 +29,7 @@ inputs:
   nim-binary:
     description: >-
       Optional exact Nim executable used only by offline smoke tests. Production
-      workflows use setup-nim-action. This is one member of the atomic
+      workflows use the verified installer. This is one member of the atomic
       four-input override set: supply all four or omit all four.
     required: false
     default: ''
@@ -48,6 +48,22 @@ outputs:
 runs:
   using: composite
   steps:
+    # GitHub-hosted runners start empty, so restore the verified compiler from
+    # the Actions cache. Self-hosted runners keep their tool cache between jobs
+    # and need no cache service at all.
+    - name: Restore exact Nim 2.2.10 from the Actions cache
+      if: >-
+        runner.os != 'Windows' &&
+        runner.environment == 'github-hosted' &&
+        inputs.nimble-source-dir == '' &&
+        inputs.nimble-package-seed-dir == '' &&
+        inputs.nimble-binary == '' &&
+        inputs.nim-binary == ''
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.tool_cache }}/alopex-nim
+        key: alopex-nim-2.2.10-${{ runner.os }}-${{ runner.arch }}-v1
+
     - name: Install exact Nim 2.2.10
       if: >-
         runner.os != 'Windows' &&
@@ -55,10 +71,8 @@ runs:
         inputs.nimble-package-seed-dir == '' &&
         inputs.nimble-binary == '' &&
         inputs.nim-binary == ''
-      uses: jiro4989/setup-nim-action@cb1fc1270b117457dd0d9f610ec981fad3369cec
-      with:
-        nim-version: '2.2.10'
-        repo-token: ${{ github.token }}
+      shell: bash
+      run: bash "${{ github.action_path }}/install_nim.sh"
 
     - name: Install exact Nim 2.2.10 (Windows)
       if: >-

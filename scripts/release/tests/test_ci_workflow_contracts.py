@@ -456,6 +456,26 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn('echo "FAIL: Unexpected exit code: $EXIT_CODE" >&2', signal_step)
         self.assertIn("exit 1", signal_step)
 
+    def test_exact_nim_install_does_not_depend_on_one_download_origin(self) -> None:
+        action = (WORKFLOW_DIR.parent / "actions/setup-nim-parser-toolchain/action.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("jiro4989/setup-nim-action", action)
+        self.assertIn('run: bash "${{ github.action_path }}/install_nim.sh"', action)
+        cache_step = action.split("- name: Restore exact Nim 2.2.10 from the Actions cache", 1)[1].split(
+            "- name: Install exact Nim 2.2.10", 1
+        )[0]
+        self.assertIn("runner.os != 'Windows'", cache_step)
+        self.assertIn("runner.environment == 'github-hosted'", cache_step)
+        self.assertIn("uses: actions/cache@v4", cache_step)
+        self.assertIn("path: ${{ runner.tool_cache }}/alopex-nim", cache_step)
+        self.assertIn("key: alopex-nim-2.2.10-${{ runner.os }}-${{ runner.arch }}-v1", cache_step)
+        installer = (WORKFLOW_DIR.parent / "actions/setup-nim-parser-toolchain/install_nim.sh").read_text(
+            encoding="utf-8"
+        )
+        self.assertLess(installer.index("nightlies/releases/download"), installer.index("nim-lang.org/download"))
+        self.assertIn('[[ "${actual_sha256}" != "${expected_sha256}" ]]', installer)
+
     def test_windows_toolchain_bootstrap_uses_pinned_python_archive_path(self) -> None:
         action = (WORKFLOW_DIR.parent / "actions/setup-nim-parser-toolchain/action.yml").read_text(
             encoding="utf-8"
