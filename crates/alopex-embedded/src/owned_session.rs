@@ -652,6 +652,15 @@ impl OwnedEmbeddedTransaction {
         Ok(())
     }
 
+    /// Finish rollback and release the transaction and its local caches before returning.
+    pub fn rollback_owned(mut self) -> Result<()> {
+        if self.hnsw_indices.is_empty() && !self.sql_hnsw.has_publishable_load() {
+            self.session.rollback().map_err(Error::Core)?;
+            return Ok(());
+        }
+        self.rollback()
+    }
+
     /// Roll back the owned transaction once.
     pub fn rollback(&mut self) -> Result<()> {
         let idle = self.hnsw_indices.is_empty()

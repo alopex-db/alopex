@@ -123,6 +123,12 @@ impl LazyTxnHnsw {
     pub(crate) fn is_pending(&self) -> bool {
         self.generation.is_some() && self.entries.get().is_none()
     }
+    pub(crate) fn has_publishable_load(&self) -> bool {
+        // An untouched generation contains only previously cached reads.
+        self.entries
+            .get()
+            .is_some_and(|entries| entries.values().any(|entry| entry.is_publishable_load()))
+    }
     pub(crate) fn clear(&mut self) {
         self.replace(HashMap::new());
     }
