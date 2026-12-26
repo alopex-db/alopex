@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -23,8 +25,13 @@ class BuildResponsibilityContractTests(unittest.TestCase):
             "\n  ci-success:", 1
         )[0]
 
-        self.assertIn("- os: macos-latest\n            rust: stable", compatibility_test)
-        self.assertIn("- os: ubuntu-latest\n            rust: beta", compatibility_test)
+        import json
+        include = next(line for line in compatibility_test.splitlines() if "include:" in line)
+        push, pr = map(json.loads, re.findall(r"'(\[.*?\])'", include))
+        stable = {"os": "macos-latest", "rust": "stable"}
+        self.assertIn("github.event_name == 'push'", include)
+        self.assertEqual(pr, [stable])
+        self.assertEqual(push, [stable, {"os": "ubuntu-latest", "rust": "beta"}])
         self.assertNotIn("os: [ubuntu-latest, macos-latest, windows-latest]", compatibility_test)
         self.assertNotIn("name: Run doc tests", compatibility_test)
         self.assertIn("scripts/ci/run_with_metrics.py", compatibility_test)
@@ -44,6 +51,40 @@ class BuildResponsibilityContractTests(unittest.TestCase):
         )[1].split("- name: Run v0.8 release gate", 1)[0]
         self.assertNotIn("if: runner.os == 'Windows'", extension)
         self.assertIn("scripts/ci/run_with_metrics.py", extension)
+
+    def test_candidate_jobs_and_pr_gate_agree(self) -> None:
+        workflow = self.read(".github/workflows/ci.yml")
+        for job in ("clippy-beta", "coverage"):
+            self.assertIn(f"  {job}:\n", workflow)
+            self.assertIn("github.event_name == 'push'", workflow.split(
+                f"  {job}:\n", 1
+            )[1].split("    runs-on:", 1)[0])
+        gate = workflow.split("      - name: Check all jobs passed", 1)[1]
+        gate = gate.split("run: |", 1)[1]
+        for event, result, receipt, fmt, succeeds in (
+            ("pull_request", "skipped", "attested", "skipped", True),
+            ("pull_request", "skipped", "sample-audit", "failure", False),
+            ("pull_request", "skipped", "no-eligible-receipt", "skipped", False),
+            ("pull_request", "skipped", "policy-change", "success", True),
+            ("push", "success", "", "success", True),
+            ("pull_request", "success", "attested", "success", True), ("push", "skipped", "", "success", False),
+        ):
+            def value(match):
+                key = match[1]
+                if key == "needs.scope.outputs.fmt_receipt":
+                    return receipt
+                if key == "needs.fmt.result":
+                    return fmt
+                if key == "github.event_name":
+                    return event
+                if key in ("needs.coverage.result", "needs.clippy-beta.result"):
+                    return result
+                if "outputs." in key:
+                    return "true"
+                return "success"
+            script = re.sub(r"\$\{\{ (.*?) \}\}", value, gate)
+            outcome = subprocess.run(["bash", "-c", script], capture_output=True)
+            self.assertEqual(outcome.returncode == 0, succeeds, (event, result))
 
     def test_current_surface_runs_the_workspace_suite_once_with_metrics(self) -> None:
         verifier = self.read("crates/alopex-tools/v08/verify-v08-surfaces.sh")
@@ -94,7 +135,8 @@ class BuildResponsibilityContractTests(unittest.TestCase):
         native = compatibility.split("  native:\n", 1)[1].split("\n  wasm:", 1)[0]
         wasm = compatibility.split("  wasm:\n", 1)[1]
         self.assertIn(regular_event_guard, native)
-        self.assertIn(regular_event_guard, wasm)
+        self.assertIn("github.event_name == 'schedule'", wasm)
+        self.assertNotIn(regular_event_guard, wasm)
         windows_full = compatibility.split("  current-windows-full:\n", 1)[1].split(
             "\n  native:", 1
         )[0]

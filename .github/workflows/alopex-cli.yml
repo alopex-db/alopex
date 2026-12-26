@@ -291,7 +291,7 @@ jobs:
   # Streaming output and table byte-limit acceptance
   # ============================================================================
   streaming-fallback-test:
-    name: Streaming Output and Table Byte Limit
+    name: Linux CLI runtime contracts
     runs-on: >-
       ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     needs: cli-check
@@ -324,39 +324,6 @@ jobs:
         run: python3 -m unittest discover -s scripts/release/tests -p test_cli_streaming_check.py
       - name: Verify complete row output and table byte limit
         run: python3 scripts/ci/check_cli_streaming.py ./target/release/alopex
-
-  # ============================================================================
-  # Signal handling test (Ctrl-C graceful shutdown)
-  # ============================================================================
-  signal-handling-test:
-    name: Signal Handling Test (Ctrl-C)
-    runs-on: >-
-      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
-    needs: cli-check
-    env:
-      # build.rs の rpath だけでは解決できない実行経路（テストバイナリや
-      # 直接起動するバイナリ）のため、Nim 共有ライブラリのディレクトリを
-      # LD_LIBRARY_PATH に追加して実行時解決する（Linux のみ有効、他 OS では未使用）。
-      LD_LIBRARY_PATH: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
-    steps:
-      - uses: actions/checkout@v4
-      - name: Use this runner's rustup and pip homes
-        if: runner.environment == 'self-hosted'
-        shell: bash
-        run: bash scripts/ci/select-runner-homes.sh
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Set up the native Linux parser toolchain
-        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
-        uses: ./.github/actions/setup-nim-parser-toolchain
-      - name: Build Nim SQL parser library
-        if: runner.os == 'Linux'
-        env:
-          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
-        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
-      - name: Build CLI
-        run: cargo build -p alopex-cli --release
 
       - name: Test Ctrl-C signal handling
         run: |
@@ -407,39 +374,6 @@ jobs:
             exit 1
           fi
 
-  # ============================================================================
-  # S3 environment-variable contract
-  # ============================================================================
-  s3-compatibility-test:
-    name: S3 URI Environment Contract
-    runs-on: >-
-      ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
-    needs: cli-check
-    env:
-      # build.rs の rpath だけでは解決できない実行経路（テストバイナリや
-      # 直接起動するバイナリ）のため、Nim 共有ライブラリのディレクトリを
-      # LD_LIBRARY_PATH に追加して実行時解決する（Linux のみ有効、他 OS では未使用）。
-      LD_LIBRARY_PATH: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
-    steps:
-      - uses: actions/checkout@v4
-      - name: Use this runner's rustup and pip homes
-        if: runner.environment == 'self-hosted'
-        shell: bash
-        run: bash scripts/ci/select-runner-homes.sh
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Set up the native Linux parser toolchain
-        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
-        uses: ./.github/actions/setup-nim-parser-toolchain
-      - name: Build Nim SQL parser library
-        if: runner.os == 'Linux'
-        env:
-          PARSER_BACKEND: ${{ runner.environment == 'self-hosted' && 'host' || 'docker' }}
-        run: bash scripts/build-nim-parser.sh --backend "$PARSER_BACKEND"
-      - name: Build CLI
-        run: cargo build -p alopex-cli --release
-
       - name: Test S3 URI parsing
         env:
           AWS_ACCESS_KEY_ID: minioadmin
@@ -462,7 +396,7 @@ jobs:
   # ============================================================================
   cli-success:
     name: CLI Tests Success
-    needs: [cli-check, functional-tests, streaming-fallback-test, signal-handling-test, s3-compatibility-test]
+    needs: [cli-check, functional-tests, streaming-fallback-test]
     runs-on: >-
       ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     if: ${{ !cancelled() }}
@@ -471,9 +405,7 @@ jobs:
         run: |
           if [[ "${{ needs.cli-check.result }}" != "success" ]] || \
              [[ "${{ needs.functional-tests.result }}" != "success" ]] || \
-             [[ "${{ needs.streaming-fallback-test.result }}" != "success" ]] || \
-             [[ "${{ needs.signal-handling-test.result }}" != "success" ]] || \
-             [[ "${{ needs.s3-compatibility-test.result }}" != "success" ]]; then
+             [[ "${{ needs.streaming-fallback-test.result }}" != "success" ]]; then
             echo "One or more CLI test jobs failed"
             exit 1
           fi

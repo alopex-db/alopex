@@ -30,6 +30,7 @@ while IFS= read -r -d '' path; do
     scripts/performance/issue681_*|scripts/performance/tests/test_issue681_*|scripts/performance/phase_rss.py|scripts/performance/tests/test_phase_rss.py)
       hnsw_contract=true
       ;;
+    CHANGELOG.md|RELEASING.md|docs/local-ci-attestation.md) ;;
     .github/actions/*|scripts/ci/*|deny.toml|Cargo.lock)
       production=true
       security=true

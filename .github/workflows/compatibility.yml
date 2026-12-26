@@ -26,11 +26,16 @@ on:
       - 'scripts/parity/**'
       - 'formal/release-report/**'
   pull_request:
-    paths-ignore:
-      - '.github/workflows/**'
-      - 'scripts/release/**'
-      - 'scripts/parity/**'
-      - 'formal/release-report/**'
+    paths:
+      - 'Cargo.*'
+      - '.cargo/**'
+      - 'rust-toolchain*'
+      - 'crates/alopex-dataframe/**'
+      - 'crates/alopex-core/**'
+      - 'crates/alopex-sql/**'
+      - 'scripts/build-nim-parser.sh'
+      - '.github/actions/setup-nim-parser-toolchain/**'
+      - '.github/workflows/compatibility.yml'
 
 # Supersede PRs and unprotected development branch pushes. Preserve other
 # push runs (protected/integration/release branches and tags), scheduled
@@ -458,6 +463,7 @@ jobs:
       ALOPEX_NIM_PARSER_ALLOW_LOCAL_BUILD: "1"
       NIM_SQL_PARSER_LIB_DIR: ${{ github.workspace }}/crates/alopex-sql/nim-sql-parser
     strategy:
+      max-parallel: 2
       fail-fast: false
       matrix:
         include:
@@ -490,12 +496,14 @@ jobs:
           toolchain: stable
 
       - name: Cache cargo registry
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/../.alopex-cargo-home/registry
           key: ${{ runner.os }}-compat-registry-v2-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache cargo index
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/../.alopex-cargo-home/git
@@ -537,7 +545,7 @@ jobs:
     # A failure here reports what does not build for wasm32 today; it does not
     # hold a release, because nothing is promised on that target yet.
     name: WASM Compatibility (advisory, ${{ matrix.compression }})
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.acceptance_suite == 'full')
     runs-on: >-
       ${{ fromJSON((github.repository == 'alopex-db/alopex' && ((github.event_name == 'push' && github.ref_type == 'branch') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')) && '["self-hosted","Linux","X64","alopex","alopex-ci"]' || '["ubuntu-latest"]') }}
     continue-on-error: true
