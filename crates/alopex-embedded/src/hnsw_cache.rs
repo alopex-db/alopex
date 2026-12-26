@@ -100,6 +100,68 @@ impl Counters {
     }
 }
 
+pub(crate) type SharedHnswGeneration = Arc<HashMap<String, Arc<HnswIndex>>>;
+
+/// Transaction-local SQL HNSW entries, built from the shared generation on first use.
+///
+/// Beginning a transaction records one reference to the cache generation. Reads,
+/// writes and clears behave as on the map the entries used to be copied into at
+/// begin; `clear` and `replace` drop the generation without building it.
+pub(crate) struct LazyTxnHnsw {
+    generation: Option<SharedHnswGeneration>,
+    entries: std::sync::OnceLock<HashMap<String, alopex_sql::storage::HnswTxnEntry>>,
+}
+impl LazyTxnHnsw {
+    pub(crate) fn from_generation(generation: SharedHnswGeneration) -> Self {
+        Self {
+            generation: Some(generation),
+            entries: std::sync::OnceLock::new(),
+        }
+    }
+    /// True while the cache generation is held but its entries are not built.
+    #[cfg(test)]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.generation.is_some() && self.entries.get().is_none()
+    }
+    pub(crate) fn clear(&mut self) {
+        self.replace(HashMap::new());
+    }
+    pub(crate) fn replace(&mut self, entries: HashMap<String, alopex_sql::storage::HnswTxnEntry>) {
+        self.generation = None;
+        self.entries = std::sync::OnceLock::from(entries);
+    }
+}
+impl Deref for LazyTxnHnsw {
+    type Target = HashMap<String, alopex_sql::storage::HnswTxnEntry>;
+    fn deref(&self) -> &Self::Target {
+        self.entries.get_or_init(|| {
+            self.generation
+                .as_ref()
+                .map(|generation| {
+                    generation
+                        .iter()
+                        .map(|(name, index)| {
+                            (
+                                name.clone(),
+                                alopex_sql::storage::HnswTxnEntry::cached_read(
+                                    index.clone_for_read(),
+                                ),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+}
+impl std::ops::DerefMut for LazyTxnHnsw {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let _ = Deref::deref(&*self);
+        self.generation = None;
+        self.entries.get_mut().expect("entries built above")
+    }
+}
+
 #[derive(Clone)]
 struct EntryMetadata {
     bytes: u64,
@@ -110,7 +172,7 @@ struct EntryMetadata {
 /// all mutations pass through methods that maintain byte accounting.
 #[derive(Clone)]
 pub(crate) struct HnswCacheState {
-    indices: HashMap<String, Arc<HnswIndex>>,
+    indices: Arc<HashMap<String, Arc<HnswIndex>>>,
     observation: Arc<Observation>,
     pub(crate) used_bytes: u64,
     pub(crate) max_entries: usize,
@@ -120,7 +182,7 @@ impl Default for HnswCacheState {
     fn default() -> Self {
         let counters = Arc::new(Counters::default());
         Self {
-            indices: HashMap::new(),
+            indices: Arc::new(HashMap::new()),
             observation: Arc::new(Observation {
                 counters: counters.clone(),
                 entries: HashMap::new(),
@@ -145,6 +207,11 @@ impl<'a> IntoIterator for &'a HnswCacheState {
     }
 }
 impl HnswCacheState {
+    /// The current generation. A transaction begin keeps this one reference and
+    /// builds its per-index entries only when SQL first needs them.
+    pub(crate) fn shared_generation(&self) -> SharedHnswGeneration {
+        Arc::clone(&self.indices)
+    }
     pub(crate) fn get(&self, name: &str) -> Option<&Arc<HnswIndex>> {
         let index = self.indices.get(name)?;
         self.counters.hits.fetch_add(1, Ordering::Relaxed);
@@ -178,10 +245,13 @@ impl HnswCacheState {
             self.used_bytes = self.used_bytes.saturating_sub(previous.bytes);
         }
         self.used_bytes = self.used_bytes.saturating_add(bytes);
-        self.indices.insert(name, index);
+        Arc::make_mut(&mut self.indices).insert(name, index);
     }
     fn remove_untracked(&mut self, name: &str) -> Option<Arc<HnswIndex>> {
-        let removed = self.indices.remove(name)?;
+        if !self.indices.contains_key(name) {
+            return None;
+        }
+        let removed = Arc::make_mut(&mut self.indices).remove(name)?;
         if let Some(meta) = Arc::make_mut(&mut self.observation).entries.remove(name) {
             self.used_bytes = self.used_bytes.saturating_sub(meta.bytes);
         }
@@ -200,7 +270,9 @@ impl HnswCacheState {
         self.counters
             .invalidations
             .fetch_add(self.indices.len() as u64, Ordering::Relaxed);
-        self.indices.clear();
+        // A transaction may still hold the previous generation; start a new one
+        // instead of copying the map just to empty it.
+        self.indices = Arc::new(HashMap::new());
         if !self.observation.entries.is_empty() {
             // Clearing must not copy a retained observer's map just to discard it.
             self.observation = Arc::new(Observation {

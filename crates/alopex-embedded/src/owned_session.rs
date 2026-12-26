@@ -107,10 +107,7 @@ impl Database {
             catalog_modified: false,
             journal,
             hnsw_indices: HashMap::new(),
-            sql_hnsw: cached
-                .into_iter()
-                .map(|(name, index)| (name, alopex_sql::storage::HnswTxnEntry::cached_read(index)))
-                .collect(),
+            sql_hnsw: crate::hnsw_cache::LazyTxnHnsw::from_generation(cached),
             sql_hnsw_observer: observer,
             sql_hnsw_epoch: epoch,
             vector_cache_invalidated: false,
@@ -134,7 +131,7 @@ pub struct OwnedEmbeddedTransaction {
     pub(crate) catalog_modified: bool,
     pub(crate) journal: Option<LocalRangeChangeJournal>,
     pub(crate) hnsw_indices: HashMap<String, (HnswIndex, HnswTransactionState)>,
-    pub(crate) sql_hnsw: HashMap<String, alopex_sql::storage::HnswTxnEntry>,
+    pub(crate) sql_hnsw: crate::hnsw_cache::LazyTxnHnsw,
     pub(crate) sql_hnsw_observer: Arc<dyn alopex_sql::storage::HnswCacheObserver>,
     sql_hnsw_epoch: u64,
     pub(crate) vector_cache_invalidated: bool,
@@ -396,11 +393,12 @@ impl OwnedEmbeddedTransaction {
         self.rollback_hnsw_to_savepoint(&hnsw_index_names)?;
         // Restore only after core/direct graph recovery succeeded. Fork again:
         // the target savepoint remains available for repeated rollback.
-        self.sql_hnsw = self.savepoints[position]
+        let restored = self.savepoints[position]
             .sql_hnsw
             .iter()
             .map(|(name, entry)| (name.clone(), entry.fork_for_savepoint()))
             .collect();
+        self.sql_hnsw.replace(restored);
         self.db
             .trim_sql_hnsw(&mut self.sql_hnsw, self.sql_hnsw_observer.as_ref());
         self.failed = false;

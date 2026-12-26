@@ -85,6 +85,7 @@ use std::sync::{Arc, RwLock};
 // Internal cache snapshot paired with a backend transaction's read point.
 type HnswCacheObserverHandle = Arc<dyn alopex_sql::storage::HnswCacheObserver>;
 type HnswCacheSnapshot = (u64, Vec<(String, HnswIndex)>);
+type HnswBeginSnapshot = (u64, hnsw_cache::SharedHnswGeneration);
 
 const DEFAULT_HNSW_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 const HNSW_CACHE_MAX_ENTRIES: usize = 128;
@@ -698,7 +699,7 @@ impl Database {
     fn begin_with_hnsw_cache<T>(
         &self,
         begin: impl FnOnce() -> Result<T>,
-    ) -> Result<(T, HnswCacheSnapshot, HnswCacheObserverHandle)> {
+    ) -> Result<(T, HnswBeginSnapshot, HnswCacheObserverHandle)> {
         match self.hnsw_cache_gate.try_read() {
             Ok(_gate) => {
                 let transaction = begin()?;
@@ -706,13 +707,17 @@ impl Database {
                 let cache = self.hnsw_cache.read().expect("hnsw cache lock poisoned");
                 Ok((
                     transaction,
-                    Self::snapshot_cached_graphs(epoch, &cache),
+                    (epoch, cache.shared_generation()),
                     cache.observer(),
                 ))
             }
             Err(std::sync::TryLockError::WouldBlock) => {
                 let epoch = self.hnsw_cache_epoch.load(Ordering::Acquire);
-                Ok((begin()?, (epoch, Vec::new()), self.hnsw_cache_observer()))
+                Ok((
+                    begin()?,
+                    (epoch, Default::default()),
+                    self.hnsw_cache_observer(),
+                ))
             }
             Err(std::sync::TryLockError::Poisoned(_)) => panic!("hnsw cache gate lock poisoned"),
         }
@@ -1455,10 +1460,7 @@ impl Database {
             inner: Some(txn),
             db: self,
             hnsw_indices: HashMap::new(),
-            sql_hnsw: cached
-                .into_iter()
-                .map(|(name, index)| (name, alopex_sql::storage::HnswTxnEntry::cached_read(index)))
-                .collect(),
+            sql_hnsw: hnsw_cache::LazyTxnHnsw::from_generation(cached),
             sql_hnsw_observer: observer,
             sql_hnsw_epoch: epoch,
             overlay: alopex_sql::catalog::CatalogOverlay::new(),
@@ -1484,7 +1486,7 @@ pub struct Transaction<'a> {
     inner: Option<AnyKVTransaction<'a>>,
     db: &'a Database,
     hnsw_indices: HashMap<String, (HnswIndex, alopex_core::vector::hnsw::HnswTransactionState)>,
-    pub(crate) sql_hnsw: HashMap<String, alopex_sql::storage::HnswTxnEntry>,
+    pub(crate) sql_hnsw: hnsw_cache::LazyTxnHnsw,
     pub(crate) sql_hnsw_observer: Arc<dyn alopex_sql::storage::HnswCacheObserver>,
     sql_hnsw_epoch: u64,
     overlay: alopex_sql::catalog::CatalogOverlay,
@@ -3036,12 +3038,39 @@ mod tests {
     }
 
     #[test]
+    fn begin_keeps_one_cache_generation_and_builds_entries_on_first_use() {
+        let db = Database::new();
+        db.hnsw_cache_insert("a", cached_test_index("a", 2));
+        let tx = db.begin(TxnMode::ReadOnly).unwrap();
+        assert!(
+            tx.sql_hnsw.is_pending(),
+            "begin must not build per-index entries"
+        );
+        // A later cache change belongs to a newer generation.
+        db.hnsw_cache_insert("b", cached_test_index("b", 2));
+        assert!(tx.sql_hnsw.contains_key("a"));
+        assert!(
+            !tx.sql_hnsw.contains_key("b"),
+            "begin sees its own generation"
+        );
+        assert!(!tx.sql_hnsw.is_pending());
+        // Clearing drops the generation without building it.
+        let mut other = db.begin(TxnMode::ReadOnly).unwrap();
+        assert!(other.sql_hnsw.is_pending());
+        other.sql_hnsw.clear();
+        assert!(!other.sql_hnsw.is_pending());
+        assert!(other.sql_hnsw.is_empty());
+        other.rollback().unwrap();
+        tx.rollback().unwrap();
+    }
+
+    #[test]
     fn hnsw_cache_old_observer_never_touches_replacement_entry() {
         let db = Database::new();
         db.hnsw_cache_insert("a", cached_test_index("a", 2));
         let (_, (_, graphs), old) = db.begin_with_hnsw_cache(|| Ok(())).unwrap();
         assert_eq!(graphs.len(), 1);
-        assert_eq!(graphs[0].0, "a");
+        assert!(graphs.contains_key("a"));
         db.hnsw_cache_insert("a", cached_test_index("a", 2));
         old.hit("a", true);
         let stats = db.hnsw_cache_stats();
