@@ -10,11 +10,15 @@ use std::hash::Hasher;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use crate::ast::Statement;
 use crate::catalog::{Catalog, TableMetadata};
 use crate::executor::ExecutorError;
 use crate::executor::bulk::CopySecurityConfig;
 use crate::executor::memory::MemoryPolicy;
-use crate::planner::{PlannedStatement, plan_sql_for_routing_with_read_options};
+use crate::planner::{
+    PlannedStatement, plan_parsed_statements_for_routing_with_read_options,
+    plan_sql_for_routing_with_read_options,
+};
 
 const CACHE_CAP: usize = 64;
 
@@ -94,6 +98,20 @@ pub(crate) fn plan_with_cache<C: Catalog + ?Sized>(
     memory: Option<&MemoryPolicy>,
     catalog: &C,
 ) -> Result<Vec<PlannedStatement>, ExecutorError> {
+    plan_with_cache_parsed(catalog_id, sql, None, copy_security, memory, catalog)
+}
+
+/// Plan `sql`, reusing `parsed` (the caller's parse of exactly that text) on a cache miss.
+///
+/// A hit never parses. A miss with `parsed` skips the parser; without it the SQL is parsed here.
+pub(crate) fn plan_with_cache_parsed<C: Catalog + ?Sized>(
+    catalog_id: usize,
+    sql: &str,
+    parsed: Option<&[Statement]>,
+    copy_security: Option<&CopySecurityConfig>,
+    memory: Option<&MemoryPolicy>,
+    catalog: &C,
+) -> Result<Vec<PlannedStatement>, ExecutorError> {
     if let Some(plans) = lookup(catalog_id, sql, memory, copy_security, catalog) {
         #[cfg(test)]
         {
@@ -105,8 +123,15 @@ pub(crate) fn plan_with_cache<C: Catalog + ?Sized>(
         }
         return Ok(plans);
     }
-    let (plans, view_names) =
-        plan_sql_for_routing_with_read_options(catalog, sql, copy_security, memory)?;
+    let (plans, view_names) = match parsed {
+        Some(statements) => plan_parsed_statements_for_routing_with_read_options(
+            catalog,
+            statements,
+            copy_security,
+            memory,
+        )?,
+        None => plan_sql_for_routing_with_read_options(catalog, sql, copy_security, memory)?,
+    };
     let table_names = invalidation_tables(&plans, &view_names);
     let fingerprint = schema_fingerprint(catalog, &table_names);
     let shared = Arc::new(plans);
@@ -361,7 +386,7 @@ fn write_bytes(hasher: &mut impl Hasher, bytes: &[u8]) {
 mod tests {
     use std::sync::{Arc, RwLock};
 
-    use super::{cache, plan_with_cache};
+    use super::{cache, plan_with_cache, plan_with_cache_parsed};
     use crate::catalog::{Catalog, ColumnMetadata, IndexMetadata, MemoryCatalog, TableMetadata};
     use crate::executor::memory::{MemoryPolicy, SpillPolicy};
     use crate::planner::types::ResolvedType;
@@ -391,6 +416,68 @@ mod tests {
             cache.hits.get(&catalog_id).copied().unwrap_or(0),
             cache.misses.get(&catalog_id).copied().unwrap_or(0),
         )
+    }
+
+    #[test]
+    fn a_parse_supplied_by_the_caller_replaces_the_cache_miss_parse() {
+        let sql = "SELECT id, v FROM cache_users WHERE id >= 0 ORDER BY id LIMIT 16";
+        let statements =
+            crate::Parser::parse_sql(&crate::AlopexDialect, sql).expect("parse the real text");
+
+        let parsed_catalog = Arc::new(RwLock::new(sample_catalog()));
+        let parsed_id = Arc::as_ptr(&parsed_catalog) as usize;
+        let guard = parsed_catalog.read().expect("catalog");
+        // The text is not SQL. A miss that parsed it would fail, so success proves the
+        // supplied statements were planned and the parser was not invoked.
+        let supplied = plan_with_cache_parsed(
+            parsed_id,
+            "not sql at all ;;;",
+            Some(&statements),
+            None,
+            None,
+            &*guard,
+        )
+        .expect("plan from supplied statements");
+        drop(guard);
+
+        let parsing_catalog = Arc::new(RwLock::new(sample_catalog()));
+        let parsing_id = Arc::as_ptr(&parsing_catalog) as usize;
+        let guard = parsing_catalog.read().expect("catalog");
+        let reference =
+            plan_with_cache(parsing_id, sql, None, None, &*guard).expect("plan from text");
+        drop(guard);
+
+        assert_eq!(format!("{supplied:?}"), format!("{reference:?}"));
+        assert_eq!(counts(parsed_id), (0, 1), "one miss, no hit");
+    }
+
+    #[test]
+    fn a_cache_hit_ignores_the_supplied_parse_and_never_parses() {
+        let catalog = Arc::new(RwLock::new(sample_catalog()));
+        let catalog_id = Arc::as_ptr(&catalog) as usize;
+        let sql = "SELECT id, v FROM cache_users WHERE id >= 1 ORDER BY id LIMIT 8";
+        let statements = crate::Parser::parse_sql(&crate::AlopexDialect, sql).expect("parse");
+        let guard = catalog.read().expect("catalog");
+        let first = plan_with_cache_parsed(catalog_id, sql, Some(&statements), None, None, &*guard)
+            .expect("miss");
+        // Supply no statements and an empty slice: a hit must not touch either.
+        let second =
+            plan_with_cache_parsed(catalog_id, sql, Some(&[]), None, None, &*guard).expect("hit");
+        assert_eq!(format!("{first:?}"), format!("{second:?}"));
+        assert_eq!(counts(catalog_id), (1, 1));
+    }
+
+    #[test]
+    fn a_parse_error_in_text_is_still_reported_when_no_parse_is_supplied() {
+        let catalog = Arc::new(RwLock::new(sample_catalog()));
+        let catalog_id = Arc::as_ptr(&catalog) as usize;
+        let guard = catalog.read().expect("catalog");
+        let error = plan_with_cache_parsed(catalog_id, "SELEC nope", None, None, None, &*guard)
+            .expect_err("invalid SQL is rejected");
+        assert!(
+            error.to_string().contains("async_plan_for_routing"),
+            "{error}"
+        );
     }
 
     #[test]

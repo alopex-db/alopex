@@ -3,6 +3,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use alopex_cluster::{
@@ -15,8 +16,9 @@ use alopex_core::kv::async_adapter::AsyncKVTransactionAdapter;
 use alopex_core::kv::{KVStore, KVTransaction};
 use alopex_core::storage::format::bincode_config;
 use alopex_core::types::TxnMode;
+use alopex_sql::ast::Statement;
 use alopex_sql::catalog::persistent::{PersistedTableMeta, TableFqn, TABLES_PREFIX};
-use alopex_sql::catalog::{IndexMetadata, TableMetadata};
+use alopex_sql::catalog::{Catalog, IndexMetadata, TableMetadata};
 use alopex_sql::planner::{
     LogicalPlan, PlannedStatement, TableReference, TableReferenceAccess, TableReferenceSource,
 };
@@ -714,13 +716,22 @@ pub(crate) async fn execute_non_streaming(
 ) -> Result<SqlResponse> {
     let start = Instant::now();
     let sql = request.sql.as_str();
-    let effects = SqlEffects::classify(sql);
+    let (effects, parsed) = SqlEffects::classify_with_statements(sql);
     if effects.write {
         state.lifecycle_state.check_write_allowed()?;
     }
 
     if begin_session && !effects.ddl && !effects.catalog_mutation {
-        match open_and_run_fresh_session(&state, request, ctx, start, effects.write).await {
+        match open_and_run_fresh_session(
+            &state,
+            request,
+            ctx,
+            start,
+            effects.write,
+            parsed.as_deref().map(Vec::as_slice),
+        )
+        .await
+        {
             OpenAndRunAttempt::Completed(result) => return result,
             OpenAndRunAttempt::Fallback => {}
         }
@@ -766,6 +777,7 @@ pub(crate) async fn execute_non_streaming(
                 &ctx.correlation_id,
                 state.config.query_timeout,
                 effects,
+                parsed,
                 None,
             )
             .await
@@ -1167,6 +1179,7 @@ pub(crate) async fn execute_non_session_statements_with_routing(
         timeout,
         SqlEffects::classify(sql),
         None,
+        None,
     )
     .await
 }
@@ -1193,6 +1206,7 @@ pub(crate) async fn execute_non_session_statements_with_routing_under_catalog_re
         correlation_id,
         timeout,
         effects,
+        None,
         Some(catalog_read),
     )
     .await
@@ -1204,6 +1218,7 @@ async fn execute_non_session_statements_with_routing_inner(
     correlation_id: &str,
     timeout: Duration,
     effects: SqlEffects,
+    parsed: Option<Arc<Vec<Statement>>>,
     catalog_read: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 ) -> Result<(
     Vec<alopex_sql::executor::ExecutionResult>,
@@ -1275,7 +1290,10 @@ async fn execute_non_session_statements_with_routing_inner(
             if let Some(completion) = one_round_autocommit(
                 &state,
                 mode,
-                &sql,
+                ParsedSql {
+                    sql: &sql,
+                    parsed: parsed.as_deref().map(Vec::as_slice),
+                },
                 &correlation_id,
                 trace_id,
                 deadline,
@@ -1998,10 +2016,42 @@ fn trace_planned_route(
         statement_index = index, route, root, "sql diagnostic route");
 }
 
+/// A request's SQL text with the parse classification already made of exactly that text.
+#[derive(Clone, Copy)]
+struct ParsedSql<'a> {
+    sql: &'a str,
+    parsed: Option<&'a [Statement]>,
+}
+
+/// Plan `sql` for routing, reusing the request's single parse when classification made one.
+fn plan_statements_once(
+    catalog: &Arc<RwLock<dyn Catalog + Send + Sync>>,
+    sql: &str,
+    parsed: Option<&[Statement]>,
+    memory: Option<&alopex_sql::executor::MemoryPolicy>,
+    copy_security: &alopex_sql::executor::bulk::CopySecurityConfig,
+) -> alopex_sql::executor::Result<Vec<PlannedStatement>> {
+    match parsed {
+        Some(statements) => alopex_sql::storage::async_storage::plan_parsed_statements_for_routing(
+            catalog,
+            sql,
+            statements,
+            memory,
+            Some(copy_security),
+        ),
+        None => alopex_sql::storage::async_storage::plan_statements_for_routing(
+            catalog,
+            sql,
+            memory,
+            Some(copy_security),
+        ),
+    }
+}
+
 async fn one_round_autocommit(
     state: &Arc<ServerState>,
     mode: TxnMode,
-    sql: &str,
+    request_sql: ParsedSql<'_>,
     correlation_id: &str,
     trace_id: Option<Uuid>,
     deadline: tokio::time::Instant,
@@ -2020,11 +2070,12 @@ async fn one_round_autocommit(
         Err(error) => return Some(Err(error)),
     };
     let memory = state.effective_memory_policy().sql_policy();
-    let planned = match alopex_sql::storage::async_storage::plan_statements_for_routing(
+    let planned = match plan_statements_once(
         &state.catalog,
-        sql,
+        request_sql.sql,
+        request_sql.parsed,
         memory.as_ref(),
-        Some(&copy_security),
+        &copy_security,
     ) {
         Ok(planned) => planned,
         Err(error) => return Some(Err(ServerError::Sql(error.into()))),
@@ -3357,6 +3408,7 @@ async fn open_and_run_fresh_session(
     ctx: &RequestContext,
     start: Instant,
     retain_catalog_reader: bool,
+    parsed: Option<&[Statement]>,
 ) -> OpenAndRunAttempt {
     let raw = match request.session_id.as_deref() {
         Some(raw) => raw,
@@ -3380,11 +3432,12 @@ async fn open_and_run_fresh_session(
         Err(error) => return OpenAndRunAttempt::Completed(Err(error)),
     };
     let memory = state.effective_memory_policy().sql_policy();
-    let planned = match alopex_sql::storage::async_storage::plan_statements_for_routing(
+    let planned = match plan_statements_once(
         &state.catalog,
         request.sql.as_str(),
+        parsed,
         memory.as_ref(),
-        Some(&copy_security),
+        &copy_security,
     ) {
         Ok(planned) => planned,
         Err(error) => {
@@ -3620,7 +3673,7 @@ fn classify_statement_schema(
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct SqlEffects {
     write: bool,
     ddl: bool,
@@ -3653,6 +3706,10 @@ impl SqlEffects {
 
     fn parse(sql: &str) -> Option<Self> {
         let statements = alopex_sql::parser::Parser::parse_sql(&AlopexDialect, sql).ok()?;
+        Some(Self::of_statements(&statements))
+    }
+
+    fn of_statements(statements: &[Statement]) -> Self {
         let mut effects = Self::default();
         for statement in statements {
             let schema = classify_statement_schema(&statement.kind);
@@ -3660,7 +3717,41 @@ impl SqlEffects {
             effects.ddl |= schema.is_schema_mutation();
             effects.catalog_mutation |= schema == StatementSchemaClass::SchemaMutation;
         }
-        Some(effects)
+        effects
+    }
+
+    /// Classify `sql` and hand back the parse so the planner does not parse it again.
+    ///
+    /// The parse is returned only when this call performed it. A statement that the
+    /// per-thread memo already knows is classified without any parse; the planner then
+    /// either hits its plan cache or parses once itself. A statement that does not parse
+    /// yields default effects and no statements, so the planner reports the parse error.
+    fn classify_with_statements(sql: &str) -> (Self, Option<Arc<Vec<Statement>>>) {
+        thread_local! {
+            static LAST: std::cell::RefCell<Option<(String, SqlEffects)>> = const {
+                std::cell::RefCell::new(None)
+            };
+        }
+        let memoised = sql.len() <= 4096;
+        if memoised {
+            let known = LAST.with(|last| {
+                last.borrow()
+                    .as_ref()
+                    .filter(|(text, _)| text == sql)
+                    .map(|(_, effects)| *effects)
+            });
+            if let Some(effects) = known {
+                return (effects, None);
+            }
+        }
+        let Ok(statements) = alopex_sql::parser::Parser::parse_sql(&AlopexDialect, sql) else {
+            return (Self::default(), None);
+        };
+        let effects = Self::of_statements(&statements);
+        if memoised {
+            LAST.with(|last| last.replace(Some((sql.to_owned(), effects))));
+        }
+        (effects, Some(Arc::new(statements)))
     }
 }
 
@@ -3687,6 +3778,49 @@ fn sql_transaction_mode(requires_write: bool) -> TxnMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classification_hands_its_single_parse_to_the_planner_once() {
+        // The memo is per thread; use text no other test shares.
+        let sql = "INSERT INTO classify_once_t (id, v) VALUES (1, 'a'), (2, 'b')";
+        let (effects, parsed) = SqlEffects::classify_with_statements(sql);
+        assert!(effects.write && !effects.ddl && !effects.catalog_mutation);
+        let statements = parsed.expect("the first classification parses and returns the parse");
+        assert_eq!(statements.len(), 1);
+        // A memoised statement is classified without any parse, so there is nothing to hand over.
+        let (again, parsed_again) = SqlEffects::classify_with_statements(sql);
+        assert_eq!(again, effects);
+        assert!(parsed_again.is_none());
+        // The returned parse classifies exactly like the standalone classifier.
+        assert_eq!(SqlEffects::of_statements(&statements), effects);
+        assert_eq!(SqlEffects::classify(sql), effects);
+    }
+
+    #[test]
+    fn classification_of_unparseable_sql_returns_defaults_and_no_parse() {
+        let (effects, parsed) = SqlEffects::classify_with_statements("SELEC nope FROM");
+        assert_eq!(effects, SqlEffects::default());
+        assert!(parsed.is_none());
+    }
+
+    #[test]
+    fn classification_keeps_schema_effects_when_it_returns_the_parse() {
+        let (effects, parsed) =
+            SqlEffects::classify_with_statements("CREATE TABLE classify_once_ddl (id INTEGER)");
+        assert!(effects.ddl && effects.catalog_mutation && effects.write);
+        assert!(parsed.is_some());
+        let (long_effects, long_parsed) = SqlEffects::classify_with_statements(&format!(
+            "INSERT INTO classify_once_t (id, v) VALUES {}",
+            (0..400)
+                .map(|n| format!("({n}, '{n:040}')"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
+        // Text beyond the memo bound is parsed on every call and always hands the parse over.
+        assert!(long_effects.write);
+        assert!(long_parsed.is_some());
+    }
+
     use std::collections::BTreeMap;
     use std::sync::Mutex;
     use tracing::field::{Field, Visit};
