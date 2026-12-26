@@ -410,6 +410,21 @@ mod tests {
         catalog
     }
 
+    /// Share a catalog whose address stays reserved for the whole test process.
+    ///
+    /// The cache and its hit/miss counters are keyed by the catalog's address. A catalog freed by
+    /// one test could otherwise be reallocated at the same address by a test running in parallel,
+    /// which would inherit the earlier test's counts and cached plans.
+    fn pinned(catalog: MemoryCatalog) -> Arc<RwLock<MemoryCatalog>> {
+        static KEPT: std::sync::Mutex<Vec<Arc<RwLock<MemoryCatalog>>>> =
+            std::sync::Mutex::new(Vec::new());
+        let shared = Arc::new(RwLock::new(catalog));
+        KEPT.lock()
+            .expect("kept catalogs")
+            .push(Arc::clone(&shared));
+        shared
+    }
+
     fn counts(catalog_id: usize) -> (u64, u64) {
         let cache = cache().lock().expect("cache lock");
         (
@@ -424,7 +439,7 @@ mod tests {
         let statements =
             crate::Parser::parse_sql(&crate::AlopexDialect, sql).expect("parse the real text");
 
-        let parsed_catalog = Arc::new(RwLock::new(sample_catalog()));
+        let parsed_catalog = pinned(sample_catalog());
         let parsed_id = Arc::as_ptr(&parsed_catalog) as usize;
         let guard = parsed_catalog.read().expect("catalog");
         // The text is not SQL. A miss that parsed it would fail, so success proves the
@@ -440,7 +455,7 @@ mod tests {
         .expect("plan from supplied statements");
         drop(guard);
 
-        let parsing_catalog = Arc::new(RwLock::new(sample_catalog()));
+        let parsing_catalog = pinned(sample_catalog());
         let parsing_id = Arc::as_ptr(&parsing_catalog) as usize;
         let guard = parsing_catalog.read().expect("catalog");
         let reference =
@@ -453,7 +468,7 @@ mod tests {
 
     #[test]
     fn a_cache_hit_ignores_the_supplied_parse_and_never_parses() {
-        let catalog = Arc::new(RwLock::new(sample_catalog()));
+        let catalog = pinned(sample_catalog());
         let catalog_id = Arc::as_ptr(&catalog) as usize;
         let sql = "SELECT id, v FROM cache_users WHERE id >= 1 ORDER BY id LIMIT 8";
         let statements = crate::Parser::parse_sql(&crate::AlopexDialect, sql).expect("parse");
@@ -469,7 +484,7 @@ mod tests {
 
     #[test]
     fn a_parse_error_in_text_is_still_reported_when_no_parse_is_supplied() {
-        let catalog = Arc::new(RwLock::new(sample_catalog()));
+        let catalog = pinned(sample_catalog());
         let catalog_id = Arc::as_ptr(&catalog) as usize;
         let guard = catalog.read().expect("catalog");
         let error = plan_with_cache_parsed(catalog_id, "SELEC nope", None, None, None, &*guard)
@@ -482,7 +497,7 @@ mod tests {
 
     #[test]
     fn repeated_sql_reuses_one_plan_until_the_schema_changes() {
-        let catalog = Arc::new(RwLock::new(sample_catalog()));
+        let catalog = pinned(sample_catalog());
         let catalog_id = Arc::as_ptr(&catalog) as usize;
         let sql = "SELECT id, v FROM cache_users WHERE id >= 0 ORDER BY id LIMIT 16";
         let before = counts(catalog_id);
@@ -525,7 +540,7 @@ mod tests {
         assert_eq!(hits, before.0 + 1);
         drop(guard);
 
-        let empty = Arc::new(RwLock::new(MemoryCatalog::new()));
+        let empty = pinned(MemoryCatalog::new());
         let empty_id = Arc::as_ptr(&empty) as usize;
         let empty_guard = empty.read().expect("empty catalog");
         let error = plan_with_cache(empty_id, sql, None, None, &*empty_guard)
@@ -535,7 +550,7 @@ mod tests {
 
     #[test]
     fn dropped_view_is_not_served_from_the_cache() {
-        let catalog = Arc::new(RwLock::new(sample_catalog()));
+        let catalog = pinned(sample_catalog());
         let catalog_id = Arc::as_ptr(&catalog) as usize;
         let statement = crate::Parser::parse_sql(
             &crate::AlopexDialect,
