@@ -123,20 +123,22 @@ pub fn read_csv_with_schema_overrides(
     let projection_indices =
         projection_indices_from_schema(&schema, options.projection.as_deref())?;
 
+    let text = TextFields::new(
+        reader,
+        options.delimiter,
+        options.quote_char.unwrap_or(b'"'),
+        options.has_header,
+    );
+    let marked = text.marked();
     let csv_reader = ReaderBuilder::new(schema.clone())
         .with_format(format)
-        .build(TextFields::new(
-            reader,
-            options.delimiter,
-            options.quote_char.unwrap_or(b'"'),
-            options.has_header,
-        ))
+        .build(text)
         .map_err(|source| DataFrameError::Arrow { source })?;
 
     let mut batches = Vec::new();
     for maybe_batch in csv_reader {
-        let batch =
-            decode_text_fields(maybe_batch.map_err(|source| DataFrameError::Arrow { source })?)?;
+        let maybe_batch = maybe_batch.map_err(|source| DataFrameError::Arrow { source })?;
+        let batch = decode_text_fields(maybe_batch, &marked)?;
         let batch = if options.predicate.is_some() {
             batch
         } else {

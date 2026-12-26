@@ -236,6 +236,7 @@ fn decode_frame(
         false,
     )
     .with_column_count(schema.fields().len());
+    let marked = input.marked();
     let reader = ReaderBuilder::new(schema)
         .with_format(csv_format(options, false)?)
         .with_batch_size(rows.max(1))
@@ -252,7 +253,7 @@ fn decode_frame(
             "CSV frame decoded to more than one bounded batch",
         ));
     }
-    decode_text_fields(batch)
+    decode_text_fields(batch, &marked)
 }
 
 fn validate_options(options: &CsvReadOptions) -> Result<()> {
