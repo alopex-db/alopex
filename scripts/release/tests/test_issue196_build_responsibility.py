@@ -56,12 +56,20 @@ class BuildResponsibilityContractTests(unittest.TestCase):
             )[1].split("    runs-on:", 1)[0])
         gate = workflow.split("      - name: Check all jobs passed", 1)[1]
         gate = gate.split("run: |", 1)[1]
-        for event, result, succeeds in (
-            ("pull_request", "skipped", True), ("push", "success", True),
-            ("pull_request", "failure", False), ("push", "skipped", False),
+        for event, result, receipt, fmt, succeeds in (
+            ("pull_request", "skipped", "attested", "skipped", True),
+            ("pull_request", "skipped", "sample-audit", "failure", False),
+            ("pull_request", "skipped", "no-eligible-receipt", "skipped", False),
+            ("pull_request", "skipped", "policy-change", "success", True),
+            ("push", "success", "", "success", True),
+            ("pull_request", "failure", "", "success", False), ("push", "skipped", "", "success", False),
         ):
             def value(match):
                 key = match[1]
+                if key == "needs.scope.outputs.fmt_receipt":
+                    return receipt
+                if key == "needs.fmt.result":
+                    return fmt
                 if key == "github.event_name":
                     return event
                 if key in ("needs.coverage.result", "needs.clippy-beta.result"):
