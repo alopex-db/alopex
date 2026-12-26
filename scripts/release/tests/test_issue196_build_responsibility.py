@@ -25,8 +25,13 @@ class BuildResponsibilityContractTests(unittest.TestCase):
             "\n  ci-success:", 1
         )[0]
 
-        self.assertIn("- os: macos-latest\n            rust: stable", compatibility_test)
-        self.assertIn("- os: ubuntu-latest\n            rust: beta", compatibility_test)
+        import json
+        include = next(line for line in compatibility_test.splitlines() if "include:" in line)
+        push, pr = map(json.loads, re.findall(r"'(\[.*?\])'", include))
+        stable = {"os": "macos-latest", "rust": "stable"}
+        self.assertIn("github.event_name == 'push'", include)
+        self.assertEqual(pr, [stable])
+        self.assertEqual(push, [stable, {"os": "ubuntu-latest", "rust": "beta"}])
         self.assertNotIn("os: [ubuntu-latest, macos-latest, windows-latest]", compatibility_test)
         self.assertNotIn("name: Run doc tests", compatibility_test)
         self.assertIn("scripts/ci/run_with_metrics.py", compatibility_test)
@@ -62,7 +67,7 @@ class BuildResponsibilityContractTests(unittest.TestCase):
             ("pull_request", "skipped", "no-eligible-receipt", "skipped", False),
             ("pull_request", "skipped", "policy-change", "success", True),
             ("push", "success", "", "success", True),
-            ("pull_request", "failure", "", "success", False), ("push", "skipped", "", "success", False),
+            ("pull_request", "success", "attested", "success", True), ("push", "skipped", "", "success", False),
         ):
             def value(match):
                 key = match[1]

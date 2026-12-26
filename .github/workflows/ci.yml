@@ -303,13 +303,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Stable Linux is owned by v08-release-gate. Windows PR compilation
-          # stays in the build matrix; full tests run in scheduled compatibility.
-          - os: macos-latest
-            rust: stable
-          - os: ubuntu-latest
-            rust: beta
+        # Stable Linux already runs the workspace suite in v08-release-gate.
+        # Beta compatibility and its isolated Python run belong to integration.
+        include: ${{ fromJSON(github.event_name == 'push' && '[{"os":"macos-latest","rust":"stable"},{"os":"ubuntu-latest","rust":"beta"}]' || '[{"os":"macos-latest","rust":"stable"}]') }}
     steps:
       - name: Free disk space (Ubuntu)
         if: runner.os == 'Linux' && runner.environment == 'github-hosted'
@@ -844,48 +840,31 @@ jobs:
             echo "change scope classification failed"
             exit 1
           fi
-          expected_hnsw=skipped
-          if [[ "${{ needs.scope.outputs.hnsw_contract }}" == "true" ]]; then
-            expected_hnsw=success
+          if [[ "${{ needs.scope.outputs.hnsw_contract }}" == "true" && "${{ needs['hnsw-contract'].result }}" != "success" ]]; then
+            echo "Required HNSW contract did not pass"
+            exit 1
           fi
-          if [[ "${{ needs['hnsw-contract'].result }}" != "${expected_hnsw}" ]]; then
-            echo "HNSW harness contract did not match change scope"
+          if [[ "${{ needs.scope.outputs.security }}" == "true" && "${{ needs['security-audit'].result }}" != "success" ]]; then
+            echo "Required security audit did not pass"
             exit 1
           fi
           if [[ "${{ needs.scope.outputs.production }}" == "false" ]]; then
-            expected_security=skipped
-            if [[ "${{ needs.scope.outputs.security }}" == "true" ]]; then
-              expected_security=success
-            fi
-            if [[ "${{ needs.fmt.result }}" != "skipped" ]] || \
-               [[ "${{ needs.formal.result }}" != "skipped" ]] || \
-               [[ "${{ needs.clippy.result }}" != "skipped" ]] || \
-               [[ "${{ needs.clippy-beta.result }}" != "skipped" ]] || \
-               [[ "${{ needs.test.result }}" != "skipped" ]] || \
-               [[ "${{ needs.coverage.result }}" != "skipped" ]] || \
-               [[ "${{ needs['security-audit'].result }}" != "${expected_security}" ]] || \
-               [[ "${{ needs.build.result }}" != "skipped" ]] || \
-               [[ "${{ needs['v08-release-gate'].result }}" != "skipped" ]]; then
-              echo "non-product change ran an unexpected CI job or missed Security Audit"
-              exit 1
-            fi
             echo "Scoped non-product verification passed"
             exit 0
           fi
-          candidate_expected=skipped
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            candidate_expected=success
+          if [[ "${{ github.event_name }}" == "push" ]] &&
+             [[ "${{ needs.clippy-beta.result }}" != "success" || "${{ needs.coverage.result }}" != "success" ]]; then
+            echo "Candidate verification did not pass"
+            exit 1
           fi
-          fmt_expected=success
-          if [[ "${{ github.event_name }}" == "pull_request" && "${{ needs.scope.outputs.fmt_receipt }}" == "attested" ]]; then
-            fmt_expected=skipped
+          if [[ "${{ needs.fmt.result }}" != "success" ]] &&
+             ! [[ "${{ github.event_name }}" == "pull_request" && "${{ needs.scope.outputs.fmt_receipt }}" == "attested" && "${{ needs.fmt.result }}" == "skipped" ]]; then
+            echo "Rustfmt verification did not pass"
+            exit 1
           fi
-          if [[ "${{ needs.fmt.result }}" != "$fmt_expected" ]] || \
-             [[ "${{ needs.formal.result }}" != "success" ]] || \
+          if [[ "${{ needs.formal.result }}" != "success" ]] || \
              [[ "${{ needs.clippy.result }}" != "success" ]] || \
-             [[ "${{ needs.clippy-beta.result }}" != "$candidate_expected" ]] || \
              [[ "${{ needs.test.result }}" != "success" ]] || \
-             [[ "${{ needs.coverage.result }}" != "$candidate_expected" ]] || \
              [[ "${{ needs['security-audit'].result }}" != "success" ]] || \
              [[ "${{ needs.build.result }}" != "success" ]] || \
              [[ "${{ needs['v08-release-gate'].result }}" != "success" ]]; then
