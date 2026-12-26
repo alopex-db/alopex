@@ -764,7 +764,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("pull_request:", stress)
         self.assertNotIn("release-process-contract:", ci)
         self.assertIn("scripts/parity/*", scope)
-        self.assertGreaterEqual(compatibility.count("scripts/parity/**"), 2)
+        self.assertIn("crates/alopex-core/**", compatibility.split("  pull_request:", 1)[1])
         self.assertGreaterEqual(parity.count("scripts/parity/**"), 2)
         self.assertIn("scripts.parity.test_compat_fixture_contract", parity)
         self.assertNotIn("cargo test", parity)
