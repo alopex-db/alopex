@@ -850,7 +850,11 @@ impl HnswGraph {
                             continue;
                         }
                         *seen = true;
-                        fresh.push((n, self.node(n)));
+                        let neighbor = self.node(n);
+                        if let Some(node) = neighbor {
+                            prefetch_vector(&node.vector);
+                        }
+                        fresh.push((n, neighbor));
                     }
                     scores.clear();
                     scores.resize(fresh.len(), 0.0);
@@ -1212,6 +1216,23 @@ impl<'a> PreparedQuery<'a> {
             norm,
         }
     }
+}
+
+/// Request the first cache line while the remaining neighbor IDs are resolved.
+#[inline]
+fn prefetch_vector(vector: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        // A prefetch hint does not dereference the address.
+        std::arch::x86_64::_mm_prefetch(vector.as_ptr().cast(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{ptr}]", ptr = in(reg) vector.as_ptr(),
+                        options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = vector;
 }
 
 fn validate_hnsw_vector(metric: Metric, vector: &[f32]) -> Result<()> {
