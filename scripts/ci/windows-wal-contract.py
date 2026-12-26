@@ -129,6 +129,7 @@ for name, command in commands:
     named_tests = {
         "hnsw-scoring-dispatch": ["vector::hnsw::graph::scoring_dispatch_tests::layer_scoring_matches_dynamic_distance_bits_order_and_statistics"],
         "hnsw-cosine-kernel": ["vector::hnsw::cosine::tests::" + suffix for suffix in (
+            "batched_f64_query_and_fused_add_match_scalar_bits",
             "finite_vectors_match_scalar_bits",
             "known_scores_preserve_reduction_order_tails_and_clamping",
             "tails_unaligned_slices_and_zero_norm_preserve_bits",

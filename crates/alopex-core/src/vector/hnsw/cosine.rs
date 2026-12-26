@@ -1,22 +1,74 @@
 //! Cosine scoring with the HNSW four-lane f64 accumulation order.
 
+#[cfg(target_arch = "x86_64")]
+type ScoreFn = unsafe fn(&[f32], &[f32], f64, f64) -> f64;
+#[cfg(target_arch = "x86_64")]
+type Score4Fn = unsafe fn(&[f32], [&[f32]; 4], f64, [f64; 4]) -> [f64; 4];
+#[cfg(target_arch = "x86_64")]
+type Score4Q64Fn = unsafe fn(&[f64], [&[f32]; 4], f64, [f64; 4]) -> [f64; 4];
+
 /// Selected once per graph; the function pointer never escapes this module.
 #[derive(Clone, Copy)]
 pub(super) struct CosineKernel {
     #[cfg(target_arch = "x86_64")]
-    score: unsafe fn(&[f32], &[f32], f64, f64) -> f64,
+    score: ScoreFn,
+    #[cfg(target_arch = "x86_64")]
+    score4: Score4Fn,
+    #[cfg(target_arch = "x86_64")]
+    score4_q64: Score4Q64Fn,
 }
 
 impl CosineKernel {
+    /// Picks the widest tier the CPU reports. Every tier performs the same f64
+    /// operations in the same order, so the choice never changes a score bit:
+    /// `avx+fma` (fused add; exact because an f32 x f32 product fits in f64),
+    /// `avx` (separate multiply and add), then portable scalar code. Without the
+    /// `fma` CPU flag the fused tier is never selected, so `mul_add` never falls
+    /// back to a software routine on the hot path.
     pub(super) fn select() -> Self {
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx") {
-            return Self { score: avx };
+        {
+            let avx_available = std::arch::is_x86_feature_detected!("avx");
+            if avx_available && std::arch::is_x86_feature_detected!("fma") {
+                return Self {
+                    score: avx,
+                    score4: avx_fma4,
+                    score4_q64: avx_fma4_q64,
+                };
+            }
+            if avx_available {
+                return Self {
+                    score: avx,
+                    score4: avx4,
+                    score4_q64: avx4_q64,
+                };
+            }
+            Self {
+                score: scalar,
+                score4: scalar4_unsafe,
+                score4_q64: scalar4_q64_unfused_unsafe,
+            }
         }
-        Self {
-            #[cfg(target_arch = "x86_64")]
-            score: scalar,
+        #[cfg(not(target_arch = "x86_64"))]
+        Self {}
+    }
+
+    /// Same scores as `score4`, with the query already widened to f64 once per search.
+    #[inline]
+    pub(super) fn score4_q64(
+        self,
+        left: &[f64],
+        rights: [&[f32]; 4],
+        ln: f64,
+        rns: [f64; 4],
+    ) -> [f64; 4] {
+        // SAFETY: as for `score`; select verifies the target features.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            (self.score4_q64)(left, rights, ln, rns)
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        scalar4_q64(left, rights, ln, rns)
     }
 
     #[inline]
@@ -30,6 +82,291 @@ impl CosineKernel {
         #[cfg(not(target_arch = "x86_64"))]
         scalar(left, right, ln, rn)
     }
+
+    /// Scores four vectors against one query. Each result is bit-identical to
+    /// `score` for that vector; the four reductions are interleaved so their
+    /// dependent additions overlap instead of waiting on each other.
+    #[inline]
+    pub(super) fn score4(
+        self,
+        left: &[f32],
+        rights: [&[f32]; 4],
+        ln: f64,
+        rns: [f64; 4],
+    ) -> [f64; 4] {
+        // SAFETY: as for `score`; select verifies the target feature.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            (self.score4)(left, rights, ln, rns)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        scalar4(left, rights, ln, rns)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn scalar4_unsafe(left: &[f32], rights: [&[f32]; 4], ln: f64, rns: [f64; 4]) -> [f64; 4] {
+    scalar4(left, rights, ln, rns)
+}
+
+pub(super) fn scalar4(left: &[f32], rights: [&[f32]; 4], ln: f64, rns: [f64; 4]) -> [f64; 4] {
+    let length = left.len();
+    if rights.iter().any(|right| right.len() != length) {
+        return std::array::from_fn(|v| scalar(left, rights[v], ln, rns[v]));
+    }
+    let (left_chunks, left_remainder) = left.as_chunks::<4>();
+    let right_parts: [(&[[f32; 4]], &[f32]); 4] =
+        std::array::from_fn(|v| rights[v].as_chunks::<4>());
+    let mut dots = [[0.0f64; 4]; 4];
+    for (index, left) in left_chunks.iter().enumerate() {
+        for v in 0..4 {
+            let right = &right_parts[v].0[index];
+            for lane in 0..4 {
+                dots[v][lane] += f64::from(left[lane]) * f64::from(right[lane]);
+            }
+        }
+    }
+    std::array::from_fn(|v| {
+        if ln == 0.0 || rns[v] == 0.0 {
+            return 0.0;
+        }
+        let mut dot = dots[v][0] + dots[v][1] + dots[v][2] + dots[v][3];
+        for (&a, &b) in left_remainder.iter().zip(right_parts[v].1) {
+            dot += f64::from(a) * f64::from(b);
+        }
+        (dot / (ln * rns[v])).clamp(-1.0, 1.0)
+    })
+}
+
+/// Same scores as `scalar4`, with the query converted to f64 once per search.
+/// The conversion is exact, so every product and sum is the same f64 operation.
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))]
+pub(super) fn scalar4_q64(left: &[f64], rights: [&[f32]; 4], ln: f64, rns: [f64; 4]) -> [f64; 4] {
+    // Fused adds are hardware instructions on aarch64 only; elsewhere `mul_add`
+    // may be a software routine, so those targets keep the separate operations.
+    scalar4_q64_with(left, rights, ln, rns, cfg!(target_arch = "aarch64"))
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn scalar4_q64_unfused_unsafe(
+    left: &[f64],
+    rights: [&[f32]; 4],
+    ln: f64,
+    rns: [f64; 4],
+) -> [f64; 4] {
+    scalar4_q64_with(left, rights, ln, rns, false)
+}
+
+pub(super) fn scalar4_q64_with(
+    left: &[f64],
+    rights: [&[f32]; 4],
+    ln: f64,
+    rns: [f64; 4],
+    fma: bool,
+) -> [f64; 4] {
+    let length = left.len();
+    if rights.iter().any(|right| right.len() != length) {
+        return std::array::from_fn(|v| {
+            let narrow: Vec<f32> = left.iter().map(|&x| x as f32).collect();
+            scalar(&narrow, rights[v], ln, rns[v])
+        });
+    }
+    let (left_chunks, left_remainder) = left.as_chunks::<4>();
+    let right_parts: [(&[[f32; 4]], &[f32]); 4] =
+        std::array::from_fn(|v| rights[v].as_chunks::<4>());
+    let mut dots = [[0.0f64; 4]; 4];
+    if fma {
+        for (index, left) in left_chunks.iter().enumerate() {
+            for v in 0..4 {
+                let right = &right_parts[v].0[index];
+                for lane in 0..4 {
+                    // The f32 x f32 product is exact in f64, so fusing the add is bit-identical.
+                    dots[v][lane] = left[lane].mul_add(f64::from(right[lane]), dots[v][lane]);
+                }
+            }
+        }
+    } else {
+        for (index, left) in left_chunks.iter().enumerate() {
+            for v in 0..4 {
+                let right = &right_parts[v].0[index];
+                for lane in 0..4 {
+                    dots[v][lane] += left[lane] * f64::from(right[lane]);
+                }
+            }
+        }
+    }
+    std::array::from_fn(|v| {
+        if rns[v] == 0.0 || ln == 0.0 {
+            return 0.0;
+        }
+        let mut dot = dots[v][0] + dots[v][1] + dots[v][2] + dots[v][3];
+        for (&a, &b) in left_remainder.iter().zip(right_parts[v].1) {
+            dot += a * f64::from(b);
+        }
+        (dot / (ln * rns[v])).clamp(-1.0, 1.0)
+    })
+}
+
+/// Requires AVX; the four reductions are independent accumulators.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn avx4(left: &[f32], rights: [&[f32]; 4], ln: f64, rns: [f64; 4]) -> [f64; 4] {
+    use std::arch::x86_64::*;
+    let length = left.len();
+    if rights.iter().any(|right| right.len() != length) {
+        return std::array::from_fn(|v| unsafe { avx(left, rights[v], ln, rns[v]) });
+    }
+    let (left_chunks, left_remainder) = left.as_chunks::<4>();
+    let right_parts: [(&[[f32; 4]], &[f32]); 4] =
+        std::array::from_fn(|v| rights[v].as_chunks::<4>());
+    let mut lanes = [_mm256_setzero_pd(); 4];
+    for (index, left) in left_chunks.iter().enumerate() {
+        // SAFETY: each array has four initialized f32 values; loadu needs no alignment.
+        let left = unsafe { _mm256_cvtps_pd(_mm_loadu_ps(left.as_ptr())) };
+        for v in 0..4 {
+            let right = unsafe { _mm256_cvtps_pd(_mm_loadu_ps(right_parts[v].0[index].as_ptr())) };
+            lanes[v] = _mm256_add_pd(lanes[v], _mm256_mul_pd(left, right));
+        }
+    }
+    std::array::from_fn(|v| {
+        if ln == 0.0 || rns[v] == 0.0 {
+            return 0.0;
+        }
+        let mut sums = [0.0; 4];
+        // SAFETY: sums has room for all four f64 lanes.
+        unsafe { _mm256_storeu_pd(sums.as_mut_ptr(), lanes[v]) };
+        let mut dot = sums[0] + sums[1] + sums[2] + sums[3];
+        for (&a, &b) in left_remainder.iter().zip(right_parts[v].1) {
+            dot += f64::from(a) * f64::from(b);
+        }
+        (dot / (ln * rns[v])).clamp(-1.0, 1.0)
+    })
+}
+
+/// Reduces four accumulators the way `scalar4` does (lanes added left to right,
+/// then the tail), so the x86 tiers differ from it only in how products are summed.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn finish4(
+    lanes: [std::arch::x86_64::__m256d; 4],
+    add_tail: impl Fn(usize, f64) -> f64,
+    ln: f64,
+    rns: [f64; 4],
+) -> [f64; 4] {
+    use std::arch::x86_64::*;
+    std::array::from_fn(|v| {
+        if ln == 0.0 || rns[v] == 0.0 {
+            return 0.0;
+        }
+        let mut sums = [0.0; 4];
+        // SAFETY: sums has room for all four f64 lanes; storeu needs no alignment.
+        unsafe { _mm256_storeu_pd(sums.as_mut_ptr(), lanes[v]) };
+        let dot = add_tail(v, sums[0] + sums[1] + sums[2] + sums[3]);
+        (dot / (ln * rns[v])).clamp(-1.0, 1.0)
+    })
+}
+
+/// Requires AVX. The query is already f64; products and sums stay separate.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn avx4_q64(left: &[f64], rights: [&[f32]; 4], ln: f64, rns: [f64; 4]) -> [f64; 4] {
+    use std::arch::x86_64::*;
+    let length = left.len();
+    if rights.iter().any(|right| right.len() != length) {
+        return scalar4_q64_with(left, rights, ln, rns, false);
+    }
+    let (left_chunks, left_remainder) = left.as_chunks::<4>();
+    let right_parts: [(&[[f32; 4]], &[f32]); 4] =
+        std::array::from_fn(|v| rights[v].as_chunks::<4>());
+    let mut lanes = [_mm256_setzero_pd(); 4];
+    for (index, left) in left_chunks.iter().enumerate() {
+        // SAFETY: each array has four initialized values; loadu needs no alignment.
+        let left = unsafe { _mm256_loadu_pd(left.as_ptr()) };
+        for v in 0..4 {
+            let right = unsafe { _mm256_cvtps_pd(_mm_loadu_ps(right_parts[v].0[index].as_ptr())) };
+            lanes[v] = _mm256_add_pd(lanes[v], _mm256_mul_pd(left, right));
+        }
+    }
+    finish4(
+        lanes,
+        |v, mut dot| {
+            for (&a, &b) in left_remainder.iter().zip(right_parts[v].1) {
+                dot += a * f64::from(b);
+            }
+            dot
+        },
+        ln,
+        rns,
+    )
+}
+
+/// Requires AVX and FMA. A fused add of an f32 x f32 product is the same f64
+/// result as a separate multiply and add, because the product is exact in f64.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn avx_fma4_q64(left: &[f64], rights: [&[f32]; 4], ln: f64, rns: [f64; 4]) -> [f64; 4] {
+    use std::arch::x86_64::*;
+    let length = left.len();
+    if rights.iter().any(|right| right.len() != length) {
+        return scalar4_q64_with(left, rights, ln, rns, false);
+    }
+    let (left_chunks, left_remainder) = left.as_chunks::<4>();
+    let right_parts: [(&[[f32; 4]], &[f32]); 4] =
+        std::array::from_fn(|v| rights[v].as_chunks::<4>());
+    let mut lanes = [_mm256_setzero_pd(); 4];
+    for (index, left) in left_chunks.iter().enumerate() {
+        // SAFETY: each array has four initialized values; loadu needs no alignment.
+        let left = unsafe { _mm256_loadu_pd(left.as_ptr()) };
+        for v in 0..4 {
+            let right = unsafe { _mm256_cvtps_pd(_mm_loadu_ps(right_parts[v].0[index].as_ptr())) };
+            lanes[v] = _mm256_fmadd_pd(left, right, lanes[v]);
+        }
+    }
+    finish4(
+        lanes,
+        |v, mut dot| {
+            for (&a, &b) in left_remainder.iter().zip(right_parts[v].1) {
+                dot += a * f64::from(b);
+            }
+            dot
+        },
+        ln,
+        rns,
+    )
+}
+
+/// Requires AVX and FMA; the query is still f32 (widened per chunk).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+unsafe fn avx_fma4(left: &[f32], rights: [&[f32]; 4], ln: f64, rns: [f64; 4]) -> [f64; 4] {
+    use std::arch::x86_64::*;
+    let length = left.len();
+    if rights.iter().any(|right| right.len() != length) {
+        return std::array::from_fn(|v| unsafe { avx(left, rights[v], ln, rns[v]) });
+    }
+    let (left_chunks, left_remainder) = left.as_chunks::<4>();
+    let right_parts: [(&[[f32; 4]], &[f32]); 4] =
+        std::array::from_fn(|v| rights[v].as_chunks::<4>());
+    let mut lanes = [_mm256_setzero_pd(); 4];
+    for (index, left) in left_chunks.iter().enumerate() {
+        // SAFETY: each array has four initialized f32 values; loadu needs no alignment.
+        let left = unsafe { _mm256_cvtps_pd(_mm_loadu_ps(left.as_ptr())) };
+        for v in 0..4 {
+            let right = unsafe { _mm256_cvtps_pd(_mm_loadu_ps(right_parts[v].0[index].as_ptr())) };
+            lanes[v] = _mm256_fmadd_pd(left, right, lanes[v]);
+        }
+    }
+    finish4(
+        lanes,
+        |v, mut dot| {
+            for (&a, &b) in left_remainder.iter().zip(right_parts[v].1) {
+                dot += f64::from(a) * f64::from(b);
+            }
+            dot
+        },
+        ln,
+        rns,
+    )
 }
 
 pub(super) fn scalar(left: &[f32], right: &[f32], left_norm: f64, right_norm: f64) -> f64 {
@@ -183,6 +520,49 @@ mod tests {
                 assert_matches(a, b, 1.0, 1.0);
             }
         }
+    }
+
+    #[test]
+    fn batched_f64_query_and_fused_add_match_scalar_bits() {
+        let mut runner = proptest::test_runner::TestRunner::default();
+        let strategy = (
+            prop::collection::vec(any::<u32>(), 0..34),
+            prop::collection::vec(any::<u32>(), 34..35),
+        );
+        runner
+            .run(&strategy, |(left, rights)| {
+                let clear = |bits: u32| f32::from_bits(bits & 0xfeff_ffff);
+                let left: Vec<f32> = left.into_iter().map(clear).collect();
+                let length = left.len();
+                let rights: Vec<f32> = rights.into_iter().map(clear).collect();
+                // Four different vectors of the query's length.
+                let slices: [&[f32]; 4] = std::array::from_fn(|v| &rights[v..v + length.min(30)]);
+                let left = &left[..length.min(30)];
+                let left64: Vec<f64> = left.iter().map(|&x| f64::from(x)).collect();
+                let ln = crate::vector::hnsw::vector_norm(left);
+                let rns: [f64; 4] =
+                    std::array::from_fn(|v| crate::vector::hnsw::vector_norm(slices[v]));
+                let expected: [u64; 4] =
+                    std::array::from_fn(|v| scalar(left, slices[v], ln, rns[v]).to_bits());
+                for fma in [false, true] {
+                    let actual = scalar4_q64_with(&left64, slices, ln, rns, fma).map(f64::to_bits);
+                    prop_assert_eq!(actual, expected);
+                    // Whatever tier the CPU offers (avx+fma, avx or scalar) must agree too.
+                    let kernel = CosineKernel::select();
+                    prop_assert_eq!(
+                        kernel
+                            .score4_q64(&left64, slices, ln, rns)
+                            .map(f64::to_bits),
+                        expected
+                    );
+                    prop_assert_eq!(
+                        kernel.score4(left, slices, ln, rns).map(f64::to_bits),
+                        expected
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     proptest! {

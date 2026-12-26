@@ -552,7 +552,9 @@ fn additional_base_route_does_not_discard_original_search_results() {
         vec![b"nearest".as_slice(), b"auxiliary".as_slice()]
     );
     assert_eq!(ef, 2);
-    assert_eq!(stats.distance_computations, 10);
+    // Scores already computed on the upper layer are reused on the base layer, so the
+    // second search computes two fewer distances than the ten it visits.
+    assert_eq!(stats.distance_computations, 8);
 }
 
 #[cfg_attr(not(feature = "lane_ci"), ignore)]
@@ -696,7 +698,11 @@ fn upper_layer_routes_reach_nearest_in_another_basin() {
         assert_eq!(hits[0].key, b"nearest");
         assert_eq!(hits[0].distance, 0.0);
         assert_eq!(hits[0].metadata, b"answer");
-        assert_eq!(stats.nodes_visited, stats.distance_computations);
+        // Every visited node is counted as search work; a score the upper layers already
+        // computed is reused instead of computed again.
+        // Pinned totals for this graph: visits grow with each layer, distances do not.
+        assert_eq!(stats.distance_computations, 5);
+        assert_eq!(stats.nodes_visited, if max_level == 1 { 8 } else { 11 });
     }
 }
 

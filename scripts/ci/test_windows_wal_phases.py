@@ -19,11 +19,12 @@ SCRIPT = Path(__file__).with_name("windows-wal-contract.py")
 WORKFLOW = SCRIPT.parents[2] / ".github/workflows/ci.yml"
 COSINE_RESULTS = "".join(
     f"test vector::hnsw::cosine::tests::{name} ... ok\n" for name in (
+        "batched_f64_query_and_fused_add_match_scalar_bits",
         "finite_vectors_match_scalar_bits",
         "known_scores_preserve_reduction_order_tails_and_clamping",
         "tails_unaligned_slices_and_zero_norm_preserve_bits",
     )
-) + "HNSW_COSINE_KERNEL=avx\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 682 filtered out\n"
+) + "HNSW_COSINE_KERNEL=avx\ntest result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 690 filtered out\n"
 PUBLIC_OVERFLOW_NAMES = (
     "memory_mode_rejects_disk_overflow_options",
     "invalid_or_unsupported_overflow_open_does_not_create_storage",
@@ -264,8 +265,8 @@ class WindowsPhaseTests(unittest.TestCase):
         self.assertEqual(dict(calls)[name][-2:], ["--", "--show-output"])
         for original, replacement in (
             ("finite_vectors_match_scalar_bits", "unrelated"),
-            ("3 passed", "13 passed"),
-            ("3 passed; 0 failed; 0 ignored", "2 passed; 0 failed; 1 ignored"),
+            ("4 passed", "14 passed"),
+            ("4 passed; 0 failed; 0 ignored", "3 passed; 0 failed; 1 ignored"),
             ("... ok", "... FAILED"),
             ("HNSW_COSINE_KERNEL=avx\n", ""),
             ("HNSW_COSINE_KERNEL=avx", "HNSW_COSINE_KERNEL=unknown"),

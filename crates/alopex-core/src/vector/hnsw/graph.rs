@@ -178,6 +178,7 @@ impl HnswGraph {
                 l,
                 self.config.ef_construction,
                 entry_hint.filter(|&hint| hint != node_id).as_slice(),
+                &[],
                 None,
             );
             let max_conn = if l == 0 {
@@ -303,6 +304,7 @@ impl HnswGraph {
                 l,
                 self.config.ef_construction,
                 &[],
+                &[],
                 None,
             );
             let max_conn = if l == 0 {
@@ -351,7 +353,15 @@ impl HnswGraph {
         }
 
         let mut stats = SearchStats::default();
-        let query = PreparedQuery::new(self.config.metric, query);
+        // Cosine scoring accumulates in f64; widen the query once per search
+        // instead of once per scored chunk.
+        let q64: Vec<f64> = if self.config.metric == Metric::Cosine {
+            query.iter().map(|&v| f64::from(v)).collect()
+        } else {
+            Vec::new()
+        };
+        let mut query = PreparedQuery::new(self.config.metric, query);
+        query.values64 = &q64;
         #[cfg(test)]
         {
             stats.query_norm_computations = u64::from(self.config.metric == Metric::Cosine);
@@ -377,7 +387,8 @@ impl HnswGraph {
             stats.effective_ef_search = ef;
         }
 
-        let upper_entries = self.search_upper_layers(query, enter_point, max_level, ef, &mut stats);
+        let (upper_entries, upper_known) =
+            self.search_upper_layers(query, enter_point, max_level, ef, &mut stats);
         enter_point = upper_entries[0];
         let mut candidates = self.search_layer(
             query,
@@ -385,6 +396,7 @@ impl HnswGraph {
             0,
             ef,
             &upper_entries[1..],
+            &upper_known,
             Some(&mut stats),
         );
         // Upper-layer descent can miss a better base-layer basin. Preserve the
@@ -415,6 +427,7 @@ impl HnswGraph {
                     0,
                     ef,
                     &retained_ids,
+                    &[],
                     Some(&mut stats),
                 ));
                 candidates.sort_by(|a, b| {
@@ -555,22 +568,31 @@ impl HnswGraph {
         max_level: usize,
         ef: usize,
         stats: &mut SearchStats,
-    ) -> Vec<u32> {
+    ) -> (Vec<u32>, Vec<ScoredEntry>) {
         let width = self.config.m.min(ef);
         if width == 1 {
             for level in (1..=max_level).rev() {
                 entry = self.greedy_search_with_stats(query, entry, level, stats);
             }
-            return vec![entry];
+            return (vec![entry], Vec::new());
         }
         let mut entries = vec![entry];
+        let mut known: Vec<ScoredEntry> = Vec::new();
         for level in (1..=max_level).rev() {
-            let candidates =
-                self.search_layer(query, entries[0], level, width, &entries[1..], Some(stats));
+            let candidates = self.search_layer(
+                query,
+                entries[0],
+                level,
+                width,
+                &entries[1..],
+                &known,
+                Some(stats),
+            );
             entries.clear();
-            entries.extend(candidates.into_iter().map(|candidate| candidate.node_id));
+            entries.extend(candidates.iter().map(|candidate| candidate.node_id));
+            known = candidates;
         }
-        entries
+        (entries, known)
     }
 
     fn greedy_search(&self, target: PreparedQuery<'_>, start: u32, level: usize) -> u32 {
@@ -650,6 +672,7 @@ impl HnswGraph {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_layer(
         &self,
         query: PreparedQuery<'_>,
@@ -657,54 +680,112 @@ impl HnswGraph {
         level: usize,
         ef: usize,
         entry_hints: &[u32],
+        known: &[ScoredEntry],
         stats: Option<&mut SearchStats>,
     ) -> Vec<ScoredEntry> {
         // The metric is fixed for a graph. Select the scoring operation once
         // per layer, so each visited node uses the same specialized operation.
         match self.config.metric {
-            Metric::Cosine => {
-                self.search_layer_with_score(entry_point, level, ef, entry_hints, stats, |node| {
+            Metric::Cosine => self.search_layer_with_score(
+                entry_point,
+                level,
+                ef,
+                entry_hints,
+                known,
+                stats,
+                |node| {
                     self.cosine_kernel
                         .score(query.values, &node.vector, query.norm, node.norm)
-                })
-            }
+                },
+                |nodes: [&HnswNode; 4]| {
+                    if !query.values64.is_empty() {
+                        return self.cosine_kernel.score4_q64(
+                            query.values64,
+                            [
+                                &nodes[0].vector,
+                                &nodes[1].vector,
+                                &nodes[2].vector,
+                                &nodes[3].vector,
+                            ],
+                            query.norm,
+                            [nodes[0].norm, nodes[1].norm, nodes[2].norm, nodes[3].norm],
+                        );
+                    }
+                    self.cosine_kernel.score4(
+                        query.values,
+                        [
+                            &nodes[0].vector,
+                            &nodes[1].vector,
+                            &nodes[2].vector,
+                            &nodes[3].vector,
+                        ],
+                        query.norm,
+                        [nodes[0].norm, nodes[1].norm, nodes[2].norm, nodes[3].norm],
+                    )
+                },
+            ),
             Metric::L2 => {
-                self.search_layer_with_score(entry_point, level, ef, entry_hints, stats, |node| {
-                    f64::from(self.kernel.l2(query.values, &node.vector))
-                })
+                let score = |node: &HnswNode| f64::from(self.kernel.l2(query.values, &node.vector));
+                self.search_layer_with_score(
+                    entry_point,
+                    level,
+                    ef,
+                    entry_hints,
+                    known,
+                    stats,
+                    score,
+                    |nodes: [&HnswNode; 4]| nodes.map(score),
+                )
             }
             Metric::InnerProduct => {
-                self.search_layer_with_score(entry_point, level, ef, entry_hints, stats, |node| {
+                let score = |node: &HnswNode| {
                     f64::from(self.kernel.inner_product(query.values, &node.vector))
-                })
+                };
+                self.search_layer_with_score(
+                    entry_point,
+                    level,
+                    ef,
+                    entry_hints,
+                    known,
+                    stats,
+                    score,
+                    |nodes: [&HnswNode; 4]| nodes.map(score),
+                )
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_layer_with_score(
         &self,
         entry_point: u32,
         level: usize,
         ef: usize,
         entry_hints: &[u32],
+        known: &[ScoredEntry],
         mut stats: Option<&mut SearchStats>,
         score: impl Fn(&HnswNode) -> f64,
+        score4: impl Fn([&HnswNode; 4]) -> [f64; 4],
     ) -> Vec<ScoredEntry> {
         // HNSW traversals address nodes by a dense internal id.  A marker array avoids
         // hashing and per-entry allocation on the search hot path.
         let mut visited = vec![false; self.nodes.len()];
         let mut candidates = BinaryHeap::with_capacity(ef);
         let mut best: BinaryHeap<Reverse<ScoredEntry>> = BinaryHeap::with_capacity(ef);
+        let mut fresh: Vec<(u32, Option<&HnswNode>)> = Vec::with_capacity(64);
+        let mut scores: Vec<f64> = Vec::with_capacity(64);
 
         let mut scratch = SearchStats::default();
         let stats_ref: &mut SearchStats = match stats {
             Some(ref mut s) => s,
             None => &mut scratch,
         };
-        let mut distance = |node: Option<&HnswNode>| {
-            stats_ref.nodes_visited = stats_ref.nodes_visited.saturating_add(1);
+        let visited_count = std::cell::Cell::new(0u64);
+        let distance_count = std::cell::Cell::new(0u64);
+        let distance = |node: Option<&HnswNode>| {
+            visited_count.set(visited_count.get() + 1);
             if let Some(node) = node {
-                stats_ref.distance_computations = stats_ref.distance_computations.saturating_add(1);
+                distance_count.set(distance_count.get() + 1);
                 score(node)
             } else {
                 f64::NEG_INFINITY
@@ -712,7 +793,17 @@ impl HnswGraph {
         };
 
         let entry_node = self.node(entry_point);
-        let entry_score = distance(entry_node);
+        // A node scored by the previous layer of this query has the same score
+        // here: reuse it, counting the visit but not a second distance.
+        let score_or_reuse =
+            |id: u32, node: Option<&HnswNode>| match known.iter().find(|k| k.node_id == id) {
+                Some(known) => {
+                    visited_count.set(visited_count.get() + 1);
+                    known.score
+                }
+                None => distance(node),
+            };
+        let entry_score = score_or_reuse(entry_point, entry_node);
         let entry = ScoredEntry {
             node_id: entry_point,
             score: entry_score,
@@ -733,7 +824,7 @@ impl HnswGraph {
             visited[hint as usize] = true;
             let entry = ScoredEntry {
                 node_id: hint,
-                score: distance(hint_node),
+                score: score_or_reuse(hint, hint_node),
             };
             candidates.push(entry.clone());
             retain_best(&mut best, entry, ef);
@@ -747,6 +838,10 @@ impl HnswGraph {
 
             if let Some(node) = self.node(candidate.node_id) {
                 if let Some(neighbors) = node.neighbors.get(level) {
+                    // Resolve the unseen neighbors first, then score them four
+                    // at a time. Scores do not depend on admission state, so the
+                    // in-order admission below sees exactly the sequential scores.
+                    fresh.clear();
                     for &n in neighbors {
                         let Some(seen) = visited.get_mut(n as usize) else {
                             continue;
@@ -755,11 +850,32 @@ impl HnswGraph {
                             continue;
                         }
                         *seen = true;
-                        // Scoring and result admission read the same immutable
-                        // node. Retain this borrow instead of resolving the
-                        // shared directory/page/node chain a second time.
-                        let neighbor = self.node(n);
-                        let s = distance(neighbor);
+                        fresh.push((n, self.node(n)));
+                    }
+                    scores.clear();
+                    scores.resize(fresh.len(), 0.0);
+                    let mut scored = 0;
+                    while scored < fresh.len() {
+                        let group = &fresh[scored..];
+                        if group.len() >= 4 && group[..4].iter().all(|(_, node)| node.is_some()) {
+                            let nodes = [
+                                group[0].1.unwrap(),
+                                group[1].1.unwrap(),
+                                group[2].1.unwrap(),
+                                group[3].1.unwrap(),
+                            ];
+                            let batch = score4(nodes);
+                            visited_count.set(visited_count.get() + 4);
+                            distance_count.set(distance_count.get() + 4);
+                            scores[scored..scored + 4].copy_from_slice(&batch);
+                            scored += 4;
+                        } else {
+                            scores[scored] = distance(group[0].1);
+                            scored += 1;
+                        }
+                    }
+                    for (index, &(n, neighbor)) in fresh.iter().enumerate() {
+                        let s = scores[index];
                         let should_add =
                             best.len() < ef || best.peek().is_none_or(|worst| s > worst.0.score);
                         if should_add {
@@ -779,6 +895,10 @@ impl HnswGraph {
             }
         }
 
+        stats_ref.nodes_visited = stats_ref.nodes_visited.saturating_add(visited_count.get());
+        stats_ref.distance_computations = stats_ref
+            .distance_computations
+            .saturating_add(distance_count.get());
         let mut results: Vec<ScoredEntry> = best.into_iter().map(|r| r.0).collect();
         results.sort_by(|a, b| {
             b.score
@@ -1075,6 +1195,7 @@ impl HnswGraph {
 #[derive(Clone, Copy)]
 struct PreparedQuery<'a> {
     values: &'a [f32],
+    values64: &'a [f64],
     norm: f64,
 }
 
@@ -1085,7 +1206,11 @@ impl<'a> PreparedQuery<'a> {
         } else {
             0.0
         };
-        Self { values, norm }
+        Self {
+            values,
+            values64: &[],
+            norm,
+        }
     }
 }
 
@@ -1192,17 +1317,18 @@ mod scoring_dispatch_tests {
                         ..SearchStats::default()
                     };
                     let mut expected_stats = actual_stats.clone();
-                    let actual = graph.search_layer(prepared, 0, level, ef, &hints, Some(&mut actual_stats));
+                    let actual = graph.search_layer(prepared, 0, level, ef, &hints, &[], Some(&mut actual_stats));
                     // Compare Cosine against the original scalar arithmetic,
                     // and other metrics against the dynamic greedy scorer.
                     // Include exact score bits, ordering and public counters.
-                    let expected = graph.search_layer_with_score(0, level, ef, &hints, Some(&mut expected_stats), |node| {
+                    let reference = |node: &HnswNode| {
                         if metric == Metric::Cosine {
                             super::super::cosine::scalar(prepared.values, &node.vector, prepared.norm, node.norm)
                         } else {
                             graph.distance_to_node(prepared, Some(node), &mut SearchStats::default())
                         }
-                    });
+                    };
+                    let expected = graph.search_layer_with_score(0, level, ef, &hints, &[], Some(&mut expected_stats), reference, |nodes: [&HnswNode; 4]| nodes.map(reference));
                     prop_assert_eq!(&actual, &expected);
                     prop_assert_eq!(actual_stats.nodes_visited, expected_stats.nodes_visited);
                     prop_assert_eq!(actual_stats.distance_computations, expected_stats.distance_computations);
@@ -1213,7 +1339,30 @@ mod scoring_dispatch_tests {
                     prop_assert_eq!(actual_stats.distance_computations, initial.saturating_add(u64::from(missing)));
                     prop_assert_eq!(actual_stats.search_time_us, 17);
                     prop_assert!(actual.iter().all(|entry| entry.node_id != 1 && entry.node_id < missing));
-                    prop_assert_eq!(graph.search_layer(prepared, 0, level, ef, &hints, None), actual);
+                    prop_assert_eq!(&graph.search_layer(prepared, 0, level, ef, &hints, &[], None), &actual);
+                    if metric == Metric::Cosine {
+                        // The f64 query path scores with the same bits.
+                        let wide: Vec<f64> = query.iter().map(|&value| f64::from(value)).collect();
+                        let mut prepared64 = prepared;
+                        prepared64.values64 = &wide;
+                        prop_assert_eq!(&graph.search_layer(prepared64, 0, level, ef, &hints, &[], None), &actual);
+                    }
+                    // Scores from the previous layer are reused: same result and
+                    // visits, with one fewer distance per reused entry or hint.
+                    let mut fresh_stats = SearchStats::default();
+                    let fresh = graph.search_layer(prepared, 0, level, ef, &hints, &[], Some(&mut fresh_stats));
+                    let mut reuse_stats = SearchStats::default();
+                    let reused = graph.search_layer(prepared, 0, level, ef, &hints, &actual, Some(&mut reuse_stats));
+                    prop_assert_eq!(&reused, &fresh);
+                    prop_assert_eq!(reuse_stats.nodes_visited, fresh_stats.nodes_visited);
+                    let mut seeds = vec![0u32];
+                    for &hint in &hints {
+                        if hint < missing && hint != 1 && !seeds.contains(&hint) {
+                            seeds.push(hint);
+                        }
+                    }
+                    let reusable = seeds.iter().filter(|id| actual.iter().any(|entry| entry.node_id == **id)).count() as u64;
+                    prop_assert_eq!(reuse_stats.distance_computations + reusable, fresh_stats.distance_computations);
                 }
             }
         }
