@@ -880,6 +880,30 @@ pub fn plan_statements_for_routing(
     super::plan_cache::plan_with_cache(catalog_id, sql, copy_security, memory, &*guard)
 }
 
+/// Plan SQL for routing from statements the caller already parsed from `sql`.
+///
+/// Identical to [`plan_statements_for_routing`] for the same text, except that a
+/// plan-cache miss does not parse again. `statements` must be the exact parse of `sql`
+/// with the Alopex dialect; the cache is still keyed by the SQL text.
+pub fn plan_parsed_statements_for_routing(
+    catalog: &Arc<RwLock<dyn Catalog + Send + Sync>>,
+    sql: &str,
+    statements: &[crate::ast::Statement],
+    memory: Option<&MemoryPolicy>,
+    copy_security: Option<&bulk::CopySecurityConfig>,
+) -> ExecResult<Vec<PlannedStatement>> {
+    let catalog_id = Arc::as_ptr(catalog) as *const () as usize;
+    let guard = catalog.read().expect("catalog lock poisoned");
+    super::plan_cache::plan_with_cache_parsed(
+        catalog_id,
+        sql,
+        Some(statements),
+        copy_security,
+        memory,
+        &*guard,
+    )
+}
+
 /// Cancel flag and optional diagnostic id for one autocommit worker command.
 pub struct OneRoundControl {
     /// Diagnostic correlation, when stage timing is enabled.

@@ -793,20 +793,43 @@ pub(crate) fn plan_sql_for_routing_with_read_options<C: Catalog + ?Sized>(
     copy_security: Option<&crate::executor::bulk::CopySecurityConfig>,
     memory: Option<&crate::executor::MemoryPolicy>,
 ) -> Result<(Vec<PlannedStatement>, Vec<String>), crate::executor::ExecutorError> {
+    let statements = Parser::parse_sql(&AlopexDialect, sql).map_err(|error| {
+        crate::executor::ExecutorError::InvalidOperation {
+            operation: "async_plan_for_routing".into(),
+            reason: SqlError::from(error).to_string(),
+        }
+    })?;
+    plan_parsed_statements_for_routing_with_read_options(
+        catalog,
+        &statements,
+        copy_security,
+        memory,
+    )
+}
+
+/// Plan statements the caller has already parsed with the fixed Alopex dialect.
+///
+/// The result is identical to [`plan_sql_for_routing_with_read_options`] for the
+/// SQL text that produced `statements`; only the repeated parse is skipped.
+#[cfg(feature = "tokio")]
+pub(crate) fn plan_parsed_statements_for_routing_with_read_options<C: Catalog + ?Sized>(
+    catalog: &C,
+    statements: &[Statement],
+    copy_security: Option<&crate::executor::bulk::CopySecurityConfig>,
+    memory: Option<&crate::executor::MemoryPolicy>,
+) -> Result<(Vec<PlannedStatement>, Vec<String>), crate::executor::ExecutorError> {
     let routing_error = |error: SqlError| crate::executor::ExecutorError::InvalidOperation {
         operation: "async_plan_for_routing".into(),
         reason: error.to_string(),
     };
-    let statements = Parser::parse_sql(&AlopexDialect, sql)
-        .map_err(|error| routing_error(SqlError::from(error)))?;
-    if let Some(planned) = plan_table_name_batch(catalog, &statements)
+    if let Some(planned) = plan_table_name_batch(catalog, statements)
         .map_err(|error| routing_error(SqlError::from(error)))?
     {
         return Ok((planned, Vec::new()));
     }
     let mut plans = Vec::with_capacity(statements.len());
     let mut views = Vec::new();
-    for statement in &statements {
+    for statement in statements {
         let planner = match copy_security {
             Some(config) => Planner::with_copy_security(catalog, config.clone()),
             None => Planner::new(catalog),
