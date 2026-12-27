@@ -111,3 +111,14 @@ git -C "${fixture}" add scripts/performance/phase_rss.py
 git -C "${fixture}" commit --quiet -m shared-hnsw-observer-change
 observer_sha="$(git -C "${fixture}" rev-parse HEAD)"
 [[ "$(run_classifier "${mixed_sha}" "${observer_sha}")" == $'production=false\nsecurity=false\nhnsw_contract=true' ]]
+
+# Release notes alone do not exercise Rust. A mixed change still does.
+printf 'notes\n' >"${fixture}/CHANGELOG.md"
+git -C "${fixture}" add CHANGELOG.md
+git -C "${fixture}" commit --quiet -m release-notes
+notes_sha="$(git -C "${fixture}" rev-parse HEAD)"
+[[ "$(run_classifier "${observer_sha}" "${notes_sha}")" == $'production=false\nsecurity=false\nhnsw_contract=false' ]]
+printf 'changed\n' >>"${fixture}/Cargo.lock"
+git -C "${fixture}" add Cargo.lock
+git -C "${fixture}" commit --quiet -m dependency-update
+[[ "$(run_classifier "${observer_sha}" "$(git -C "${fixture}" rev-parse HEAD)")" == $'production=true\nsecurity=true\nhnsw_contract=false' ]]

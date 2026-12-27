@@ -593,8 +593,8 @@ class CiWorkflowContractTests(unittest.TestCase):
         )
         self.assertNotIn("rustsec/audit-check@", audit_job)
         join = workflow.split("  ci-success:", maxsplit=1)[1]
-        self.assertIn("expected_security=success", join)
-        self.assertIn("needs['security-audit'].result }}\" != \"${expected_security}", join)
+        self.assertIn("needs.scope.outputs.security", join)
+        self.assertIn("needs['security-audit'].result }}\" != \"success", join)
 
     def test_ci_tools_preserve_versions_and_verify_public_asset_bytes(self) -> None:
         workflow = self.workflow("ci.yml")
@@ -764,7 +764,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertNotIn("pull_request:", stress)
         self.assertNotIn("release-process-contract:", ci)
         self.assertIn("scripts/parity/*", scope)
-        self.assertGreaterEqual(compatibility.count("scripts/parity/**"), 2)
+        self.assertIn("crates/alopex-core/**", compatibility.split("  pull_request:", 1)[1])
         self.assertGreaterEqual(parity.count("scripts/parity/**"), 2)
         self.assertIn("scripts.parity.test_compat_fixture_contract", parity)
         self.assertNotIn("cargo test", parity)
@@ -788,7 +788,7 @@ class CiWorkflowContractTests(unittest.TestCase):
         self.assertIn('>"${private_log}" 2>&1', job)
         self.assertNotIn("upload-artifact", job)
         self.assertIn("needs['hnsw-contract'].result", join)
-        self.assertIn("expected_hnsw=success", join)
+        self.assertIn("Required HNSW contract did not pass", join)
 
     def test_workflows_do_not_clone_an_unpinned_chirps_checkout(self) -> None:
         for workflow_path in WORKFLOW_DIR.glob("*.yml"):
