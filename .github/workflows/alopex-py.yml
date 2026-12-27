@@ -294,6 +294,12 @@ jobs:
               traceback.print_exc()
           PY
           exit 0
+      - name: Use runner storage for Linux database fixtures
+        if: runner.os == 'Linux' && runner.environment == 'self-hosted'
+        run: |
+          fixture_temp=$(mktemp -d "$RUNNER_TEMP/py-fixtures.XXXXXXXX")
+          echo "TMPDIR=$fixture_temp" >> "$GITHUB_ENV"
+          echo "PYTEST_ADDOPTS=-o tmp_path_retention_policy=failed" >> "$GITHUB_ENV"
       # Both pytest runs create on-disk databases on the Windows runner.
       - name: Release passing database fixtures after each Windows test
         if: runner.os == 'Windows' && matrix.numpy_runtime == 'with-numpy'
