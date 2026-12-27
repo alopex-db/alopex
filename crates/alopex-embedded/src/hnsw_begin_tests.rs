@@ -126,7 +126,7 @@ fn contended_begin_captures_epoch_before_backend_snapshot() {
         })
         .unwrap();
     assert_eq!(epoch, before);
-    assert!(cached.is_empty());
+    assert!(cached.is_none());
     assert_ne!(epoch, db.hnsw_cache_epoch.load(Ordering::Acquire));
 }
 

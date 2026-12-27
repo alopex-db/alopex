@@ -153,7 +153,7 @@ fn check_bulk_order_quality(order: &str, size: usize) {
         .count();
     let recall = (strict_hits + boundary_hits.min(K - strict_total)) as f64 / K as f64;
     let stats = index.stats();
-    let graph = index.graph.read().unwrap();
+    let graph = index.metadata.graph.read().unwrap();
     let mut edges = 0_usize;
     let mut max_layer0_degree = 0_usize;
     let mut max_upper_degree = 0_usize;
@@ -386,7 +386,7 @@ fn bulk_batch_restores_hnsw_degree_limits() {
 
     index.upsert_batch(&entries).unwrap();
 
-    let graph = index.graph.read().unwrap();
+    let graph = index.metadata.graph.read().unwrap();
     for node in graph.nodes.iter().flatten() {
         for (level, neighbors) in node.neighbors.iter().enumerate() {
             let limit = if level == 0 {

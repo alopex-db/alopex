@@ -26,7 +26,7 @@ fn save(index: &HnswIndex, kv: &MemoryKV) {
 
 fn expected(index: &HnswIndex) -> BTreeMap<Vec<u8>, Vec<u8>> {
     HnswStorage::new("dirty")
-        .build_save_plan(&index.graph.read().unwrap())
+        .build_save_plan(&index.metadata.graph.read().unwrap())
         .unwrap()
         .into_iter()
         .collect()
@@ -38,7 +38,7 @@ fn assert_stored(index: &HnswIndex, kv: &MemoryKV) {
     assert_eq!(actual, expected(index));
     let loaded = HnswIndex::load("dirty", &mut tx).unwrap();
     assert_eq!(expected(&loaded), expected(index));
-    assert!(loaded.graph.read().unwrap().dirty_nodes.is_empty());
+    assert!(loaded.metadata.graph.read().unwrap().dirty_nodes.is_empty());
 }
 
 fn commit(
@@ -55,7 +55,7 @@ fn commit(
         }
     }));
     kv.txn_manager().commit(tx).unwrap();
-    assert!(index.graph.read().unwrap().dirty_nodes.is_empty());
+    assert!(index.metadata.graph.read().unwrap().dirty_nodes.is_empty());
     assert_stored(index, kv);
     writes
 }
@@ -101,7 +101,7 @@ fn rollback_restores_graph_and_dirty_set_before_retry() {
         .unwrap();
     index.rollback(&mut state).unwrap();
     assert_eq!(expected(&index), before);
-    assert!(index.graph.read().unwrap().dirty_nodes.is_empty());
+    assert!(index.metadata.graph.read().unwrap().dirty_nodes.is_empty());
     index.delete_staged(b"a", &mut state).unwrap();
     commit(&mut index, &mut state, &kv);
 }
@@ -135,10 +135,10 @@ fn failed_save_preserves_dirty_nodes_for_retry() {
     index
         .upsert_staged(b"b", &[2.0, 0.0], &[], &mut state)
         .unwrap();
-    let before = index.graph.read().unwrap().dirty_nodes.clone();
+    let before = index.metadata.graph.read().unwrap().dirty_nodes.clone();
     let mut read_only = kv.begin(TxnMode::ReadOnly).unwrap();
     assert!(index.commit_staged(&mut read_only, &mut state).is_err());
-    assert_eq!(index.graph.read().unwrap().dirty_nodes, before);
+    assert_eq!(index.metadata.graph.read().unwrap().dirty_nodes, before);
     drop(read_only);
     commit(&mut index, &mut state, &kv);
 }
@@ -267,14 +267,14 @@ fn partial_node_write_failure_can_retry_in_same_transaction() {
     index
         .upsert_staged(&[8], &[1.5, 0.0], &[], &mut state)
         .unwrap();
-    let dirty = index.graph.read().unwrap().dirty_nodes.clone();
+    let dirty = index.metadata.graph.read().unwrap().dirty_nodes.clone();
     let mut tx = FailAfterPuts {
         inner: kv.begin(TxnMode::ReadWrite).unwrap(),
         remaining: Some(2),
         deny_scans: false,
     };
     assert!(index.commit_staged(&mut tx, &mut state).is_err());
-    assert_eq!(index.graph.read().unwrap().dirty_nodes, dirty);
+    assert_eq!(index.metadata.graph.read().unwrap().dirty_nodes, dirty);
     let mut pending = 0;
     assert!(tx.inner.visit_pending_write_keys(&mut |_| pending += 1));
     assert_eq!(pending, 2, "failure must follow actual buffered writes");
@@ -294,7 +294,13 @@ fn changed_node_with_unexpected_persisted_bytes_uses_full_save() {
     save(&index, &kv);
 
     let storage = HnswStorage::new("dirty");
-    let node_id = index.graph.read().unwrap().find_node_id(&[0]).unwrap();
+    let node_id = index
+        .metadata
+        .graph
+        .read()
+        .unwrap()
+        .find_node_id(&[0])
+        .unwrap();
     let node_key = storage.node_key(node_id);
     let mut tx = kv.begin(TxnMode::ReadWrite).unwrap();
     let mut bytes = tx.get(&node_key).unwrap().unwrap();
@@ -369,7 +375,7 @@ fn delta_flush_work_is_bounded_by_touched_nodes_and_keys() {
     index
         .upsert_staged(&[99], &[8.5, 1.0], &[], &mut state)
         .unwrap();
-    let touched = index.graph.read().unwrap().dirty_nodes.len();
+    let touched = index.metadata.graph.read().unwrap().dirty_nodes.len();
     assert!(touched < 33);
     let mut tx = FailAfterPuts {
         inner: kv.begin(TxnMode::ReadWrite).unwrap(),
@@ -448,7 +454,10 @@ fn staged_compaction_and_reinsertion_preserve_moved_key_mapping() {
         .upsert_staged(&[9], &[1.5, 0.0], &[], &mut state)
         .unwrap();
     // key 0 now occupies the former key 1 slot, while key 9 uses its old slot.
-    assert_eq!(index.graph.read().unwrap().find_node_id(&[0]), Some(1));
+    assert_eq!(
+        index.metadata.graph.read().unwrap().find_node_id(&[0]),
+        Some(1)
+    );
     commit(&mut index, &mut state, &kv);
 }
 

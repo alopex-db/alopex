@@ -554,8 +554,8 @@ mod tests {
             index.upsert(&[key], &[key as f32, 1.0], &[]).unwrap();
         }
         let fork = index.fork_owned();
-        let original = index.graph.read().unwrap();
-        let forked = fork.graph.read().unwrap();
+        let original = index.metadata.graph.read().unwrap();
+        let forked = fork.metadata.graph.read().unwrap();
         assert!(Arc::ptr_eq(&original.nodes.pages, &forked.nodes.pages));
         assert!(Arc::ptr_eq(
             &original.key_to_node.shards,

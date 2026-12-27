@@ -48,6 +48,13 @@ type
 
 # --- MessagePack contract helpers ---
 
+proc writeKey(s: Stream; key: static[string]) =
+  when key.len < 32:
+    const encoded = chr(0xa0 + key.len) & key
+    s.write(encoded)
+  else:
+    s.pack_type(key)
+
 proc writeKey(s: Stream; key: string) =
   s.pack_type(key)
 

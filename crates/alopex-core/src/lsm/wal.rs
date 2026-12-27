@@ -1460,6 +1460,12 @@ impl WalWriter {
             )
             .ok_or_else(|| Error::InvalidFormat("WAL section size overflow".into()))?;
         file.set_len(wal_section_size)?;
+        // Prepare two segments at creation so the first rotation can reuse allocated blocks.
+        let prepared_bytes = segment_size.saturating_mul(2).min(wal_section_size);
+        std::io::copy(
+            &mut std::io::Read::take(std::io::repeat(0), prepared_bytes),
+            &mut file,
+        )?;
 
         let section_header = WalSectionHeader::new(0, 0, false);
         persist_section_header(&mut file, 0, &section_header)?;

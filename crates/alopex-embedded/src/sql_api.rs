@@ -260,7 +260,10 @@ where
 
     let db = Arc::clone(&transaction.db);
     let session = transaction.session.clone();
-    let overlay = &mut transaction.overlay;
+    let overlay = transaction
+        .overlay
+        .get_or_insert_with(Box::default)
+        .as_mut();
     transaction.db.trim_sql_hnsw(
         &mut transaction.sql_hnsw,
         transaction.sql_hnsw_observer.as_ref(),
@@ -357,7 +360,10 @@ fn execute_statements_owned(
 
     let db = Arc::clone(&transaction.db);
     let session = transaction.session.clone();
-    let overlay = &mut transaction.overlay;
+    let overlay = transaction
+        .overlay
+        .get_or_insert_with(Box::default)
+        .as_mut();
     transaction.db.trim_sql_hnsw(
         &mut transaction.sql_hnsw,
         transaction.sql_hnsw_observer.as_ref(),
