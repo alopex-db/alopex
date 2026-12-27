@@ -894,18 +894,17 @@ pub fn plan_parsed_statements_for_routing(
 ) -> ExecResult<Vec<PlannedStatement>> {
     let catalog_id = Arc::as_ptr(catalog) as *const () as usize;
     let guard = catalog.read().expect("catalog lock poisoned");
-    if let [statement] = statements {
-        if matches!(statement.kind, crate::ast::StatementKind::Select(_))
-            || matches!(&statement.kind, crate::ast::StatementKind::Insert(insert) if matches!(insert.source, crate::ast::InsertSource::Values { .. }))
-        {
-            let (plans, _) = crate::planner::plan_parsed_statements_for_routing_with_read_options(
-                &*guard,
-                statements,
-                copy_security,
-                memory,
-            )?;
-            return Ok(plans);
-        }
+    if let [statement] = statements
+        && (matches!(statement.kind, crate::ast::StatementKind::Select(_))
+            || matches!(&statement.kind, crate::ast::StatementKind::Insert(insert) if matches!(insert.source, crate::ast::InsertSource::Values { .. })))
+    {
+        let (plans, _) = crate::planner::plan_parsed_statements_for_routing_with_read_options(
+            &*guard,
+            statements,
+            copy_security,
+            memory,
+        )?;
+        return Ok(plans);
     }
     super::plan_cache::plan_with_cache_parsed(
         catalog_id,
