@@ -656,6 +656,27 @@ impl OwnedTransactionSession {
         self.finish_transaction(false)
     }
 
+    /// Roll back without locking when this handle has exclusive ownership.
+    pub fn rollback_exclusive(&mut self) -> Result<OwnedTransactionSessionStatus> {
+        let Some(mutex) = Arc::get_mut(&mut self.inner) else {
+            return self.rollback();
+        };
+        let inner = mutex
+            .get_mut()
+            .expect("owned transaction session mutex poisoned");
+        if !inner.status.can_rollback() {
+            return Err(Error::TxnClosed);
+        }
+        inner.status = OwnedTransactionSessionStatus::Closed;
+        inner
+            .transaction
+            .take()
+            .ok_or(Error::TxnClosed)?
+            .rollback()?;
+        inner.status = OwnedTransactionSessionStatus::RolledBack;
+        Ok(inner.status)
+    }
+
     /// Observe the final transaction after closing session access, then roll back once.
     /// Return the observation only when rollback succeeds.
     pub fn rollback_with_observer<T>(

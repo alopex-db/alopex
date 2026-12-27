@@ -51,6 +51,14 @@ pub struct MemoryCatalog {
 }
 
 impl MemoryCatalog {
+    pub(crate) fn index_table_ids(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.indexes.values().filter_map(|index| {
+            self.tables
+                .get(&index.table)
+                .map(|table| (index.index_id, table.table_id))
+        })
+    }
+
     /// Create a new empty in-memory catalog.
     pub fn new() -> Self {
         Self::default()

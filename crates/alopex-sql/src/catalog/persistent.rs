@@ -1240,6 +1240,11 @@ pub struct PersistentCatalog<S: KVStore> {
 }
 
 impl<S: KVStore> PersistentCatalog<S> {
+    /// Iterate over the index IDs and their owning table IDs in this catalog.
+    pub fn index_table_ids(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.inner.index_table_ids()
+    }
+
     pub fn load(store: Arc<S>) -> Result<Self, CatalogError> {
         let mut txn = store.begin(TxnMode::ReadOnly)?;
         let meta_key = META_KEY.to_vec();

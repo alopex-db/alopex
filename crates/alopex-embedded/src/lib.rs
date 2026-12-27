@@ -85,7 +85,7 @@ use std::sync::{Arc, RwLock};
 // Internal cache snapshot paired with a backend transaction's read point.
 type HnswCacheObserverHandle = Arc<dyn alopex_sql::storage::HnswCacheObserver>;
 type HnswCacheSnapshot = (u64, Vec<(String, HnswIndex)>);
-type HnswBeginSnapshot = (u64, hnsw_cache::SharedHnswGeneration);
+type HnswBeginSnapshot = (u64, Option<hnsw_cache::SharedHnswGeneration>);
 
 const DEFAULT_HNSW_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
 const HNSW_CACHE_MAX_ENTRIES: usize = 128;
@@ -3069,6 +3069,7 @@ mod tests {
         let db = Database::new();
         db.hnsw_cache_insert("a", cached_test_index("a", 2));
         let (_, (_, graphs), old) = db.begin_with_hnsw_cache(|| Ok(())).unwrap();
+        let graphs = graphs.unwrap();
         assert_eq!(graphs.len(), 1);
         assert!(graphs.contains_key("a"));
         db.hnsw_cache_insert("a", cached_test_index("a", 2));

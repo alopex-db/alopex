@@ -15,6 +15,9 @@ use alopex_core::kv::{
 use alopex_core::vector::hnsw::{HnswIndex, HnswTransactionState};
 use alopex_core::TxnMode;
 use alopex_sql::catalog::CatalogOverlay;
+
+static EMPTY_OVERLAY: std::sync::LazyLock<CatalogOverlay> =
+    std::sync::LazyLock::new(CatalogOverlay::new);
 use alopex_sql::storage::LocalRangeChangeJournal;
 
 use crate::{Database, Error, Result, VectorKeyIndex};
@@ -67,7 +70,10 @@ impl Database {
 
     /// Begin an owned transaction session without changing the borrowed [`Self::begin`] API.
     pub fn begin_owned_transaction(&self, mode: TxnMode) -> Result<OwnedTransactionSession> {
-        self.owned_session_factory().begin_transaction(mode)
+        self.store
+            .clone()
+            .begin_owned_transaction(mode)
+            .map_err(Error::Core)
     }
 
     /// Begin an owned embedded transaction from an `Arc` database handle.
@@ -89,21 +95,14 @@ impl Database {
                 let catalog = self.sql_catalog.read().expect("catalog lock poisoned");
                 crate::sql_api::local_journal_scope(&*catalog)
             };
-            Some(
-                session
-                    .with_transaction(|transaction| {
-                        let mut transaction = OwnedKVTransactionAdapter::new(transaction);
-                        LocalRangeChangeJournal::capture(&mut transaction, scope)
-                    })
-                    .map_err(Error::Core)?,
-            )
+            Some(LocalRangeChangeJournal::from_write_local_scope(scope))
         } else {
             None
         };
         Ok(OwnedEmbeddedTransaction {
             db: self,
             session,
-            overlay: CatalogOverlay::new(),
+            overlay: None,
             catalog_modified: false,
             journal,
             hnsw_indices: HashMap::new(),
@@ -127,7 +126,7 @@ impl Database {
 pub struct OwnedEmbeddedTransaction {
     pub(crate) db: Arc<Database>,
     pub(crate) session: OwnedTransactionSession,
-    pub(crate) overlay: CatalogOverlay,
+    pub(crate) overlay: Option<Box<CatalogOverlay>>,
     pub(crate) catalog_modified: bool,
     pub(crate) journal: Option<LocalRangeChangeJournal>,
     pub(crate) hnsw_indices: HashMap<String, (HnswIndex, HnswTransactionState)>,
@@ -144,7 +143,7 @@ pub struct OwnedEmbeddedTransaction {
 struct OwnedEmbeddedSavepoint {
     name: String,
     core_id: u64,
-    overlay: CatalogOverlay,
+    overlay: Option<Box<CatalogOverlay>>,
     catalog_modified: bool,
     vector_cache_invalidated: bool,
     vector_index: Option<VectorKeyIndex>,
@@ -493,7 +492,11 @@ impl OwnedEmbeddedTransaction {
     /// The plan copies its required catalog metadata before returning, so the resulting stream
     /// lease retains no borrow of this transaction or its overlay.
     pub fn preflight_sql_stream(&self, sql: &str) -> Result<crate::OwnedSqlStreamPlan> {
-        crate::OwnedSqlStreamPlan::preflight_in_transaction(&self.db, &self.overlay, sql)
+        crate::OwnedSqlStreamPlan::preflight_in_transaction(
+            &self.db,
+            self.overlay.as_deref().unwrap_or(&EMPTY_OVERLAY),
+            sql,
+        )
     }
 
     /// Commit the owned transaction after staging catalog and range-change metadata.
@@ -519,8 +522,12 @@ impl OwnedEmbeddedTransaction {
             .sql_hnsw
             .values()
             .any(|entry| entry.is_publishable_load());
-        let gate_skippable =
-            self.hnsw_indices.is_empty() && !publishable && !self.overlay.has_deletions();
+        let gate_skippable = self.hnsw_indices.is_empty()
+            && !publishable
+            && !self
+                .overlay
+                .as_deref()
+                .is_some_and(CatalogOverlay::has_deletions);
         let mut proved_empty = false;
         self.session
             .with_transaction(|transaction| {
@@ -542,7 +549,10 @@ impl OwnedEmbeddedTransaction {
                 let mut catalog = self.db.sql_catalog.write().expect("catalog lock poisoned");
                 if preparation.is_ok() {
                     preparation = catalog
-                        .persist_overlay(&mut transaction, &self.overlay)
+                        .persist_overlay(
+                            &mut transaction,
+                            self.overlay.as_deref().unwrap_or(&EMPTY_OVERLAY),
+                        )
                         .map_err(|error| Error::Sql(error.into()));
                 }
                 if preparation.is_ok() {
@@ -566,9 +576,9 @@ impl OwnedEmbeddedTransaction {
         if gate_skippable && proved_empty {
             self.session.commit().map_err(Error::Core)?;
             let overlay = std::mem::take(&mut self.overlay);
-            if overlay.has_changes() {
+            if let Some(overlay) = overlay.filter(|overlay| overlay.has_changes()) {
                 let mut catalog = self.db.sql_catalog.write().expect("catalog lock poisoned");
-                catalog.apply_overlay(overlay);
+                catalog.apply_overlay(*overlay);
             }
             self.hnsw_indices.clear();
             self.savepoints.clear();
@@ -587,7 +597,9 @@ impl OwnedEmbeddedTransaction {
         }
 
         let overlay = std::mem::take(&mut self.overlay);
-        let catalog_deleted = overlay.has_deletions();
+        let catalog_deleted = overlay
+            .as_deref()
+            .is_some_and(CatalogOverlay::has_deletions);
         let hnsw_indices = std::mem::take(&mut self.hnsw_indices);
         let (epoch, reusable) = self.db.commit_with_hnsw_cache_changes(
             || {
@@ -612,9 +624,10 @@ impl OwnedEmbeddedTransaction {
                     .map_err(Error::Core)
             },
             || {
-                let mut catalog = self.db.sql_catalog.write().expect("catalog lock poisoned");
-                catalog.apply_overlay(overlay);
-                drop(catalog);
+                if let Some(overlay) = overlay {
+                    let mut catalog = self.db.sql_catalog.write().expect("catalog lock poisoned");
+                    catalog.apply_overlay(*overlay);
+                }
                 if !catalog_deleted && !hnsw_indices.is_empty() {
                     let mut cache = self
                         .db
@@ -652,6 +665,15 @@ impl OwnedEmbeddedTransaction {
         Ok(())
     }
 
+    /// Finish rollback and release the transaction and its local caches before returning.
+    pub fn rollback_owned(mut self) -> Result<()> {
+        if self.hnsw_indices.is_empty() && !self.sql_hnsw.has_publishable_load() {
+            self.session.rollback_exclusive().map_err(Error::Core)?;
+            return Ok(());
+        }
+        self.rollback()
+    }
+
     /// Roll back the owned transaction once.
     pub fn rollback(&mut self) -> Result<()> {
         let idle = self.hnsw_indices.is_empty()
@@ -664,7 +686,7 @@ impl OwnedEmbeddedTransaction {
             self.hnsw_indices.clear();
             self.sql_hnsw.clear();
             self.savepoints.clear();
-            self.overlay = CatalogOverlay::default();
+            self.overlay = None;
             return Ok(());
         }
         let (_, reusable) = self
@@ -683,7 +705,7 @@ impl OwnedEmbeddedTransaction {
         self.hnsw_indices.clear();
         self.sql_hnsw.clear();
         self.savepoints.clear();
-        self.overlay = CatalogOverlay::default();
+        self.overlay = None;
         Ok(())
     }
 }

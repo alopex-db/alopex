@@ -330,18 +330,10 @@ impl PyTransaction {
                 "rollback is not allowed while a transaction stream is active",
             ));
         }
-        match txn.rollback() {
-            Ok(()) => {
-                *guard = None;
-                *state = TxnState::RolledBack;
-                Ok(())
-            }
-            Err(err) => {
-                *guard = None;
-                *state = TxnState::RolledBack;
-                Err(error::embedded_err(err))
-            }
-        }
+        let txn = guard.take().expect("active transaction checked above");
+        let result = txn.rollback_owned();
+        *state = TxnState::RolledBack;
+        result.map_err(error::embedded_err)
     }
 }
 

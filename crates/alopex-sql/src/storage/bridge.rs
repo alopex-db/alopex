@@ -62,6 +62,14 @@ pub struct LocalRangeChangeJournal {
 }
 
 impl LocalRangeChangeJournal {
+    /// Starts a journal for a fresh local transaction that retains write-local before-images.
+    pub fn from_write_local_scope(scope: RangeChangeJournalScope) -> Self {
+        Self {
+            scope,
+            before: BTreeMap::new(),
+        }
+    }
+
     /// Captures the row and B-tree secondary-index state visible at transaction
     /// start. Catalog keys, sequence keys, and journal metadata are excluded.
     pub fn capture<'txn, T: KVTransaction<'txn>>(

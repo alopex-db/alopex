@@ -30,6 +30,8 @@ def test_transaction_cache_reused_across_statements(mode, warm):
     # A private load is never published to shared state at statement boundaries.
     assert after['entries'] == (1 if warm else 0)
     tx.rollback()
+    # A clean graph loaded inside the transaction remains reusable after rollback.
+    assert db.hnsw_cache_stats()['entries'] == 1
     db.close()
 
 

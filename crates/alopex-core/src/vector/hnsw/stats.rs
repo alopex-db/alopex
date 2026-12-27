@@ -200,7 +200,7 @@ mod tests {
             index.upsert(&[id], &[id as f32, 1.0], b"").unwrap();
         }
         let fork = index.fork_owned();
-        let mut graph = fork.graph.write().unwrap();
+        let mut graph = fork.metadata.graph.write().unwrap();
         assert_eq!(graph.statistics.last_refresh_slots, 0);
         verify(&mut graph);
         assert_eq!(graph.statistics.last_refresh_slots, 0);
@@ -225,15 +225,15 @@ mod tests {
             .unwrap();
         let fork = index.fork_owned();
         assert_eq!(fork.stats().node_count, 2);
-        verify(&mut fork.graph.write().unwrap());
+        verify(&mut fork.metadata.graph.write().unwrap());
         index.commit_staged(&mut txn, &mut state).unwrap();
         let loaded = HnswIndex::load("stats", &mut txn).unwrap();
-        verify(&mut loaded.graph.write().unwrap());
+        verify(&mut loaded.metadata.graph.write().unwrap());
         assert_eq!(loaded.stats().memory_bytes, index.stats().memory_bytes);
         index.delete_staged(b"base", &mut state).unwrap();
         index.rollback(&mut state).unwrap();
         assert_eq!(index.stats().node_count, 2);
-        verify(&mut index.graph.write().unwrap());
+        verify(&mut index.metadata.graph.write().unwrap());
         assert_eq!(fork.stats().node_count, 2);
     }
 

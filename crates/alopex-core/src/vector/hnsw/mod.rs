@@ -49,6 +49,14 @@ pub fn validate_ef_search(ef_search: usize) -> Result<()> {
     Ok(())
 }
 
+struct SharedIndexMetadata {
+    graph: Arc<RwLock<HnswGraph>>,
+    name: Arc<str>,
+    storage: HnswStorage,
+    changed: Condvar,
+    mutex: Mutex<()>,
+}
+
 /// HNSW インデックスの公開 API。
 ///
 /// - `create`/`load` で生成・復元
@@ -56,15 +64,11 @@ pub fn validate_ef_search(ef_search: usize) -> Result<()> {
 /// - `search` で top-k 近傍検索
 /// - `compact` で削除済みノードを物理除去
 pub struct HnswIndex {
-    name: Arc<str>,
-    graph: Arc<RwLock<HnswGraph>>,
-    storage: HnswStorage,
     on_search: Option<SearchCallback>,
     on_insert: Option<InsertCallback>,
     stats_cache: Arc<HnswStats>,
     compacting: AtomicBool,
-    compact_condvar: Arc<Condvar>,
-    compact_mutex: Arc<Mutex<()>>,
+    metadata: Arc<SharedIndexMetadata>,
 }
 
 impl HnswIndex {
@@ -93,16 +97,17 @@ impl HnswIndex {
     /// Used for the first write through a shared, immutable cache handle.
     pub fn fork_owned(&self) -> Self {
         let graph = self
+            .metadata
             .graph
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        Self::from_parts(&self.name, self.storage.clone(), graph)
+        Self::from_parts(&self.metadata.name, self.metadata.storage.clone(), graph)
     }
 
     /// インデックス名を返す。
     pub fn name(&self) -> &str {
-        &self.name
+        &self.metadata.name
     }
 
     /// Creates a read-only handle that shares the immutable graph state.
@@ -114,15 +119,11 @@ impl HnswIndex {
     /// allocate them again for every cached index.
     pub fn clone_for_read(&self) -> Self {
         Self {
-            name: Arc::clone(&self.name),
-            graph: Arc::clone(&self.graph),
-            storage: self.storage.clone(),
             on_search: None,
             on_insert: None,
             stats_cache: Arc::clone(&self.stats_cache),
             compacting: AtomicBool::new(self.compacting.load(Ordering::Relaxed)),
-            compact_condvar: Arc::clone(&self.compact_condvar),
-            compact_mutex: Arc::clone(&self.compact_mutex),
+            metadata: Arc::clone(&self.metadata),
         }
     }
 
@@ -134,19 +135,23 @@ impl HnswIndex {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn read_share_ptrs(&self) -> (usize, usize, usize, usize, usize, usize) {
         (
-            Arc::as_ptr(&self.name) as *const () as usize,
-            Arc::as_ptr(&self.graph) as usize,
-            Arc::as_ptr(&self.storage.index_name) as *const () as usize,
+            Arc::as_ptr(&self.metadata.name) as *const () as usize,
+            Arc::as_ptr(&self.metadata.graph) as usize,
+            Arc::as_ptr(&self.metadata.storage.index_name) as *const () as usize,
             Arc::as_ptr(&self.stats_cache) as usize,
-            Arc::as_ptr(&self.compact_condvar) as usize,
-            Arc::as_ptr(&self.compact_mutex) as usize,
+            std::ptr::from_ref(&self.metadata.changed) as usize,
+            std::ptr::from_ref(&self.metadata.mutex) as usize,
         )
     }
 
     /// ベクトルを挿入または更新する（既存キーは上書き）。
     pub fn upsert(&mut self, key: &[u8], vector: &[f32], metadata: &[u8]) -> Result<()> {
         self.wait_for_compaction("upsert")?;
-        let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
+        let mut graph = self
+            .metadata
+            .graph
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let node_id = graph.upsert(key, vector, metadata)?;
         self.stats_cache = Arc::new(graph.refresh_statistics());
 
@@ -161,7 +166,11 @@ impl HnswIndex {
     /// Inserts or updates a batch while computing aggregate statistics once.
     pub fn upsert_batch(&mut self, entries: &[(&[u8], &[f32], &[u8])]) -> Result<()> {
         let mut seen = HashSet::with_capacity(entries.len());
-        let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
+        let mut graph = self
+            .metadata
+            .graph
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         for (key, vector, _) in entries {
             if !seen.insert(*key) {
                 return Err(Error::InvalidParameter {
@@ -219,7 +228,11 @@ impl HnswIndex {
         ef_search: Option<usize>,
     ) -> Result<(Vec<HnswSearchResult>, SearchStats, usize)> {
         let start = Instant::now();
-        let graph = self.graph.read().unwrap_or_else(|e| e.into_inner());
+        let graph = self
+            .metadata
+            .graph
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(ef) = ef_search {
             validate_ef_search(ef)?;
         }
@@ -237,7 +250,11 @@ impl HnswIndex {
     /// 指定キーを論理削除する。
     pub fn delete(&mut self, key: &[u8]) -> Result<bool> {
         self.wait_for_compaction("delete")?;
-        let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
+        let mut graph = self
+            .metadata
+            .graph
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let deleted = graph.delete(key)?;
         if deleted {
             self.stats_cache = Arc::new(graph.refresh_statistics());
@@ -247,8 +264,12 @@ impl HnswIndex {
 
     /// グラフを保存する（フル保存）。
     pub fn save<'a, T: KVTransaction<'a>>(&self, txn: &mut T) -> Result<()> {
-        let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
-        let metadata = self.storage.save(txn, &graph)?;
+        let mut graph = self
+            .metadata
+            .graph
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let metadata = self.metadata.storage.save(txn, &graph)?;
         graph.persisted_metadata = Some(metadata);
         graph.dirty_nodes.clear();
         Ok(())
@@ -256,12 +277,12 @@ impl HnswIndex {
 
     #[cfg(feature = "async")]
     pub(crate) fn graph_handle(&self) -> Arc<RwLock<HnswGraph>> {
-        Arc::clone(&self.graph)
+        Arc::clone(&self.metadata.graph)
     }
 
     /// インデックスデータをストアから削除する。
     pub fn drop<'a, T: KVTransaction<'a>>(self, txn: &mut T) -> Result<()> {
-        self.storage.delete(txn)
+        self.metadata.storage.delete(txn)
     }
 
     /// True when the graph holds neither active nor logically deleted nodes.
@@ -289,19 +310,27 @@ impl HnswIndex {
         self.compacting.store(true, Ordering::Release);
         // 1) 読み取りロックでクローンを取得（search を止めない）
         let mut working_graph = {
-            let graph = self.graph.read().unwrap_or_else(|e| e.into_inner());
+            let graph = self
+                .metadata
+                .graph
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             graph.clone()
         };
         // 2) ロック外でコンパクション実行
         let result = working_graph.compact()?;
         // 3) 短時間だけ write ロックで差し替え
         {
-            let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
+            let mut graph = self
+                .metadata
+                .graph
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             *graph = working_graph;
             self.stats_cache = Arc::new(graph.refresh_statistics());
         }
         self.compacting.store(false, Ordering::Release);
-        self.compact_condvar.notify_all();
+        self.metadata.changed.notify_all();
         Ok(result)
     }
 
@@ -314,7 +343,11 @@ impl HnswIndex {
         state: &mut HnswTransactionState,
     ) -> Result<()> {
         self.wait_for_compaction("upsert")?;
-        let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
+        let mut graph = self
+            .metadata
+            .graph
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         graph.validate_vector(vector)?;
         state.ensure_snapshot(&graph);
 
@@ -336,7 +369,11 @@ impl HnswIndex {
     ) -> Result<()> {
         self.wait_for_compaction("upsert")?;
         let mut seen = HashSet::with_capacity(entries.len());
-        let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
+        let mut graph = self
+            .metadata
+            .graph
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         for (key, vector, _) in entries {
             if !seen.insert(*key) {
                 return Err(Error::InvalidParameter {
@@ -374,7 +411,11 @@ impl HnswIndex {
     /// トランザクション内での論理削除（変更をステージング）。
     pub fn delete_staged(&mut self, key: &[u8], state: &mut HnswTransactionState) -> Result<bool> {
         self.wait_for_compaction("delete")?;
-        let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
+        let mut graph = self
+            .metadata
+            .graph
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(node_id) = graph.find_node_id(key) else {
             return Ok(false);
         };
@@ -394,10 +435,14 @@ impl HnswIndex {
         state: &mut HnswTransactionState,
     ) -> Result<()> {
         let (modified, inserted) = state.prepare_for_commit();
-        let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
+        let mut graph = self
+            .metadata
+            .graph
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         // Graph mutation tracks reverse-edge changes as well as addressed nodes.
         // Keep dirty slots on failure so retry never loses a partially saved change.
-        let metadata = self.storage.save_incremental(
+        let metadata = self.metadata.storage.save_incremental(
             txn,
             &graph,
             state.snapshot.as_ref(),
@@ -414,7 +459,11 @@ impl HnswIndex {
     /// ステージした変更を破棄し、スナップショットへ完全に戻す。
     pub fn rollback(&mut self, state: &mut HnswTransactionState) -> Result<()> {
         if let Some(snapshot) = state.snapshot.take() {
-            let mut graph = self.graph.write().unwrap_or_else(|e| e.into_inner());
+            let mut graph = self
+                .metadata
+                .graph
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             *graph = snapshot;
             self.stats_cache = Arc::new(graph.refresh_statistics());
         }
@@ -446,23 +495,26 @@ impl HnswIndex {
     pub(crate) fn from_parts(name: &str, storage: HnswStorage, mut graph: HnswGraph) -> Self {
         let stats_cache = Arc::new(graph.refresh_statistics());
         Self {
-            name: Arc::<str>::from(name),
-            graph: Arc::new(RwLock::new(graph)),
-            storage,
             on_search: None,
             on_insert: None,
             stats_cache,
             compacting: AtomicBool::new(false),
-            compact_condvar: Arc::new(Condvar::new()),
-            compact_mutex: Arc::new(Mutex::new(())),
+            metadata: Arc::new(SharedIndexMetadata {
+                graph: Arc::new(RwLock::new(graph)),
+                name: Arc::from(name),
+                storage,
+                changed: Condvar::new(),
+                mutex: Mutex::new(()),
+            }),
         }
     }
 
     fn wait_for_compaction(&self, operation: &str) -> Result<()> {
-        let mut guard = self.compact_mutex.lock().unwrap();
+        let mut guard = self.metadata.mutex.lock().unwrap();
         if self.compacting.load(Ordering::Acquire) {
             let (g, timeout) = self
-                .compact_condvar
+                .metadata
+                .changed
                 .wait_timeout_while(guard, COMPACTION_WAIT_TIMEOUT, |_| {
                     self.compacting.load(Ordering::Acquire)
                 })

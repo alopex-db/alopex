@@ -3192,15 +3192,18 @@ mod tests {
                             }
                             // The owned commit API consumes the same real overlay as SQL.
                             match owner {
-                                "catalog" => txn.overlay.drop_cascade_catalog("archive"),
-                                "namespace" => {
-                                    txn.overlay.drop_cascade_namespace("archive", "analytics")
-                                }
-                                _ => txn.overlay.drop_table(&TableFqn::new(
-                                    "archive",
-                                    "analytics",
-                                    "items",
-                                )),
+                                "catalog" => txn
+                                    .overlay
+                                    .get_or_insert_with(Box::default)
+                                    .drop_cascade_catalog("archive"),
+                                "namespace" => txn
+                                    .overlay
+                                    .get_or_insert_with(Box::default)
+                                    .drop_cascade_namespace("archive", "analytics"),
+                                _ => txn
+                                    .overlay
+                                    .get_or_insert_with(Box::default)
+                                    .drop_table(&TableFqn::new("archive", "analytics", "items")),
                             }
                             txn.catalog_modified = true;
                             if commit {
@@ -3335,6 +3338,7 @@ mod tests {
                 txn.upsert_to_hnsw("independent", b"new", &[1.0, 0.0], b"")
                     .unwrap();
                 txn.overlay
+                    .get_or_insert_with(Box::default)
                     .drop_table(&TableFqn::new("archive", "analytics", "items"));
                 txn.catalog_modified = true;
                 txn.commit().unwrap();

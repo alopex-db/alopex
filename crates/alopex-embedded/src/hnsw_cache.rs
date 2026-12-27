@@ -112,9 +112,9 @@ pub(crate) struct LazyTxnHnsw {
     entries: std::sync::OnceLock<HashMap<String, alopex_sql::storage::HnswTxnEntry>>,
 }
 impl LazyTxnHnsw {
-    pub(crate) fn from_generation(generation: SharedHnswGeneration) -> Self {
+    pub(crate) fn from_generation(generation: Option<SharedHnswGeneration>) -> Self {
         Self {
-            generation: Some(generation),
+            generation,
             entries: std::sync::OnceLock::new(),
         }
     }
@@ -122,6 +122,12 @@ impl LazyTxnHnsw {
     #[cfg(test)]
     pub(crate) fn is_pending(&self) -> bool {
         self.generation.is_some() && self.entries.get().is_none()
+    }
+    pub(crate) fn has_publishable_load(&self) -> bool {
+        // An untouched generation contains only previously cached reads.
+        self.entries
+            .get()
+            .is_some_and(|entries| entries.values().any(|entry| entry.is_publishable_load()))
     }
     pub(crate) fn clear(&mut self) {
         self.replace(HashMap::new());
@@ -209,8 +215,8 @@ impl<'a> IntoIterator for &'a HnswCacheState {
 impl HnswCacheState {
     /// The current generation. A transaction begin keeps this one reference and
     /// builds its per-index entries only when SQL first needs them.
-    pub(crate) fn shared_generation(&self) -> SharedHnswGeneration {
-        Arc::clone(&self.indices)
+    pub(crate) fn shared_generation(&self) -> Option<SharedHnswGeneration> {
+        (!self.indices.is_empty()).then(|| Arc::clone(&self.indices))
     }
     pub(crate) fn get(&self, name: &str) -> Option<&Arc<HnswIndex>> {
         let index = self.indices.get(name)?;

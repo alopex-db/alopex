@@ -545,7 +545,19 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
             .commit_write_set(start_timestamp, &read_set, write_set)
     }
 
-    fn rollback(self: Box<Self>) -> Result<()> {
+    fn rollback(mut self: Box<Self>) -> Result<()> {
+        if let Some(state) = Arc::get_mut(&mut self.state) {
+            let state = state
+                .get_mut()
+                .expect("owned LSM transaction mutex poisoned");
+            Self::ensure_active(state)?;
+            if state.cursor_open {
+                return Err(Error::TxnClosed);
+            }
+            // No other owner can observe the terminal state. Dropping self releases
+            // the transaction's read and write sets exactly once.
+            return Ok(());
+        }
         let mut state = self
             .state
             .lock()
