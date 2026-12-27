@@ -3,7 +3,7 @@ use alopex_core::kv::{any::AnyKVTransaction, KVStore, OwnedKVTransactionAdapter,
 use alopex_core::types::TxnMode;
 use alopex_core::KVTransaction;
 use alopex_sql::catalog::TxnCatalogView;
-use alopex_sql::catalog::{Catalog, CatalogOverlay};
+use alopex_sql::catalog::CatalogOverlay;
 use alopex_sql::executor::query::execute_query_streaming;
 use alopex_sql::executor::query::iterator::VecIterator;
 use alopex_sql::executor::query::RowIterator;
@@ -17,7 +17,6 @@ use alopex_sql::Parser;
 use alopex_sql::Planner;
 use alopex_sql::Statement;
 use alopex_sql::StatementKind;
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::Database;
@@ -179,14 +178,10 @@ fn stmt_can_stream(stmt: &Statement) -> bool {
     )
 }
 
-pub(crate) fn local_journal_scope<C: Catalog>(catalog: &C) -> RangeChangeJournalScope {
-    let mut index_tables = BTreeMap::new();
-    for table in catalog.list_tables() {
-        for index in catalog.get_indexes_for_table(&table.name) {
-            index_tables.insert(index.index_id, table.table_id);
-        }
-    }
-    RangeChangeJournalScope::local(index_tables)
+pub(crate) fn local_journal_scope<S: KVStore>(
+    catalog: &alopex_sql::catalog::PersistentCatalog<S>,
+) -> RangeChangeJournalScope {
+    RangeChangeJournalScope::local(catalog.index_table_ids().collect())
 }
 
 fn plan_stmt<'a, S: KVStore>(
