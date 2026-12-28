@@ -105,7 +105,7 @@ impl Database {
             overlay: None,
             catalog_modified: false,
             journal,
-            hnsw_indices: HashMap::new(),
+            hnsw_indices: None,
             sql_hnsw: crate::hnsw_cache::LazyTxnHnsw::from_generation(cached),
             sql_hnsw_observer: observer,
             sql_hnsw_epoch: epoch,
@@ -129,7 +129,13 @@ pub struct OwnedEmbeddedTransaction {
     pub(crate) overlay: Option<Box<CatalogOverlay>>,
     pub(crate) catalog_modified: bool,
     pub(crate) journal: Option<LocalRangeChangeJournal>,
-    pub(crate) hnsw_indices: HashMap<String, (HnswIndex, HnswTransactionState)>,
+    // Finite SQL uses sql_hnsw. Keep direct-API state out of the session
+    // until a caller first opens a direct HNSW index.
+    #[allow(
+        clippy::box_collection,
+        reason = "keep the map header out of each untouched transaction"
+    )]
+    pub(crate) hnsw_indices: Option<Box<HashMap<String, (HnswIndex, HnswTransactionState)>>>,
     pub(crate) sql_hnsw: crate::hnsw_cache::LazyTxnHnsw,
     pub(crate) sql_hnsw_observer: Arc<dyn alopex_sql::storage::HnswCacheObserver>,
     sql_hnsw_epoch: u64,
@@ -156,6 +162,16 @@ impl OwnedEmbeddedTransaction {
     /// Return the core session shared with a transaction-owned stream lease.
     pub fn session(&self) -> OwnedTransactionSession {
         self.session.clone()
+    }
+
+    /// Inspect the current stream state without creating another session owner.
+    pub fn session_status(&self) -> alopex_core::txn::OwnedTransactionSessionStatus {
+        self.session.status()
+    }
+
+    /// Read the stream state while preparing an exclusive terminal operation.
+    pub fn terminal_session_status(&mut self) -> alopex_core::txn::OwnedTransactionSessionStatus {
+        self.session.status_exclusive()
     }
 
     /// Read one key inside this owned transaction.
@@ -362,7 +378,12 @@ impl OwnedEmbeddedTransaction {
             vector_cache_invalidated: self.vector_cache_invalidated,
             vector_index: self.vector_index.clone(),
             vector_index_dirty: self.vector_index_dirty,
-            hnsw_index_names: self.hnsw_indices.keys().cloned().collect(),
+            hnsw_index_names: self
+                .hnsw_indices
+                .iter()
+                .flat_map(|map| map.keys())
+                .cloned()
+                .collect(),
             sql_hnsw: self
                 .sql_hnsw
                 .iter()
@@ -429,14 +450,14 @@ impl OwnedEmbeddedTransaction {
         if self.failed {
             return Err(Error::TxnFailed);
         }
-        if !self.hnsw_indices.is_empty() {
+        if !self.hnsw_indices.as_ref().is_none_or(|map| map.is_empty()) {
             if let Err(error) = self.stage_hnsw_changes() {
                 self.failed = true;
                 return Err(error);
             }
             // SQL owns its own graph and may update or drop an index. The next
             // direct HNSW operation must reload the transaction's current KV state.
-            self.hnsw_indices.clear();
+            self.hnsw_indices = None;
             self.sql_hnsw.clear();
         }
         Ok(())
@@ -450,7 +471,11 @@ impl OwnedEmbeddedTransaction {
                 let mut transaction = alopex_core::kv::any::AnyKVTransaction::Owned(
                     OwnedKVTransactionAdapter::new(transaction),
                 );
-                for (index, state) in self.hnsw_indices.values_mut() {
+                for (index, state) in self
+                    .hnsw_indices
+                    .iter_mut()
+                    .flat_map(|map| map.values_mut())
+                {
                     if preparation.is_ok() {
                         preparation = index
                             .commit_staged(&mut transaction, state)
@@ -469,7 +494,7 @@ impl OwnedEmbeddedTransaction {
         // A newer savepoint stages HNSW changes and clears their undo snapshot.
         // The core transaction has already rolled back to the requested point;
         // reload that version instead of using the latest graph's undo state.
-        self.hnsw_indices.clear();
+        self.hnsw_indices = None;
         self.sql_hnsw.clear();
         let restored = self
             .session
@@ -483,7 +508,7 @@ impl OwnedEmbeddedTransaction {
                 Ok(restored)
             })
             .map_err(Error::Core)?;
-        self.hnsw_indices = restored;
+        self.hnsw_indices = (!restored.is_empty()).then(|| Box::new(restored));
         Ok(())
     }
 
@@ -522,7 +547,7 @@ impl OwnedEmbeddedTransaction {
             .sql_hnsw
             .values()
             .any(|entry| entry.is_publishable_load());
-        let gate_skippable = self.hnsw_indices.is_empty()
+        let gate_skippable = self.hnsw_indices.as_ref().is_none_or(|map| map.is_empty())
             && !publishable
             && !self
                 .overlay
@@ -539,7 +564,11 @@ impl OwnedEmbeddedTransaction {
                         .put(crate::VECTOR_INDEX_KEY.to_vec(), encoded.clone())
                         .map_err(Error::Core);
                 }
-                for (index, state) in self.hnsw_indices.values_mut() {
+                for (index, state) in self
+                    .hnsw_indices
+                    .iter_mut()
+                    .flat_map(|map| map.values_mut())
+                {
                     if preparation.is_ok() {
                         preparation = index
                             .commit_staged(&mut transaction, state)
@@ -580,7 +609,7 @@ impl OwnedEmbeddedTransaction {
                 let mut catalog = self.db.sql_catalog.write().expect("catalog lock poisoned");
                 catalog.apply_overlay(*overlay);
             }
-            self.hnsw_indices.clear();
+            self.hnsw_indices = None;
             self.savepoints.clear();
             if self.catalog_modified {
                 self.db.invalidate_table_info_cache();
@@ -628,13 +657,13 @@ impl OwnedEmbeddedTransaction {
                     let mut catalog = self.db.sql_catalog.write().expect("catalog lock poisoned");
                     catalog.apply_overlay(*overlay);
                 }
-                if !catalog_deleted && !hnsw_indices.is_empty() {
+                if !catalog_deleted && !hnsw_indices.as_ref().is_none_or(|map| map.is_empty()) {
                     let mut cache = self
                         .db
                         .hnsw_cache
                         .write()
                         .expect("hnsw cache lock poisoned");
-                    for (name, (index, _)) in hnsw_indices {
+                    for (name, (index, _)) in hnsw_indices.into_iter().flat_map(|map| *map) {
                         Database::hnsw_cache_insert_bounded(
                             &mut cache,
                             name,
@@ -667,7 +696,14 @@ impl OwnedEmbeddedTransaction {
 
     /// Finish rollback and release the transaction and its local caches before returning.
     pub fn rollback_owned(mut self) -> Result<()> {
-        if self.hnsw_indices.is_empty() && !self.sql_hnsw.has_publishable_load() {
+        self.finish_rollback_exclusive()
+    }
+
+    /// Finish a uniquely accessed transaction before dropping it in its owning slot.
+    pub fn finish_rollback_exclusive(&mut self) -> Result<()> {
+        if self.hnsw_indices.as_ref().is_none_or(|map| map.is_empty())
+            && !self.sql_hnsw.has_publishable_load()
+        {
             self.session.rollback_exclusive().map_err(Error::Core)?;
             return Ok(());
         }
@@ -676,14 +712,14 @@ impl OwnedEmbeddedTransaction {
 
     /// Roll back the owned transaction once.
     pub fn rollback(&mut self) -> Result<()> {
-        let idle = self.hnsw_indices.is_empty()
+        let idle = self.hnsw_indices.as_ref().is_none_or(|map| map.is_empty())
             && !self
                 .sql_hnsw
                 .values()
                 .any(|entry| entry.is_publishable_load());
         if idle {
             self.session.rollback().map_err(Error::Core)?;
-            self.hnsw_indices.clear();
+            self.hnsw_indices = None;
             self.sql_hnsw.clear();
             self.savepoints.clear();
             self.overlay = None;
@@ -699,10 +735,14 @@ impl OwnedEmbeddedTransaction {
             .map_err(Error::Core)?;
         self.db
             .hnsw_cache_insert_if_current(self.sql_hnsw_epoch, reusable);
-        for (index, state) in self.hnsw_indices.values_mut() {
+        for (index, state) in self
+            .hnsw_indices
+            .iter_mut()
+            .flat_map(|map| map.values_mut())
+        {
             let _ = index.rollback(state);
         }
-        self.hnsw_indices.clear();
+        self.hnsw_indices = None;
         self.sql_hnsw.clear();
         self.savepoints.clear();
         self.overlay = None;
@@ -838,7 +878,10 @@ mod tests {
             Err(Error::Core(alopex_core::Error::InvalidFormat(_)))
         ));
         assert!(
-            transaction.hnsw_indices.is_empty(),
+            transaction
+                .hnsw_indices
+                .as_ref()
+                .is_none_or(|map| map.is_empty()),
             "failed restore must not retain graphs from rolled-back KV state"
         );
         assert!(matches!(

@@ -354,6 +354,12 @@ impl<'a> KVTransaction<'a> for OwnedKVTransactionAdapter<'a> {
 /// Backend-specific implementations are introduced separately.  The contract is deliberately
 /// distinct from [`crate::kv::KVStore`] so existing borrowed APIs retain their v0.7 behavior.
 pub trait OwnedKVStore: Send + Sync + 'static {
+    /// Create a session using a backend-specific representation if available.
+    fn open_transaction_session(self: Arc<Self>, mode: TxnMode) -> Result<OwnedTransactionSession> {
+        self.begin_owned_kv_transaction(mode)
+            .map(OwnedTransactionSession::new)
+    }
+
     /// Begin a transaction whose lifetime is independent of the `Arc<Self>` call site.
     fn begin_owned_kv_transaction(
         self: Arc<Self>,
@@ -379,8 +385,7 @@ pub trait OwnedSessionFactory: OwnedKVStore {
 
     /// Begin an owned transaction session.
     fn begin_owned_transaction(self: Arc<Self>, mode: TxnMode) -> Result<OwnedTransactionSession> {
-        let transaction = self.begin_owned_kv_transaction(mode)?;
-        Ok(OwnedTransactionSession::new(transaction))
+        self.open_transaction_session(mode)
     }
 }
 
@@ -570,13 +575,63 @@ fn finish_read_session(
 }
 
 /// A transaction session that serializes stream leases and owns exactly one terminal action.
-#[derive(Clone)]
 pub struct OwnedTransactionSession {
-    inner: Arc<Mutex<OwnedTransactionInner>>,
+    local: Mutex<Option<OwnedTransactionInner>>,
+    shared: std::sync::OnceLock<Arc<Mutex<OwnedTransactionInner>>>,
+}
+
+impl Clone for OwnedTransactionSession {
+    fn clone(&self) -> Self {
+        Self {
+            local: Mutex::new(None),
+            shared: std::sync::OnceLock::from(self.shared().clone()),
+        }
+    }
+}
+
+enum SessionTransaction {
+    LsmRead(super::any::OwnedLsmReadTransaction),
+    Lsm(super::any::OwnedLsmTransaction),
+    Other(Box<dyn OwnedKVTransaction>),
+}
+impl std::ops::Deref for SessionTransaction {
+    type Target = dyn OwnedKVTransaction;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::LsmRead(t) => t,
+            Self::Lsm(t) => t,
+            Self::Other(t) => &**t,
+        }
+    }
+}
+impl std::ops::DerefMut for SessionTransaction {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::LsmRead(t) => t,
+            Self::Lsm(t) => t,
+            Self::Other(t) => &mut **t,
+        }
+    }
+}
+impl SessionTransaction {
+    fn rollback(self) -> Result<()> {
+        match self {
+            Self::LsmRead(t) => t.ensure_no_cursor(),
+            Self::Lsm(t) => t.rollback_value(),
+            Self::Other(t) => t.rollback(),
+        }
+    }
+    fn commit(self) -> Result<()> {
+        match self {
+            Self::LsmRead(t) => t.ensure_no_cursor(),
+            Self::Lsm(t) => t.commit_value(),
+            Self::Other(t) => t.commit(),
+        }
+    }
 }
 
 struct OwnedTransactionInner {
-    transaction: Option<Box<dyn OwnedKVTransaction>>,
+    transaction: Option<SessionTransaction>,
     status: OwnedTransactionSessionStatus,
 }
 
@@ -591,17 +646,60 @@ impl Drop for OwnedTransactionInner {
 impl OwnedTransactionSession {
     /// Wrap one backend-owned transaction.
     pub fn new(transaction: Box<dyn OwnedKVTransaction>) -> Self {
+        Self::from_slot(SessionTransaction::Other(transaction))
+    }
+    pub(super) fn from_lsm_read(transaction: super::any::OwnedLsmReadTransaction) -> Self {
+        Self::from_slot(SessionTransaction::LsmRead(transaction))
+    }
+    pub(super) fn from_lsm(transaction: super::any::OwnedLsmTransaction) -> Self {
+        Self::from_slot(SessionTransaction::Lsm(transaction))
+    }
+    fn from_slot(transaction: SessionTransaction) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(OwnedTransactionInner {
+            local: Mutex::new(Some(OwnedTransactionInner {
                 transaction: Some(transaction),
                 status: OwnedTransactionSessionStatus::Open,
             })),
+            shared: std::sync::OnceLock::new(),
+        }
+    }
+    fn shared(&self) -> &Arc<Mutex<OwnedTransactionInner>> {
+        self.shared.get_or_init(|| {
+            let state = self
+                .local
+                .lock()
+                .expect("owned transaction session mutex poisoned")
+                .take()
+                .expect("unshared transaction");
+            Arc::new(Mutex::new(state))
+        })
+    }
+    fn exclusive(&mut self) -> Option<&mut OwnedTransactionInner> {
+        match self.shared.get_mut() {
+            Some(shared) => Arc::get_mut(shared).map(|inner| {
+                inner
+                    .get_mut()
+                    .expect("owned transaction session mutex poisoned")
+            }),
+            None => self
+                .local
+                .get_mut()
+                .expect("owned transaction session mutex poisoned")
+                .as_mut(),
         }
     }
 
     /// Return the current transaction/lease lifecycle state.
     pub fn status(&self) -> OwnedTransactionSessionStatus {
         self.lock().status
+    }
+
+    /// Read the exact session state without locking a uniquely owned mutex.
+    pub fn status_exclusive(&mut self) -> OwnedTransactionSessionStatus {
+        match self.exclusive() {
+            Some(inner) => inner.status,
+            None => self.status(),
+        }
     }
 
     /// Acquire a single active lease.  A later lease may start only after normal exhaustion.
@@ -612,7 +710,7 @@ impl OwnedTransactionSession {
         }
         inner.status = OwnedTransactionSessionStatus::LeaseActive;
         Ok(OwnedTransactionLease {
-            inner: self.inner.clone(),
+            inner: self.shared().clone(),
             released: false,
         })
     }
@@ -637,6 +735,27 @@ impl OwnedTransactionSession {
         }
     }
 
+    /// Run a finite operation under an exclusive borrow, without publishing a
+    /// shared session. Separate owners still use the normal lease protocol.
+    pub fn with_transaction_exclusive<T>(
+        &mut self,
+        operation: impl FnOnce(&mut dyn OwnedKVTransaction) -> Result<T>,
+    ) -> Result<T> {
+        let Some(inner) = self.exclusive() else {
+            return self.with_transaction(operation);
+        };
+        if !inner.status.can_acquire_lease() {
+            return Err(Error::TxnClosed);
+        }
+        let transaction = inner.transaction.as_deref_mut().ok_or(Error::TxnClosed)?;
+        // A panic leaves this transaction abort-only. While exclusively
+        // borrowed its intermediate state cannot be observed by another owner.
+        inner.status = OwnedTransactionSessionStatus::MustAbort;
+        let result = operation(transaction);
+        inner.status = OwnedTransactionSessionStatus::Committable;
+        result
+    }
+
     /// Commit this owned transaction once.
     pub fn commit(&self) -> Result<OwnedTransactionSessionStatus> {
         self.finish_transaction(true)
@@ -658,12 +777,9 @@ impl OwnedTransactionSession {
 
     /// Roll back without locking when this handle has exclusive ownership.
     pub fn rollback_exclusive(&mut self) -> Result<OwnedTransactionSessionStatus> {
-        let Some(mutex) = Arc::get_mut(&mut self.inner) else {
+        let Some(inner) = self.exclusive() else {
             return self.rollback();
         };
-        let inner = mutex
-            .get_mut()
-            .expect("owned transaction session mutex poisoned");
         if !inner.status.can_rollback() {
             return Err(Error::TxnClosed);
         }
@@ -725,7 +841,7 @@ impl OwnedTransactionSession {
             inner.transaction.take().ok_or(Error::TxnClosed)?
         };
 
-        let observation = observe(transaction.as_ref());
+        let observation = observe(&*transaction);
         let result = if commit {
             transaction.commit()
         } else {
@@ -748,7 +864,7 @@ impl OwnedTransactionSession {
     }
 
     fn lock(&self) -> MutexGuard<'_, OwnedTransactionInner> {
-        self.inner
+        self.shared()
             .lock()
             .expect("owned transaction session mutex poisoned")
     }
@@ -935,6 +1051,50 @@ mod tests {
         );
         assert_eq!(calls.rollbacks.load(Ordering::SeqCst), 1);
         assert_eq!(session.close().unwrap(), OwnedReadSessionStatus::Exhausted);
+        assert_eq!(calls.rollbacks.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn exclusive_operation_preserves_state_when_promoted_to_a_shared_session() {
+        let calls = Arc::new(Calls::default());
+        let mut session = OwnedTransactionSession::new(Box::new(TestTransaction::new(
+            calls.clone(),
+            TxnMode::ReadOnly,
+        )));
+        assert_eq!(
+            session
+                .with_transaction_exclusive(|txn| Ok(txn.mode()))
+                .unwrap(),
+            TxnMode::ReadOnly
+        );
+        assert!(session.shared.get().is_none());
+        let other = session.clone();
+        assert_eq!(other.status(), OwnedTransactionSessionStatus::Committable);
+        let lease = other.acquire_lease().unwrap();
+        assert!(session.with_transaction_exclusive(|_| Ok(())).is_err());
+        lease.finish(OwnedLeaseOutcome::Exhausted).unwrap();
+        session.rollback_exclusive().unwrap();
+        assert_eq!(other.status(), OwnedTransactionSessionStatus::RolledBack);
+        assert_eq!(calls.rollbacks.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn panic_in_an_exclusive_operation_requires_rollback() {
+        let calls = Arc::new(Calls::default());
+        let mut session = OwnedTransactionSession::new(Box::new(TestTransaction::new(
+            calls.clone(),
+            TxnMode::ReadWrite,
+        )));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<()> = session.with_transaction_exclusive(|_| panic!("test panic"));
+        }));
+        assert!(panic.is_err());
+        assert_eq!(
+            session.status_exclusive(),
+            OwnedTransactionSessionStatus::MustAbort
+        );
+        assert!(session.commit().is_err());
+        session.rollback_exclusive().unwrap();
         assert_eq!(calls.rollbacks.load(Ordering::SeqCst), 1);
     }
 

@@ -111,7 +111,7 @@ pub(super) fn with_prepared_transaction<T: Send>(
         let mut guard = inner.txn.lock().map_err(|_| CallError::TransactionLock)?;
         let txn = guard.as_mut().ok_or(CallError::Closed)?;
         if executing {
-            match txn.session().status() {
+            match txn.session_status() {
                 alopex_core::txn::OwnedTransactionSessionStatus::LeaseActive => {
                     return Err(CallError::StreamActive);
                 }
@@ -219,10 +219,14 @@ pub(super) fn rollback_tracked_for_database_close(
     })
 }
 
-#[pyclass(name = "Transaction")]
-pub struct PyTransaction {
+pub(crate) struct TransactionContext {
     pub(crate) control: Arc<DatabaseControl>,
     pub(crate) streams: Arc<StreamLeaseRegistry>,
+}
+
+#[pyclass(name = "Transaction", frozen, freelist = 1)]
+pub struct PyTransaction {
+    context: Arc<TransactionContext>,
     #[allow(dead_code)]
     pub(crate) inner: Arc<PyTransactionInner>,
 }
@@ -233,10 +237,9 @@ impl PyTransaction {
     pub(crate) fn begin_with_control(
         db: Arc<alopex_embedded::Database>,
         mode: alopex_core::TxnMode,
-        control: Arc<DatabaseControl>,
-        streams: Arc<StreamLeaseRegistry>,
+        context: Arc<TransactionContext>,
+        reusable: Option<Arc<PyTransactionInner>>,
     ) -> PyResult<Self> {
-        control.ensure_open()?;
         let txn = db
             .begin_owned_embedded_transaction(mode)
             .map_err(error::embedded_err)?;
@@ -245,14 +248,19 @@ impl PyTransaction {
             state: Mutex::new(TxnState::Active),
         };
         Ok(Self {
-            control,
-            streams,
-            inner: Arc::new(inner),
+            context,
+            inner: match reusable {
+                Some(mut handle) => {
+                    *Arc::get_mut(&mut handle).expect("exclusive recycled handle") = inner;
+                    handle
+                }
+                None => Arc::new(inner),
+            },
         })
     }
 
     fn ensure_active(&self) -> PyResult<()> {
-        self.control.ensure_open()?;
+        self.context.control.ensure_open()?;
         let state = self
             .inner
             .state
@@ -322,7 +330,7 @@ impl PyTransaction {
             .as_mut()
             .ok_or_else(|| error::to_py_err("transaction is closed"))?;
         if reject_active_stream
-            && txn.session().status()
+            && txn.terminal_session_status()
                 == alopex_core::txn::OwnedTransactionSessionStatus::LeaseActive
         {
             return Err(error::stream_error(
@@ -330,8 +338,8 @@ impl PyTransaction {
                 "rollback is not allowed while a transaction stream is active",
             ));
         }
-        let txn = guard.take().expect("active transaction checked above");
-        let result = txn.rollback_owned();
+        let result = txn.finish_rollback_exclusive();
+        *guard = None;
         *state = TxnState::RolledBack;
         result.map_err(error::embedded_err)
     }
@@ -345,7 +353,7 @@ impl PyTransaction {
     /// active lease from a committable or abort-required transaction.
     #[getter]
     fn status(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        self.control.check_thread()?;
+        self.context.control.check_thread()?;
         let state = self.state_name()?;
         let stream_effect = self
             .inner
@@ -353,7 +361,7 @@ impl PyTransaction {
             .lock()
             .map_err(|_| error::to_py_err("transaction lock poisoned"))?
             .as_ref()
-            .map(|txn| match txn.session().status() {
+            .map(|txn| match txn.session_status() {
                 alopex_core::txn::OwnedTransactionSessionStatus::Open
                 | alopex_core::txn::OwnedTransactionSessionStatus::Committable => "committable",
                 alopex_core::txn::OwnedTransactionSessionStatus::LeaseActive => "active",
@@ -399,7 +407,7 @@ impl PyTransaction {
         include_internal: bool,
         strict_budget: bool,
     ) -> PyResult<Py<PyAny>> {
-        self.control.ensure_open()?;
+        self.context.control.ensure_open()?;
         let scope = scan_cursor::scope(0, include_internal, &[prefix]);
         let options = key_scan_options(
             &scope,
@@ -444,7 +452,7 @@ impl PyTransaction {
         include_internal: bool,
         strict_budget: bool,
     ) -> PyResult<Py<PyAny>> {
-        self.control.ensure_open()?;
+        self.context.control.ensure_open()?;
         let scope = scan_cursor::scope(1, include_internal, &[start, end]);
         let options = key_scan_options(
             &scope,
@@ -484,7 +492,7 @@ impl PyTransaction {
         include_internal: bool,
         strict_budget: bool,
     ) -> PyResult<Py<PyDict>> {
-        self.control.ensure_open()?;
+        self.context.control.ensure_open()?;
         let scope = scan_cursor::scope(0, include_internal, &[prefix]);
         let options = key_scan_options(
             &scope,
@@ -515,7 +523,7 @@ impl PyTransaction {
         include_internal: bool,
         strict_budget: bool,
     ) -> PyResult<Py<PyDict>> {
-        self.control.ensure_open()?;
+        self.context.control.ensure_open()?;
         let scope = scan_cursor::scope(1, include_internal, &[start, end]);
         let options = key_scan_options(
             &scope,
@@ -571,7 +579,7 @@ impl PyTransaction {
             max_bytes,
             strict_budget,
         };
-        self.control.ensure_open()?;
+        self.context.control.ensure_open()?;
         let page = with_prepared_transaction(py, &self.inner, true, |txn| {
             txn.search_keys_visible(&request, include_internal)
         })?;
@@ -953,7 +961,7 @@ impl PyTransaction {
             py,
             sql,
             Arc::clone(&self.inner),
-            Arc::clone(&self.control),
+            Arc::clone(&self.context.control),
         )
     }
 
@@ -1011,8 +1019,8 @@ impl PyTransaction {
                 Ok((plan, txn.session()))
             })?;
         PySqlResultStream::open_transaction(
-            self.control.clone(),
-            &self.streams,
+            self.context.control.clone(),
+            &self.context.streams,
             session,
             plan,
             resource_limit_bytes,
@@ -1044,7 +1052,7 @@ impl PyTransaction {
         let stream = self.execute_sql_stream(sql, params, resource_limit_bytes, timeout)?;
         PyNativeAsyncSqlResultStream::new(
             stream,
-            self.control.thread_mode(),
+            self.context.control.thread_mode(),
             prefetch_batches,
             max_buffered_batches,
             consumer_idle_timeout,
@@ -1073,7 +1081,7 @@ impl PyTransaction {
         let stream = self.query_stream(scan, resource_limit_bytes, timeout)?;
         PyNativeAsyncSqlResultStream::new(
             stream,
-            self.control.thread_mode(),
+            self.context.control.thread_mode(),
             prefetch_batches,
             max_buffered_batches,
             consumer_idle_timeout,
@@ -1105,8 +1113,8 @@ impl PyTransaction {
                 Ok((plan, txn.session()))
             })?;
         PySqlResultStream::open_transaction(
-            self.control.clone(),
-            &self.streams,
+            self.context.control.clone(),
+            &self.context.streams,
             session,
             plan,
             resource_limit_bytes,
@@ -1141,7 +1149,7 @@ impl PyTransaction {
                 .lock()
                 .map_err(|_| CommitError::TransactionLock)?;
             let txn = guard.as_mut().ok_or(CommitError::Closed)?;
-            match txn.session().status() {
+            match txn.session_status() {
                 alopex_core::txn::OwnedTransactionSessionStatus::LeaseActive => {
                     return Err(CommitError::StreamActive);
                 }
@@ -1183,7 +1191,7 @@ impl PyTransaction {
         self.rollback_inner(true)
     }
 
-    fn __enter__(slf: PyRefMut<'_, Self>) -> PyResult<PyRefMut<'_, Self>> {
+    fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
         slf.ensure_active()?;
         Ok(slf)
     }
@@ -1243,10 +1251,13 @@ mod tests {
         super::PyTransaction::begin_with_control(
             database,
             mode,
-            Arc::new(crate::embedded::thread_mode::DatabaseControl::new(
-                crate::embedded::thread_mode::ThreadMode::Multi,
-            )),
-            Arc::new(crate::embedded::stream::StreamLeaseRegistry::default()),
+            Arc::new(super::TransactionContext {
+                control: Arc::new(crate::embedded::thread_mode::DatabaseControl::new(
+                    crate::embedded::thread_mode::ThreadMode::Multi,
+                )),
+                streams: Arc::new(crate::embedded::stream::StreamLeaseRegistry::default()),
+            }),
+            None,
         )
         .expect("owned transaction")
     }

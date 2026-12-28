@@ -2458,7 +2458,8 @@ impl OwnedEmbeddedTransaction {
         &mut self,
         index_name: &str,
     ) -> Result<&mut (HnswIndex, HnswTransactionState)> {
-        if !self.hnsw_indices.contains_key(index_name) {
+        let indices = self.hnsw_indices.get_or_insert_with(Box::default);
+        if !indices.contains_key(index_name) {
             let index = self
                 .session
                 .with_transaction(|transaction| {
@@ -2467,13 +2468,12 @@ impl OwnedEmbeddedTransaction {
                     HnswIndex::load(index_name, &mut transaction)
                 })
                 .map_err(Error::Core)?;
-            self.hnsw_indices.insert(
+            indices.insert(
                 index_name.to_string(),
                 (index, HnswTransactionState::default()),
             );
         }
-        Ok(self
-            .hnsw_indices
+        Ok(indices
             .get_mut(index_name)
             .expect("HNSW entry inserted above"))
     }

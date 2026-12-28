@@ -445,7 +445,7 @@ impl HnswIndex {
         let metadata = self.metadata.storage.save_incremental(
             txn,
             &graph,
-            state.snapshot.as_ref(),
+            state.snapshot(),
             &modified,
             &inserted,
         )?;
@@ -458,7 +458,11 @@ impl HnswIndex {
 
     /// ステージした変更を破棄し、スナップショットへ完全に戻す。
     pub fn rollback(&mut self, state: &mut HnswTransactionState) -> Result<()> {
-        if let Some(snapshot) = state.snapshot.take() {
+        if let Some(snapshot) = state
+            .changes
+            .as_mut()
+            .and_then(|changes| changes.snapshot.take())
+        {
             let mut graph = self
                 .metadata
                 .graph
@@ -614,6 +618,11 @@ impl HnswIndex {
 /// トランザクション内の HNSW 変更を追跡する。
 #[derive(Clone, Default)]
 pub struct HnswTransactionState {
+    changes: Option<Box<HnswGraphChanges>>,
+}
+
+#[derive(Clone, Default)]
+struct HnswGraphChanges {
     snapshot: Option<HnswGraph>,
     modified_nodes: HashSet<u32>,
     inserted_nodes: HashSet<u32>,
@@ -622,39 +631,48 @@ pub struct HnswTransactionState {
 
 impl HnswTransactionState {
     fn ensure_snapshot(&mut self, graph: &HnswGraph) {
-        if self.snapshot.is_none() {
-            self.snapshot = Some(graph.clone());
-        }
+        self.changes
+            .get_or_insert_with(Box::default)
+            .snapshot
+            .get_or_insert_with(|| graph.clone());
+    }
+
+    fn snapshot(&self) -> Option<&HnswGraph> {
+        self.changes
+            .as_ref()
+            .and_then(|changes| changes.snapshot.as_ref())
     }
 
     fn record_upsert(&mut self, node_id: u32, is_new: bool) {
+        let changes = self.changes.get_or_insert_with(Box::default);
         if is_new {
-            self.inserted_nodes.insert(node_id);
+            changes.inserted_nodes.insert(node_id);
         } else {
-            self.modified_nodes.insert(node_id);
+            changes.modified_nodes.insert(node_id);
         }
     }
 
     fn record_delete(&mut self, node_id: u32) {
-        self.deleted_nodes.insert(node_id);
-        self.modified_nodes.insert(node_id);
+        let changes = self.changes.get_or_insert_with(Box::default);
+        changes.deleted_nodes.insert(node_id);
+        changes.modified_nodes.insert(node_id);
     }
 
     fn prepare_for_commit(&self) -> (Vec<u32>, Vec<u32>) {
-        let modified: Vec<u32> = self
+        let Some(changes) = &self.changes else {
+            return (Vec::new(), Vec::new());
+        };
+        let modified: Vec<u32> = changes
             .modified_nodes
-            .difference(&self.inserted_nodes)
+            .difference(&changes.inserted_nodes)
             .copied()
             .collect();
-        let inserted: Vec<u32> = self.inserted_nodes.iter().copied().collect();
+        let inserted: Vec<u32> = changes.inserted_nodes.iter().copied().collect();
         (modified, inserted)
     }
 
     fn clear(&mut self) {
-        self.snapshot = None;
-        self.modified_nodes.clear();
-        self.inserted_nodes.clear();
-        self.deleted_nodes.clear();
+        self.changes = None;
     }
 }
 

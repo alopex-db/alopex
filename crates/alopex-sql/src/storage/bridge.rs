@@ -1,3 +1,5 @@
+use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -26,9 +28,9 @@ const JOURNAL_EPOCH_PREFIX: &[u8] = b"\x00alopex/range-change/epoch/";
 /// ordered range-change record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RangeChangeJournalScope {
-    range_id: String,
+    range_id: Cow<'static, str>,
     generation: u64,
-    index_tables: BTreeMap<u32, u32>,
+    index_tables: SmallVec<[(u32, u32); 4]>,
 }
 
 impl RangeChangeJournalScope {
@@ -40,15 +42,30 @@ impl RangeChangeJournalScope {
         index_tables: BTreeMap<u32, u32>,
     ) -> Self {
         Self {
-            range_id: range_id.into(),
+            range_id: Cow::Owned(range_id.into()),
             generation,
-            index_tables,
+            index_tables: index_tables.into_iter().collect(),
         }
     }
 
     /// Returns the local-only scope used by embedded single-node SQL commits.
     pub fn local(index_tables: BTreeMap<u32, u32>) -> Self {
-        Self::new("local-default", 1, index_tables)
+        Self {
+            range_id: Cow::Borrowed("local-default"),
+            generation: 1,
+            index_tables: index_tables.into_iter().collect(),
+        }
+    }
+
+    /// Capture the committed catalog mapping at transaction start.
+    pub fn from_local_catalog<S: KVStore>(catalog: &crate::catalog::PersistentCatalog<S>) -> Self {
+        let mut index_tables: SmallVec<[(u32, u32); 4]> = catalog.index_table_ids().collect();
+        index_tables.sort_unstable_by_key(|entry| entry.0);
+        Self {
+            range_id: Cow::Borrowed("local-default"),
+            generation: 1,
+            index_tables,
+        }
     }
 }
 
@@ -129,7 +146,7 @@ impl LocalRangeChangeJournal {
             .checked_add(1)
             .ok_or_else(|| CoreError::InvalidFormat("range-change epoch overflow".to_string()))?;
         let record = RangeChangeRecord {
-            range_id: self.scope.range_id.clone(),
+            range_id: self.scope.range_id.to_string(),
             generation: self.scope.generation,
             epoch,
             predecessor_epoch,
@@ -201,7 +218,13 @@ impl LocalRangeChangeJournal {
             ));
         }
         let index_id = u32::from_be_bytes(key[1..5].try_into().expect("four bytes"));
-        let Some(table_id) = self.scope.index_tables.get(&index_id).copied() else {
+        let Some(table_id) = self
+            .scope
+            .index_tables
+            .binary_search_by_key(&index_id, |entry| entry.0)
+            .ok()
+            .map(|i| self.scope.index_tables[i].1)
+        else {
             // A newly-created index belongs to schema/catalog work. Its
             // definition is not yet a committed data-plane contract, so do
             // not emit an unverifiable index payload from this local bridge.
