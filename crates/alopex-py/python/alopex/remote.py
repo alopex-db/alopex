@@ -941,7 +941,20 @@ class _HttpTransport:
         sock.sendall(payload)
 
     def _read_plain(self, sock: socket.socket) -> Tuple[int, bytes, bool]:
-        header = self._read_until(sock, b"\r\n\r\n")
+        first = None
+        if not self._buf:
+            packet = sock.recv(4096)
+            if not packet:
+                raise OSError("connection closed before the HTTP headers")
+            end = packet.find(b"\r\n\r\n")
+            if end >= 0:
+                header = packet[:end]
+                first = packet
+                body_start = end + 4
+            else:
+                self._buf.extend(packet)
+        if first is None:
+            header = self._read_until(sock, b"\r\n\r\n")
         lines = header.split(b"\r\n")
         if not lines or not lines[0]:
             raise OSError("empty HTTP status line")
@@ -972,14 +985,23 @@ class _HttpTransport:
             b"keep-alive" not in connection
         )
         if b"chunked" in transfer_encoding:
+            if first is not None:
+                self._buf.extend(first[body_start:])
             raw = self._read_chunked(sock)
         elif content_length is not None:
             try:
                 length = int(content_length)
             except ValueError as exc:
                 raise OSError("invalid Content-Length") from exc
-            raw = self._read_exact(sock, length)
+            if first is not None and len(first) - body_start == length:
+                raw = first[body_start:]
+            else:
+                if first is not None:
+                    self._buf.extend(first[body_start:])
+                raw = self._read_exact(sock, length)
         else:
+            if first is not None:
+                self._buf.extend(first[body_start:])
             while True:
                 chunk = sock.recv(65536)
                 if not chunk:
