@@ -46,7 +46,6 @@ fn sweep_expired_transactions<T>(tracked: &mut VecDeque<Weak<T>>) {
 
 #[pyclass(name = "Database")]
 pub struct PyDatabase {
-    last_handle: Mutex<Option<Arc<PyTransactionInner>>>,
     transaction_context: Arc<super::transaction::TransactionContext>,
     inner: Option<Arc<alopex_embedded::Database>>,
     mode: alopex_embedded::StorageMode,
@@ -387,7 +386,6 @@ impl PyDatabase {
         let control = Arc::new(DatabaseControl::new(thread_mode));
         let streams = Arc::new(StreamLeaseRegistry::default());
         Self {
-            last_handle: Mutex::new(None),
             transaction_context: Arc::new(super::transaction::TransactionContext {
                 control: control.clone(),
                 streams: streams.clone(),
@@ -828,34 +826,10 @@ impl PyDatabase {
             .lock()
             .map_err(|_| error::to_py_err("transaction tracking lock poisoned"))?;
         let db = self.ensure_open()?;
-        let mut last = self
-            .last_handle
-            .lock()
-            .map_err(|_| error::to_py_err("transaction tracking lock poisoned"))?;
-        let reusable = last.take().and_then(|mut handle| {
-            if Arc::strong_count(&handle) == 1
-                && guard
-                    .back()
-                    .is_some_and(|weak| weak.as_ptr() == Arc::as_ptr(&handle))
-            {
-                let weak = guard.pop_back().expect("tracked handle");
-                drop(weak);
-                if Arc::get_mut(&mut handle).is_some() {
-                    return Some(handle);
-                }
-                guard.push_back(Arc::downgrade(&handle));
-            }
-            None
-        });
         sweep_expired_transactions(&mut guard);
-        let py_txn = PyTransaction::begin_with_control(
-            db,
-            txn_mode,
-            self.transaction_context.clone(),
-            reusable,
-        )?;
+        let py_txn =
+            PyTransaction::begin_with_control(db, txn_mode, self.transaction_context.clone())?;
         guard.push_back(Arc::downgrade(&py_txn.inner));
-        *last = Some(py_txn.inner.clone());
         Ok(py_txn)
     }
 

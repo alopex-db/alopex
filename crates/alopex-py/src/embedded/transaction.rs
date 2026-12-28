@@ -238,7 +238,6 @@ impl PyTransaction {
         db: Arc<alopex_embedded::Database>,
         mode: alopex_core::TxnMode,
         context: Arc<TransactionContext>,
-        reusable: Option<Arc<PyTransactionInner>>,
     ) -> PyResult<Self> {
         let txn = db
             .begin_owned_embedded_transaction(mode)
@@ -249,13 +248,7 @@ impl PyTransaction {
         };
         Ok(Self {
             context,
-            inner: match reusable {
-                Some(mut handle) => {
-                    *Arc::get_mut(&mut handle).expect("exclusive recycled handle") = inner;
-                    handle
-                }
-                None => Arc::new(inner),
-            },
+            inner: Arc::new(inner),
         })
     }
 
@@ -1257,7 +1250,6 @@ mod tests {
                 )),
                 streams: Arc::new(crate::embedded::stream::StreamLeaseRegistry::default()),
             }),
-            None,
         )
         .expect("owned transaction")
     }
