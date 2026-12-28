@@ -1075,3 +1075,22 @@ def test_url_does_not_echo_userinfo_back():
 
     default_port = RemoteDatabase("https://alopex.example.com")
     assert default_port.url == "https://alopex.example.com"
+
+
+@pytest.mark.parametrize(
+    "first_response",
+    [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n0\r\n\r\n",
+    ],
+)
+def test_plain_response_keeps_next_frame_received_in_same_packet(stub, first_response):
+    # A socket read may return the first body and the next response's header.
+    next_response = b"HTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\ntwo"
+    with RemoteDatabase(stub.url) as db:
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            reader.settimeout(1)
+            writer.sendall(first_response + next_response)
+            assert db._transport._read_plain(reader) == (200, b"one", False)
+            assert db._transport._read_plain(reader) == (201, b"two", False)
