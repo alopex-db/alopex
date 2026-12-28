@@ -567,7 +567,7 @@ mod tests {
         ));
         let mut state = HnswTransactionState::default();
         state.ensure_snapshot(&forked);
-        let before = state.snapshot.as_ref().unwrap();
+        let before = state.snapshot().unwrap();
         assert!(Arc::ptr_eq(&before.nodes.pages, &forked.nodes.pages));
         for (node, saved) in original.nodes.iter().zip(before.nodes.iter()) {
             let node = node.as_ref().unwrap();

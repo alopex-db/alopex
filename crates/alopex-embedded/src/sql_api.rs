@@ -181,7 +181,7 @@ fn stmt_can_stream(stmt: &Statement) -> bool {
 pub(crate) fn local_journal_scope<S: KVStore>(
     catalog: &alopex_sql::catalog::PersistentCatalog<S>,
 ) -> RangeChangeJournalScope {
-    RangeChangeJournalScope::local(catalog.index_table_ids().collect())
+    RangeChangeJournalScope::from_local_catalog(catalog)
 }
 
 fn plan_stmt<'a, S: KVStore>(
@@ -254,7 +254,7 @@ where
     }
 
     let db = Arc::clone(&transaction.db);
-    let session = transaction.session.clone();
+    let session = &mut transaction.session;
     let overlay = transaction
         .overlay
         .get_or_insert_with(Box::default)
@@ -269,7 +269,7 @@ where
     let mut outcome: Result<Vec<SqlResult>> = Ok(Vec::new());
 
     let session_result = session
-        .with_transaction(|owned| {
+        .with_transaction_exclusive(|owned| {
             outcome = (|| {
                 let mut raw = AnyKVTransaction::Owned(OwnedKVTransactionAdapter::new(owned));
                 let mode = raw.mode();
@@ -354,11 +354,21 @@ fn execute_statements_owned(
     }
 
     let db = Arc::clone(&transaction.db);
-    let session = transaction.session.clone();
-    let overlay = transaction
-        .overlay
-        .get_or_insert_with(Box::default)
-        .as_mut();
+    let session = &mut transaction.session;
+    let mut statement_overlay;
+    let overlay = if transaction.overlay.is_none()
+        && statements
+            .iter()
+            .all(|stmt| matches!(stmt.kind, StatementKind::Select(_)))
+    {
+        statement_overlay = CatalogOverlay::default();
+        &mut statement_overlay
+    } else {
+        transaction
+            .overlay
+            .get_or_insert_with(Box::default)
+            .as_mut()
+    };
     transaction.db.trim_sql_hnsw(
         &mut transaction.sql_hnsw,
         transaction.sql_hnsw_observer.as_ref(),
@@ -369,7 +379,7 @@ fn execute_statements_owned(
     let mut outcome = Ok(alopex_sql::ExecutionResult::Success);
 
     let session_result = session
-        .with_transaction(|owned| {
+        .with_transaction_exclusive(|owned| {
             outcome = (|| {
                 let mut raw = AnyKVTransaction::Owned(OwnedKVTransactionAdapter::new(owned));
                 let mode = raw.mode();

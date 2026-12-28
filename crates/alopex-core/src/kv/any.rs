@@ -123,12 +123,33 @@ impl AnyKV {
 }
 
 impl OwnedKVStore for AnyKV {
+    fn open_transaction_session(
+        self: Arc<Self>,
+        mode: TxnMode,
+    ) -> Result<crate::kv::OwnedTransactionSession> {
+        if matches!(self.as_ref(), Self::Lsm(_)) {
+            if mode == TxnMode::ReadOnly {
+                return Ok(crate::kv::OwnedTransactionSession::from_lsm_read(
+                    OwnedLsmReadTransaction::new(self)?,
+                ));
+            }
+            return Ok(crate::kv::OwnedTransactionSession::from_lsm(
+                OwnedLsmTransaction::new(self, mode)?,
+            ));
+        }
+        self.begin_owned_kv_transaction(mode)
+            .map(crate::kv::OwnedTransactionSession::new)
+    }
+
     fn begin_owned_kv_transaction(
         self: Arc<Self>,
         mode: TxnMode,
     ) -> Result<Box<dyn OwnedKVTransaction>> {
         match self.as_ref() {
             Self::Memory(kv) => Arc::new(kv.clone()).begin_owned_kv_transaction(mode),
+            Self::Lsm(_) if mode == TxnMode::ReadOnly => {
+                Ok(Box::new(OwnedLsmReadTransaction::new(self)?))
+            }
             Self::Lsm(_) => Ok(Box::new(OwnedLsmTransaction::new(self.clone(), mode)?)),
             #[cfg(feature = "s3")]
             Self::S3(_) => Err(Error::InvalidParameter {
@@ -141,9 +162,162 @@ impl OwnedKVStore for AnyKV {
 
 /// Owned local-disk transaction.  The surrounding `Arc<AnyKV>` keeps the concrete `LsmKV`
 /// allocation alive until the transaction and every cursor derived from it have closed.
-struct OwnedLsmTransaction {
+pub(super) struct OwnedLsmTransaction {
     store: Arc<AnyKV>,
     state: Arc<Mutex<OwnedLsmTransactionState>>,
+}
+
+/// A read-only session needs a snapshot point and active cursor identity only.
+pub(super) struct OwnedLsmReadTransaction {
+    store: Arc<AnyKV>,
+    id: TxnId,
+    start: u64,
+    cursor: Option<Arc<()>>,
+    next_savepoint_id: u64,
+    savepoints: Vec<u64>,
+}
+
+impl OwnedLsmReadTransaction {
+    fn new(store: Arc<AnyKV>) -> Result<Self> {
+        let lsm = OwnedLsmTransaction::lsm_from(&store)?;
+        Ok(Self {
+            id: lsm.allocate_owned_transaction_id(),
+            start: lsm.ts_oracle.next_timestamp(),
+            store,
+            cursor: None,
+            next_savepoint_id: 1,
+            savepoints: Vec::new(),
+        })
+    }
+
+    pub(super) fn ensure_no_cursor(&self) -> Result<()> {
+        if self
+            .cursor
+            .as_ref()
+            .is_some_and(|marker| Arc::strong_count(marker) > 1)
+        {
+            return Err(Error::TxnClosed);
+        }
+        Ok(())
+    }
+
+    fn open_cursor(&mut self, bounds: OwnedLsmScanBounds) -> Result<Box<dyn OwnedKVScan>> {
+        self.ensure_no_cursor()?;
+        let lsm = OwnedLsmTransaction::lsm_from(&self.store)?;
+        let snapshot = lsm.acquire_owned_snapshot_reader();
+        let tables = lsm.open_owned_sstable_cursors(&bounds)?;
+        let marker = self.cursor.get_or_insert_with(|| Arc::new(())).clone();
+        Ok(Box::new(OwnedLsmCursor {
+            store: self.store.clone(),
+            transaction: CursorTransaction::Read(Some(marker)),
+            snapshot: Some(snapshot),
+            bounds,
+            tables: tables.into_iter().map(OwnedLsmTableCursor::new).collect(),
+            last_key: None,
+            read_timestamp: self.start,
+            mode: TxnMode::ReadOnly,
+        }))
+    }
+
+    fn savepoint_position(&self, id: u64) -> Result<usize> {
+        self.ensure_no_cursor()?;
+        self.savepoints
+            .iter()
+            .rposition(|entry| *entry == id)
+            .ok_or_else(|| Error::InvalidParameter {
+                param: "savepoint".into(),
+                reason: "unknown savepoint identifier".into(),
+            })
+    }
+}
+
+impl OwnedKVTransaction for OwnedLsmReadTransaction {
+    fn id(&self) -> TxnId {
+        self.id
+    }
+    fn mode(&self) -> TxnMode {
+        TxnMode::ReadOnly
+    }
+
+    fn visit_entries(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        OwnedLsmTransaction::lsm_from(&self.store)
+            .map_err(crate::kv::VisitError::Storage)?
+            .visit_memtables(self.start, selection, include_value, visitor)
+    }
+
+    fn visit_entries_admitted(
+        &mut self,
+        selection: crate::kv::VisitSelection<'_>,
+        include_value: bool,
+        admission: &dyn crate::kv::ReadAdmission,
+        visitor: &mut crate::kv::EntryVisitor<'_>,
+    ) -> std::result::Result<crate::kv::VisitFlow, crate::kv::VisitError> {
+        OwnedLsmTransaction::lsm_from(&self.store)
+            .map_err(crate::kv::VisitError::Storage)?
+            .visit_admitted(self.start, selection, include_value, admission, visitor)
+    }
+
+    fn get(&mut self, key: &Key) -> Result<Option<Value>> {
+        let lsm = OwnedLsmTransaction::lsm_from(&self.store)?;
+        Ok(lsm
+            .owned_visible_at(key, self.start)?
+            .and_then(|entry| entry.value))
+    }
+    fn put(&mut self, _key: Key, _value: Value) -> Result<()> {
+        Err(Error::TxnReadOnly)
+    }
+    fn delete(&mut self, _key: Key) -> Result<()> {
+        Err(Error::TxnReadOnly)
+    }
+
+    fn create_savepoint(&mut self) -> Result<u64> {
+        self.ensure_no_cursor()?;
+        let id = self.next_savepoint_id;
+        self.next_savepoint_id = id.checked_add(1).ok_or_else(|| Error::InvalidParameter {
+            param: "savepoint".into(),
+            reason: "savepoint identifier overflow".into(),
+        })?;
+        self.savepoints.push(id);
+        Ok(id)
+    }
+    fn rollback_to_savepoint(&mut self, id: u64) -> Result<()> {
+        let index = self.savepoint_position(id)?;
+        self.savepoints.truncate(index + 1);
+        Ok(())
+    }
+    fn release_savepoint(&mut self, id: u64) -> Result<()> {
+        let index = self.savepoint_position(id)?;
+        self.savepoints.truncate(index);
+        Ok(())
+    }
+
+    fn scan_prefix(&mut self, prefix: &[u8]) -> Result<Box<dyn OwnedKVScan>> {
+        self.open_cursor(OwnedLsmScanBounds::prefix(prefix.to_vec()))
+    }
+    fn scan_range(&mut self, start: &[u8], end: &[u8]) -> Result<Box<dyn OwnedKVScan>> {
+        self.open_cursor(OwnedLsmScanBounds::range(start.to_vec(), end.to_vec()))
+    }
+    fn scan_from(&mut self, start: &[u8]) -> Result<Box<dyn OwnedKVScan>> {
+        self.open_cursor(OwnedLsmScanBounds::from(start.to_vec()))
+    }
+
+    fn journal_pending_writes(&self) -> Option<Vec<JournalPendingWrite>> {
+        Some(Vec::new())
+    }
+    fn visit_pending_write_keys(&self, _visitor: &mut dyn FnMut(&[u8])) -> bool {
+        true
+    }
+    fn commit(self: Box<Self>) -> Result<()> {
+        self.ensure_no_cursor()
+    }
+    fn rollback(self: Box<Self>) -> Result<()> {
+        self.ensure_no_cursor()
+    }
 }
 
 struct OwnedLsmTransactionState {
@@ -246,7 +420,7 @@ impl OwnedLsmTransaction {
         drop(state);
         Ok(Box::new(OwnedLsmCursor {
             store: self.store.clone(),
-            transaction: self.state.clone(),
+            transaction: CursorTransaction::Write(self.state.clone()),
             snapshot: Some(snapshot),
             bounds,
             tables: tables.into_iter().map(OwnedLsmTableCursor::new).collect(),
@@ -521,6 +695,15 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
     }
 
     fn commit(self: Box<Self>) -> Result<()> {
+        self.commit_value()
+    }
+    fn rollback(self: Box<Self>) -> Result<()> {
+        self.rollback_value()
+    }
+}
+
+impl OwnedLsmTransaction {
+    pub(super) fn commit_value(self) -> Result<()> {
         let (mode, start_timestamp, read_set, write_set) = {
             let mut state = self
                 .state
@@ -545,7 +728,7 @@ impl OwnedKVTransaction for OwnedLsmTransaction {
             .commit_write_set(start_timestamp, &read_set, write_set)
     }
 
-    fn rollback(mut self: Box<Self>) -> Result<()> {
+    pub(super) fn rollback_value(mut self) -> Result<()> {
         if let Some(state) = Arc::get_mut(&mut self.state) {
             let state = state
                 .get_mut()
@@ -608,9 +791,14 @@ impl OwnedLsmTableCursor {
 
 /// Incremental owned LSM cursor.  It owns all state needed to advance without borrowing either
 /// the transaction or the store and never creates a full `Vec`/`BTreeMap` of scan results.
+enum CursorTransaction {
+    Read(Option<Arc<()>>),
+    Write(Arc<Mutex<OwnedLsmTransactionState>>),
+}
+
 struct OwnedLsmCursor {
     store: Arc<AnyKV>,
-    transaction: Arc<Mutex<OwnedLsmTransactionState>>,
+    transaction: CursorTransaction,
     snapshot: Option<OwnedLsmSnapshotReader>,
     bounds: OwnedLsmScanBounds,
     tables: Vec<OwnedLsmTableCursor>,
@@ -642,8 +830,10 @@ impl OwnedLsmCursor {
     }
 
     fn write_candidate(&self) -> Result<Option<(Key, Option<Value>)>> {
-        let state = self
-            .transaction
+        let CursorTransaction::Write(transaction) = &self.transaction else {
+            return Ok(None);
+        };
+        let state = transaction
             .lock()
             .expect("owned LSM transaction mutex poisoned");
         if state.state != TxnState::Active || !state.cursor_open {
@@ -670,8 +860,10 @@ impl OwnedLsmCursor {
         if self.mode == TxnMode::ReadOnly {
             return Ok(());
         }
-        let mut state = self
-            .transaction
+        let CursorTransaction::Write(transaction) = &self.transaction else {
+            return Ok(());
+        };
+        let mut state = transaction
             .lock()
             .expect("owned LSM transaction mutex poisoned");
         if state.state != TxnState::Active || !state.cursor_open {
@@ -737,9 +929,17 @@ impl OwnedLsmCursor {
     }
 
     fn finish(&mut self) {
-        self.snapshot.take();
-        let mut state = self
-            .transaction
+        if self.snapshot.take().is_none() {
+            return;
+        }
+        let transaction = match &mut self.transaction {
+            CursorTransaction::Read(marker) => {
+                marker.take();
+                return;
+            }
+            CursorTransaction::Write(transaction) => transaction,
+        };
+        let mut state = transaction
             .lock()
             .expect("owned LSM transaction mutex poisoned");
         state.cursor_open = false;
