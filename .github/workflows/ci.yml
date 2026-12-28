@@ -816,7 +816,12 @@ jobs:
           ALOPEX_CURRENT_RUST_SUITE: ${{ matrix.rust_suite }}
           LD_LIBRARY_PATH: ${{ github.workspace }}/${{ env.NIM_SQL_PARSER_DIR }}:${{ env.LD_LIBRARY_PATH }}
           ALOPEX_NIM_CONTROLLED_FAILURE_OUTCOME: ${{ steps.nim_parser_controlled_failure.outcome }}
-        run: bash crates/alopex-tools/v08/verify-v08-surfaces.sh
+        run: |
+          mkdir -p "$RUNNER_TEMP/.tmp"
+          TMPDIR=$(mktemp -d "$RUNNER_TEMP/.tmp/v08-gate.XXXXXX")
+          export TMPDIR
+          trap 'rm -rf -- "$TMPDIR"' EXIT
+          bash crates/alopex-tools/v08/verify-v08-surfaces.sh
       - name: Run SQL transaction failure conformance
         shell: bash
         env:
