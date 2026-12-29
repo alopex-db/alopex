@@ -1,0 +1,16 @@
+{
+  "reason": "ok",
+  "stages": {
+    "benchmark": "success",
+    "build_extension": "success",
+    "build_nim": "success",
+    "compare": "success",
+    "history": "success",
+    "install_dependencies": "success",
+    "normalize": "success",
+    "prepare_python": "success",
+    "setup_python": "success",
+    "setup_rust": "success"
+  },
+  "status": "measured"
+}
