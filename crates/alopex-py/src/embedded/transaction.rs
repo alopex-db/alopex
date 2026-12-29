@@ -224,7 +224,7 @@ pub(crate) struct TransactionContext {
     pub(crate) streams: Arc<StreamLeaseRegistry>,
 }
 
-#[pyclass(name = "Transaction", frozen, freelist = 1)]
+#[pyclass(name = "Transaction", frozen)]
 pub struct PyTransaction {
     context: Arc<TransactionContext>,
     #[allow(dead_code)]
