@@ -482,6 +482,31 @@ impl Drop for OwnedLsmSnapshotWriter {
 /// 設計: 仕様書 §4.1
 #[derive(Debug)]
 pub struct LsmKV {
+    state: Arc<LsmStoreState>,
+    owner: bool,
+}
+
+impl std::ops::Deref for LsmKV {
+    type Target = LsmStoreState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for LsmKV {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // An exclusive borrow excludes new transactions. Only previously
+        // scheduled publishers may still own another store-state reference.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.join_checkpoint_publishers();
+        Arc::get_mut(&mut self.state).expect("exclusive LSM owner after publisher join")
+    }
+}
+
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct LsmStoreState {
     /// 設定。
     pub config: LsmKVConfig,
     /// データディレクトリ。
@@ -514,6 +539,8 @@ pub struct LsmKV {
     owned_snapshot_gate: Arc<OwnedLsmSnapshotGate>,
     /// 次に割り当てる SSTable ID。
     pub next_sstable_id: AtomicU64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_sst: PendingSst,
     /// WAL の現在使用量（バイト）。
     pub wal_used_bytes: AtomicU64,
     /// 最終チェックポイント時刻（epoch ms）。
@@ -537,7 +564,58 @@ pub struct LsmKV {
     _open_lock: lock::DirectoryLock,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type SstCompletion = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Default)]
+struct PendingSst {
+    staging: Mutex<()>,
+    #[cfg(test)]
+    publication_pause: Mutex<Option<wal_capacity_tests::PublicationPause>>,
+    publishers: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    checkpoint: Mutex<Option<FrozenCheckpoint>>,
+    completion: Mutex<Option<SstCompletion>>,
+    worker: Mutex<Option<std::thread::JoinHandle<Result<Option<SSTableMeta>>>>>,
+}
+
+// Joined before the directory lock is released, including failed convergence
+// and unwind paths. The frozen table and WAL remain authoritative on error.
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PendingSst {
+    fn drop(&mut self) {
+        let slot = self.worker.get_mut().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = slot.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FrozenCheckpoint {
+    #[cfg(not(target_arch = "wasm32"))]
+    replay_charge: usize,
+    last_table: Arc<ImmutableMemTable>,
+    lsn: u64,
+    wal_end: u64,
+    wal_bytes: u64,
+}
+
 impl LsmKV {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn join_checkpoint_publishers(&self) {
+        let publishers = std::mem::take(
+            &mut *self
+                .pending_sst
+                .publishers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for publisher in publishers {
+            let _ = publisher.join();
+        }
+    }
+
     /// Allocate a transaction id for an owned local session without borrowing this store.
     pub(crate) fn allocate_owned_transaction_id(&self) -> TxnId {
         TxnId(self.txn_manager.next_txn_id.fetch_add(1, Ordering::Relaxed))
@@ -781,31 +859,36 @@ impl LsmKV {
         let levels = load_sstable_levels(&sst_dir, config.compaction.max_levels)?;
 
         let store = Self {
-            wal: RwLock::new(wal_writer),
-            active_memtable: RwLock::new(recovered),
-            immutable_memtables: RwLock::new(VecDeque::new()),
-            levels: RwLock::new(levels),
-            buffer_pool: BufferPool::new(config.buffer_pool),
-            sstable_readers: SSTableReaderCache::default(),
-            metrics: Arc::clone(&metrics),
-            ts_oracle: TimestampOracle::new(next_ts),
-            txn_manager: LsmTxnManager::default(),
-            commit_lock: Mutex::new(()),
-            owned_snapshot_gate: Arc::new(OwnedLsmSnapshotGate::default()),
-            next_sstable_id: AtomicU64::new(next_sstable_id),
-            wal_used_bytes: AtomicU64::new(wal_used_bytes),
-            last_checkpoint_ms: AtomicU64::new(last_checkpoint_ms),
-            container_path,
-            #[cfg(not(target_arch = "wasm32"))]
-            overflow: overflow_state,
-            dirty: AtomicBool::new(false),
-            container_current: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            data_dir,
-            sst_dir,
-            wal_path,
-            config,
-            _open_lock: open_lock,
+            owner: true,
+            state: Arc::new(LsmStoreState {
+                wal: RwLock::new(wal_writer),
+                active_memtable: RwLock::new(recovered),
+                immutable_memtables: RwLock::new(VecDeque::new()),
+                levels: RwLock::new(levels),
+                buffer_pool: BufferPool::new(config.buffer_pool),
+                sstable_readers: SSTableReaderCache::default(),
+                metrics: Arc::clone(&metrics),
+                ts_oracle: TimestampOracle::new(next_ts),
+                txn_manager: LsmTxnManager::default(),
+                commit_lock: Mutex::new(()),
+                owned_snapshot_gate: Arc::new(OwnedLsmSnapshotGate::default()),
+                #[cfg(not(target_arch = "wasm32"))]
+                pending_sst: PendingSst::default(),
+                next_sstable_id: AtomicU64::new(next_sstable_id),
+                wal_used_bytes: AtomicU64::new(wal_used_bytes),
+                last_checkpoint_ms: AtomicU64::new(last_checkpoint_ms),
+                container_path,
+                #[cfg(not(target_arch = "wasm32"))]
+                overflow: overflow_state,
+                dirty: AtomicBool::new(false),
+                container_current: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                data_dir,
+                sst_dir,
+                wal_path,
+                config,
+                _open_lock: open_lock,
+            }),
         };
         store.refresh_memtable_size_metrics();
         #[cfg(not(target_arch = "wasm32"))]
@@ -947,7 +1030,7 @@ impl LsmKV {
     }
 
     /// Flush while the caller already owns the snapshot writer gate.
-    fn flush_inner(&self) -> Result<()> {
+    fn freeze_active_memtable(&self) -> Arc<ImmutableMemTable> {
         let old = {
             let mut guard = self
                 .active_memtable
@@ -962,16 +1045,53 @@ impl LsmKV {
                 .immutable_memtables
                 .write()
                 .expect("lsm immutable_memtables lock poisoned");
-            queue.push_back(imm);
+            queue.push_back(Arc::clone(&imm));
         }
         self.metrics.inc_memtable_flush_count();
         self.refresh_memtable_size_metrics();
+        imm
+    }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn schedule_front_sstable(&self) {
+        let mut pending = self
+            .pending_sst
+            .worker
+            .lock()
+            .expect("pending SST lock poisoned");
+        if pending.is_some() {
+            return;
+        }
+        let Some(table) = self.immutable_memtables.read().unwrap().front().cloned() else {
+            return;
+        };
+        let id = self.next_sstable_id.fetch_add(1, Ordering::Relaxed);
+        let path = self.sstable_path_for(id);
+        let config = self.config.sstable;
+        let completion = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let finished = Arc::clone(&completion);
+        // If a worker cannot be started, the ordinary drain will write this table.
+        *pending = std::thread::Builder::new()
+            .name("alopex-sst".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Self::write_immutable_sstable(&table, id, path, config)
+                }));
+                *finished.0.lock().unwrap() = true;
+                finished.1.notify_all();
+                result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .ok();
+        *self.pending_sst.completion.lock().unwrap() = pending.as_ref().map(|_| completion);
+    }
+
+    fn flush_inner(&self) -> Result<()> {
+        self.freeze_active_memtable();
         // Overflowing immutable MemTables are *persisted*, never dropped. The
         // previous `pop_front()` silently discarded unpersisted data as soon as
         // more than `max_immutable_count` tables piled up.
         let limit = self.config.memtable.max_immutable_count;
-        self.drain_immutables_while(move |len| len > limit)
+        self.drain_immutables_while(move |queue| queue.len() > limit)
     }
 
     /// 明示的にチェックポイントを作成する。
@@ -983,36 +1103,110 @@ impl LsmKV {
 
     /// Caller owns snapshot writer gate and commit lock, but no WAL lock.
     fn checkpoint_locked(&self) -> Result<CheckpointResult> {
-        self.wal
-            .read()
-            .expect("lsm wal lock poisoned")
-            .ensure_healthy()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pending_sst.checkpoint.lock().unwrap().take();
         let start = Instant::now();
+        let frozen = self.freeze_checkpoint()?;
+        self.publish_frozen_checkpoint(frozen, start, None)
+    }
 
-        self.flush_inner()?;
-        self.persist_immutable_memtables()?;
+    fn freeze_checkpoint(&self) -> Result<FrozenCheckpoint> {
+        let wal = self.wal.read().expect("lsm wal lock poisoned");
+        wal.ensure_healthy()?;
+        let wal_end = wal.end_offset();
+        let wal_bytes = wal.used_bytes();
+        drop(wal);
+        let frozen = FrozenCheckpoint {
+            #[cfg(not(target_arch = "wasm32"))]
+            replay_charge: self
+                .overflow
+                .as_ref()
+                .map_or(0, |s| s.charged.load(Ordering::Relaxed)),
+            last_table: self.freeze_active_memtable(),
+            lsn: self.ts_oracle.current_timestamp(),
+            wal_end,
+            wal_bytes,
+        };
+        Ok(frozen)
+    }
 
-        let checkpoint_lsn = self.ts_oracle.current_timestamp();
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let meta = CheckpointMeta::new(checkpoint_lsn, created_at);
+    fn publish_frozen_checkpoint(
+        &self,
+        frozen: FrozenCheckpoint,
+        start: Instant,
+        prepared: Option<(&Path, u64)>,
+    ) -> Result<CheckpointResult> {
+        self.install_frozen_tables(&frozen)?;
+        self.finish_frozen_checkpoint(frozen, start, prepared)
+    }
+
+    fn install_frozen_tables(&self, frozen: &FrozenCheckpoint) -> Result<()> {
+        self.drain_immutables_while(|queue| {
+            queue
+                .iter()
+                .any(|table| Arc::ptr_eq(table, &frozen.last_table))
+        })
+    }
+
+    fn finish_frozen_checkpoint(
+        &self,
+        frozen: FrozenCheckpoint,
+        start: Instant,
+        prepared: Option<(&Path, u64)>,
+    ) -> Result<CheckpointResult> {
+        let FrozenCheckpoint {
+            #[cfg(not(target_arch = "wasm32"))]
+            replay_charge,
+            last_table: _,
+            lsn: checkpoint_lsn,
+            wal_end: end_offset,
+            wal_bytes: wal_bytes_reclaimed,
+        } = frozen;
+        #[cfg(not(target_arch = "wasm32"))]
+        container::sync_dir(&self.sst_dir)?;
+        #[cfg(all(test, unix))]
+        wal_capacity_tests::kill_checkpoint_child_at("sst");
+        #[cfg(all(alopex_wal_test_hooks, unix))]
+        wal::overflow::test_hooks::checkpoint_boundary("sst");
+
         let checkpoint_path = self.data_dir.join("checkpoint.meta");
-        save_checkpoint_meta(&checkpoint_path, &meta)?;
+        let created_at = if let Some((staged, created_at)) = prepared {
+            checkpoint::publish_checkpoint_meta(staged, &checkpoint_path)?;
+            created_at
+        } else {
+            let created_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            save_checkpoint_meta(
+                &checkpoint_path,
+                &CheckpointMeta::new(checkpoint_lsn, created_at),
+            )?;
+            created_at
+        };
+        #[cfg(all(test, unix))]
+        wal_capacity_tests::kill_checkpoint_child_at("metadata");
+        #[cfg(all(alopex_wal_test_hooks, unix))]
+        wal::overflow::test_hooks::checkpoint_boundary("metadata");
 
         let mut wal = self.wal.write().expect("lsm wal lock poisoned");
-        let wal_bytes_reclaimed = wal.used_bytes();
-        let end_offset = wal.end_offset();
-        wal.advance_start(end_offset)?;
+        // Empty and full rings can have the same start and end offset.
+        // An empty frozen prefix never authorizes reclaiming a later write.
+        if wal_bytes_reclaimed != 0 {
+            wal.advance_start(end_offset)?;
+        }
         self.wal_used_bytes
             .store(wal.used_bytes(), Ordering::Relaxed);
         drop(wal);
+        #[cfg(all(test, unix))]
+        wal_capacity_tests::kill_checkpoint_child_at("reclaimed");
+        #[cfg(all(alopex_wal_test_hooks, unix))]
+        wal::overflow::test_hooks::checkpoint_boundary("reclaimed");
         #[cfg(not(target_arch = "wasm32"))]
         self.collect_overflow(checkpoint_lsn);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(state) = &self.overflow {
-            state.charged.store(0, Ordering::Relaxed);
+            state.charged.fetch_sub(replay_charge, Ordering::Relaxed);
         }
         self.last_checkpoint_ms.store(created_at, Ordering::Relaxed);
         self.metrics
@@ -1048,6 +1242,8 @@ impl LsmKV {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn converge_locked(&self) -> Result<ConvergeResult> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pending_sst.checkpoint.lock().unwrap().take();
         self.wal
             .read()
             .expect("lsm wal lock poisoned")
@@ -1134,6 +1330,8 @@ impl LsmKV {
 
     #[cfg(target_arch = "wasm32")]
     fn converge_locked(&self) -> Result<ConvergeResult> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.pending_sst.checkpoint.lock().unwrap().take();
         self.wal
             .read()
             .expect("lsm wal lock poisoned")
@@ -1183,6 +1381,10 @@ impl LsmKV {
 
     /// Determine whether an auto-checkpoint should run based on size and time thresholds.
     pub fn should_checkpoint(&self) -> bool {
+        #[cfg(all(alopex_wal_test_hooks, unix))]
+        if wal::overflow::test_hooks::checkpoint_requested() {
+            return true;
+        }
         if !self.config.checkpoint.auto_checkpoint {
             return false;
         }
@@ -1287,7 +1489,7 @@ impl LsmKV {
     }
 
     fn persist_immutable_memtables(&self) -> Result<()> {
-        self.drain_immutables_while(|len| len > 0)?;
+        self.drain_immutables_while(|queue| !queue.is_empty())?;
         // Both checkpoint and converge publish recovery metadata next. Table
         // directory entries must be durable before either watermark is saved.
         #[cfg(not(target_arch = "wasm32"))]
@@ -1304,14 +1506,17 @@ impl LsmKV {
     /// window where a table is both in the queue and in `levels`, reads simply see
     /// the same entries twice and pick the newest, which is already how the merge
     /// path resolves duplicates.
-    fn drain_immutables_while(&self, keep_going: impl Fn(usize) -> bool) -> Result<()> {
+    fn drain_immutables_while(
+        &self,
+        keep_going: impl Fn(&VecDeque<Arc<ImmutableMemTable>>) -> bool,
+    ) -> Result<()> {
         loop {
             let front = {
                 let queue = self
                     .immutable_memtables
                     .read()
                     .expect("lsm immutable_memtables lock poisoned");
-                if !keep_going(queue.len()) {
+                if !keep_going(&queue) {
                     break;
                 }
                 queue.front().cloned()
@@ -1320,7 +1525,31 @@ impl LsmKV {
                 break;
             };
 
-            self.persist_immutable_table(&front)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let pending = self
+                .pending_sst
+                .worker
+                .lock()
+                .expect("pending SST lock poisoned")
+                .take();
+            #[cfg(target_arch = "wasm32")]
+            let pending: Option<std::thread::JoinHandle<Result<Option<SSTableMeta>>>> = None;
+            let metadata = if let Some(worker) = pending {
+                worker
+                    .join()
+                    .map_err(|_| std::io::Error::other("SST worker panicked"))??
+            } else {
+                let id = self.next_sstable_id.fetch_add(1, Ordering::Relaxed);
+                Self::write_immutable_sstable(
+                    &front,
+                    id,
+                    self.sstable_path_for(id),
+                    self.config.sstable,
+                )?
+            };
+            if let Some(meta) = metadata {
+                self.levels.write().expect("lsm levels lock poisoned")[0].push(meta);
+            }
 
             let mut queue = self
                 .immutable_memtables
@@ -1339,18 +1568,21 @@ impl LsmKV {
         Ok(())
     }
 
-    /// Write one immutable MemTable to an SSTable and register it at level 0.
-    fn persist_immutable_table(&self, mem: &ImmutableMemTable) -> Result<()> {
+    /// Write one immutable MemTable to an SSTable without changing the live read path.
+    fn write_immutable_sstable(
+        mem: &ImmutableMemTable,
+        file_id: u64,
+        path: PathBuf,
+        config: SSTableConfig,
+    ) -> Result<Option<SSTableMeta>> {
         let mut entries = mem.all_versions().peekable();
         if entries.peek().is_none() {
-            return Ok(());
+            return Ok(None);
         }
 
-        let file_id = self.next_sstable_id.fetch_add(1, Ordering::Relaxed);
-        let path = self.sstable_path_for(file_id);
         // Incomplete SSTables are never discovered during reopen.
         let temporary = path.with_extension("sst.tmp");
-        let mut writer = SSTableWriter::create(&temporary, self.config.sstable)?;
+        let mut writer = SSTableWriter::create(&temporary, config)?;
 
         let mut first_key: Option<Key> = None;
         let mut last_key: Option<Key> = None;
@@ -1370,7 +1602,7 @@ impl LsmKV {
         crate::storage::publication::replace_file(&temporary, &path)?;
         let size_bytes = fs::metadata(&path)?.len();
 
-        let meta = SSTableMeta {
+        Ok(Some(SSTableMeta {
             id: file_id,
             level: 0,
             size_bytes,
@@ -1378,14 +1610,7 @@ impl LsmKV {
                 first_key: first_key.expect("non-empty table has a first key"),
                 last_key: last_key.expect("non-empty table has a last key"),
             },
-        };
-        self.levels
-            .write()
-            .expect("lsm levels lock poisoned")
-            .get_mut(0)
-            .expect("lsm always has at least one level")
-            .push(meta);
-        Ok(())
+        }))
     }
 
     fn refresh_memtable_size_metrics(&self) {
@@ -1843,6 +2068,8 @@ impl LsmKV {
         };
         #[cfg(target_arch = "wasm32")]
         let commit_ts = self.append_inline_write_set(&write_set)?;
+        #[cfg(all(test, unix))]
+        wal_capacity_tests::kill_checkpoint_child_at("wal_synced");
         // The durable WAL record is what makes this commit real, so the container
         // is stale from this point on.
         self.dirty.store(true, Ordering::Relaxed);
@@ -1872,6 +2099,8 @@ impl LsmKV {
             >= self.config.memtable.flush_threshold
         {
             self.flush_inner()?;
+            #[cfg(not(target_arch = "wasm32"))]
+            self.schedule_front_sstable();
         }
         Ok(())
     }
@@ -1932,7 +2161,60 @@ impl LsmKV {
         }
         // Capacity pressure overrides the advisory threshold/interval, including
         // auto_checkpoint=false: that switch disables proactive work only.
-        if requested > capacity - used || self.should_checkpoint() {
+        if requested <= capacity - used {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.should_checkpoint() {
+                let mut pending = match self.pending_sst.checkpoint.try_lock() {
+                    Ok(pending) => pending,
+                    // Space was checked above. An active publisher owns the
+                    // recovery cursor, so this commit needs no new generation.
+                    Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+                    Err(std::sync::TryLockError::Poisoned(e)) => panic!("{e}"),
+                };
+                if pending.is_none() {
+                    *pending = Some(self.freeze_checkpoint()?);
+                    #[cfg(all(test, unix))]
+                    wal_capacity_tests::kill_checkpoint_child_at("frozen");
+                    #[cfg(all(alopex_wal_test_hooks, unix))]
+                    wal::overflow::test_hooks::checkpoint_boundary("frozen");
+                    self.schedule_front_sstable();
+                    let layout = Self {
+                        state: Arc::clone(&self.state),
+                        owner: false,
+                    };
+                    let generation = Arc::clone(&pending.as_ref().unwrap().last_table);
+                    let lsn = pending.as_ref().unwrap().lsn;
+                    let completion = self.pending_sst.completion.lock().unwrap().clone();
+                    let result = std::thread::Builder::new()
+                        .name("alopex-checkpoint".into())
+                        .spawn(move || {
+                            if let Some(done) = completion {
+                                drop(
+                                    done.1
+                                        .wait_while(done.0.lock().unwrap(), |ready| !*ready)
+                                        .unwrap(),
+                                );
+                            }
+                            layout.publish_background_checkpoint(generation, lsn);
+                        });
+                    match result {
+                        Ok(handle) => {
+                            let mut publishers = self.pending_sst.publishers.lock().unwrap();
+                            publishers.retain(|previous| !previous.is_finished());
+                            publishers.push(handle);
+                        }
+                        Err(error) => {
+                            pending.take();
+                            return Err(error.into());
+                        }
+                    }
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            if self.should_checkpoint() {
+                self.checkpoint_locked()?;
+            }
+        } else {
             self.checkpoint_locked()?;
             let wal = self.wal.read().expect("lsm wal lock poisoned");
             if requested > wal.ring_len() - wal.used_bytes() {
@@ -1942,6 +2224,47 @@ impl LsmKV {
             }
         }
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn publish_background_checkpoint(&self, generation: Arc<ImmutableMemTable>, lsn: u64) {
+        // The scratch file is never consulted by recovery. Only the owner
+        // of this exact frozen generation may install it after SST sync.
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let _staging = self.pending_sst.staging.lock().unwrap();
+        let staged = self.data_dir.join("checkpoint.background.tmp");
+        let prepared =
+            checkpoint::prepare_checkpoint_meta(&staged, &CheckpointMeta::new(lsn, created_at));
+        let _gate = self.owned_snapshot_gate.acquire_writer();
+        let _commit = self.commit_lock.lock().expect("lsm commit lock poisoned");
+        let mut current = self.pending_sst.checkpoint.lock().unwrap();
+        if current
+            .as_ref()
+            .is_some_and(|f| Arc::ptr_eq(&f.last_table, &generation))
+        {
+            let frozen = current.take().unwrap();
+            let start = Instant::now();
+            let result = prepared.and_then(|()| self.install_frozen_tables(&frozen));
+            // Keep current locked through WAL reclamation. Forced checkpoints
+            // and converge synchronize here; a write with room only tries it.
+            // Overflow GC also serializes with spool publication under commit.
+            let guards = (_commit, _gate);
+            let _overflow_guards = self.overflow.is_some().then_some(guards);
+            #[cfg(test)]
+            if let Some(pause) = self.pending_sst.publication_pause.lock().unwrap().take() {
+                pause.wait();
+            }
+            let result = result.and_then(|()| {
+                self.finish_frozen_checkpoint(frozen, start, Some((&staged, created_at)))
+            });
+            if let Err(error) = result {
+                warn!(%error, "Background checkpoint failed; WAL retained for recovery");
+            }
+        }
+        let _ = std::fs::remove_file(staged);
     }
 
     fn latest_timestamp(&self, key: &[u8]) -> u64 {
@@ -2139,6 +2462,10 @@ impl LsmKV {
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for LsmKV {
     fn drop(&mut self) {
+        if !self.owner {
+            return;
+        }
+        self.join_checkpoint_publishers();
         if self.container_path.is_none() {
             return;
         }
@@ -2905,33 +3232,38 @@ mod kv_store {
 
         let levels = vec![Vec::new(); cfg.compaction.max_levels];
         LsmKV {
-            config: cfg,
-            data_dir,
-            sst_dir,
-            wal_path,
-            wal: RwLock::new(wal),
-            active_memtable: RwLock::new(MemTable::new()),
-            immutable_memtables: RwLock::new(VecDeque::new()),
-            levels: RwLock::new(levels),
-            buffer_pool: BufferPool::new(BufferPoolConfig::default()),
-            sstable_readers: SSTableReaderCache::default(),
-            metrics: Arc::new(LsmMetrics::default()),
-            ts_oracle: TimestampOracle::new(1),
-            txn_manager: LsmTxnManager::default(),
-            commit_lock: Mutex::new(()),
-            owned_snapshot_gate: Arc::new(OwnedLsmSnapshotGate::default()),
-            next_sstable_id: AtomicU64::new(1),
-            wal_used_bytes: AtomicU64::new(0),
-            last_checkpoint_ms: AtomicU64::new(0),
-            container_path: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            overflow: None,
-            dirty: AtomicBool::new(false),
-            container_current: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            // Hand-built stores are single-instance test fixtures that never
-            // race anybody, so they skip the lock entirely.
-            _open_lock: lock::DirectoryLock::disabled(),
+            owner: true,
+            state: Arc::new(LsmStoreState {
+                config: cfg,
+                data_dir,
+                sst_dir,
+                wal_path,
+                wal: RwLock::new(wal),
+                active_memtable: RwLock::new(MemTable::new()),
+                immutable_memtables: RwLock::new(VecDeque::new()),
+                levels: RwLock::new(levels),
+                buffer_pool: BufferPool::new(BufferPoolConfig::default()),
+                sstable_readers: SSTableReaderCache::default(),
+                metrics: Arc::new(LsmMetrics::default()),
+                ts_oracle: TimestampOracle::new(1),
+                txn_manager: LsmTxnManager::default(),
+                commit_lock: Mutex::new(()),
+                owned_snapshot_gate: Arc::new(OwnedLsmSnapshotGate::default()),
+                #[cfg(not(target_arch = "wasm32"))]
+                pending_sst: PendingSst::default(),
+                next_sstable_id: AtomicU64::new(1),
+                wal_used_bytes: AtomicU64::new(0),
+                last_checkpoint_ms: AtomicU64::new(0),
+                container_path: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                overflow: None,
+                dirty: AtomicBool::new(false),
+                container_current: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                // Hand-built stores are single-instance test fixtures that never
+                // race anybody, so they skip the lock entirely.
+                _open_lock: lock::DirectoryLock::disabled(),
+            }),
         }
     }
 
@@ -2946,33 +3278,38 @@ mod kv_store {
 
         let levels = vec![Vec::new(); cfg.compaction.max_levels];
         LsmKV {
-            config: cfg,
-            data_dir,
-            sst_dir,
-            wal_path,
-            wal: RwLock::new(wal),
-            active_memtable: RwLock::new(MemTable::new()),
-            immutable_memtables: RwLock::new(VecDeque::new()),
-            levels: RwLock::new(levels),
-            buffer_pool: BufferPool::new(BufferPoolConfig::default()),
-            sstable_readers: SSTableReaderCache::default(),
-            metrics: Arc::new(LsmMetrics::default()),
-            ts_oracle: TimestampOracle::new(1),
-            txn_manager: LsmTxnManager::default(),
-            commit_lock: Mutex::new(()),
-            owned_snapshot_gate: Arc::new(OwnedLsmSnapshotGate::default()),
-            next_sstable_id: AtomicU64::new(1),
-            wal_used_bytes: AtomicU64::new(0),
-            last_checkpoint_ms: AtomicU64::new(0),
-            container_path: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            overflow: None,
-            dirty: AtomicBool::new(false),
-            container_current: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            // Hand-built stores are single-instance test fixtures that never
-            // race anybody, so they skip the lock entirely.
-            _open_lock: lock::DirectoryLock::disabled(),
+            owner: true,
+            state: Arc::new(LsmStoreState {
+                config: cfg,
+                data_dir,
+                sst_dir,
+                wal_path,
+                wal: RwLock::new(wal),
+                active_memtable: RwLock::new(MemTable::new()),
+                immutable_memtables: RwLock::new(VecDeque::new()),
+                levels: RwLock::new(levels),
+                buffer_pool: BufferPool::new(BufferPoolConfig::default()),
+                sstable_readers: SSTableReaderCache::default(),
+                metrics: Arc::new(LsmMetrics::default()),
+                ts_oracle: TimestampOracle::new(1),
+                txn_manager: LsmTxnManager::default(),
+                commit_lock: Mutex::new(()),
+                owned_snapshot_gate: Arc::new(OwnedLsmSnapshotGate::default()),
+                #[cfg(not(target_arch = "wasm32"))]
+                pending_sst: PendingSst::default(),
+                next_sstable_id: AtomicU64::new(1),
+                wal_used_bytes: AtomicU64::new(0),
+                last_checkpoint_ms: AtomicU64::new(0),
+                container_path: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                overflow: None,
+                dirty: AtomicBool::new(false),
+                container_current: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                // Hand-built stores are single-instance test fixtures that never
+                // race anybody, so they skip the lock entirely.
+                _open_lock: lock::DirectoryLock::disabled(),
+            }),
         }
     }
 
@@ -3184,33 +3521,38 @@ mod txn {
 
         let levels = vec![Vec::new(); cfg.compaction.max_levels];
         LsmKV {
-            config: cfg,
-            data_dir,
-            sst_dir,
-            wal_path,
-            wal: RwLock::new(wal),
-            active_memtable: RwLock::new(MemTable::new()),
-            immutable_memtables: RwLock::new(VecDeque::new()),
-            levels: RwLock::new(levels),
-            buffer_pool: BufferPool::new(BufferPoolConfig::default()),
-            sstable_readers: SSTableReaderCache::default(),
-            metrics: Arc::new(LsmMetrics::default()),
-            ts_oracle: TimestampOracle::new(1),
-            txn_manager: LsmTxnManager::default(),
-            commit_lock: Mutex::new(()),
-            owned_snapshot_gate: Arc::new(OwnedLsmSnapshotGate::default()),
-            next_sstable_id: AtomicU64::new(1),
-            wal_used_bytes: AtomicU64::new(0),
-            last_checkpoint_ms: AtomicU64::new(0),
-            container_path: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            overflow: None,
-            dirty: AtomicBool::new(false),
-            container_current: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            // Hand-built stores are single-instance test fixtures that never
-            // race anybody, so they skip the lock entirely.
-            _open_lock: lock::DirectoryLock::disabled(),
+            owner: true,
+            state: Arc::new(LsmStoreState {
+                config: cfg,
+                data_dir,
+                sst_dir,
+                wal_path,
+                wal: RwLock::new(wal),
+                active_memtable: RwLock::new(MemTable::new()),
+                immutable_memtables: RwLock::new(VecDeque::new()),
+                levels: RwLock::new(levels),
+                buffer_pool: BufferPool::new(BufferPoolConfig::default()),
+                sstable_readers: SSTableReaderCache::default(),
+                metrics: Arc::new(LsmMetrics::default()),
+                ts_oracle: TimestampOracle::new(1),
+                txn_manager: LsmTxnManager::default(),
+                commit_lock: Mutex::new(()),
+                owned_snapshot_gate: Arc::new(OwnedLsmSnapshotGate::default()),
+                #[cfg(not(target_arch = "wasm32"))]
+                pending_sst: PendingSst::default(),
+                next_sstable_id: AtomicU64::new(1),
+                wal_used_bytes: AtomicU64::new(0),
+                last_checkpoint_ms: AtomicU64::new(0),
+                container_path: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                overflow: None,
+                dirty: AtomicBool::new(false),
+                container_current: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                // Hand-built stores are single-instance test fixtures that never
+                // race anybody, so they skip the lock entirely.
+                _open_lock: lock::DirectoryLock::disabled(),
+            }),
         }
     }
 
