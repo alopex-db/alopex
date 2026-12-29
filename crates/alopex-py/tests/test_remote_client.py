@@ -1008,10 +1008,12 @@ def test_unix_socket_keeps_one_http_connection():
     ).encode()
     seen = []
 
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(path)
+    listener.listen(1)
+    listener.settimeout(5)
+
     def serve():
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        listener.bind(path)
-        listener.listen(1)
         conn, _ = listener.accept()
         pending = b""
         try:
@@ -1044,11 +1046,6 @@ def test_unix_socket_keeps_one_http_connection():
 
     thread = threading.Thread(target=serve)
     thread.start()
-    deadline = time.monotonic() + 2
-    while not os.path.exists(path):
-        if time.monotonic() > deadline:
-            raise AssertionError("unix socket was not created")
-        time.sleep(0.01)
     client = RemoteDatabase("unix://" + path, keep_alive=True)
     try:
         assert client.execute_sql("INSERT INTO t VALUES (1)") == 1
