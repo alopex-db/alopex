@@ -565,6 +565,9 @@ pub struct LsmStoreState {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+type SstCompletion = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
 struct PendingSst {
     staging: Mutex<()>,
@@ -572,7 +575,7 @@ struct PendingSst {
     publication_pause: Mutex<Option<wal_capacity_tests::PublicationPause>>,
     publishers: Mutex<Vec<std::thread::JoinHandle<()>>>,
     checkpoint: Mutex<Option<FrozenCheckpoint>>,
-    completion: Mutex<Option<Arc<(Mutex<bool>, std::sync::Condvar)>>>,
+    completion: Mutex<Option<SstCompletion>>,
     worker: Mutex<Option<std::thread::JoinHandle<Result<Option<SSTableMeta>>>>>,
 }
 
