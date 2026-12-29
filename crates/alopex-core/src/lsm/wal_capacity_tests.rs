@@ -130,7 +130,15 @@ fn proactive_threshold_is_connected_to_commit() {
     put(&store, 0, 1).unwrap();
     assert_eq!(store.wal_checkpoint_stats().checkpoint_count, 0);
     put(&store, 1, 2).unwrap();
+    // Layout publication may follow the second ACK, but an idle writer must
+    // not need a third transaction to finish the scheduled checkpoint.
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while store.wal_checkpoint_stats().checkpoint_count == 0 && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert_eq!(store.wal_checkpoint_stats().checkpoint_count, 1);
+    assert_eq!(get(&store, 0), Some(vec![1]));
+    assert_eq!(get(&store, 1), Some(vec![2]));
 }
 
 #[test]
@@ -280,5 +288,175 @@ proptest! {
         for (key, value) in values.iter().enumerate() {
             prop_assert_eq!(get(&reopened, key as u8), Some(vec![*value]));
         }
+    }
+}
+
+#[test]
+fn checkpoint_reopens_with_commits_after_the_frozen_prefix() {
+    for initial_entries in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(4);
+        let (store, _) = LsmKV::open_with_config(dir.path(), cfg.clone()).unwrap();
+        for key in 0..initial_entries {
+            put(&store, key, key + 10).unwrap();
+        }
+        let frozen = store.freeze_checkpoint().unwrap();
+        for key in initial_entries..4 {
+            put(&store, key, key + 10).unwrap();
+        }
+        let later = store.freeze_active_memtable();
+        store
+            .publish_frozen_checkpoint(frozen, Instant::now(), None)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            store.immutable_memtables.read().unwrap().front().unwrap(),
+            &later
+        ));
+        let copy = tempfile::tempdir().unwrap();
+        copy_store(&store, copy.path());
+        let (reopened, recovery) = LsmKV::open_with_config(copy.path(), cfg).unwrap();
+        assert_eq!(
+            recovery.entries_recovered,
+            u64::from(4 - initial_entries) as usize
+        );
+        for key in 0..4 {
+            assert_eq!(get(&reopened, key), Some(vec![key + 10]));
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn kill_checkpoint_child_at(phase: &str) {
+    if std::env::var("ALOPEX_TEST_KILL_CHECKPOINT_PHASE").as_deref() == Ok(phase)
+        && std::env::var_os("ALOPEX_TEST_KILL_CHECKPOINT_DIR").is_some()
+    {
+        let status = std::process::Command::new("kill")
+            .args(["-KILL", &std::process::id().to_string()])
+            .status();
+        panic!("child survived kill: {status:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn killed_checkpoint_writer_recovers_acknowledged_batch_and_later_writes() {
+    use std::process::Command;
+    const CHILD_DIR: &str = "ALOPEX_TEST_KILL_CHECKPOINT_DIR";
+    const PHASE: &str = "ALOPEX_TEST_KILL_CHECKPOINT_PHASE";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let mut cfg = config(8);
+        cfg.checkpoint = CheckpointConfig {
+            auto_checkpoint: true,
+            wal_size_threshold: 1,
+            min_interval_ms: 0,
+        };
+        let (store, _) = LsmKV::open_with_config(dir, cfg).unwrap();
+        let mut tx = store.begin(TxnMode::ReadWrite).unwrap();
+        tx.put(vec![0], vec![10]).unwrap();
+        tx.put(vec![1], vec![0]).unwrap();
+        tx.commit_self().unwrap();
+        kill_checkpoint_child_at("batch_ack");
+        put(&store, 2, 12).unwrap();
+        kill_checkpoint_child_at("later_ack");
+        // Wait for the real advisory publisher without issuing another write.
+        // Drop joins it, so a missing boundary fails instead of passing silently.
+        drop(store);
+        panic!("requested crash boundary was never reached");
+    }
+    use std::os::unix::process::ExitStatusExt;
+    for phase in [
+        "wal_synced",
+        "batch_ack",
+        "frozen",
+        "later_ack",
+        "sst",
+        "metadata",
+        "reclaimed",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lsm::wal_capacity_tests::killed_checkpoint_writer_recovers_acknowledged_batch_and_later_writes"])
+            .env(CHILD_DIR, dir.path())
+            .env(PHASE, phase)
+            .status().unwrap();
+        assert_eq!(status.signal(), Some(9));
+        let (store, _) = LsmKV::open_with_config(dir.path(), config(8)).unwrap();
+        assert_eq!(get(&store, 0), Some(vec![10]));
+        assert_eq!(get(&store, 1), Some(vec![0]));
+        let later_commit_expected = !matches!(phase, "wal_synced" | "batch_ack" | "frozen");
+        assert_eq!(get(&store, 2), later_commit_expected.then(|| vec![12]));
+    }
+}
+
+#[test]
+fn drop_then_reopen_while_advisory_publication_is_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(4);
+    cfg.checkpoint = CheckpointConfig {
+        auto_checkpoint: true,
+        wal_size_threshold: 1,
+        min_interval_ms: 0,
+    };
+    let (store, _) = LsmKV::open_with_config(dir.path(), cfg.clone()).unwrap();
+    put(&store, 1, 11).unwrap();
+    put(&store, 2, 22).unwrap();
+    drop(store);
+    let (store, _) = LsmKV::open_with_config(dir.path(), cfg).unwrap();
+    assert_eq!(get(&store, 1), Some(vec![11]));
+    assert_eq!(get(&store, 2), Some(vec![22]));
+}
+
+#[derive(Debug)]
+pub(super) struct PublicationPause {
+    reached: std::sync::mpsc::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+impl PublicationPause {
+    pub(super) fn wait(self) {
+        self.reached.send(()).unwrap();
+        self.resume
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+    }
+}
+
+#[test]
+fn inline_commit_with_room_finishes_during_checkpoint_publication() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(8);
+    cfg.checkpoint = CheckpointConfig {
+        auto_checkpoint: true,
+        wal_size_threshold: 1,
+        min_interval_ms: 0,
+    };
+    let (store, _) = LsmKV::open_with_config(dir.path(), cfg.clone()).unwrap();
+    let (reached, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    *store.pending_sst.publication_pause.lock().unwrap() = Some(PublicationPause {
+        reached,
+        resume: wait,
+    });
+    put(&store, 0, 10).unwrap();
+    put(&store, 1, 11).unwrap();
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let result = std::thread::scope(|scope| {
+        let (done, ack) = mpsc::channel();
+        let writer = &store;
+        scope.spawn(move || done.send(put(writer, 2, 12)).unwrap());
+        let result = ack.recv_timeout(Duration::from_secs(5));
+        resume.send(()).unwrap();
+        result
+    });
+    result
+        .expect("commit waited for layout publication")
+        .unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    let (reopened, _) = LsmKV::open_with_config(dir.path(), cfg).unwrap();
+    for id in 0..3 {
+        assert_eq!(get(&reopened, id), Some(vec![10 + id]));
     }
 }

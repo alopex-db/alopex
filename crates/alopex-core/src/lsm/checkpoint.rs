@@ -84,19 +84,27 @@ impl CheckpointMeta {
 /// Persist checkpoint metadata atomically to disk.
 pub fn save_checkpoint_meta(path: &Path, meta: &CheckpointMeta) -> Result<()> {
     let tmp_path = path.with_extension("tmp");
+    prepare_checkpoint_meta(&tmp_path, meta)?;
+    publish_checkpoint_meta(&tmp_path, path)
+}
+
+pub(super) fn prepare_checkpoint_meta(tmp_path: &Path, meta: &CheckpointMeta) -> Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
-        .open(&tmp_path)?;
+        .open(tmp_path)?;
     file.write_all(&meta.to_bytes())?;
     #[cfg(test)]
     injected_failure(1)?;
     file.sync_all()?;
     #[cfg(test)]
     injected_failure(2)?;
-    drop(file);
-    crate::storage::publication::replace_file(&tmp_path, path)?;
+    Ok(())
+}
+
+pub(super) fn publish_checkpoint_meta(tmp_path: &Path, path: &Path) -> Result<()> {
+    crate::storage::publication::replace_file(tmp_path, path)?;
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(parent) = path.parent() {
         super::container::sync_dir(parent)?;

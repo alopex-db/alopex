@@ -91,3 +91,29 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 }
+
+// Shared with the layout worker, which runs on a different thread from SQL.
+#[cfg(unix)]
+static CHECKPOINT_CRASH: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Request an advisory checkpoint on the next write and kill this test process
+/// at the named persistence boundary. Each test child arms exactly once.
+#[cfg(unix)]
+pub fn arm_checkpoint_crash(phase: &'static str) {
+    CHECKPOINT_CRASH.set(phase).expect("already armed");
+}
+
+#[cfg(unix)]
+pub(crate) fn checkpoint_requested() -> bool {
+    CHECKPOINT_CRASH.get().is_some()
+}
+
+#[cfg(unix)]
+pub(crate) fn checkpoint_boundary(phase: &str) {
+    if CHECKPOINT_CRASH.get().copied() == Some(phase) {
+        let status = std::process::Command::new("kill")
+            .args(["-KILL", &std::process::id().to_string()])
+            .status();
+        panic!("checkpoint writer survived SIGKILL: {status:?}");
+    }
+}

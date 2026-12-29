@@ -1083,3 +1083,28 @@ proptest! {
         prop_assert_eq!(orphan.exists(), extra != 0);
     }
 }
+
+#[test]
+fn checkpoint_keeps_replay_charge_for_later_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) =
+        LsmKV::open_with_overflow(dir.path(), inline_config(), inline_options()).unwrap();
+    write(&store, &[(1, Some(vec![1]))]).unwrap();
+    let frozen = store.freeze_checkpoint().unwrap();
+    write(&store, &[(2, Some(vec![2]))]).unwrap();
+    store
+        .publish_frozen_checkpoint(frozen, std::time::Instant::now(), None)
+        .unwrap();
+    let remaining = store.overflow_stats().unwrap().unwrap().replay_bytes;
+    assert_eq!(remaining, 130);
+    let crash = tempfile::tempdir().unwrap();
+    copy_tree(dir.path(), crash.path());
+    let (reopened, _) =
+        LsmKV::open_with_overflow(crash.path(), inline_config(), inline_options()).unwrap();
+    assert_eq!(
+        reopened.overflow_stats().unwrap().unwrap().replay_bytes,
+        remaining
+    );
+    assert_eq!(value(&reopened, 1), Some(vec![1]));
+    assert_eq!(value(&reopened, 2), Some(vec![2]));
+}
