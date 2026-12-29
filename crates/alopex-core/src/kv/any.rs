@@ -728,23 +728,22 @@ impl OwnedLsmTransaction {
             .commit_write_set(start_timestamp, &read_set, write_set)
     }
 
-    pub(super) fn rollback_value(mut self) -> Result<()> {
-        if let Some(state) = Arc::get_mut(&mut self.state) {
-            let state = state
-                .get_mut()
-                .expect("owned LSM transaction mutex poisoned");
-            Self::ensure_active(state)?;
-            if state.cursor_open {
-                return Err(Error::TxnClosed);
+    pub(super) fn rollback_value(self) -> Result<()> {
+        let shared = match Arc::try_unwrap(self.state) {
+            Ok(state) => {
+                let state = state
+                    .into_inner()
+                    .expect("owned LSM transaction mutex poisoned");
+                Self::ensure_active(&state)?;
+                return if state.cursor_open {
+                    Err(Error::TxnClosed)
+                } else {
+                    Ok(())
+                };
             }
-            // No other owner can observe the terminal state. Dropping self releases
-            // the transaction's read and write sets exactly once.
-            return Ok(());
-        }
-        let mut state = self
-            .state
-            .lock()
-            .expect("owned LSM transaction mutex poisoned");
+            Err(shared) => shared,
+        };
+        let mut state = shared.lock().expect("owned LSM transaction mutex poisoned");
         Self::ensure_active(&state)?;
         if state.cursor_open {
             return Err(Error::TxnClosed);
