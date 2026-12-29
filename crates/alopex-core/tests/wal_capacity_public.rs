@@ -82,6 +82,13 @@ fn alopex_container_reopens_rows_and_index_after_capacity_checkpoints() {
         let AnyKV::Lsm(lsm) = store.as_ref() else {
             panic!("expected LSM")
         };
+        // The writer can acknowledge the index before publishing its checkpoint.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while lsm.wal_checkpoint_stats().checkpoint_count == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(lsm.wal_checkpoint_stats().checkpoint_count > 0);
     }
     assert!(container.is_file());
