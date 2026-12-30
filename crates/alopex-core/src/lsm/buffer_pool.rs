@@ -42,12 +42,37 @@ pub struct BlockId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataBlock {
     bytes: Vec<u8>,
+    entries: Option<Box<[super::sstable::SSTableEntry]>>,
+    charge: usize,
 }
 
 impl DataBlock {
     /// 新しいデータブロックを作成する。
     pub fn new(bytes: Vec<u8>) -> Self {
-        Self { bytes }
+        Self {
+            charge: bytes.len(),
+            bytes,
+            entries: None,
+        }
+    }
+
+    pub(super) fn indexed(bytes: Vec<u8>, entries: Vec<super::sstable::SSTableEntry>) -> Self {
+        let entries = entries.into_boxed_slice();
+        let charge = bytes.capacity()
+            + std::mem::size_of_val(entries.as_ref())
+            + entries
+                .iter()
+                .map(|e| e.key.capacity() + e.value.as_ref().map_or(0, Vec::capacity))
+                .sum::<usize>();
+        Self {
+            bytes,
+            entries: Some(entries),
+            charge,
+        }
+    }
+
+    pub(super) fn entries(&self) -> Option<&[super::sstable::SSTableEntry]> {
+        self.entries.as_deref()
     }
 
     /// ブロックの長さ（バイト）。
@@ -185,7 +210,7 @@ impl BufferPool {
     pub fn put(&self, id: BlockId, block: Arc<DataBlock>) -> bool {
         self.stats.puts.fetch_add(1, Ordering::Relaxed);
 
-        let size = block.len();
+        let size = block.charge;
         if size > self.capacity_bytes() {
             self.stats.oversized_puts.fetch_add(1, Ordering::Relaxed);
             return false;

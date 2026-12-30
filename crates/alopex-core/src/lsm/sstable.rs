@@ -1236,7 +1236,35 @@ impl SSTableReader {
                 break;
             }
             if key <= block_meta.last_key.as_slice() {
-                let block = self.read_block_cached(buffer_pool, metrics, file_id, idx)?;
+                let block = if let Some(pool) = buffer_pool {
+                    let id = BlockId {
+                        file_id,
+                        block_offset: block_meta.offset,
+                    };
+                    if let Some(cached) = pool.get(&id) {
+                        let found = if let Some(entries) = cached.entries() {
+                            visible_point(entries, key, read_timestamp).cloned()
+                        } else {
+                            let entries = self.decode_block_entries(cached.as_slice())?;
+                            let found = visible_point(&entries, key, read_timestamp).cloned();
+                            pool.put(
+                                id,
+                                Arc::new(DataBlock::indexed(cached.as_slice().to_vec(), entries)),
+                            );
+                            found
+                        };
+                        if found.is_some() {
+                            return Ok(found);
+                        }
+                        idx += 1;
+                        continue;
+                    }
+                    let raw = self.read_block_cached(None, metrics, file_id, idx)?;
+                    pool.put(id, Arc::new(DataBlock::new(raw.clone())));
+                    raw
+                } else {
+                    self.read_block_cached(None, metrics, file_id, idx)?
+                };
                 let (entry_count, payload) = self.decompress_block_entries(&block)?;
                 if let Some(found) =
                     find_in_encoded_entries(&payload, entry_count, key, read_timestamp)?
@@ -1626,7 +1654,7 @@ fn next_prefix(prefix: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn decode_entries(bytes: &[u8], expected_count: usize) -> Result<Vec<SSTableEntry>> {
-    let mut out = Vec::with_capacity(expected_count);
+    let mut out = Vec::with_capacity(expected_count.min(bytes.len() / 25));
     visit_entries(bytes, expected_count, |key, value, timestamp, sequence| {
         out.push(SSTableEntry {
             key: key.to_vec(),
@@ -1696,6 +1724,18 @@ fn visit_entries<'a>(
         return Err(Error::InvalidFormat("SSTable entry count mismatch".into()));
     }
     Ok(())
+}
+
+fn visible_point<'a>(
+    entries: &'a [SSTableEntry],
+    key: &[u8],
+    timestamp: u64,
+) -> Option<&'a SSTableEntry> {
+    let start = entries.partition_point(|entry| entry.key.as_slice() < key);
+    entries[start..]
+        .iter()
+        .take_while(|entry| entry.key.as_slice() == key)
+        .find(|entry| entry.timestamp <= timestamp)
 }
 
 fn find_in_encoded_entries(
