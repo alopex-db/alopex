@@ -30,7 +30,11 @@ pub(crate) struct BooleanScanPrefix {
 
 impl BooleanScanPrefix {
     pub(crate) fn matches(&mut self, row: &[u8], column: usize, expected: bool) -> Result<bool> {
-        let (count, bitmap, payload) = split_row(row)?;
+        // Up to eight columns share one null-bitmap byte.
+        let (count, bitmap, payload) = match row {
+            [count @ 1..=8, 0, _, rest @ ..] => (usize::from(*count), &row[2..3], rest),
+            _ => split_row(row)?,
+        };
         if column >= count || column >= 8 || bitmap[0] != 0 || payload.len() < 16 {
             return RowCodec::boolean_column_equals(row, column, expected);
         }
