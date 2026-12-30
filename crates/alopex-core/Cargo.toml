@@ -35,6 +35,7 @@ lane_fuzz = []
 lane_sanitizer = []
 
 [dependencies]
+smallvec = "1"
 bincode = "1.3"
 crc32fast = "1.4"
 serde = { workspace = true, features = ["derive"] }

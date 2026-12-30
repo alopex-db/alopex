@@ -152,26 +152,42 @@ struct MemoryVersion {
     version: u64,
 }
 
+#[derive(Clone, Default)]
+struct MemoryHistory {
+    versions: smallvec::SmallVec<[MemoryVersion; 1]>,
+}
+
 #[derive(Clone)]
 struct VersionedValue {
     current: MemoryVersion,
     // Only versions selected by an active snapshot are retained, in version order.
-    history: Vec<MemoryVersion>,
+    history: Option<Box<MemoryHistory>>,
 }
 
 impl VersionedValue {
     fn new(value: Option<Value>, version: u64) -> Self {
         Self {
             current: MemoryVersion { value, version },
-            history: Vec::new(),
+            history: None,
         }
+    }
+
+    fn history(&self) -> &[MemoryVersion] {
+        self.history.as_ref().map_or(&[], |h| h.versions.as_slice())
+    }
+
+    fn retain_version(&mut self, version: MemoryVersion) {
+        self.history
+            .get_or_insert_with(Box::default)
+            .versions
+            .push(version);
     }
 
     fn at(&self, version: u64) -> Option<&MemoryVersion> {
         if self.current.version <= version {
             Some(&self.current)
         } else {
-            self.history
+            self.history()
                 .iter()
                 .rev()
                 .find(|entry| entry.version <= version)
@@ -179,7 +195,7 @@ impl VersionedValue {
     }
 
     fn history_bytes(&self) -> usize {
-        self.history
+        self.history()
             .iter()
             .map(|v| 8 + v.value.as_ref().map_or(0, Vec::len))
             .sum()
@@ -188,7 +204,7 @@ impl VersionedValue {
     // Preserve the existing current key/value accounting, and additionally charge
     // retained version identifiers, historical values, and deletion markers.
     fn memory_bytes(&self, key_len: usize) -> usize {
-        let tracked_key = if !self.history.is_empty() || self.current.value.is_none() {
+        let tracked_key = if !self.history().is_empty() || self.current.value.is_none() {
             key_len
         } else {
             0
@@ -284,20 +300,30 @@ impl MemorySnapshot {
         for key in keys {
             let entry = data.get_mut(&key).expect("history key exists");
             let before = entry.memory_bytes(key.len());
-            let mut old = std::mem::take(&mut entry.history).into_iter().peekable();
-            while let Some(version) = old.next() {
-                let next = old.peek().map_or(entry.current.version, |v| v.version);
-                if snapshots.needs(version.version, next) {
-                    entry.history.push(version);
+            if let Some(history) = &mut entry.history {
+                let versions = &mut history.versions;
+                let mut retained = 0;
+                for index in 0..versions.len() {
+                    let next = versions
+                        .get(index + 1)
+                        .map_or(entry.current.version, |v| v.version);
+                    if snapshots.needs(versions[index].version, next) {
+                        versions.swap(retained, index);
+                        retained += 1;
+                    }
+                }
+                versions.truncate(retained);
+                if retained == 0 {
+                    entry.history = None;
                 }
             }
             if entry.current.value.is_none() && !snapshots.needs_deletion(entry.current.version) {
-                debug_assert!(entry.history.is_empty());
+                debug_assert!(entry.history().is_empty());
                 data.remove(&key);
                 released += before;
             } else {
                 released += before - entry.memory_bytes(key.len());
-                if !entry.history.is_empty() || entry.current.value.is_none() {
+                if !entry.history().is_empty() || entry.current.value.is_none() {
                     snapshots.history_keys.insert(key);
                 }
             }
@@ -1005,7 +1031,7 @@ impl MemoryTxnManager {
             let mut tracks_history = value.is_none();
             if let Some(entry) = existing {
                 size += entry.history_bytes();
-                tracks_history |= !entry.history.is_empty();
+                tracks_history |= !entry.history().is_empty();
                 if snapshots.needs(entry.current.version, commit_version) {
                     size += 8 + entry.current.value.as_ref().map_or(0, Vec::len);
                     tracks_history = true;
@@ -1031,10 +1057,10 @@ impl MemoryTxnManager {
             if let Some(old) = old {
                 entry.history = old.history;
                 if snapshots.needs(old.current.version, commit_version) {
-                    entry.history.push(old.current);
+                    entry.retain_version(old.current);
                 }
             }
-            if !entry.history.is_empty() || entry.current.value.is_none() {
+            if !entry.history().is_empty() || entry.current.value.is_none() {
                 snapshots.history_keys.insert(key.clone());
             }
             data.insert(key, entry);
