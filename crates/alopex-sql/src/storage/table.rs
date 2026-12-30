@@ -93,14 +93,13 @@ impl<'a, 'txn, T: KVTransaction<'txn>> TableStorage<'a, 'txn, T> {
     /// for `column = expected` treats NULL as not equal, which this count does.
     pub fn count_where_boolean(&mut self, filter: Option<(usize, bool)>) -> Result<i64> {
         let table_id = self.table_id;
+        let mut prefix_shape = super::codec::BooleanScanPrefix::default();
         let mut count = 0i64;
         if self.try_visit_rows(|key, value| {
             Self::ensure_row_key(table_id, key)?;
             let keep = match filter {
                 None => true,
-                Some((column, expected)) => {
-                    RowCodec::boolean_column_equals(value, column, expected)?
-                }
+                Some((column, expected)) => prefix_shape.matches(value, column, expected)?,
             };
             if keep {
                 count = count
@@ -120,9 +119,7 @@ impl<'a, 'txn, T: KVTransaction<'txn>> TableStorage<'a, 'txn, T> {
             Self::ensure_row_key(table_id, &key)?;
             let keep = match filter {
                 None => true,
-                Some((column, expected)) => {
-                    RowCodec::boolean_column_equals(&value, column, expected)?
-                }
+                Some((column, expected)) => prefix_shape.matches(&value, column, expected)?,
             };
             if keep {
                 count = count

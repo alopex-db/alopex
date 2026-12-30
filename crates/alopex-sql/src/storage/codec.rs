@@ -22,6 +22,49 @@ const MAX_NESTED_DEPTH: usize = 16;
 /// ```
 pub struct RowCodec;
 
+/// Guard a fixed-width prefix learned from the first matching row in a scan.
+#[derive(Default)]
+pub(crate) struct BooleanScanPrefix {
+    shape: Option<(u128, u128, usize)>,
+}
+
+impl BooleanScanPrefix {
+    pub(crate) fn matches(&mut self, row: &[u8], column: usize, expected: bool) -> Result<bool> {
+        let (count, bitmap, payload) = split_row(row)?;
+        if column >= count || column >= 8 || bitmap[0] != 0 || payload.len() < 16 {
+            return RowCodec::boolean_column_equals(row, column, expected);
+        }
+        let word = u128::from_le_bytes(payload[..16].try_into().unwrap());
+        if self.shape.is_none() {
+            let mut mask = 0u128;
+            let mut offset = 0;
+            for _ in 0..column {
+                if offset >= 15 {
+                    break;
+                }
+                let width = match payload[offset] {
+                    1 | 3 | 10 => 5,
+                    2 | 4 | 8 | 11 => 9,
+                    _ => return RowCodec::boolean_column_equals(row, column, expected),
+                };
+                mask |= 255u128 << (8 * offset);
+                offset += width;
+            }
+            if offset < 15 && payload[offset] == 7 {
+                mask |= 255u128 << (8 * offset);
+                self.shape = Some((mask, word & mask, offset + 1));
+            }
+        }
+        if let Some((_, _, value)) = self
+            .shape
+            .filter(|(mask, pattern, value)| word & mask == *pattern && payload[*value] <= 1)
+        {
+            return Ok(payload[value] == u8::from(expected));
+        }
+        RowCodec::boolean_column_equals(row, column, expected)
+    }
+}
+
 /// Decoded backing and its aggregate reservation move and drop together.
 pub struct AdmittedRow<G> {
     values: Vec<SqlValue>,
@@ -910,6 +953,46 @@ fn ensure_type(value: SqlValue, expected: &ResolvedType) -> Result<SqlValue> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn cached_boolean_prefix_preserves_row_validation() {
+        let mut cache = BooleanScanPrefix::default();
+        let mut rows = Vec::new();
+        for first in [
+            SqlValue::Integer(3),
+            SqlValue::Null,
+            SqlValue::BigInt(8),
+            SqlValue::Text("value".into()),
+        ] {
+            for last in [
+                SqlValue::Boolean(true),
+                SqlValue::Boolean(false),
+                SqlValue::Null,
+                SqlValue::Integer(9),
+            ] {
+                rows.push(RowCodec::encode(&[
+                    first.clone(),
+                    SqlValue::Double(0.5),
+                    last,
+                ]));
+            }
+        }
+        let mut corrupt = rows[0].clone();
+        *corrupt.last_mut().unwrap() = 2;
+        rows.push(corrupt);
+        for row in rows {
+            for end in (0..=row.len()).rev() {
+                for expected in [true, false] {
+                    let bytes = &row[..end];
+                    assert_eq!(
+                        cache.matches(bytes, 2, expected).map_err(|e| e.to_string()),
+                        RowCodec::boolean_column_equals(bytes, 2, expected)
+                            .map_err(|e| e.to_string())
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn boolean_column_and_ordinal_decode_do_not_materialize_the_row() {
