@@ -1074,14 +1074,25 @@ where
     else {
         return Ok(None);
     };
+    let exact_integer_bound = match &lower_bound {
+        SqlValue::Integer(bound) => rows.iter().all(|row| {
+            matches!(row.values.get(primary_key_index), Some(SqlValue::Integer(value))
+                if value > bound || (inclusive && value == bound))
+        }),
+        _ => false,
+    };
     let schema = table_meta.columns.clone();
     let scan = iterator::VecIterator::new(rows, schema.clone());
-    let filter = FilterIterator::new(scan, predicate.clone());
-    let iter = LimitIterator::new(filter, Some(*limit), *offset);
+    let iter: Box<dyn RowIterator> = if exact_integer_bound {
+        Box::new(LimitIterator::new(scan, Some(*limit), *offset))
+    } else {
+        let filter = FilterIterator::new(scan, predicate.clone());
+        Box::new(LimitIterator::new(filter, Some(*limit), *offset))
+    };
     let projection = output_projection
         .cloned()
         .unwrap_or_else(|| scan_projection.clone());
-    Ok(Some((Box::new(iter), projection, schema)))
+    Ok(Some((iter, projection, schema)))
 }
 
 fn projected_sort_is_primary_key(
