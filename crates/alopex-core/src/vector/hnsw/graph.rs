@@ -355,13 +355,21 @@ impl HnswGraph {
         let mut stats = SearchStats::default();
         // Cosine scoring accumulates in f64; widen the query once per search
         // instead of once per scored chunk.
-        let q64: Vec<f64> = if self.config.metric == Metric::Cosine {
-            query.iter().map(|&v| f64::from(v)).collect()
+        let mut inline = [0.0; 128];
+        let heap;
+        let widened: &[f64] = if self.config.metric != Metric::Cosine {
+            &[]
+        } else if let Some(dst) = inline.get_mut(..query.len()) {
+            for (dst, &value) in dst.iter_mut().zip(query) {
+                *dst = f64::from(value);
+            }
+            dst
         } else {
-            Vec::new()
+            heap = query.iter().copied().map(f64::from).collect::<Vec<_>>();
+            &heap
         };
         let mut query = PreparedQuery::new(self.config.metric, query);
-        query.values64 = &q64;
+        query.values64 = widened;
         #[cfg(test)]
         {
             stats.query_norm_computations = u64::from(self.config.metric == Metric::Cosine);
