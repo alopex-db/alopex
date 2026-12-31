@@ -272,6 +272,7 @@ dependencies = [
  "same-file",
  "serde",
  "serde_json",
+ "smallvec",
  "snap",
  "tempfile",
  "thiserror 1.0.69",

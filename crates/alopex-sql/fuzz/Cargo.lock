@@ -74,6 +74,7 @@ dependencies = [
  "regex",
  "same-file",
  "serde",
+ "smallvec",
  "snap",
  "thiserror 1.0.69",
  "tracing",
