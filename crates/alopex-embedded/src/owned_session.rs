@@ -181,6 +181,14 @@ impl OwnedEmbeddedTransaction {
             .map_err(Error::Core)
     }
 
+    /// Read one key through an exclusively borrowed handle. A live shared
+    /// session still checks its stream lease before allowing the lookup.
+    pub fn get_exclusive(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.session
+            .with_transaction_exclusive(|transaction| transaction.get(&key.to_vec()))
+            .map_err(Error::Core)
+    }
+
     /// Stage one key/value pair inside this owned transaction.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         if key.starts_with(b"hnsw:") {
@@ -758,6 +766,27 @@ mod tests {
     use alopex_core::TxnMode;
     use alopex_core::{HnswConfig, Metric};
     use std::sync::Arc;
+
+    #[test]
+    fn exclusive_get_checks_shared_lease_and_transaction_state() {
+        let database = Arc::new(Database::new());
+        let mut tx = database
+            .begin_owned_embedded_transaction(TxnMode::ReadWrite)
+            .unwrap();
+        assert_eq!(tx.get_exclusive(b"unknown").unwrap(), None);
+        tx.put(b"k", b"value").unwrap();
+        assert_eq!(
+            tx.get_exclusive(b"k").unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+        let shared = tx.session();
+        let lease = shared.acquire_lease().unwrap();
+        assert!(tx.get_exclusive(b"k").is_err());
+        lease.finish(OwnedLeaseOutcome::Exhausted).unwrap();
+        assert_eq!(tx.get_exclusive(b"k").unwrap(), tx.get(b"k").unwrap());
+        tx.rollback().unwrap();
+        assert!(tx.get_exclusive(b"k").is_err());
+    }
 
     fn terminal_releases_saved_graphs(commit: bool) {
         let database = Arc::new(Database::new());
