@@ -371,7 +371,7 @@ impl PyTransaction {
     }
 
     fn get(&self, key: &[u8]) -> PyResult<Option<Vec<u8>>> {
-        self.with_txn_mut(|txn| txn.get(key))
+        self.with_txn_mut(|txn| txn.get_exclusive(key))
     }
 
     fn put(&self, key: &[u8], value: &[u8]) -> PyResult<()> {
