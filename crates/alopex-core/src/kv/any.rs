@@ -213,6 +213,7 @@ impl OwnedLsmReadTransaction {
             snapshot: Some(snapshot),
             bounds,
             tables: tables.into_iter().map(OwnedLsmTableCursor::new).collect(),
+            memtables_exhausted: false,
             last_key: None,
             read_timestamp: self.start,
             mode: TxnMode::ReadOnly,
@@ -424,6 +425,7 @@ impl OwnedLsmTransaction {
             snapshot: Some(snapshot),
             bounds,
             tables: tables.into_iter().map(OwnedLsmTableCursor::new).collect(),
+            memtables_exhausted: false,
             last_key: None,
             read_timestamp,
             mode,
@@ -801,6 +803,7 @@ struct OwnedLsmCursor {
     snapshot: Option<OwnedLsmSnapshotReader>,
     bounds: OwnedLsmScanBounds,
     tables: Vec<OwnedLsmTableCursor>,
+    memtables_exhausted: bool,
     last_key: Option<Key>,
     /// Snapshot timestamp and mode are fixed for the transaction's lifetime.
     read_timestamp: u64,
@@ -853,7 +856,7 @@ impl OwnedLsmCursor {
             .map(|(key, value)| (key.clone(), value.clone())))
     }
 
-    fn record_read(&self, key: Key) -> Result<()> {
+    fn record_read(&self, key: &Key) -> Result<()> {
         // A read-only transaction never validates its read set at commit, so recording it would
         // only clone, hash and retain every scanned key.
         if self.mode == TxnMode::ReadOnly {
@@ -868,7 +871,7 @@ impl OwnedLsmCursor {
         if state.state != TxnState::Active || !state.cursor_open {
             return Err(Error::TxnClosed);
         }
-        state.read_set.insert(key);
+        state.read_set.insert(key.clone());
         Ok(())
     }
 
@@ -964,7 +967,15 @@ impl OwnedKVScan for OwnedLsmCursor {
         let lsm = OwnedLsmTransaction::lsm_from(&self.store)?;
         // Validates that the transaction is still active with this cursor open.
         let write = self.write_candidate()?;
-        let memtable_key = lsm.owned_next_memtable_key_after(self.last_key.as_ref(), &self.bounds);
+        // The snapshot reader pins the sources. Once no MemTable key remains in
+        // these bounds, advancing the cursor cannot make a new one eligible.
+        let memtable_key = if self.memtables_exhausted {
+            None
+        } else {
+            let next = lsm.owned_next_memtable_key_after(self.last_key.as_ref(), &self.bounds);
+            self.memtables_exhausted = next.is_none();
+            next
+        };
         let table_key = Self::table_candidate(&mut self.tables, self.last_key.as_ref(), lsm)?;
         let base_key = match (memtable_key.as_ref(), table_key) {
             (Some(memory), Some(table)) => Some(if *memory < table {
@@ -979,7 +990,7 @@ impl OwnedKVScan for OwnedLsmCursor {
 
         let next = match (base_key, write) {
             (Some(base_key), Some((write_key, write_value))) if base_key == write_key => {
-                self.record_read(base_key.clone())?;
+                self.record_read(&base_key)?;
                 (base_key, write_value)
             }
             (Some(base_key), Some((write_key, _))) if base_key < write_key => {
@@ -991,12 +1002,12 @@ impl OwnedKVScan for OwnedLsmCursor {
                     memtable_key.as_ref(),
                 )?;
                 if entry.is_some() {
-                    self.record_read(base_key.clone())?;
+                    self.record_read(&base_key)?;
                 }
                 (base_key, entry.flatten())
             }
             (Some(_), Some((write_key, write_value))) => {
-                self.record_read(write_key.clone())?;
+                self.record_read(&write_key)?;
                 (write_key, write_value)
             }
             (Some(base_key), None) => {
@@ -1008,12 +1019,12 @@ impl OwnedKVScan for OwnedLsmCursor {
                     memtable_key.as_ref(),
                 )?;
                 if entry.is_some() {
-                    self.record_read(base_key.clone())?;
+                    self.record_read(&base_key)?;
                 }
                 (base_key, entry.flatten())
             }
             (None, Some((write_key, write_value))) => {
-                self.record_read(write_key.clone())?;
+                self.record_read(&write_key)?;
                 (write_key, write_value)
             }
             (None, None) => {
