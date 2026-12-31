@@ -206,7 +206,11 @@ struct SSTableReaderCache {
 }
 
 impl SSTableReaderCache {
-    fn get_or_open(&self, file_id: u64, path: &Path) -> Result<Arc<Mutex<SSTableReader>>> {
+    fn get_or_open(
+        &self,
+        file_id: u64,
+        path: impl FnOnce() -> PathBuf,
+    ) -> Result<Arc<Mutex<SSTableReader>>> {
         {
             let cache = self
                 .readers
@@ -219,7 +223,7 @@ impl SSTableReaderCache {
 
         #[cfg(feature = "test-utils")]
         record_test_sstable_open();
-        let opened = Arc::new(Mutex::new(SSTableReader::open(path)?));
+        let opened = Arc::new(Mutex::new(SSTableReader::open(&path())?));
         let mut cache = self
             .readers
             .lock()
@@ -1485,7 +1489,7 @@ impl LsmKV {
     /// Return a shared, already-validated reader for `file_id`.
     fn sstable_reader(&self, file_id: u64) -> Result<Arc<Mutex<SSTableReader>>> {
         self.sstable_readers
-            .get_or_open(file_id, &self.sstable_path_for(file_id))
+            .get_or_open(file_id, || self.sstable_path_for(file_id))
     }
 
     fn persist_immutable_memtables(&self) -> Result<()> {
@@ -4040,6 +4044,29 @@ mod read_path {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn cached_reader_only_resolves_path_on_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.sst");
+        let cache = SSTableReaderCache::default();
+        assert!(cache.get_or_open(1, || path.clone()).is_err());
+        let mut writer = SSTableWriter::create(&path, test_config().sstable).unwrap();
+        writer
+            .append(SSTableEntry {
+                key: b"k".to_vec(),
+                value: Some(b"v".to_vec()),
+                timestamp: 0,
+                sequence: 1,
+            })
+            .unwrap();
+        writer.finish().unwrap();
+        let first = cache.get_or_open(1, || path).unwrap();
+        let reused = cache
+            .get_or_open(1, || panic!("unexpected path lookup"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &reused));
     }
 
     #[test]
