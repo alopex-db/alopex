@@ -110,7 +110,8 @@ def main():
     parser.add_argument("--operation", choices=OPERATIONS, required=True)
     parser.add_argument("--profile", action="store_true")
     args = parser.parse_args()
-    require(not os.environ.get("CI") and not os.environ.get("GITHUB_ACTIONS"),
+    require(os.environ.get("ALOPEX_PERF_PRELIMINARY") == "1"
+            or not (os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS")),
             "manual SQL stream diagnosis forbidden in CI")
     args.work.mkdir(parents=True, exist_ok=False)
     engine, lane = args.operation.split("-")

@@ -126,6 +126,17 @@ class Contracts(unittest.TestCase):
         self.assertEqual(count, 2)
         self.assertEqual(events, ["clock", "operation", "clock", "validate", "state", "record", "release"] * 2)
 
+    def test_explicit_preliminary_opt_in_passes_the_ci_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # An existing work directory stops the run right after the guard.
+            result = subprocess.run([sys.executable, "-B", d.__file__, "--manual", "--surface", "embedded",
+                                     "--rows", "3", "--operation", "alopex-original", "--work", tmp],
+                                    env=dict(os.environ, CI="true", ALOPEX_PERF_PRELIMINARY="1"),
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("forbidden in CI", result.stderr)
+            self.assertIn("FileExistsError", result.stderr)
+
     def test_ci_rejects_before_native_import_or_work_creation(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "work"
