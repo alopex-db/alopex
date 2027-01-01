@@ -74,3 +74,4 @@ the same time boundaries. It rejects duplicates and conflicting existing values.
 Review and CI acceptance are still verified by the collector. Creating a PR or
 recording usage alone does not establish accepted work.
 
+The pull request CI verifies the binding, telemetry, measurement, and work-body contract suites.
