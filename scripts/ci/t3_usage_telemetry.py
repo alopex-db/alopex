@@ -123,6 +123,7 @@ def _scan_codex_jsonl_tail(file_path: Path, after_ts_ms: int, session_id: str | 
     """Read turns appended to a Codex rollout JSONL after the scan cache snapshot."""
     turns: list[dict] = []
     current_model: str | None = None
+    cumulative_seen: set[str] = set()
     inferred_session = session_id
     if not inferred_session:
         match = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", file_path.name, re.I)
@@ -143,9 +144,20 @@ def _scan_codex_jsonl_tail(file_path: Path, after_ts_ms: int, session_id: str | 
                     current_model = payload["model"]
                 elif kind == "event_msg" and payload.get("type") == "token_count":
                     ts_ms = _parse_iso_ms(obj.get("timestamp"))
-                    if ts_ms is None or ts_ms <= after_ts_ms:
+                    if ts_ms is None:
                         continue
                     info = payload.get("info") or {}
+                    cumulative = info.get("total_token_usage")
+                    # A provider may repeat its last token_count on status events.
+                    # The cumulative counter identifies those repeats even if their
+                    # event timestamp changes. It is inspected only, never emitted.
+                    if isinstance(cumulative, dict):
+                        counter = json.dumps(cumulative, sort_keys=True)
+                        if counter in cumulative_seen:
+                            continue
+                        cumulative_seen.add(counter)
+                    if ts_ms <= after_ts_ms:
+                        continue
                     last = info.get("last_token_usage")
                     if not isinstance(last, dict):
                         continue
@@ -256,11 +268,14 @@ def summarize_turns(turns: list[dict], rates: dict[str, dict]) -> dict:
         turn_total = inp + cr + cw + out
         work_tokens += inp + out
         rate = lookup_rate(rates, turn.get("model"))
+        if rate is not None and ((cr > 0 and not _valid_rate(rate.get("cache_read_input_token_cost"))) or
+                                 (cw > 0 and not _valid_rate(rate.get("cache_creation_input_token_cost")))):
+            rate = None
         if rate is not None:
             in_r = float(rate["input_cost_per_token"])
             out_r = float(rate["output_cost_per_token"])
-            cr_r = float(rate["cache_read_input_token_cost"]) if _valid_rate(rate.get("cache_read_input_token_cost")) else in_r
-            cw_r = float(rate["cache_creation_input_token_cost"]) if _valid_rate(rate.get("cache_creation_input_token_cost")) else in_r
+            cr_r = float(rate["cache_read_input_token_cost"]) if cr else 0.0
+            cw_r = float(rate["cache_creation_input_token_cost"]) if cw else 0.0
             total_usd += inp * in_r + cr * cr_r + cw * cw_r + out * out_r
             priced_turns += 1
             priced_tokens += turn_total
@@ -300,13 +315,17 @@ def export_scoped_usage(
     custom_rates_path: str | Path | None = None,
     include_live_logs: bool = True,
 ) -> dict:
-    """Scope T3 turns to an explicit session or provider+time window without inferring agent_id."""
-    if not session_id and not (provider and started_at and ended_at):
-        raise ValueError("Provide --session-id or --provider with --started-at and --ended-at")
+    """Scope T3 turns to an explicit session; a provider cannot identify a worker."""
+    if not session_id:
+        raise ValueError("An explicit --session-id is required; provider-only attribution is ambiguous")
+    if any(not isinstance(value, str) or not value.strip() for value in (work_id, attempt_id, agent_id)):
+        raise ValueError("Explicit work, attempt and agent identities are required")
     start_ms = _parse_iso_ms(started_at) if started_at else None
     end_ms = _parse_iso_ms(ended_at) if ended_at else None
     if (started_at and start_ms is None) or (ended_at and end_ms is None):
         raise ValueError("Timestamps must be timezone-aware ISO-8601 strings")
+    if start_ms is not None and end_ms is not None and end_ms <= start_ms:
+        raise ValueError("ended_at must follow started_at")
     turns = collect_t3_turns(userdata_dir, include_live_logs=include_live_logs)
     filtered = []
     for turn in turns:
@@ -316,7 +335,7 @@ def export_scoped_usage(
             continue
         if start_ms is not None and turn["ts_ms"] < start_ms:
             continue
-        if end_ms is not None and turn["ts_ms"] > end_ms:
+        if end_ms is not None and turn["ts_ms"] >= end_ms:
             continue
         filtered.append(turn)
     rates, _ = load_model_rates(userdata_dir, custom_rates_path)

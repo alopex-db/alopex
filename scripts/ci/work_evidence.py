@@ -8,7 +8,7 @@ FIELDS = ("work_id", "attempt_id", "agent_id", "kind", "difficulty", "risk", "st
           "ended_at", "acceptance_conditions", "acceptance_result", "review_rounds",
           "interventions", "tokens", "cost", "currency", "cost_basis", "unpriced_ratio",
           "unpriced_tokens", "priced_turns", "unpriced_turns", "elapsed_seconds",
-          "followup", "attempt_index", "commit_shas")
+          "followup", "attempt_index", "commit_shas", "repository", "usage_source")
 
 
 def extract(body, number, sha):
@@ -25,6 +25,13 @@ def extract(body, number, sha):
         raise ValueError("Missing work evidence fields: " + ", ".join(missing))
     if row["acceptance_result"] not in ("accepted", "rejected", "pending"):
         raise ValueError("Invalid acceptance result")
+    if row.get("repository") is not None and (not isinstance(row["repository"], str) or
+            not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", row["repository"])):
+        raise ValueError("Invalid repository")
+    if row.get("usage_source") is not None and row["usage_source"] != "t3_session":
+        raise ValueError("Invalid usage_source")
+    if number and row.get("pr") is not None and row["pr"] != number:
+        raise ValueError("Work evidence PR mismatch")
     from datetime import datetime
     import math
     for field in ("started_at", "ended_at"):

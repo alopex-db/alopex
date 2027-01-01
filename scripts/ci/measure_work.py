@@ -79,7 +79,7 @@ def main():
     parser.add_argument("--t3-session-id", default=os.environ.get("ALOPEX_T3_SESSION_ID"),
                         help="Explicit T3 session ID scoped to this attempt")
     parser.add_argument("--t3-provider", default=os.environ.get("ALOPEX_T3_PROVIDER"),
-                        help="Explicit T3 provider name for time-bounded usage extraction")
+                        help="Optional provider filter within an explicitly identified T3 session")
     parser.add_argument("--custom-rates", default=os.environ.get("ALOPEX_T3_CUSTOM_RATES"),
                         help="Optional JSON file with custom USD per 1M token model rates")
     parser.add_argument("--no-interventions", action="store_true",
@@ -89,6 +89,8 @@ def main():
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     if not command:
         parser.error("command required")
+    if args.t3_provider and not args.t3_session_id:
+        parser.error("--t3-provider requires --t3-session-id; a provider cannot identify an attempt")
     start = datetime.now(timezone.utc).isoformat()
     clock = time.monotonic()
     try:
