@@ -88,3 +88,4 @@ if __name__ == "__main__":
     if args.usage_snapshot:
         record = merge_usage_snapshot(record, json.loads(args.usage_snapshot.read_text(encoding="utf-8")))
     args.output.write_text(prepare(args.body.read_text(encoding="utf-8"), record), encoding="utf-8")
+
