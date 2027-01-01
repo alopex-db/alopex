@@ -73,3 +73,4 @@ work/attempt/agent, the repository and PR, at least one shared full SHA, and exa
 the same time boundaries. It rejects duplicates and conflicting existing values.
 Review and CI acceptance are still verified by the collector. Creating a PR or
 recording usage alone does not establish accepted work.
+
