@@ -102,3 +102,4 @@ if __name__ == "__main__":
               "with the actual work record and read back the PR body. Add a flow-work-evidence JSON block; "
               "include work_id, attempt_id, agent_id, kind, difficulty, risk, started_at, "
               "ended_at, acceptance_conditions and acceptance_result. Omit unknown measurements.")
+
