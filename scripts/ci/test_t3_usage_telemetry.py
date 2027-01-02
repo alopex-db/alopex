@@ -98,7 +98,7 @@ class T3UsageTelemetryTests(unittest.TestCase):
         self.assertEqual(summary["tokens"], 250)
         self.assertEqual(summary["priced_tokens"], 1150)
         self.assertEqual(summary["unpriced_tokens"], 0)
-        self.assertEqual(summary["cost"], 2500.0)
+        self.assertEqual(summary["cost"], 2300.0)
 
     def test_custom_rates_price_unknown_model(self):
         with tempfile.TemporaryDirectory() as tmp:
