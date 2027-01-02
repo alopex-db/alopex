@@ -76,6 +76,30 @@ class T3UsageTelemetryTests(unittest.TestCase):
             self.assertEqual(usage["unpriced_models"], ["unknown-model"])
             self.assertEqual(usage["tokens"], 1_600_000)
 
+    def test_work_token_total_excludes_cache_but_cost_includes_it(self):
+        turn = {
+            "input": 200,
+            "cache_read": 800,
+            "cache_write": 100,
+            "output": 50,
+            "model": "gpt-6-luna",
+        }
+        rates = {
+            "gpt-6-luna": {
+                "input_cost_per_token": 1.0,
+                "output_cost_per_token": 4.0,
+                "cache_read_input_token_cost": 2.0,
+                "cache_creation_input_token_cost": 3.0,
+            }
+        }
+
+        summary = summarize_turns([turn], rates)
+
+        self.assertEqual(summary["tokens"], 250)
+        self.assertEqual(summary["priced_tokens"], 1150)
+        self.assertEqual(summary["unpriced_tokens"], 0)
+        self.assertEqual(summary["cost"], 2500.0)
+
     def test_custom_rates_price_unknown_model(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
