@@ -1,0 +1,26 @@
+# FM-CORE-SKETCH-001 inventory
+
+- Purpose: verify, at design time for alopex-db/alopex#1044, that a stored sketch summary maintained from the commits of its base table equals the sketch of the base table at its frontier, and that every answer equals the sketch of the base table at the query's snapshot, across deletes, log truncation, rebuilds that run while commits land, a crash and restart
+- Design source: alopex-db/docs `design/probabilistic-sketch-implementation-study.md` §5.1 and §7.2 in docs PR #62 (not merged yet; either PR can merge first, and the rule names match the PR head), rules R-FRONTIER, R-DELTA-AFTER, R-DELETE-REBUILD, R-REBUILD-SNAPSHOT, R-NO-SKIP, R-SERVE (same names in the model; one constant switches each off). Log retention (truncate only up to the durable frontier) is kept as an optimization, not a safety rule, switched by `RRetainLog`
+- Precedents: alopex-db/alopex#481 (CommitDelta, DerivedState as rebuildable derived state, StateFrontier `valid_through_commit`), #507 (DerivedState/StateFrontier, checkpoint/replay/rebuild at a snapshot, MIN/MAX delete semantics), ClickHouse materialized views with AggregatingMergeTree and Druid ingestion-time rollup (docs#61 `02-oss-engines.md` L159, `03-oss-platforms-and-rust-crates.md` L105); a value cannot be removed from an HLL (docs#61 `01-techniques.md` §1)
+- Target implementation: none; #507 has no implementation yet and #1044 builds on it
+- Invariants: `TypeOK` (every variable), `MemUnion`, `ServeUnion` (union class: HLL), `MemCount`, `ServeCount` (additive class: the count of rows summarized); `NextDeltaPresent` and `DurableLoadable` are reachability witnesses for the two guards of R-NO-SKIP, used only by the `*Reach*.cfg` configs, which are expected to be violated
+- Tool: TLA+ (TLC v1.7.4 as pinned in `.github/workflows/ci.yml`), because the question is about the order of commits, delta application, rebuild, durable writes, truncation, crash, restart and queries
+- Model/config: `formal/tla/core/SketchSummaryMaintenance.tla` with
+  - `SketchSummaryMaintenance.cfg`: every rule on, log retention on, both classes, one crash
+  - `SketchSummaryMaintenanceCrash2.cfg`: the same with two crashes
+  - `SketchSummaryMaintenanceTruncAny.cfg`: every rule on, log retention off (any committed delta may be removed); R-NO-SKIP alone keeps both classes correct
+  - reachability witnesses, each expected to be violated: `SketchSummaryMaintenanceTruncAnyReachApply.cfg` and `SketchSummaryMaintenanceTruncAnyReachRecover.cfg` (log retention off: a summary whose next delta is gone, and a restart whose durable frontier is behind the truncation point, are reached) and `SketchSummaryMaintenanceReachApply.cfg` (log retention on: a rebuild that finishes behind the durable frontier also reaches a missing next delta, so R-NO-SKIP is needed even with retention)
+- Rule ablations: `formal/tla/core/unsafe/SketchSummaryMaintenance_*.cfg`, 8 configs; each must give a counterexample. `reapply_union` turns R-DELTA-AFTER off and checks only the union class: unlike the distributed merge (FM-SQL-SKETCH-001), the union class needs R-DELTA-AFTER here, because re-applying an insert from before a delete that a rebuild already took in brings the deleted value back. `skip_missing` turns R-NO-SKIP off with retention on; `skip_missing_trunc_any` turns both off
+- Modeling choices: a rebuild is two steps (`StartRebuild` takes the snapshot, `FinishRebuild` installs the sketch at it), so commits, deltas, durable writes and truncation can happen while it runs; a crash loses a rebuild in progress
+- Scenario: `formal/scenarios/FM-CORE-SKETCH-001.md`
+- Verification: `java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers 4 -config <cfg> SketchSummaryMaintenance.tla` from `formal/tla/core`; ablations and witnesses with `-workers 1`. CI does not run these configs (the `formal` job runs only `SqlTransactionLifecycle.tla`); whoever changes the model or the §7.2 rules reruns every config, ablations and witnesses included, and records the result in a new evidence file
+- Evidence: `formal/evidence/FM-CORE-SKETCH-001_20261223_summary.md` (current); `formal/evidence/FM-CORE-SKETCH-001_20261220_summary.md` (superseded)
+- Status: draft (design stage; becomes active when #1044 is implemented on #507)
+- Change policy: as FM-SQL-SKETCH-001
+- Not covered:
+  - one commit is one delta of one row; a commit with several deltas, and an UPDATE (one commit sequence number holding a delete and an insert of the same row), are not modeled, and neither is inserting a row again after its delete; each row is inserted at most once and deleted at most once
+  - more than one summary or group; MVCC readers at older snapshots (a query reads the current snapshot)
+  - a crash in the middle of a durable write (a write is atomic); the single-file contract after process exit (FM-STORAGE-003)
+  - the bytes and accuracy of the sketch; more than three rows, five commits and two crashes
+  - liveness (a stale summary may stay stale; queries then read the base table)
