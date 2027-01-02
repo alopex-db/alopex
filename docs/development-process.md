@@ -182,3 +182,9 @@ runner allocation, or retries.
 - Do not label umbrella trackers with mixed unrelated PRs (label the specific
   flow-changing issue or PR instead), and leave measurement-only or
   release-delivery-only items unlabeled.
+- The Development flow page is a dashboard, not a documentation page. It is a
+  standalone screen in `alopex-db/alopex-db.github.io` without the
+  documentation header, sidebar or article frame, so the current value sits at
+  the top of the screen. When linking to it or describing it, call it the
+  dashboard and do not ask for it to follow the documentation page layout. Its
+  browser test in that repository checks the layout at 1280px and 375px.
